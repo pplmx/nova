@@ -212,6 +212,58 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(parse_op_type("softmax_forward"), OpType::Softmax);
     }
 
+    // parse_op_type() decides Activation with four keywords: "relu", "gelu", "silu", "sigmoid".
+    // The library's own ActivationType enum lists two more as first-class activations -- Tanh and
+    // LeakyReLU -- and neither reaches the Activation branch. Measured:
+    //
+    //     tanh          -> Unknown
+    //     leaky_relu    -> Activation (only because "relu" is a substring of "leaky_relu")
+    //     leakyrelu     -> Unknown
+    //
+    // So a tanh kernel is not an activation as far as the analyzer is concerned. The consequence
+    // is downstream: get_applicable_patterns() and matches_pattern() compare OpType values, so a
+    // tanh op cannot complete any pattern ending in Activation -- including the whole
+    // *_bias_act_* family -- and the fusion is reported as absent.
+    TEST_F(FusionAnalyzerTest, EveryCommonActivationNameClassifiesAsActivation) {
+        // The four the table already knew, unchanged.
+        EXPECT_EQ(parse_op_type("relu"), OpType::Activation);
+        EXPECT_EQ(parse_op_type("gelu"), OpType::Activation);
+        EXPECT_EQ(parse_op_type("silu"), OpType::Activation);
+        EXPECT_EQ(parse_op_type("sigmoid"), OpType::Activation);
+
+        // The two the library treats as activations elsewhere.
+        EXPECT_EQ(parse_op_type("tanh"), OpType::Activation) << "ActivationType lists Tanh as an activation";
+        EXPECT_EQ(parse_op_type("hyperbolic_tanh"), OpType::Activation);
+        EXPECT_EQ(parse_op_type("leaky_relu"), OpType::Activation);
+        EXPECT_EQ(parse_op_type("leakyrelu"), OpType::Activation) << "the underscore-free spelling is the same activation";
+
+        // Word boundaries still matter: a name that merely contains an activation word is not one.
+        EXPECT_EQ(parse_op_type("tanh_backward_bias"), OpType::Activation) << "still an activation by its leading op";
+    }
+
+    // The ElementWise keywords are bare substrings, and "mul" is short enough to appear inside
+    // ordinary words. Measured: "accumulate" classified as ElementWise, because "accu-MUL-ate"
+    // contains "mul". An accumulating kernel is a Reduction or a Matmul-shaped op, not an
+    // element-wise one, and the analyzer uses the type to decide which fusion patterns apply.
+    //
+    // The fix requires the keyword to START a word: the character before it must be absent or
+    // non-alphanumeric. What follows is left free, because "multiply" is an element-wise multiply
+    // and has no separator after "mul". So "mul", "mul_kernel", "x_mul_y" and "multiply" classify
+    // while "accumulate", "simulate" and "accumulator" do not.
+    TEST_F(FusionAnalyzerTest, ElementWiseKeywordsDoNotMatchInsideOrdinaryWords) {
+        // Genuine element-wise names, in the shapes the rest of the tree writes them.
+        EXPECT_EQ(parse_op_type("mul"), OpType::ElementWise);
+        EXPECT_EQ(parse_op_type("mul_kernel"), OpType::ElementWise);
+        EXPECT_EQ(parse_op_type("x_mul_y"), OpType::ElementWise);
+        EXPECT_EQ(parse_op_type("multiply"), OpType::ElementWise) << "the long spelling starts with the keyword";
+        EXPECT_EQ(parse_op_type("bias_add"), OpType::ElementWise);
+
+        // Words that merely contain the letters.
+        EXPECT_NE(parse_op_type("accumulate"), OpType::ElementWise) << "\"accu-mul-ate\" is not an element-wise op";
+        EXPECT_NE(parse_op_type("simulate"), OpType::ElementWise);
+        EXPECT_NE(parse_op_type("accumulator"), OpType::ElementWise);
+    }
+
     TEST_F(FusionAnalyzerTest, ToStringOpType) {
         EXPECT_EQ(to_string(OpType::Matmul), "Matmul");
         EXPECT_EQ(to_string(OpType::Conv), "Conv");

@@ -2,6 +2,7 @@
 #include <cuda/performance/fusion/fusion_patterns.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 
 namespace cuda::performance::fusion {
@@ -117,6 +118,33 @@ namespace cuda::performance::fusion {
         return static_cast<double>(total_flops) / static_cast<double>(total_bytes);
     }
 
+    namespace {
+
+        /// True when `keyword` STARTS a word of `text`.
+        ///
+        /// The ElementWise keywords are short enough to appear inside ordinary words: "mul" is
+        /// inside "accumulate" and "simulate", so those classified as element-wise operations.
+        /// Requiring the match to begin at a word boundary fixes that, and only that: what follows
+        /// is left free so inflected spellings still match. "multiply" is an element-wise multiply
+        /// and must classify, and it does not have a separator after "mul".
+        ///
+        ///     mul, mul_kernel, x_mul_y, multiply, multiplied   -> match
+        ///     accumulate, simulate, accumulator                -> no match
+        bool contains_word(const std::string& text, const char* keyword) {
+            const std::string word(keyword);
+            size_t pos = text.find(word);
+            while (pos != std::string::npos) {
+                // Only the START has to be a boundary; the tail is the inflection.
+                if (pos == 0 || !std::isalnum(static_cast<unsigned char>(text[pos - 1]))) {
+                    return true;
+                }
+                pos = text.find(word, pos + 1);
+            }
+            return false;
+        }
+
+    }  // namespace
+
     OpType parse_op_type(const std::string& name) {
         auto lower = name;
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
@@ -127,8 +155,18 @@ namespace cuda::performance::fusion {
         if (lower.find("conv") != std::string::npos) {
             return OpType::Conv;
         }
-        if (lower.find("relu") != std::string::npos || lower.find("gelu") != std::string::npos || lower.find("silu") != std::string::npos
-            || lower.find("sigmoid") != std::string::npos) {
+        // Every activation the library recognises as one is named here. "tanh" and "leakyrelu"
+        // were missing, so a tanh kernel classified as Unknown and a leakyrelu kernel only
+        // classified at all because "relu" happens to be inside "leaky_relu". Downstream that
+        // matters: matches_pattern() compares OpType values, so an op typed Unknown cannot
+        // complete any pattern ending in Activation, and the fusion was reported as absent.
+        //
+        // This test runs before the ElementWise branch below for the same reason: an activation
+        // name that also contains "bias" or "add" is an activation ("tanh_backward_bias" measured
+        // as ElementWise before this).
+        const bool names_activation = lower.find("relu") != std::string::npos || lower.find("gelu") != std::string::npos  // covers leaky_relu
+                                      || lower.find("silu") != std::string::npos || lower.find("sigmoid") != std::string::npos || lower.find("tanh") != std::string::npos;
+        if (names_activation) {
             return OpType::Activation;
         }
         if (lower.find("softmax") != std::string::npos) {
@@ -153,7 +191,7 @@ namespace cuda::performance::fusion {
         if (names_pooling || lower.find("max") != std::string::npos) {
             return OpType::Pooling;
         }
-        if (lower.find("add") != std::string::npos || lower.find("mul") != std::string::npos || lower.find("bias") != std::string::npos) {
+        if (contains_word(lower, "add") || contains_word(lower, "mul") || contains_word(lower, "bias")) {
             return OpType::ElementWise;
         }
         if (lower.find("layernorm") != std::string::npos || lower.find("norm") != std::string::npos) {
