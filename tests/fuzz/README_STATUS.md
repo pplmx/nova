@@ -48,10 +48,23 @@ of the three operations (reduce and bitonic sort both accept more).
 
 ## Dead
 
-| File                    | Why                                                                                                                                   |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `tests/test_matrix.cpp` | two of its four cases call `addMatricesOnGPU`, removed from the tree; its multiply cases do match the current `multiplyMatricesOnGPU` |
-| `tests/test_my_lib.cpp` | includes `my_lib.h`, which is not in the tree; a gtest tutorial template                                                              |
+One file, and it carries a note at the top saying so:
 
-All four files carry a note at the top saying so. Removing them is a decision for the
-maintainer. This file records the state rather than making those choices silently.
+| File                    | Why                                                             |
+| ----------------------- | --------------------------------------------------------------- |
+| `tests/test_my_lib.cpp` | includes `my_lib.h`, which is not in the tree; a gtest tutorial |
+
+Removing it is a decision for the maintainer. This file records the state rather than
+making that choice silently.
+
+`tests/test_matrix.cpp` used to be listed here; two of its four cases called
+`addMatricesOnGPU`, removed from the tree. It has since been deleted, so it is no longer
+a state to record. The old sentence here said "all four files carry a note at the top",
+counting this table's two entries together with two of the fixed sources; that count
+stopped matching the tree some time ago.
+
+Of the sources listed under "Fixed" above, the fuzz targets and the three property tests
+are registered in CMake (`tests/CMakeFuzz.txt` and the `property-${prop_test}-tests` loop
+in `tests/CMakeLists.txt`). `tests/benchmark/inference_benchmark.cpp` is not referenced
+by any CMakeLists at all -- it compiles if built by hand, which is what that entry
+records, but no target builds it.
