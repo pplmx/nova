@@ -180,6 +180,61 @@ namespace cuda::memory_opt::test {
         EXPECT_EQ(config.profile, WorkloadProfile::Inference);
     }
 
+    // detect_workload_profile() has four outcomes but three thresholds, and no case covered the
+    // middle band or the empty one. Pinning them makes the boundaries explicit:
+    //
+    //     no samples          -> Training    (the default, not an inference)
+    //     avg <  10 MiB       -> Inference
+    //     avg <= 100 MiB      -> SmallBatch  (the band between the two thresholds)
+    //     avg >  100 MiB      -> LargeBatch
+    //
+    // The exact thresholds matter because they are exclusive on the upper side: 10 MiB exactly is
+    // SmallBatch, not Inference, and 100 MiB exactly is SmallBatch, not LargeBatch.
+    TEST_F(MemoryOptimizerTest, EveryProfileBandIsReachable) {
+        auto& tuner = AdaptiveMemoryPoolTuner::instance();
+
+        const auto profile_for = [&](size_t bytes) {
+            tuner.reset_stats();
+            tuner.record_allocation(bytes);
+            return tuner.detect_workload_profile();
+        };
+
+        // No samples at all: this is the documented default, and it is Training rather than any
+        // of the three bands.
+        tuner.reset_stats();
+        EXPECT_EQ(tuner.detect_workload_profile(), WorkloadProfile::Training) << "with nothing measured there is no profile to infer";
+
+        // The three bands, each from a single sample at its own average.
+        EXPECT_EQ(profile_for(5 * 1024 * 1024), WorkloadProfile::Inference) << "5 MiB is below the 10 MiB divide";
+        EXPECT_EQ(profile_for(50 * 1024 * 1024), WorkloadProfile::SmallBatch) << "50 MiB is the middle band, which no case reached";
+        EXPECT_EQ(profile_for(200 * 1024 * 1024), WorkloadProfile::LargeBatch) << "200 MiB is above the 100 MiB divide";
+
+        // The thresholds themselves. Both are exclusive on their upper side, so each boundary
+        // value belongs to the lower band.
+        EXPECT_EQ(profile_for(10 * 1024 * 1024), WorkloadProfile::SmallBatch) << "10 MiB exactly is not below the divide";
+        EXPECT_EQ(profile_for(100 * 1024 * 1024), WorkloadProfile::SmallBatch) << "100 MiB exactly is not above the divide";
+    }
+
+    // The classification uses the AVERAGE, not the latest sample, so a mixed workload lands by
+    // the mean. Two samples of 4 MiB and 200 MiB average to ~102 MiB, which is LargeBatch even
+    // though one sample is firmly in the Inference band.
+    TEST_F(MemoryOptimizerTest, TheProfileFollowsTheAverageNotTheLatestSample) {
+        auto& tuner = AdaptiveMemoryPoolTuner::instance();
+        tuner.reset_stats();
+
+        tuner.record_allocation(4 * 1024 * 1024);
+        tuner.record_allocation(200 * 1024 * 1024);
+
+        // (4 + 200) / 2 = 102 MiB.
+        EXPECT_EQ(tuner.detect_workload_profile(), WorkloadProfile::LargeBatch) << "the mean is what the thresholds are applied to";
+
+        // Order does not matter: the profile is a property of the set, not of arrival order.
+        tuner.reset_stats();
+        tuner.record_allocation(200 * 1024 * 1024);
+        tuner.record_allocation(4 * 1024 * 1024);
+        EXPECT_EQ(tuner.detect_workload_profile(), WorkloadProfile::LargeBatch);
+    }
+
     TEST_F(MemoryOptimizerTest, AdaptiveMemoryPoolTunerStats) {
         auto& tuner = AdaptiveMemoryPoolTuner::instance();
         tuner.reset_stats();
