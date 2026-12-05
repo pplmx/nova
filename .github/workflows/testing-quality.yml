@@ -114,6 +114,13 @@ jobs:
       - name: Check doc cmake blocks name real targets
         run: python3 scripts/check_doc_cmake.py
 
+      # An option nothing reads is a promise the build does not keep.
+      # NOVA_ENABLE_NVBLOX defaulted ON and described itself as enabling profiling
+      # integration while no CMakeLists read it and nvblox_metrics.cpp compiled
+      # unconditionally: setting it made the build succeed and did nothing.
+      - name: Check every CMake option is read
+        run: python3 scripts/check_cmake_options.py
+
   fuzz-corpus-baseline:
     name: Fuzz Corpus Baseline
     # Pure file inspection, no GPU, but it ran on a self-hosted runner and
