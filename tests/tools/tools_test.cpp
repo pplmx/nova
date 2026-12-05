@@ -197,6 +197,40 @@ namespace cuda::tools::test {
         EXPECT_EQ(visualizer.get_event_count(), 1);
     }
 
+    // Both exporters wrote the event name straight into the JSON string. A name holding a quote
+    // ended the string early, a backslash started an escape JSON never asked for, and a newline
+    // split the object -- the file then does not parse, and the writer reported nothing because
+    // it returned void. The sibling exporter in src/observability/timeline.cpp escapes every
+    // string it writes; this one escaped none of the three it writes.
+    TEST_F(ToolsTest, TimelineExportEscapesTheEventName) {
+        TimelineVisualizer& visualizer = TimelineVisualizer::instance();
+        visualizer.clear();
+
+        // A quote, a backslash and a newline are the three that change the structure of a JSON
+        // document when written raw.
+        visualizer.record_kernel("quote\"inside\\and\nnewline", 1.0f);
+
+        const std::string trace_path = nova::test::temp_path("nova_tools_escape_trace_", ".json");
+        const std::string json_path = nova::test::temp_path("nova_tools_escape_json_", ".json");
+        visualizer.export_chrome_trace(trace_path);
+        visualizer.export_json(json_path);
+
+        for (const std::string& path : {trace_path, json_path}) {
+            std::ifstream file(path);
+            ASSERT_TRUE(file.good()) << "the export did not create " << path;
+            const std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            file.close();
+            std::remove(path.c_str());
+
+            ASSERT_FALSE(contents.empty()) << path << " is empty";
+            EXPECT_NE(contents.find("quote\\\"inside"), std::string::npos) << "the embedded quote is not escaped in " << path << ":\n" << contents;
+            EXPECT_NE(contents.find("\\\\and"), std::string::npos) << "the backslash is not escaped in " << path << ":\n" << contents;
+            EXPECT_NE(contents.find("\\nnewline"), std::string::npos) << "the newline is not escaped in " << path << ":\n" << contents;
+            // A raw quote would end the value halfway through the name.
+            EXPECT_EQ(contents.find("quote\"inside"), std::string::npos) << "a raw quote survives in " << path << ", so the file is not valid JSON:\n" << contents;
+        }
+    }
+
     TEST_F(ToolsTest, BandwidthAnalyzerConstruction) {
         BandwidthAnalyzer& analyzer = BandwidthAnalyzer::instance();
         analyzer.clear();
