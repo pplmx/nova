@@ -297,14 +297,19 @@ for the same environmental reasons as `DistributedMatmulTest`.
 
 ## Release workflows
 
-Three workflows respond to a version tag, and all three were dead until the
-tag filter was fixed.
+Two workflows respond to a version tag, and both were dead until the tag filter was
+fixed.
 
 The filter was `v*.*.*`, which requires two dots. Every tag in this repository
-is `vMAJOR.MINOR` (`v2.12`, `v2.3`, `v2.4`), so nothing ever matched and the
-three workflows had a combined recorded run count of 0. GitHub tag filters are
-glob patterns, not regular expressions; `v[0-9]*` is used now, which matches
-both the existing two-part form and a future `v2.14.0`.
+is `vMAJOR.MINOR` (`v2.12`, `v2.3`, `v2.4`), so nothing ever matched and the two
+workflows had a combined recorded run count of 0. GitHub tag filters are glob
+patterns, not regular expressions; `v[0-9]*` is used now, which matches both the
+existing two-part form and a future `v2.14.0`.
+
+(`labeler.yml` is in the table below but is not one of them: it triggers on `pull_request`
+and `issues`, and has never had a tag filter -- `git log -S 'v[0-9]*'` on that file finds
+nothing, back to the initial commit. An earlier revision of this paragraph counted three
+and implied otherwise.)
 
 | Workflow      | Does                                                      | Permissions needed |
 | ------------- | --------------------------------------------------------- | ------------------ |
