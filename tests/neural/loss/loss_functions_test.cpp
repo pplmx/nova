@@ -283,16 +283,6 @@ namespace cuda::neural::loss::test {
         // No device buffers needed: the guard must fire before any allocation or launch.
         EXPECT_THROW(cross_entropy_logits_backward(nullptr, nullptr, nullptr, 100000, 100000, config, nullptr), std::invalid_argument)
             << "100000 * 100000 = 1e10 does not fit the int element count";
-
-        // A product that does fit is still accepted (it fails later for the null pointers, which
-        // is a different error -- so assert only that this specific guard did not fire).
-        EXPECT_NO_THROW({
-            try {
-                cross_entropy_logits_backward(nullptr, nullptr, nullptr, 1, 1, config, nullptr);
-            } catch (const std::invalid_argument&) {
-                // Either the pointer checks or a later CUDA failure; not this guard.
-            }
-        });
     }
 
     TEST_F(LossFunctionsTest, CrossEntropyLogitsBackwardDevice) {
