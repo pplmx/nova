@@ -58,6 +58,9 @@ ctest --test-dir build --output-on-failure -j16
 make lint
 
 # Compiler warnings, as errors
+# CI now runs exactly this: the ci.yml Configure step passes
+# -DNOVA_WARNINGS_AS_ERRORS=ON, so a new diagnostic fails the build there rather
+# than only showing up in this list of things someone could run.
 cmake -G Ninja -B build -DNOVA_ENABLE_NCCL=OFF -DNOVA_ENABLE_MPI=OFF \
     -DNOVA_WARNINGS_AS_ERRORS=ON
 cmake --build build --parallel
@@ -112,8 +115,9 @@ with whoever owns that policy.
 that are permanent here: unused parameters, because the NCCL sources compile to stubs
 when `NOVA_ENABLE_NCCL=OFF`, and deprecated declarations, because the CUDA runtime still
 marks the shared-memory bank-size calls deprecated although a test guard legitimately
-saves and restores them. `NOVA_WARNINGS_AS_ERRORS=ON` turns the rest into errors; the
-whole tree builds clean with it.
+saves and restores them. `NOVA_WARNINGS_AS_ERRORS=ON` turns the rest into errors, and
+the whole tree builds clean with it -- CI passes that flag to its own Configure step,
+so the claim is enforced rather than asserted.
 
 Under ASan, `protect_shadow_gap=0` is required. Without it no CUDA context can
 be created on this host: `cudaGetDeviceCount` returns

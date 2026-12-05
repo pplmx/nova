@@ -66,8 +66,23 @@ jobs:
             # Ninja, not make: the Windows image has Ninja on PATH but its
             # MSYS2 is deliberately not on PATH, so `make build` could not run
             # there. Ninja also avoids the Make generator's slower configure.
+
+            # -DNOVA_WARNINGS_AS_ERRORS=ON: docs/ci.md has documented this build as
+            # one to run ("the whole tree builds clean with it") and nothing ran it, so
+            # the claim was only ever checked by hand. It was false until the round
+            # that fixed src/cuda/tools/tools.cpp -- a -Wmaybe-uninitialized there made
+            # this exact configure-and-build fail.
+            #
+            # Compiling is the whole check: the tree is warning-free at -Werror, so a
+            # new diagnostic fails CI instead of scrolling past in the build log. This
+            # is also the only CI step that can catch it, since the test steps below
+            # cannot run without a GPU.
             -   name: Configure
-                run: cmake -G Ninja -B build -DNOVA_ENABLE_NCCL=OFF -DNOVA_ENABLE_MPI=OFF
+                run: >
+                    cmake -G Ninja -B build
+                    -DNOVA_ENABLE_NCCL=OFF
+                    -DNOVA_ENABLE_MPI=OFF
+                    -DNOVA_WARNINGS_AS_ERRORS=ON
 
             -   name: Build
                 run: cmake --build build --parallel
