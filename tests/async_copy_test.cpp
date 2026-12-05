@@ -151,3 +151,70 @@ TEST_F(AsyncCopyTest, AsyncCopyToPinnedWorks) {
 
     cudaFree(d_ptr);
 }
+
+// async_copy_from_pinned / async_copy_to_pinned took an `offset` and a `count` and used them as
+// `pinned.data() + offset` for `count` elements, with no test that the pair fits inside the pinned
+// buffer. Both entry points were only ever exercised at offset 0 with count == the full buffer, so
+// neither the offset arithmetic nor its bounds were covered.
+//
+// An offset+count past the end reads or writes pinned host memory outside the allocation. It
+// cannot be caught by the CUDA error check, because the call itself succeeds; it just corrupts a
+// neighbour. The functions have PinnedMemory::size() available, so the condition is checkable
+// here.
+TEST_F(AsyncCopyTest, CopyingFromPinnedRejectsAnOutOfRangeSpan) {
+    constexpr size_t N = 64;
+    auto pinned = cuda::async::make_pinned<int>(N);
+
+    int* d_ptr;
+    ASSERT_EQ(cudaMalloc(&d_ptr, N * sizeof(int)), cudaSuccess);
+    cuda::stream::Stream stream;
+
+    // The tail of the pinned buffer is 4 elements; asking for 8 runs past its end.
+    EXPECT_THROW(cuda::async::async_copy_from_pinned(d_ptr, pinned, N - 4, 8, stream.get()), std::invalid_argument) << "offset + count must fit inside the pinned buffer";
+    // An offset at or past the end is likewise not a valid span.
+    EXPECT_THROW(cuda::async::async_copy_from_pinned(d_ptr, pinned, N + 1, 1, stream.get()), std::invalid_argument);
+
+    cudaFree(d_ptr);
+}
+
+TEST_F(AsyncCopyTest, CopyingToPinnedRejectsAnOutOfRangeSpan) {
+    constexpr size_t N = 64;
+    auto pinned = cuda::async::make_pinned<int>(N);
+
+    int* d_ptr;
+    ASSERT_EQ(cudaMalloc(&d_ptr, N * sizeof(int)), cudaSuccess);
+    cuda::stream::Stream stream;
+
+    EXPECT_THROW(cuda::async::async_copy_to_pinned(pinned, d_ptr, N - 4, 8, stream.get()), std::invalid_argument) << "offset + count must fit inside the pinned buffer";
+    EXPECT_THROW(cuda::async::async_copy_to_pinned(pinned, d_ptr, N + 1, 1, stream.get()), std::invalid_argument);
+
+    cudaFree(d_ptr);
+}
+
+// The in-range case still has to work, and an offset is what distinguishes it from the existing
+// cases, all of which used 0.
+TEST_F(AsyncCopyTest, CopyingFromPinnedHonoursTheOffset) {
+    constexpr size_t N = 64;
+    auto pinned = cuda::async::make_pinned<int>(N);
+    for (size_t i = 0; i < N; ++i) {
+        pinned.data()[i] = static_cast<int>(i * 3);
+    }
+
+    int* d_ptr;
+    ASSERT_EQ(cudaMalloc(&d_ptr, N * sizeof(int)), cudaSuccess);
+    cuda::stream::Stream stream;
+
+    // Elements 10..19 of the pinned buffer.
+    constexpr size_t offset = 10;
+    constexpr size_t count = 10;
+    cuda::async::async_copy_from_pinned(d_ptr, pinned, offset, count, stream.get());
+    stream.synchronize();
+
+    std::vector<int> result(count);
+    ASSERT_EQ(cudaMemcpy(result.data(), d_ptr, count * sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+
+    EXPECT_EQ(result[0], static_cast<int>(offset * 3)) << "the first element copied comes from `offset`";
+    EXPECT_EQ(result[9], static_cast<int>((offset + count - 1) * 3));
+
+    cudaFree(d_ptr);
+}

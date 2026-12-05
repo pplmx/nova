@@ -8,6 +8,8 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 
 #include "cuda/async/pinned_memory.h"
 #include "cuda/device/error.h"
@@ -69,6 +71,15 @@ namespace cuda::async {
         if (!pinned.data() || !device_ptr || count == 0) {
             return;
         }
+        // The span [offset, offset + count) has to fit inside the pinned allocation. It was never
+        // checked, and neither entry point had ever been called with a non-zero offset, so an
+        // out-of-range pair read or wrote host memory outside the buffer with no error: the
+        // cudaMemcpyAsync itself succeeds, and the corruption surfaces somewhere else entirely.
+        // PinnedMemory::size() is right here, so the condition is checkable.
+        if (offset > pinned.size() || count > pinned.size() - offset) {
+            throw std::invalid_argument("async_copy_from_pinned: span [" + std::to_string(offset) + ", " + std::to_string(offset) + " + " + std::to_string(count)
+                                        + ") does not fit in the pinned buffer of " + std::to_string(pinned.size()) + " elements");
+        }
         const T* src = pinned.data() + offset;
         size_t bytes = count * sizeof(T);
         CUDA_CHECK(cudaMemcpyAsync(device_ptr, src, bytes, cudaMemcpyHostToDevice, stream));
@@ -78,6 +89,11 @@ namespace cuda::async {
     inline void async_copy_to_pinned(PinnedMemory<T>& pinned, const T* device_ptr, size_t offset, size_t count, cudaStream_t stream) {
         if (!pinned.data() || !device_ptr || count == 0) {
             return;
+        }
+        // Same bound as async_copy_from_pinned directly above; see the note there.
+        if (offset > pinned.size() || count > pinned.size() - offset) {
+            throw std::invalid_argument("async_copy_to_pinned: span [" + std::to_string(offset) + ", " + std::to_string(offset) + " + " + std::to_string(count)
+                                        + ") does not fit in the pinned buffer of " + std::to_string(pinned.size()) + " elements");
         }
         T* dst = pinned.data() + offset;
         size_t bytes = count * sizeof(T);
