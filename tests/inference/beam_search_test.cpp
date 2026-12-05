@@ -283,6 +283,76 @@ namespace cuda::inference {
         EXPECT_GT(low_temp_spread, 0.0f);
     }
 
+    // search() marks a hypothesis finished when it samples the EOS token, and a finished
+    // hypothesis stops being forwarded in later steps. Nothing tested that: the case named
+    // EOSTokenHandling above computes `is_eos = (token == config.eos_token_id)` in the TEST BODY
+    // and asserts it -- a statement about C++ comparison operators, not about search().
+    //
+    // This drives the real loop with a forward that puts all the mass on the EOS token, so the
+    // first sampled token is EOS at every beam.
+    TEST_F(BeamSearchTest, SearchMarksAHypothesisFinishedWhenItSamplesEos) {
+        BeamSearchConfig config;
+        config.max_beams = 2;
+        config.max_length = 6;
+        config.temperature = 1.0f;
+        config.length_penalty = 1.0f;
+        config.top_k = 1;  // greedy, so the outcome is deterministic
+        config.top_p = 1.0f;
+        config.eos_token_id = 3;
+        beam_manager->configure(config);
+
+        memory::Buffer<float> embeddings(16);
+        stream::Stream stream;
+
+        // Token 3 (the EOS id) is the argmax at every step.
+        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>&, const stream::Stream&) {
+            const int vocab = 8;
+            std::vector<float> h(static_cast<size_t>(vocab), -10.0f);
+            h[3] = 0.0f;
+            logits.copy_from(h.data(), static_cast<size_t>(vocab));
+        };
+
+        const auto result = beam_manager->search(embeddings, 1, 8, stream, forward_fn);
+
+        ASSERT_FALSE(result.empty());
+        for (const auto& hyp : result) {
+            EXPECT_TRUE(hyp.finished) << "the beam sampled EOS, so it must be marked finished";
+            ASSERT_FALSE(hyp.tokens.empty());
+            EXPECT_EQ(hyp.tokens.front(), config.eos_token_id) << "the sampled token is the EOS id";
+        }
+    }
+
+    // A hypothesis that never reaches EOS must stay unfinished, so the flag cannot be a constant.
+    TEST_F(BeamSearchTest, SearchLeavesAHypothesisUnfinishedWhenEosNeverWins) {
+        BeamSearchConfig config;
+        config.max_beams = 2;
+        config.max_length = 5;
+        config.temperature = 1.0f;
+        config.length_penalty = 1.0f;
+        config.top_k = 1;
+        config.top_p = 1.0f;
+        config.eos_token_id = 3;
+        beam_manager->configure(config);
+
+        memory::Buffer<float> embeddings(16);
+        stream::Stream stream;
+
+        // Token 0 wins every step; the EOS id is last.
+        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>&, const stream::Stream&) {
+            const int vocab = 8;
+            std::vector<float> h(static_cast<size_t>(vocab), -10.0f);
+            h[0] = 0.0f;
+            logits.copy_from(h.data(), static_cast<size_t>(vocab));
+        };
+
+        const auto result = beam_manager->search(embeddings, 1, 8, stream, forward_fn);
+
+        ASSERT_FALSE(result.empty());
+        for (const auto& hyp : result) {
+            EXPECT_FALSE(hyp.finished) << "EOS was never sampled";
+        }
+    }
+
     TEST(TopKSampler, EOSTokenHandling) {
         BeamSearchConfig config;
         config.max_beams = 2;
