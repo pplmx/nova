@@ -194,11 +194,27 @@ namespace cuda::observability::test {
         EXPECT_LE(stats.min_time_us, stats.max_time_us) << "min > max is not a record any measurement could produce";
     }
 
+    // measure_occupancy() takes a device function pointer, and this file is compiled by the host
+    // compiler: a __global__ definition here is not something g++ accepts. So this case exercises
+    // the contract it can reach from a host translation unit -- the null-pointer path -- and pins
+    // the exact values it returns. It used to assert `>= 0.0` on two fields of that empty struct,
+    // which is true of the initialisers, of any real measurement, and of a broken computation
+    // alike; it could not have failed.
+    //
+    // The kernel-accepted path is covered by measure_occupancy()'s own CUDA_CHECKs at runtime and
+    // is not asserted here; saying so is better than a bound that looks like coverage.
     TEST_F(KernelStatsTest, OccupancyMetricsMeasure) {
         auto metrics = measure_occupancy(nullptr, 0, 0);
 
-        EXPECT_GE(metrics.theoretical_occupancy, 0.0);
-        EXPECT_GE(metrics.achieved_occupancy, 0.0);
+        // The documented early return: a null kernel is answered with a default-constructed struct.
+        EXPECT_EQ(metrics.theoretical_occupancy, 0.0);
+        EXPECT_EQ(metrics.active_blocks_per_sm, 0u);
+        EXPECT_EQ(metrics.max_blocks_per_sm, 0u);
+
+        // achieved_occupancy is never written by measure_occupancy() -- see the note in
+        // kernel_stats.h. Pinned so that filling it later is a deliberate change that updates this
+        // case, rather than something that quietly starts returning a value.
+        EXPECT_EQ(metrics.achieved_occupancy, 0.0);
     }
 
 }  // namespace cuda::observability::test

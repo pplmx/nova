@@ -16,7 +16,19 @@ namespace cuda::observability {
         double min_time_us = std::numeric_limits<double>::max();
         double max_time_us = 0.0;
         double avg_time_us = 0.0;
+
+        /// Never written.
+        ///
+        /// record_kernel() -- the only function that fills a KernelStats -- sets every other field
+        /// in this struct and this one not at all, so a reported KernelStats always carries 0.0
+        /// here. Occupancy needs the kernel's function pointer, which this struct does not hold:
+        /// measure_occupancy() below takes it as an argument, which is why the two live apart.
+        ///
+        /// Either plumb the pointer through so record_kernel() can call measure_occupancy(), or
+        /// delete the field. Both are interface decisions; until one is made, do not read this as
+        /// measured data.
         double achieved_occupancy = 0.0;
+
         size_t blocks_launched = 0;
         size_t threads_per_block = 0;
     };
@@ -80,7 +92,20 @@ namespace cuda::observability {
     class OccupancyMetrics {
     public:
         double theoretical_occupancy = 0.0;
+
+        /// Never written, and the test that asserts on it cannot fail because of that.
+        ///
+        /// measure_occupancy() fills theoretical_occupancy, active_blocks_per_sm and
+        /// max_blocks_per_sm; achieved_occupancy stays at its initialiser. The case in
+        /// kernel_stats_test.cpp checks `EXPECT_GE(metrics.achieved_occupancy, 0.0)`, which holds
+        /// for the initialiser, for any real value, and for a NaN-free computation -- it cannot
+        /// distinguish a working computation from a missing one.
+        ///
+        /// Achieved occupancy is a runtime measurement (ncu reads it from hardware counters); the
+        /// occupancy API this function calls can only answer the theoretical ceiling. Recording
+        /// the difference here is the honest option until something actually measures it.
         double achieved_occupancy = 0.0;
+
         size_t active_blocks_per_sm = 0;
         size_t max_blocks_per_sm = 0;
     };
