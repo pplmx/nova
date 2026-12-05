@@ -153,6 +153,10 @@ namespace cuda::performance::dashboard {
 
         oss << "  \"roofline\": {\n";
         oss << "    \"peak_fp64_gflops\": " << std::fixed << std::setprecision(1) << data.roofline.peak_fp64_gflops << ",\n";
+        // populate_roofline() accumulates this one over every registered model and nothing wrote it
+        // out, so an FP32 workload's report carried the FP64 ceiling and no FP32 one -- the number
+        // a reader compares measured throughput against was simply absent.
+        oss << "    \"peak_fp32_gflops\": " << data.roofline.peak_fp32_gflops << ",\n";
         oss << "    \"peak_bandwidth_gbs\": " << data.roofline.peak_bandwidth_gbs << ",\n";
         oss << "    \"ridge_point\": " << std::setprecision(2) << data.roofline.ridge_point << ",\n";
         oss << "    \"points\": " << data.roofline.point_count << ",\n";

@@ -320,4 +320,32 @@ namespace cuda::performance::dashboard::test {
         EXPECT_FALSE(data.header.gpu_name.empty()) << "the report names no device; to_json() writes \"gpu\": \"\"";
     }
 
+    // populate_roofline() computes both peaks:
+    //
+    //     data.roofline.peak_fp64_gflops = std::max(..., peaks.fp64_gflops);
+    //     data.roofline.peak_fp32_gflops = std::max(..., peaks.fp32_gflops);
+    //
+    // and to_json() writes only the first. The FP32 figure is accumulated over every registered
+    // model and then dropped, so a report on an FP32 workload carries the FP64 ceiling and no FP32
+    // one -- the number a reader would compare the measured throughput against is simply absent.
+    //
+    // The existing checks assert only that the string "roofline" appears, so a section whose
+    // fields were missing entirely would pass them.
+    TEST_F(DashboardExporterTest, TheRooflineSectionCarriesBothPeaks) {
+        bandwidth::RooflineModel model;
+        bandwidth::DevicePeaks peaks;
+        peaks.fp64_gflops = 1234.5;
+        peaks.fp32_gflops = 2468.0;
+        peaks.hbm_bandwidth_gbs = 1555.0;
+        model.set_peaks(peaks);
+        model.add_point("kernel1", 1024, 64, 1000);
+        exporter.add_roofline_data(model);
+
+        const std::string json = exporter.to_json();
+
+        EXPECT_NE(json.find("\"peak_fp64_gflops\": 1234.5"), std::string::npos) << "the fp64 peak must be reported, got: " << json;
+        EXPECT_NE(json.find("peak_fp32_gflops"), std::string::npos) << "populate_roofline() accumulates peak_fp32_gflops and nothing writes it out; the report has no fp32 ceiling";
+        EXPECT_NE(json.find("2468.0"), std::string::npos) << "the fp32 peak value must appear in the report, got: " << json;
+    }
+
 }  // namespace cuda::performance::dashboard::test
