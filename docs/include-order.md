@@ -90,8 +90,10 @@ Both numbers are from that measurement. `include/` now holds 175 headers, so the
 slightly since; re-run the compilation sweep to refresh both figures together rather than updating
 one and leaving the other.
 
-The same shadowing is why the `ci` preset's unity build fails; see
-[build-performance.md](build-performance.md#the-ci-preset-currently-fails-to-build).
+The same shadowing is what a unity build runs into: merging translation units puts a libcu++ include
+in front of a Nova header that would not have seen one on its own. build-performance.md covers unity
+builds and the `ci` preset; it no longer carries a section about that failure, so the link that used
+to point at one is gone.
 
 ## Why this is documented rather than fixed
 
