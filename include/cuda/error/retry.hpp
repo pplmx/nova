@@ -30,6 +30,9 @@
 #pragma once
 
 #include <chrono>
+#include <string>
+#include <stdexcept>
+#include <limits>
 #include <mutex>
 #include <cstdint>
 #include <functional>
@@ -226,6 +229,21 @@ namespace nova::error {
      * @ingroup retry
      */
     inline std::chrono::milliseconds calculate_backoff(int attempt, std::chrono::milliseconds base, double multiplier, std::chrono::milliseconds max_delay) {
+        // attempt is documented as 1-indexed and the formula is base * multiplier^(attempt-1), so
+        // an attempt below one divides instead of multiplying: measured with base 100ms and
+        // multiplier 2, attempt 0 returned 50ms and attempt -1 returned 25ms. A caller whose retry
+        // loop counted from zero would wait LESS than the base delay on every failure -- the
+        // opposite of what exponential backoff is for, and exactly the thundering herd the jitter
+        // helpers exist to avoid.
+        if (attempt < 1) {
+            throw std::invalid_argument("calculate_backoff: attempt is 1-indexed, got " + std::to_string(attempt));
+        }
+        // The result is narrowed to int below with a static_cast, which is undefined for a value
+        // that does not fit. The cap is the upper bound on that value, so reject it up front rather
+        // than converting something the type cannot represent.
+        if (max_delay.count() > std::numeric_limits<int>::max()) {
+            throw std::invalid_argument("calculate_backoff: max_delay " + std::to_string(max_delay.count()) + "ms does not fit the int the result is returned as");
+        }
         auto delay = static_cast<double>(base.count()) * std::pow(multiplier, attempt - 1);
         auto capped = std::min(delay, static_cast<double>(max_delay.count()));
         return std::chrono::milliseconds(static_cast<int>(capped));

@@ -22,6 +22,28 @@ TEST_F(RetryTest, BackoffRespectsMaxDelay) {
     EXPECT_EQ(delay.count(), 1000);
 }
 
+// attempt is documented as 1-indexed, and the formula is base * multiplier^(attempt-1). Nothing
+// enforces that: attempt 0 computes base / multiplier and attempt -1 computes base / multiplier^2,
+// so a caller passing 0 gets a SHORTER wait than the base -- the opposite of what backoff is for.
+// A retry loop that counted from zero would hammer a failing service the hardest.
+//
+// Measured before any guard: attempt 0 -> 50ms, attempt -1 -> 25ms with base 100ms, multiplier 2.
+TEST_F(RetryTest, BackoffRejectsAnAttemptBelowOne) {
+    EXPECT_THROW((void)calculate_backoff(0, std::chrono::milliseconds {100}, 2.0, std::chrono::seconds {30}), std::invalid_argument)
+        << "the formula divides by the multiplier at attempt 0, shortening the wait instead of growing it";
+    EXPECT_THROW((void)calculate_backoff(-1, std::chrono::milliseconds {100}, 2.0, std::chrono::seconds {30}), std::invalid_argument);
+
+    // The first legal attempt still returns exactly the base.
+    EXPECT_EQ(calculate_backoff(1, std::chrono::milliseconds {100}, 2.0, std::chrono::seconds {30}).count(), 100);
+}
+
+// The result is narrowed to int with a static_cast. A cap that does not fit would make that
+// conversion undefined rather than merely wrong.
+TEST_F(RetryTest, BackoffRejectsACapThatDoesNotFitTheResultType) {
+    const auto huge = std::chrono::milliseconds {static_cast<int64_t>(std::numeric_limits<int>::max()) + 1};
+    EXPECT_THROW((void)calculate_backoff(1, std::chrono::milliseconds {100}, 2.0, huge), std::invalid_argument);
+}
+
 TEST_F(RetryTest, FullJitterReturnsValueInRange) {
     auto delay = full_jitter(std::chrono::milliseconds {100});
     EXPECT_GE(delay.count(), 0);
