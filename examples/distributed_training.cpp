@@ -41,49 +41,52 @@ using cuda::memory::Buffer;
 
 namespace {
 
-struct Args {
-    int chunk = 256;
-};
+    struct Args {
+        int chunk = 256;
+    };
 
-void print_usage(const char* prog) {
-    printf("Usage: %s [options]\n", prog);
-    printf("Options:\n");
-    printf("  -h, --help    Show this help and exit\n");
-    printf("  --chunk <n>   Number of floats each rank contributes (positive int)\n");
-}
+    void print_usage(const char* prog) {
+        printf("Usage: %s [options]\n", prog);
+        printf("Options:\n");
+        printf("  -h, --help    Show this help and exit\n");
+        printf("  --chunk <n>   Number of floats each rank contributes (positive int)\n");
+    }
 
-// Returns 1 on --help (exit 0), 0 on success, -1 on error (exit 1).
-int parse_args(int argc, char** argv, Args& args) {
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            print_usage(argv[0]);
-            return 1;
-        }
-        if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) {
-            char* end = nullptr;
-            const long v = strtol(argv[++i], &end, 10);
-            if (end == argv[i] || *end != '\0' || v <= 0 || v > 1e9) {
-                fprintf(stderr, "Error: --chunk expects a positive integer, got '%s'\n",
-                        argv[i]);
+    // Returns 1 on --help (exit 0), 0 on success, -1 on error (exit 1).
+    int parse_args(int argc, char** argv, Args& args) {
+        for (int i = 1; i < argc; ++i) {
+            if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+                print_usage(argv[0]);
+                return 1;
+            }
+            if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) {
+                char* end = nullptr;
+                const long v = strtol(argv[++i], &end, 10);
+                if (end == argv[i] || *end != '\0' || v <= 0 || v > 1e9) {
+                    fprintf(stderr, "Error: --chunk expects a positive integer, got '%s'\n", argv[i]);
+                    return -1;
+                }
+                args.chunk = static_cast<int>(v);
+            } else {
+                fprintf(stderr, "Error: unknown or incomplete option '%s'\n", argv[i]);
+                print_usage(argv[0]);
                 return -1;
             }
-            args.chunk = static_cast<int>(v);
-        } else {
-            fprintf(stderr, "Error: unknown or incomplete option '%s'\n", argv[i]);
-            print_usage(argv[0]);
-            return -1;
         }
+        return 0;
     }
-    return 0;
-}
 
 }  // namespace
 
 int main(int argc, char** argv) {
     Args args;
     const int parse = parse_args(argc, argv, args);
-    if (parse < 0) return 1;
-    if (parse > 0) return 0;
+    if (parse < 0) {
+        return 1;
+    }
+    if (parse > 0) {
+        return 0;
+    }
 
     int device_count = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&device_count);
@@ -106,7 +109,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::atomic<bool> all_ok{true};
+    std::atomic<bool> all_ok {true};
     std::mutex error_mutex;
     std::vector<std::string> failures;
     std::vector<std::thread> workers;
@@ -123,9 +126,7 @@ int main(int argc, char** argv) {
                 Buffer<float> recv_buf(args.chunk);
                 send_buf.copy_from(local.data(), args.chunk);
 
-                cuda::distributed::DistributedReduce::all_reduce(
-                    send_buf.data(), recv_buf.data(), args.chunk,
-                    cuda::distributed::ReductionOp::Sum);
+                cuda::distributed::DistributedReduce::all_reduce(send_buf.data(), recv_buf.data(), args.chunk, cuda::distributed::ReductionOp::Sum);
 
                 float expected = 0.0f;
                 for (int d = 0; d < device_count; ++d) {
@@ -138,16 +139,12 @@ int main(int argc, char** argv) {
                     if (std::fabs(value - expected) > 1e-4f) {
                         all_ok.store(false);
                         std::lock_guard<std::mutex> lock(error_mutex);
-                        failures.push_back(
-                            "rank " + std::to_string(device) + ": element " +
-                            std::to_string(value) + " != expected " +
-                            std::to_string(expected));
+                        failures.push_back("rank " + std::to_string(device) + ": element " + std::to_string(value) + " != expected " + std::to_string(expected));
                         return;
                     }
                 }
                 std::lock_guard<std::mutex> lock(error_mutex);
-                printf("[rank %d] all_reduce OK: every element == %.1f\n",
-                       device, expected);
+                printf("[rank %d] all_reduce OK: every element == %.1f\n", device, expected);
             } catch (const std::exception& e) {
                 all_ok.store(false);
                 std::lock_guard<std::mutex> lock(error_mutex);
@@ -167,7 +164,6 @@ int main(int argc, char** argv) {
         }
         return 1;
     }
-    printf("Distributed training complete: %d/%d ranks consistent\n",
-           device_count, device_count);
+    printf("Distributed training complete: %d/%d ranks consistent\n", device_count, device_count);
     return 0;
 }

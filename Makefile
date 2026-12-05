@@ -8,7 +8,13 @@ NINJA_BUILD := build-ninja
 
 # Every source file clang-format and clang-tidy cover. Shared by the fmt and
 # fmt-check targets so the two can never drift apart.
-SOURCE_DIRS := src include tests benchmark
+#
+# examples/ is here because it is built and shipped as the worked example of the
+# public API. It was missing, and the four examples accumulated 398 clang-format
+# violations that nothing reported -- the pre-commit hook covered them, `make
+# fmt-check` did not, so the two gates disagreed about what "formatted" means.
+# data/ is deliberately absent: it holds third-party headers kept verbatim.
+SOURCE_DIRS := src include tests benchmark examples
 SOURCE_GLOBS := -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.cu' -o -name '*.cuh'
 
 # init

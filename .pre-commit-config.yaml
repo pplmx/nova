@@ -50,18 +50,15 @@ repos:
         language: system
         entry: clang-format --dry-run --Werror --style=file
         files: \.(cpp|cc|cxx|cu|cuh|h|hpp)$
-        # The scope matches `make fmt-check`, which scans SOURCE_DIRS
-        # (src include tests benchmark). Two exclusions:
+        # data/ holds third-party headers (stb_image and friends) kept verbatim;
+        # reformatting them makes the next upstream drop a conflict.
         #
-        #   data/     third-party headers (stb_image and friends) kept verbatim;
-        #             reformatting them makes the next upstream drop a conflict.
-        #   examples/ currently has 398 clang-format violations across its four
-        #             files. Bringing them into line is a formatting change of that
-        #             size, which does not belong in the commit that adds a hook --
-        #             and until it happens, including them would make every commit
-        #             that touches an example fail. The gap is real and recorded
-        #             here rather than hidden by widening `SOURCE_DIRS` to match.
-        exclude: ^(data|examples)/
+        # examples/ IS covered. `make fmt-check` scans SOURCE_DIRS
+        # (src include tests benchmark) and so misses it -- that inconsistency is why
+        # the four examples carried 398 violations unnoticed until this hook was
+        # added. They are formatted now and the directory is in scope here, so the
+        # two stay aligned on everything except the vendored headers.
+        exclude: ^data/
         pass_filenames: true
         require_serial: true
 
