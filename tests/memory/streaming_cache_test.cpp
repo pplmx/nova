@@ -10,12 +10,23 @@ namespace cuda::memory {
     class StreamingCacheTest : public ::testing::Test {
     protected:
         void SetUp() override {
+            // Unit-test-sized KV geometry, not the production shape. At 32 heads, head_dim 128 and
+            // 32 layers, 256 blocks back
+            //     256 * 16 * 32 * 128 * 32 * 2 * 4B = 4.3 GiB
+            // which the allocator takes up front in SetUp(). On a host where another process holds
+            // most of the cards that throws "CUDA error: out of memory" from buffer-inl.h and every
+            // case in this suite fails before reaching its subject. Nothing here depends on the
+            // geometry: the tests exercise prefetch bookkeeping and eviction ordering, which are
+            // per-block and per-sequence, not per-head.
+            //
+            // 4 heads, head_dim 64, 1 layer, 256 blocks is about 8 MiB. This is the same reduction
+            // block_manager_edge_test.cpp and speculative_decoding_test.cpp already carry.
             KVCacheAllocatorConfig config {
-                .num_heads = 32,
-                .head_dim = 128,
+                .num_heads = 4,
+                .head_dim = 64,
                 .block_size_tokens = 16,
                 .num_blocks = 256,
-                .num_layers = 32,
+                .num_layers = 1,
             };
             allocator = std::make_unique<KVCacheAllocator>(config);
 
