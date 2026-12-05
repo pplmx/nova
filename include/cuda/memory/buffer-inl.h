@@ -16,6 +16,22 @@ namespace cuda::memory {
     namespace detail {
         inline void cuda_check_impl(cudaError_t err, const char* file, int line) {
             if (err != cudaSuccess) {
+                // Clear the per-thread last-error before throwing. A CUDA call that fails
+                // stores its error, and cudaGetLastError() hands that error to whoever asks
+                // next -- so throwing without clearing leaves the failure waiting for an
+                // unrelated caller. Thrust and CUB call cudaGetLastError() inside
+                // cub::CurrentDevice() to pick a device, and then report the stale error as
+                // "parallel_for failed: cudaErrorInvalidDevice", naming neither the
+                // allocation that failed nor the test that asked for it.
+                //
+                // Measured: LongPromptIntegrationTest.LongPromptSequenceIsolation requests
+                // the 68.7 GiB the default KVCacheAllocatorConfig describes, gets
+                // cudaErrorMemoryAllocation here, and throws; the next Thrust user in the
+                // same process, ~200 test registrations later, fails with the borrowed error.
+                //
+                // Still throws the error that was passed in, not the value read back: the
+                // exception must describe this call's failure.
+                (void)cudaGetLastError();
                 // Align with the canonical CUDA error contract: callers and tests
                 // expect cuda::device::CudaException (which derives from
                 // std::runtime_error, so existing catch(std::runtime_error) sites
