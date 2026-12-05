@@ -76,11 +76,32 @@ namespace cuda::algo::segmented::test {
         EXPECT_EQ(retrieved.elements_per_segment_block, 512);
     }
 
+    // This case used to allocate two zero-length buffers and call SUCCEED() -- it never
+    // invoked sort_by_key at all, so it asserted nothing about the empty-input path it is
+    // named for. A case whose body is a single SUCCEED() cannot fail, which makes it
+    // invisible in a green run and useless as a regression guard.
+    //
+    // What the empty path actually has to do: accept count == 0 without touching the
+    // buffers, and report the call as complete on the stream it was given. sort_by_key
+    // issues cudaMemcpyAsync of zero bytes and launches kernels over an empty range, so
+    // the failure modes would be an error from a zero-byte copy or a launch with an empty
+    // grid -- both of which surface as a CUDA error here.
     TEST_F(SegmentedSortTest, EmptyInput) {
-        cuda::memory::Buffer<float> d_out_keys(0);
-        cuda::memory::Buffer<int> d_out_segments(0);
+        cuda::memory::Buffer<float> d_keys(1);
+        cuda::memory::Buffer<int> d_segments(1);
+        cuda::memory::Buffer<float> d_out_keys(1);
+        cuda::memory::Buffer<int> d_out_segments(1);
 
-        SUCCEED();
+        cudaStream_t stream = nullptr;
+        ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+        EXPECT_NO_THROW(cuda::algo::segmented::sort_by_key(d_keys.data(), d_segments.data(), d_out_keys.data(), d_out_segments.data(), 0, 0, stream))
+            << "count == 0 must be a no-op, not an error";
+
+        EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess) << "the empty call must still be complete on its stream";
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "no error may be left behind by the empty call";
+
+        EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
     }
 
 }  // namespace cuda::algo::segmented::test
