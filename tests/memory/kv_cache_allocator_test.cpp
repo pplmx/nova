@@ -612,4 +612,160 @@ namespace cuda::memory::test {
         EXPECT_GT(report.ratio, 0.0f);
     }
 
+    // prefill_chunk() had no caller and no test anywhere in the tree, and it puts a chunk's
+    // tokens in the wrong blocks once the sequence already holds KV.
+    //
+    //     if (needed > current) {
+    //         auto new_blocks = allocate(...);          // the newly grown blocks
+    //         blocks.insert(blocks.end(), new_blocks...);   // inserted FIRST
+    //     }
+    //     for (int idx : it->second) { blocks.push_back(...); }  // old blocks appended AFTER
+    //
+    // The copy loop walks `blocks` in order and advances the source offset per block, so the
+    // chunk's first tokens went into the blocks that were just added, and the sequence's existing
+    // blocks were overwritten with later tokens. Since a chunk is appended to a sequence that is
+    // still being prefilled (that is what chunked prefill IS), every chunk after the first
+    // clobbers the KV it was supposed to follow.
+    //
+    // get_blocks() reports the sequence's blocks in the order the sequence holds them, so the
+    // data actually written to device memory can be read back and compared with the chunk.
+    TEST_F(KVCacheAllocatorTest, ASecondPrefillChunkLandsAfterTheTokensAlreadyStored) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+
+        const int tokens_per_block = config_.block_size_tokens;  // 16
+        const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
+
+        // ChunkedPrefill::offset indexes the embedding buffer as well as the sequence, so the
+        // buffer holds the WHOLE prompt and each chunk points into it. Token i carries the
+        // constant i, which makes where a block landed readable from its first element.
+        const int total_tokens = tokens_per_block * 2;
+
+        // Buffer is move-only, so each chunk gets its own copy of the whole prompt.
+        auto make_prompt = [&]() {
+            memory::Buffer<float> buffer(static_cast<size_t>(total_tokens) * elements_per_token);
+            std::vector<float> values(buffer.size());
+            for (int t = 0; t < total_tokens; ++t) {
+                for (int e = 0; e < elements_per_token; ++e) {
+                    values[static_cast<size_t>(t) * elements_per_token + e] = static_cast<float>(t);
+                }
+            }
+            buffer.copy_from(values.data(), values.size());
+            return buffer;
+        };
+
+        KVCacheAllocator::ChunkedPrefill first;
+        first.embedding = make_prompt();
+        first.offset = 0;
+        first.length = tokens_per_block;
+
+        stream::Stream stream;
+        allocator->prefill_chunk(1, first, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+
+        const auto blocks_after_first = allocator->get_blocks(1);
+        ASSERT_EQ(blocks_after_first.size(), 1u) << "one chunk of one block";
+
+        // Second chunk: appends another block's worth, tokens 16..31, from the same buffer.
+        KVCacheAllocator::ChunkedPrefill second;
+        second.embedding = make_prompt();
+        second.offset = tokens_per_block;
+        second.length = tokens_per_block;
+
+        allocator->prefill_chunk(1, second, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+
+        const auto blocks = allocator->get_blocks(1);
+        ASSERT_EQ(blocks.size(), 2u) << "the chunked prefill grew the sequence to two blocks";
+
+        // Walk the sequence's blocks in the order get_blocks() reports -- that is the order the
+        // KV cache will be read back in -- and check the token each block holds.
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            std::vector<float> block_values(static_cast<size_t>(tokens_per_block) * elements_per_token);
+            CUDA_CHECK(cudaMemcpy(block_values.data(), blocks[b]->data, block_values.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            const float expected = static_cast<float>(b * tokens_per_block);
+            const float actual = block_values[0];
+            EXPECT_FLOAT_EQ(actual, expected) << "block " << b << " of the sequence holds token " << actual << ", expected " << expected
+                                              << " (the second chunk must land AFTER the first, not replace it)";
+        }
+    }
+
+    // The alignment case the first version of this test missed. A chunk that starts partway into
+    // a block touches MORE blocks than ceil(length / block_size), because the partly-filled block
+    // it begins in has to be counted. With block_size 16 and a chunk at offset 4 of length 16,
+    // the tokens span 4 + 16 = 20, i.e. 2 blocks -- ceil(16/16) = 1 would select only one block
+    // from the tail and drop the overflow.
+    //
+    // This case exists because the block-aligned one above could not see that: there
+    // already_held % block_size is 0, so an implementation that ignores the offset entirely still
+    // produces the right answer. Verified: mutating `already_held` to 0 leaves the aligned case
+    // green and fails this one.
+    TEST_F(KVCacheAllocatorTest, AMisalignedPrefillChunkFillsItsWholeSpan) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+
+        const int tokens_per_block = config_.block_size_tokens;  // 16
+        const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
+
+        // ChunkedPrefill::offset indexes the embedding buffer as well as the sequence, so the
+        // buffer holds the WHOLE prompt and both chunks point into it. Token i carries the
+        // constant i, which makes where a block landed readable from its first element.
+        const int total_tokens = 28;  // 12 + 16
+
+        // Buffer is move-only, so each chunk gets its own copy of the whole prompt.
+        auto make_prompt = [&]() {
+            memory::Buffer<float> buffer(static_cast<size_t>(total_tokens) * elements_per_token);
+            std::vector<float> values(buffer.size());
+            for (int t = 0; t < total_tokens; ++t) {
+                for (int e = 0; e < elements_per_token; ++e) {
+                    values[static_cast<size_t>(t) * elements_per_token + e] = static_cast<float>(t);
+                }
+            }
+            buffer.copy_from(values.data(), values.size());
+            return buffer;
+        };
+
+        stream::Stream stream;
+
+        // First chunk: 12 tokens, so block 0 is filled to 12 and has 4 slots left.
+        KVCacheAllocator::ChunkedPrefill first;
+        first.embedding = make_prompt();
+        first.offset = 0;
+        first.length = 12;
+        allocator->prefill_chunk(1, first, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+
+        // Second chunk: starts at offset 12 -- partway through block 0 -- and is 16 long, so it
+        // fills block 0's last 4 slots and all 16 of block 1. It spans 2 blocks.
+        KVCacheAllocator::ChunkedPrefill second;
+        second.embedding = make_prompt();
+        second.offset = 12;
+        second.length = 16;
+        allocator->prefill_chunk(1, second, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+
+        const auto blocks = allocator->get_blocks(1);
+        ASSERT_EQ(blocks.size(), 2u) << "12 + 16 tokens need two 16-token blocks";
+
+        auto read_token = [&](size_t block_index, int token_in_block) {
+            std::vector<float> values(static_cast<size_t>(elements_per_token));
+            const float* base = static_cast<const float*>(blocks[block_index]->data) + static_cast<size_t>(token_in_block) * elements_per_token;
+            CUDA_CHECK(cudaMemcpy(values.data(), base, values.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            return values[0];
+        };
+
+        // Block 0: tokens 0..11 from the first chunk, then 12..15 from the second.
+        EXPECT_FLOAT_EQ(read_token(0, 0), 0.0f) << "the first chunk's first token is still at the start";
+        EXPECT_FLOAT_EQ(read_token(0, 11), 11.0f) << "the first chunk's last token is untouched";
+        EXPECT_FLOAT_EQ(read_token(0, 12), 12.0f) << "the second chunk continues inside block 0";
+        EXPECT_FLOAT_EQ(read_token(0, 15), 15.0f);
+
+        // Block 1: tokens 16..31, all from the second chunk.
+        EXPECT_FLOAT_EQ(read_token(1, 0), 16.0f) << "the second chunk's overflow reaches block 1";
+        // Block 1: tokens 16..27. The second chunk is 16 tokens starting at sequence offset 12, so
+        // 4 of them land in block 0 (slots 12..15) and the remaining 12 are here; the prompt holds
+        // 28 tokens in total, so slots 12..15 of block 1 are past the end and stay untouched.
+        EXPECT_FLOAT_EQ(read_token(1, 0), 16.0f) << "the second chunk's overflow reaches block 1";
+        EXPECT_FLOAT_EQ(read_token(1, 11), 27.0f) << "the last token of the prompt";
+    }
+
 }  // namespace cuda::memory::test

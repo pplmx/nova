@@ -182,9 +182,19 @@ namespace cuda::memory {
         int select_optimal_block_size(int num_tokens) const;
         std::vector<KVCacheBlock*> allocate_with_dynamic_size(int64_t sequence_id, int num_tokens);
 
+        /// One chunk of a prompt being prefilled.
+        ///
+        /// `embedding` holds the WHOLE prompt's embeddings, not just this chunk: `offset` is both
+        /// the chunk's position in the sequence and the offset into this buffer, which is why one
+        /// `offset` field serves both. A caller that passes only the chunk's own tokens and an
+        /// offset into the sequence reads past the end of the buffer.
+        ///
+        /// The layout per token is `num_layers * num_heads * head_dim` floats.
         struct ChunkedPrefill {
             memory::Buffer<float> embedding;
+            /// Chunk position in the sequence, in tokens. Also the offset into `embedding`.
             int offset;
+            /// Number of tokens in this chunk.
             int length;
         };
         void prefill_chunk(int64_t sequence_id, const ChunkedPrefill& chunk, const stream::Stream& stream);
@@ -953,17 +963,53 @@ namespace cuda::memory {
         auto it = sequence_blocks_.find(sequence_id);
         std::vector<KVCacheBlock*> blocks;
 
+        // Where this chunk starts inside the sequence, and therefore how much KV the sequence
+        // already holds. `offset` is the chunk's position in the sequence's token stream, so a
+        // first chunk has offset 0 and the nth chunk starts where the previous one ended.
+        //
+        // The growth below used to compute `needed` from chunk.length alone, ignoring what the
+        // sequence already held. A second chunk of the same size as the first therefore computed
+        // the same block count as the first, decided nothing was needed, and never grew the
+        // sequence -- measured: two 16-token chunks into a 16-token block size left
+        // get_blocks().size() at 1, so the second chunk's tokens had nowhere to go and were
+        // dropped.
+        const int already_held = chunk.offset > 0 ? chunk.offset : 0;
+
         if (it == sequence_blocks_.end()) {
-            blocks = allocate_with_dynamic_size(sequence_id, chunk.length);
+            blocks = allocate_with_dynamic_size(sequence_id, already_held + chunk.length);
         } else {
-            int needed = (chunk.length + config_.block_size_tokens - 1) / config_.block_size_tokens;
-            int current = static_cast<int>(it->second.size());
-            if (needed > current) {
-                auto new_blocks = allocate(sequence_id, (needed - current) * config_.block_size_tokens);
-                blocks.insert(blocks.end(), new_blocks.begin(), new_blocks.end());
-            }
-            for (int idx : it->second) {
-                blocks.push_back(&blocks_[idx]);
+            // append() is the entry point that knows the sequence's existing token count and
+            // grows it by the right number of blocks; the hand-rolled arithmetic here ignored
+            // that count. It returns only the NEW blocks, in allocation order, which is exactly
+            // the order the chunk's tokens need them in.
+            auto new_blocks = append(sequence_id, chunk.length);
+            (void)new_blocks;
+            // Re-read the sequence after append(): it may have reallocated, and the ordering below
+            // has to reflect what the sequence holds now.
+            it = sequence_blocks_.find(sequence_id);
+        }
+
+        // The blocks the chunk writes into are the LAST ones of the sequence, in order: the chunk
+        // appends to the sequence's token stream, so its first token belongs after everything
+        // already stored. The previous code inserted the newly grown blocks FIRST and then
+        // appended the older ones, which reversed the two groups and made the copy loop overwrite
+        // the existing KV with the new chunk's leading tokens.
+        //
+        // Taking the tail also handles the case where this chunk needed no new blocks (it fits in
+        // the last partially written block).
+        // How many blocks this chunk touches. When the chunk starts partway into a block, the
+        // tokens before it in that block are already stored, so those don't count towards its
+        // span: with a 16-token block, a chunk at offset 4 of length 16 spans 4+16 = 20 tokens and
+        // therefore 2 blocks, not the 1 that ceil(16/16) suggests. Getting this wrong selects too
+        // few blocks from the tail and silently drops the overflow.
+        const int tokens_before_in_first_block = already_held % config_.block_size_tokens;
+
+        if (it != sequence_blocks_.end()) {
+            const size_t blocks_for_chunk = static_cast<size_t>((tokens_before_in_first_block + chunk.length + config_.block_size_tokens - 1) / config_.block_size_tokens);
+            const size_t total = it->second.size();
+            const size_t start = total > blocks_for_chunk ? total - blocks_for_chunk : 0;
+            for (size_t i = start; i < total; ++i) {
+                blocks.push_back(&blocks_[it->second[i]]);
             }
         }
 
@@ -972,18 +1018,31 @@ namespace cuda::memory {
             const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
             const size_t bytes_per_token = elements_per_token * sizeof(float);
 
+            // Within the first block of this chunk, the write starts partway in when the chunk
+            // begins mid-block: skip the tokens of that block that were already stored.
+            const int tokens_before_in_block = tokens_before_in_first_block;
+
             int token_offset = 0;
-            for (KVCacheBlock* block : blocks) {
-                const int tokens_in_block = std::min(block->num_tokens, chunk.length - token_offset);
+            for (size_t b = 0; b < blocks.size(); ++b) {
+                KVCacheBlock* block = blocks[b];
+                int tokens_in_block = std::min(block->num_tokens, chunk.length - token_offset);
                 if (tokens_in_block <= 0) {
                     break;
+                }
+
+                // Byte offset inside the block where this chunk's data starts.
+                const int block_token_start = (b == 0) ? tokens_before_in_block : 0;
+                tokens_in_block = std::min(tokens_in_block, block->num_tokens - block_token_start);
+                if (tokens_in_block <= 0) {
+                    continue;
                 }
 
                 // chunk.embedding is a device Buffer<float>, so this is a
                 // device-to-device copy; labeling it HostToDevice made cudaMemcpy
                 // read the device source through the host path (error/corruption).
                 const float* src = embedding_data + (chunk.offset + token_offset) * elements_per_token;
-                CUDA_CHECK(cudaMemcpyAsync(block->data, src, tokens_in_block * bytes_per_token, cudaMemcpyDeviceToDevice, stream.get()));
+                float* dst = static_cast<float*>(block->data) + static_cast<size_t>(block_token_start) * elements_per_token;
+                CUDA_CHECK(cudaMemcpyAsync(dst, src, tokens_in_block * bytes_per_token, cudaMemcpyDeviceToDevice, stream.get()));
                 token_offset += tokens_in_block;
             }
         }
