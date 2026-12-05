@@ -42,6 +42,17 @@ namespace cuda::observability {
         double d2h_gbps;
         double d2d_gbps;
 
+        /// The hardware figures the rates above are derived from, kept so a caller can see what
+        /// produced them instead of only the result. query() reads both from the device and used
+        /// to discard them.
+        ///
+        /// peak_memory_clock_gbps() and memory_bus_width_bits() below were DECLARED and never
+        /// DEFINED, and neither had a caller, so the only symptom was a link error for whoever
+        /// tried first:
+        ///     undefined reference to `DeviceMemoryBandwidth::peak_memory_clock_gbps() const'
+        double memory_clock_ghz = 0.0;
+        double memory_bus_width_bits_value = 0.0;
+
         static DeviceMemoryBandwidth query(int device = 0);
 
         double peak_memory_clock_gbps() const;

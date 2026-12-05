@@ -145,6 +145,11 @@ namespace cuda::observability {
             const double memory_clock_ghz = memory_clock_khz / 1e6;
             const double bus_width_bytes = memory_bus_width / 8.0;
 
+            // Keep both, so the accessors below can report the hardware the model was built
+            // from. They were computed here and dropped.
+            result.memory_clock_ghz = memory_clock_ghz;
+            result.memory_bus_width_bits_value = static_cast<double>(memory_bus_width);
+
             const double peak_bandwidth = memory_clock_ghz * bus_width_bytes * 2.0;
 
             // Achieving a fixed fraction of peak differs by direction: device-to-device
@@ -156,6 +161,14 @@ namespace cuda::observability {
 
         CUDA_CHECK(cudaSetDevice(old_device));
         return result;
+    }
+
+    double DeviceMemoryBandwidth::peak_memory_clock_gbps() const {
+        return memory_clock_ghz;
+    }
+
+    double DeviceMemoryBandwidth::memory_bus_width_bits() const {
+        return memory_bus_width_bits_value;
     }
 
     double DeviceMemoryBandwidth::theoretical_bandwidth_gbps() const {

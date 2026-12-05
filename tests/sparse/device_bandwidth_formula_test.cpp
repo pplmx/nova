@@ -158,6 +158,52 @@ namespace cuda::observability::test {
         (void)cudaGetLastError();
     }
 
+    // DeviceMemoryBandwidth declared peak_memory_clock_gbps() and memory_bus_width_bits() in
+    // include/cuda/observability/bandwidth_tracker.h and defined neither. Neither had a caller, so
+    // the missing definitions only showed up when something finally tried:
+    //
+    //     undefined reference to `DeviceMemoryBandwidth::peak_memory_clock_gbps() const'
+    //     undefined reference to `DeviceMemoryBandwidth::memory_bus_width_bits() const'
+    //
+    // They exist to expose the two numbers query() reads and then throws away, so a caller can
+    // see the hardware the model was built from instead of only the derived figure. query() now
+    // keeps them and these return them.
+    TEST(DeviceBandwidthFormulaTest, QueryExposesTheHardwareItDerivedFrom) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const auto bandwidth = DeviceMemoryBandwidth::query(0);
+
+        // The derived figure is clock * (bus/8) * 2, with h2d at 90% of it. Working backwards
+        // from a non-zero h2d therefore reproduces the clock and the bus width exactly; that is
+        // the relationship these accessors have to expose, not two independently stored numbers.
+        ASSERT_GT(bandwidth.h2d_gbps, 0.0) << "device 0 should report a usable peak";
+
+        const double peak = bandwidth.h2d_gbps / 0.9;
+        EXPECT_GT(bandwidth.peak_memory_clock_gbps(), 0.0) << "a device with bandwidth has a memory clock";
+        EXPECT_GT(bandwidth.memory_bus_width_bits(), 0.0) << "a device with bandwidth has a memory bus";
+
+        const double reconstructed = bandwidth.peak_memory_clock_gbps() * (bandwidth.memory_bus_width_bits() / 8.0) * 2.0;
+        EXPECT_NEAR(reconstructed, peak, peak * 1e-6) << "clock x bus/8 x 2 must reproduce the peak the model used";
+    }
+
+    // theoretical_bandwidth_gbps() is the peak, and the two accessors above describe it; the three
+    // have to agree or a caller comparing them reads a contradiction.
+    TEST(DeviceBandwidthFormulaTest, TheoreticalBandwidthAgreesWithTheAccessors) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const auto bandwidth = DeviceMemoryBandwidth::query(0);
+        ASSERT_GT(bandwidth.theoretical_bandwidth_gbps(), 0.0);
+
+        // d2d is 95% of peak, so the peak is recoverable from either direction.
+        const double from_d2d = bandwidth.theoretical_bandwidth_gbps() / 0.95;
+        const double from_hardware = bandwidth.peak_memory_clock_gbps() * (bandwidth.memory_bus_width_bits() / 8.0) * 2.0;
+        EXPECT_NEAR(from_hardware, from_d2d, from_d2d * 1e-6);
+    }
+
     TEST(DeviceBandwidthFormulaTest, MeasuredHostToDeviceTransferIsPlausible) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
