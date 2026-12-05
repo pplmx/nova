@@ -100,6 +100,14 @@ jobs:
       - name: Check doc examples compile
         run: python3 scripts/check_doc_examples.py --skip docs/superpowers/ --skip docs/CHANGELOG
 
+      # The other two gates look inside a page -- one resolves #include directives, the other
+      # compiles code blocks. Neither looks at links BETWEEN pages, so an anchor can point at a
+      # section that was deleted and both stay green. That happened: include-order.md linked to
+      # build-performance.md#the-ci-preset-currently-fails-to-build long after the section was
+      # gone.
+      - name: Check doc links resolve
+        run: python3 scripts/check_doc_links.py
+
   fuzz-corpus-baseline:
     name: Fuzz Corpus Baseline
     # Pure file inspection, no GPU, but it ran on a self-hosted runner and
