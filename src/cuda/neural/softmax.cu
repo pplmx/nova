@@ -89,8 +89,7 @@ namespace cuda::neural {
                 return;
             }
 
-            int outer_idx = idx / inner_dim;
-            int inner_idx = idx % inner_dim;
+            const int outer_idx = idx / inner_dim;
 
             float max_val = -INFINITY;
             for (int j = 0; j < inner_dim; ++j) {
