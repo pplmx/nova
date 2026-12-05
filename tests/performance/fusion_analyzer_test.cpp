@@ -248,4 +248,61 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(analyzer_patterns.size(), patterns.size());
     }
 
+    // find_by_op_type() asked whether the FIRST operation of a pattern matched:
+    //
+    //     if (!p.ops.empty() && p.ops[0] == type) { ... }
+    //
+    // FusionPattern::ops is the whole sequence a pattern fuses, so a query for an op that appears
+    // anywhere but first came back empty even though the pattern clearly contains it. Measured on the
+    // ten built-in patterns: Activation appears in five of them (three matmul variants and two conv
+    // variants), and the query returned only one -- relu_pool, the single pattern that starts with it.
+    // A caller asking "which fusions involve an activation?" was told 1 of 5.
+    //
+    // The existing two cases query Matmul, which happens to be the first op of every pattern that
+    // contains it, so neither could see this.
+    TEST(FusionPatternsOpQueryTest, FindsAnOperationAnywhereInThePattern) {
+        const auto activation_patterns = FusionPatterns::find_by_op_type(OpType::Activation);
+
+        // Counted from the built-in table: matmul_bias_act_relu, matmul_bias_act_gelu,
+        // matmul_bias_act_silu, conv_bias_act_relu, conv_bias_act_gelu, relu_pool.
+        ASSERT_EQ(activation_patterns.size(), 6u) << "every pattern whose op sequence contains an Activation";
+
+        // Each returned pattern must really contain the op, and nothing that contains it may be left
+        // out -- the two halves that make the membership test meaningful.
+        for (const auto* pattern : activation_patterns) {
+            ASSERT_NE(pattern, nullptr);
+            EXPECT_NE(std::find(pattern->ops.begin(), pattern->ops.end(), OpType::Activation), pattern->ops.end())
+                << pattern->name << " was returned for Activation but does not contain it";
+        }
+
+        for (const auto& pattern : FusionPatterns::all()) {
+            const bool contains = std::find(pattern.ops.begin(), pattern.ops.end(), OpType::Activation) != pattern.ops.end();
+            if (!contains) {
+                continue;
+            }
+            const bool returned = std::any_of(activation_patterns.begin(), activation_patterns.end(), [&](const FusionPattern* p) { return p->name == pattern.name; });
+            EXPECT_TRUE(returned) << pattern.name << " contains an Activation but was not returned";
+        }
+    }
+
+    // ElementWise is the mirror case: it is the FIRST op of only one pattern (elementwise_chain) but
+    // appears inside six, which is the largest gap the first-op-only test produced.
+    TEST(FusionPatternsOpQueryTest, ElementWiseFindsEveryPatternContainingIt) {
+        const auto elementwise_patterns = FusionPatterns::find_by_op_type(OpType::ElementWise);
+
+        size_t containing = 0;
+        for (const auto& pattern : FusionPatterns::all()) {
+            if (std::find(pattern.ops.begin(), pattern.ops.end(), OpType::ElementWise) != pattern.ops.end()) {
+                ++containing;
+            }
+        }
+        EXPECT_EQ(elementwise_patterns.size(), containing) << "the query must return exactly the patterns that contain the op";
+        EXPECT_GT(elementwise_patterns.size(), 1u) << "more than one pattern contains ElementWise";
+    }
+
+    // An op no pattern uses returns nothing, rather than everything.
+    TEST(FusionPatternsOpQueryTest, AnUnusedOperationReturnsNothing) {
+        EXPECT_TRUE(FusionPatterns::find_by_op_type(OpType::Unknown).empty());
+    }
+
 }  // namespace cuda::performance::fusion::test

@@ -37,7 +37,16 @@ namespace cuda::performance::fusion {
         const auto& patterns = get_pattern_cache();
         std::vector<const FusionPattern*> result;
         for (const auto& p : patterns) {
-            if (!p.ops.empty() && p.ops[0] == type) {
+            // FusionPattern::ops is the whole sequence a pattern fuses, so a pattern "has" an op
+            // when the op appears anywhere in it -- not only first.
+            //
+            // This tested p.ops[0] == type, which made the query mean "patterns that BEGIN with
+            // this op". On the ten built-in patterns, Activation appears in six and the old
+            // predicate returned one (relu_pool, the only pattern starting with it), so a caller
+            // asking which fusions involve an activation was told 1 of 6. The two existing cases
+            // queried Matmul, which is the first op of every pattern containing it, so neither
+            // could tell the two meanings apart.
+            if (std::find(p.ops.begin(), p.ops.end(), type) != p.ops.end()) {
                 result.push_back(&p);
             }
         }
