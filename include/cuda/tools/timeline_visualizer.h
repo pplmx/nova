@@ -10,8 +10,6 @@ namespace cuda::tools {
 
     struct KernelEvent {
         std::string name;
-        cudaEvent_t start;
-        cudaEvent_t end;
         std::chrono::steady_clock::time_point cpu_start;
         std::chrono::steady_clock::time_point cpu_end;
         float gpu_duration_ms = 0.0f;

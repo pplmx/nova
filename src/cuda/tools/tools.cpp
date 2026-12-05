@@ -185,26 +185,63 @@ namespace cuda::tools {
         if (it == start_events_.end()) {
             return;
         }
+        const auto end_it = end_events_.find(name);
+        const auto cpu_it = cpu_starts_.find(name);
 
-        CUDA_CHECK(cudaEventRecord(end_events_[name]));
-        CUDA_CHECK(cudaEventSynchronize(end_events_[name]));
+        // Take both handles out of the maps before anything that can throw. From here this
+        // function owns them, and the guard below is what releases them.
+        //
+        // They used to be copied into the KernelEvent appended to events_ and erased from
+        // the maps, and nothing ever destroyed them: begin_event() creates two events per
+        // pair and this was the only place that could have released them. Every completed
+        // pair therefore leaked both for the life of the process, and clear() -- which
+        // destroys what the two maps still hold -- could not recover them, because they
+        // were no longer in either map. Measured: one begin/end pair left two live events,
+        // and clearing afterwards still left two.
+        const cudaEvent_t start = it->second;
+        const cudaEvent_t end = end_it != end_events_.end() ? end_it->second : nullptr;
+        const auto cpu_start = cpu_it != cpu_starts_.end() ? cpu_it->second : std::chrono::steady_clock::now();
+        start_events_.erase(it);
+        if (end_it != end_events_.end()) {
+            end_events_.erase(end_it);
+        }
+        if (cpu_it != cpu_starts_.end()) {
+            cpu_starts_.erase(cpu_it);
+        }
+
+        struct EventPairGuard {
+            cudaEvent_t start;
+            cudaEvent_t end;
+            ~EventPairGuard() noexcept {
+                if (start != nullptr) {
+                    (void)cudaEventDestroy(start);
+                }
+                if (end != nullptr) {
+                    (void)cudaEventDestroy(end);
+                }
+            }
+        } guard {start, end};
+
+        // A pair with no end handle cannot be closed. begin_event() always inserts both, so
+        // this only happens if a caller removed one behind our back; say so rather than
+        // recording a duration measured against a null event.
+        if (end == nullptr) {
+            throw std::runtime_error("TimelineVisualizer::end_event: no end event is held for \"" + name + "\"");
+        }
+
+        CUDA_CHECK(cudaEventRecord(end));
+        CUDA_CHECK(cudaEventSynchronize(end));
 
         float duration;
-        CUDA_CHECK(cudaEventElapsedTime(&duration, it->second, end_events_[name]));
+        CUDA_CHECK(cudaEventElapsedTime(&duration, start, end));
 
         KernelEvent event;
         event.name = name;
-        event.start = it->second;
-        event.end = end_events_[name];
-        event.cpu_start = cpu_starts_[name];
+        event.cpu_start = cpu_start;
         event.cpu_end = std::chrono::steady_clock::now();
         event.gpu_duration_ms = duration;
 
         events_.push_back(event);
-
-        start_events_.erase(it);
-        end_events_.erase(name);
-        cpu_starts_.erase(name);
     }
 
     void TimelineVisualizer::record_kernel(const std::string& name, float duration_ms) {

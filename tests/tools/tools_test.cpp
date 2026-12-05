@@ -110,6 +110,41 @@ namespace cuda::tools::test {
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "the event created before the failure must be destroyed";
     }
 
+    // end_event() used to be the only place that took the two handles out of the maps, and it
+    // dropped them: they were copied into the KernelEvent it appended to events_, erased from
+    // start_events_/end_events_, and destroyed nowhere. Nothing ever read KernelEvent::start or
+    // KernelEvent::end afterwards, so every completed begin/end pair leaked both objects for the
+    // life of the process. Measured before the fix: one begin_event()/end_event() pair left
+    // live_event_count() at 2.
+    TEST_F(ToolsTest, ACompletedEventPairReleasesBothCudaEvents) {
+        auto& visualizer = TimelineVisualizer::instance();
+        visualizer.clear();
+        visualizer.enable();
+
+        cuda_test::reset_event_count();
+        visualizer.begin_event("probe");
+        visualizer.end_event("probe");
+
+        EXPECT_EQ(visualizer.get_event_count(), 1) << "the pair must still be recorded";
+        EXPECT_EQ(cuda_test::live_event_count(), 0) << "begin_event() creates two events; end_event() has to destroy them";
+    }
+
+    // clear() ran over the two maps and destroyed only what was still in flight. A pair that had
+    // already ended had left its handles nowhere, so clearing did not release them either -- the
+    // leak survived the reset meant to recover from it.
+    TEST_F(ToolsTest, ClearReleasesNothingHeldByAFinishedEvent) {
+        auto& visualizer = TimelineVisualizer::instance();
+        visualizer.clear();
+        visualizer.enable();
+
+        cuda_test::reset_event_count();
+        visualizer.begin_event("probe");
+        visualizer.end_event("probe");
+        visualizer.clear();
+
+        EXPECT_EQ(cuda_test::live_event_count(), 0) << "clear() cannot release what end_event() already dropped";
+    }
+
     TEST_F(ToolsTest, TimelineVisualizerRecordKernel) {
         TimelineVisualizer& visualizer = TimelineVisualizer::instance();
         visualizer.clear();
