@@ -145,6 +145,15 @@ namespace cuda::observability {
             CUDA_CHECK(cudaSetDevice(device));
         }
 
+        // The device every query below describes: the one asked for, or the caller's current one
+        // when `device` is negative. That negative form is supported on purpose -- the switch above
+        // is conditional on `device >= 0` -- but the property lookup below used the raw parameter,
+        // so with device == -1 cudaGetDeviceProperties failed, the whole theoretical-occupancy
+        // branch was skipped, and the result mixed a measured active_blocks_per_sm with a
+        // theoretical_occupancy of exactly 0. Measured with a real kernel: active = 8,
+        // theoretical = 0.0000, which is not a value a running kernel can have.
+        const int query_device = (device >= 0) ? device : old_device;
+
         int active_blocks_per_sm = 0;
         size_t dynamic_smem = dynamic_smem_bytes;
 
@@ -155,7 +164,7 @@ namespace cuda::observability {
         }
 
         cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
+        if (cudaGetDeviceProperties(&prop, query_device) == cudaSuccess) {
             int block_size = 256;
             err = cudaOccupancyMaxPotentialBlockSize(&block_size, &active_blocks_per_sm, kernel_func, dynamic_smem, block_size);
 
