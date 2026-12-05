@@ -39,9 +39,21 @@ TEST_F(BenchmarkTest, ResultsIncludeMeanAndStddev) {
     cuda::benchmark::Benchmark bench("variance_test");
     auto result = bench.run(kernel);
 
-    EXPECT_GE(result.mean_ms, 0.0);
+    // `mean_ms >= 0.0` and `stddev_ms >= 0.0` hold for the initialisers, for any real
+    // measurement, and for a computation that never ran -- neither bound can fail, so neither
+    // said anything about the statistics. Timing an empty lambda can legitimately produce 0, so
+    // the meaningful invariants are the ones that relate the fields to each other.
+    EXPECT_GT(result.samples, 0) << "the run must produce samples for the statistics to describe";
+
+    // A mean is a weighted average of the samples, so it cannot fall outside their range.
+    EXPECT_GE(result.mean_ms, result.min_ms) << "the mean of the samples cannot be below the smallest";
+    EXPECT_LE(result.mean_ms, result.max_ms) << "the mean of the samples cannot be above the largest";
+
+    // A standard deviation is non-negative and cannot exceed half the range: the sample farthest
+    // from the mean is at most max - min away, and the population standard deviation is at most
+    // that deviation. Both fields being 0.0 satisfies this, which is correct for a single sample.
     EXPECT_GE(result.stddev_ms, 0.0);
-    EXPECT_GT(result.samples, 0);
+    EXPECT_LE(result.stddev_ms, (result.max_ms - result.min_ms)) << "stddev cannot exceed the spread of the samples it describes";
 }
 
 TEST_F(BenchmarkTest, ResultsIncludeMinAndMax) {
