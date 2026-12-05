@@ -425,6 +425,26 @@ namespace cuda::performance::test {
         EXPECT_LT(efficiency, 100.0);
     }
 
+    // set_device_peak_flops() takes three peaks -- fp64, fp32, fp16 -- and only the fp64 one is
+    // ever read: get_theoretical_gflops() returns it unconditionally and get_efficiency_percent()
+    // divides by it unconditionally, so device_fp32_peak_ and device_fp16_peak_ are written and
+    // never used. A kernel measured in fp16 is then reported as a fraction of the fp64 peak.
+    //
+    // The case above cannot see this: it asserts only that the efficiency is between 0 and 100,
+    // which holds for any positive denominator.
+    //
+    // The aggregator has no precision selector, so the honest reading is that it reports the fp64
+    // figure -- which is what get_theoretical_gflops() should say rather than implying it picks
+    // one. This case pins that the value returned is the fp64 peak and NOT one of the others, so a
+    // future change that starts consulting them is a deliberate one.
+    TEST_F(MetricAggregatorTest, TheTheoreticalPeakIsTheFp64OneAndEfficiencyUsesIt) {
+        flops_agg_.set_device_peak_flops(100.0, 200.0, 400.0);
+        flops_agg_.add_sample(100e9, 1e9);  // achieved 100 GFLOP/s
+
+        EXPECT_DOUBLE_EQ(flops_agg_.get_theoretical_gflops(), 100.0) << "the accessor reports the fp64 peak";
+        EXPECT_DOUBLE_EQ(flops_agg_.get_efficiency_percent(), 100.0) << "100 achieved over the fp64 peak of 100 is 100%, not 50% or 25%";
+    }
+
     TEST_F(MetricAggregatorTest, BandwidthAggregator) {
         bw_agg_.set_peak_bandwidths(20.0, 20.0, 900.0);
         bw_agg_.add_sample(1e9, 1e9, BandwidthAggregator::TransferType::HostToDevice);
