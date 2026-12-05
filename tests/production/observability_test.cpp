@@ -116,7 +116,11 @@ TEST_F(HealthMonitorTest, GetHealthSnapshot) {
 
     auto metrics = monitor.get_health_snapshot();
 
-    EXPECT_GE(metrics.device_id, 0u);
+    // device_id is uint32_t, so the `>= 0u` this replaced could never fail. Assert it names a
+    // device that actually exists instead.
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    EXPECT_LT(metrics.device_id, static_cast<uint32_t>(device_count)) << "device_id names the device the snapshot was taken on";
     EXPECT_GE(metrics.memory_total_mb, 0.0f);
     // The case never looked at memory_used_mb, which is how it stayed wrong.
     EXPECT_GE(metrics.memory_used_mb, 0.0f);
@@ -184,8 +188,18 @@ TEST_F(HealthMonitorTest, GetMemorySnapshot) {
 
     auto mem = monitor.get_memory_snapshot();
 
-    EXPECT_GE(mem.allocated_bytes, 0u);
-    EXPECT_GE(mem.reserved_bytes, 0u);
+    // Both fields are size_t, so `EXPECT_GE(x, 0u)` could never fail and this case proved nothing.
+    // Compare them against the device instead: allocated is memory in use (so it must be positive
+    // on a running process and cannot exceed the card) and reserved must cover it.
+    size_t free_mem = 0, total_mem = 0;
+    ASSERT_EQ(cudaMemGetInfo(&free_mem, &total_mem), cudaSuccess);
+
+    EXPECT_LE(mem.allocated_bytes, total_mem) << "allocated memory cannot exceed the device";
+    // This process holds CUDA memory while the case runs (the test binary has context allocations),
+    // so a zero here means the field was not computed rather than that nothing is in use.
+    EXPECT_GT(mem.allocated_bytes, 0u) << "a running CUDA process always has some device memory allocated";
+    EXPECT_GE(mem.reserved_bytes, mem.allocated_bytes) << "what is reserved has to cover what is allocated";
+    EXPECT_LE(mem.reserved_bytes, total_mem) << "a reservation cannot exceed the device either";
 }
 
 TEST_F(HealthMonitorTest, ToJSON) {
@@ -216,4 +230,119 @@ TEST_F(HealthMonitorTest, RecordError) {
 
     monitor.reset_error_count();
     EXPECT_EQ(monitor.error_count_24h(), 0u);
+}
+
+// The string overload of record() stores cudaErrorUnknown as the code and a caller-supplied
+// message, while the cudaError_t overload stores the code and derives the message from it. The
+// two are meant to be the same event with different provenance, so they must agree on everything
+// the class exposes.
+//
+// Nothing tested the string overload at all: every existing case calls record(cudaError_t, ...).
+TEST_F(AsyncErrorTrackerTest, TheStringOverloadRecordsTheSameEventShape) {
+    cuda::production::AsyncErrorTracker tracker;
+
+    tracker.record(std::string("cuBLAS reported a failure"), "matmul");
+
+    const auto errors = tracker.get_errors();
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_EQ(errors[0].error, cudaErrorUnknown) << "a message with no code carries no code";
+    EXPECT_EQ(errors[0].message, "cuBLAS reported a failure") << "the caller's message is preserved verbatim";
+    EXPECT_EQ(errors[0].context, "matmul");
+
+    // get_last_error() and the tally must see it just like a coded error.
+    ASSERT_TRUE(tracker.get_last_error().has_value());
+    EXPECT_EQ(tracker.get_last_error()->message, "cuBLAS reported a failure");
+    EXPECT_EQ(tracker.error_count(), 1u);
+}
+
+// clear() has to reset everything the class reports, and the two overloads must not differ in
+// what "no error" means afterwards.
+TEST_F(AsyncErrorTrackerTest, ClearResetsBothOverloads) {
+    cuda::production::AsyncErrorTracker tracker;
+
+    tracker.record(cudaErrorInvalidValue, "coded");
+    tracker.record(std::string("uncoded"), "string");
+    ASSERT_EQ(tracker.error_count(), 2u);
+    ASSERT_TRUE(tracker.get_last_error().has_value());
+
+    tracker.clear();
+
+    EXPECT_EQ(tracker.error_count(), 0u);
+    EXPECT_TRUE(tracker.get_errors().empty());
+    EXPECT_FALSE(tracker.get_last_error().has_value()) << "after clear() there is no last error, whichever overload recorded it";
+}
+
+// The disabled flag gates both overloads: a tracker that is off must not accumulate anything, and
+// the previous case only proved that for the coded one.
+TEST_F(AsyncErrorTrackerTest, TheDisabledFlagGatesTheStringOverloadToo) {
+    cuda::production::AsyncErrorTracker tracker;
+    tracker.set_enabled(false);
+
+    tracker.record(std::string("ignored"), "ignored");
+
+    EXPECT_EQ(tracker.error_count(), 0u);
+    EXPECT_TRUE(tracker.get_errors().empty());
+    EXPECT_FALSE(tracker.get_last_error().has_value());
+}
+
+// get_memory_snapshot() filled only two of its five fields, and one of those was mislabelled:
+//
+//     snapshot.reserved_bytes  = total_mem;          // the WHOLE device, not anything reserved
+//     snapshot.allocated_bytes = total_mem - free;   // correct
+//     // peak_allocated_bytes, pool_size_bytes, fragmentation_percent left at 0 by {}
+//
+// The existing case asserted only `EXPECT_GE(mem.allocated_bytes, 0u)` and the same for
+// reserved_bytes. Both are size_t, so both are always true: the case could not fail.
+//
+// "reserved" in every memory-manager vocabulary means what this process has taken for itself, not
+// the size of the device. Reporting the device total under that name makes reserved >= allocated
+// trivially true and tells a caller nothing about the pool.
+TEST_F(HealthMonitorTest, TheMemorySnapshotReportsWhatItsNamesSay) {
+    cuda::production::HealthMonitor monitor;
+
+    const auto mem = monitor.get_memory_snapshot();
+
+    size_t free_mem = 0, total_mem = 0;
+    ASSERT_EQ(cudaMemGetInfo(&free_mem, &total_mem), cudaSuccess);
+
+    // allocated is what is in use on the device: total - free, within the drift between this
+    // call and the one inside the snapshot.
+    EXPECT_LE(mem.allocated_bytes, total_mem) << "allocated cannot exceed the device";
+    EXPECT_GT(mem.allocated_bytes, 0u) << "this process holds CUDA memory at this point; allocated must reflect that";
+
+    // reserved must describe what this snapshot's allocator has reserved, so it can never exceed
+    // the device total and is meaningful next to allocated. total_mem is the whole card, which is
+    // NOT a reservation.
+    EXPECT_LE(mem.reserved_bytes, total_mem) << "a reservation cannot exceed the device";
+    EXPECT_GE(mem.reserved_bytes, mem.allocated_bytes) << "what is reserved must cover what is allocated";
+
+    // A fragmentation percentage is a percentage. Zero is a legal value but it has to be a real
+    // answer, not an unset field, so it must at least stay in range if it is ever computed.
+    EXPECT_GE(mem.fragmentation_percent, 0.0f);
+    EXPECT_LE(mem.fragmentation_percent, 100.0f);
+}
+
+// to_json() emits memory_used_mb and memory_allocated_bytes side by side. They come from two
+// separate cudaMemGetInfo calls and two different roundings, so they are allowed to differ -- but
+// not by an order of magnitude, and memory_used_mb cannot exceed the device total.
+TEST_F(HealthMonitorTest, TheJsonMemoryFiguresDoNotContradictEachOther) {
+    cuda::production::HealthMonitor monitor;
+
+    const std::string json = monitor.to_json();
+    const std::string used_key = "\"memory_used_mb\":";
+    const size_t at = json.find(used_key);
+    ASSERT_NE(at, std::string::npos) << json;
+
+    const double used_mb = std::stod(json.substr(at + used_key.size()));
+
+    size_t free_mem = 0, total_mem = 0;
+    ASSERT_EQ(cudaMemGetInfo(&free_mem, &total_mem), cudaSuccess);
+    const double total_mb = static_cast<double>(total_mem) / (1024.0 * 1024.0);
+    const double used_expected_mb = static_cast<double>(total_mem - free_mem) / (1024.0 * 1024.0);
+
+    EXPECT_LE(used_mb, total_mb) << "used memory cannot exceed the device total";
+    // Allow for allocations made between the snapshot and this measurement, and for the MiB
+    // rounding: a few hundred MiB of headroom on an 80 GiB card.
+    EXPECT_LE(std::abs(used_mb - used_expected_mb), 512.0) << "memory_used_mb (" << used_mb << ") disagrees with total - free (" << used_expected_mb
+                                                           << ") by more than the measurement window";
 }
