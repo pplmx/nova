@@ -606,6 +606,20 @@ namespace nova::checkpoint {
     void CheckpointManager::on_step_complete(int step) {
         auto& impl = *impl_;
 
+        // "Not due yet" only holds while the step counter increases. A caller whose counter goes
+        // backwards -- a restarted run, a re-executed stage -- makes `step - last` negative, which
+        // is less than any positive interval, so the guard returns on every call and NO checkpoint
+        // is written again until the counter climbs past the old high-water mark. Every step in
+        // between is dropped, and nothing distinguishes that from "not due yet".
+        //
+        // Measured: save at step 1000 with interval 100, then steps 100 and 200 -- zero
+        // checkpoints written.
+        //
+        // A step that is not past the last one is a new run, so the comparison resets instead of
+        // suppressing.
+        if (step < impl.last_checkpoint_step) {
+            impl.last_checkpoint_step = -1;
+        }
         if (impl.last_checkpoint_step >= 0 && step - impl.last_checkpoint_step < impl.checkpoint_interval) {
             return;
         }

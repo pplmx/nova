@@ -613,4 +613,48 @@ namespace nova::checkpoint::test {
         EXPECT_NO_THROW(manager.set_full_checkpoint_interval(500));
     }
 
+    // on_step_complete() decides with:
+    //
+    //     if (last_checkpoint_step >= 0 && step - last_checkpoint_step < interval) return;
+    //
+    // which is only a sensible "not due yet" test while steps increase. If the caller's step
+    // counter goes backwards -- a restarted run, a re-executed stage, a resumed job that recounts
+    // from zero -- the difference is negative, so the condition holds and the manager never
+    // checkpoints again until the counter climbs back past the old high-water mark. Every step in
+    // between is silently dropped, and nothing distinguishes this from "not due yet".
+    //
+    // No existing case calls on_step_complete() at all: the only mention of it in this file is a
+    // comment explaining the interval guard. So its behaviour, including this, was unexercised.
+    TEST(CheckpointManagerTest, AStepCounterGoingBackwardsDoesNotStopCheckpointing) {
+        auto& manager = CheckpointManager::instance();
+        // Fresh backend AND a keep count large enough that the assertions below see every
+        // checkpoint written: other cases in this suite set max_checkpoints_to_keep, and this
+        // instance is a singleton, so a leftover value silently prunes what this case just wrote.
+        manager.initialize(std::make_shared<InMemoryBackend>(), nullptr);
+        manager.set_max_checkpoints_to_keep(10);
+        manager.set_checkpoint_interval(100);
+
+        const std::map<std::string, std::vector<float>> model {{"w", {1.0f}}};
+        const std::map<std::string, std::vector<float>> optimizer;
+
+        // Establish a high-water mark at step 1000 through the public save path.
+        manager.save_checkpoint(1000, model, optimizer);
+        manager.set_checkpoint_interval(100);
+
+        const auto before = manager.available_checkpoints();
+
+        // A run that restarts and counts from a lower number must still get checkpoints.
+        manager.on_step_complete(100);
+        manager.on_step_complete(200);
+
+        const auto after = manager.available_checkpoints();
+        EXPECT_GT(after.size(), before.size()) << "two steps ran past the interval but no checkpoint was written: the counter went "
+                                                  "backwards, `step - last` was negative, and the interval test read that as 'not due yet'";
+        // The earlier checkpoint at step 1000 is still on disk, so "newest" is not what this
+        // asserts -- the point is that the two steps after the counter went backwards each got
+        // their own checkpoint instead of being suppressed by the stale high-water mark.
+        EXPECT_NE(std::find(after.begin(), after.end(), 100), after.end()) << "step 100 after the counter went backwards wrote no checkpoint";
+        EXPECT_NE(std::find(after.begin(), after.end(), 200), after.end()) << "step 200 after the counter went backwards wrote no checkpoint";
+    }
+
 }  // namespace nova::checkpoint::test
