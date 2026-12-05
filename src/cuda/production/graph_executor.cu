@@ -1,5 +1,7 @@
 #include "cuda/production/graph_executor.h"
 
+#include <stdexcept>
+#include <string>
 #include <cstring>
 #include <utility>
 
@@ -124,6 +126,15 @@ namespace cuda::production {
     }
 
     void GraphExecutor::update_param(size_t index, const void* param, size_t size) {
+        // MAX_PARAMS bounds the parameter slots this class advertises, and nothing consulted it:
+        // `params_.resize(index + 1)` grew the vector to whatever the caller asked for, so an index
+        // of a million allocated a million entries and an index of SIZE_MAX wrapped to a resize of
+        // 0. A slot past the declared maximum is not a parameter, so it is reported rather than
+        // created.
+        if (index >= MAX_PARAMS) {
+            throw std::out_of_range("GraphExecutor::update_param: index " + std::to_string(index) + " is outside the " + std::to_string(MAX_PARAMS)
+                                    + " parameter slots this executor holds");
+        }
         if (index >= params_.size()) {
             params_.resize(index + 1);
         }

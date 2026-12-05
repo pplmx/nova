@@ -130,6 +130,29 @@ TEST_F(GraphExecutorTest, UpdateParam) {
     EXPECT_EQ(executor.param_count(), 1u);
 }
 
+// GraphExecutor declares MAX_PARAMS = 64 and update_param() never consults it:
+//
+//     if (index >= params_.size()) { params_.resize(index + 1); }
+//
+// so an index of SIZE_MAX would be a resize to SIZE_MAX + 1 (wrapping to 0) and an index of a
+// billion would be a billion-entry vector. The constant exists precisely to bound the parameter
+// slots, and a launch reads params_ by index, so an out-of-range slot is not a parameter at all.
+TEST_F(GraphExecutorTest, UpdateParamRejectsAnIndexPastTheDeclaredMaximum) {
+    cuda::production::GraphExecutor executor;
+
+    int value = 42;
+
+    // The last legal index is still accepted.
+    EXPECT_NO_THROW(executor.update_param(cuda::production::GraphExecutor::MAX_PARAMS - 1, &value, sizeof(int)));
+
+    // One past it is not.
+    EXPECT_THROW(executor.update_param(cuda::production::GraphExecutor::MAX_PARAMS, &value, sizeof(int)), std::out_of_range)
+        << "MAX_PARAMS bounds the parameter slots; an index at the bound is not a slot";
+
+    // A wildly out-of-range index must not turn into an allocation.
+    EXPECT_THROW(executor.update_param(1000000, &value, sizeof(int)), std::out_of_range);
+}
+
 // Regression: end_capture() wrote cudaStreamEndCapture()'s output straight into
 // graph_, so a second capture over the same executor dropped the first graph without
 // destroying it — LeakSanitizer reported two direct leaks of 352 bytes in
