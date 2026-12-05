@@ -45,11 +45,31 @@ namespace cuda::performance::dashboard {
     }
 
     void DashboardExporter::populate_header(DashboardData& data) const {
+        // Two of the four header fields were never assigned, so every report carried
+        //     "title": "",
+        //     "gpu": ""
+        // and a reader could not tell which run, or which machine, the numbers came from --
+        // while the sections below them held real measurements.
+        data.header.title = "Nova Performance Dashboard";
         data.header.version = "2.11";
         std::time_t now = std::time(nullptr);
         char buf[64];
         std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
         data.header.timestamp = buf;
+
+        // The device name is read here and nowhere else in this class. A failed query is not an
+        // error for a report: the exporter works on a machine whose runtime is present, and a
+        // caller may legitimately produce a dashboard with no device attached. Leave the field
+        // empty in that case rather than reporting a placeholder as though it were a device.
+        int device = 0;
+        if (cudaGetDevice(&device) == cudaSuccess) {
+            cudaDeviceProp properties {};
+            if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) {
+                data.header.gpu_name = properties.name;
+            }
+        }
+        // The query leaves an error pending on failure, which the next CUDA caller would inherit.
+        (void)cudaGetLastError();
     }
 
     void DashboardExporter::populate_roofline(DashboardData& data) const {

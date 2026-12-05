@@ -300,4 +300,25 @@ namespace cuda::performance::dashboard::test {
         EXPECT_NE(json.find("dashboards"), std::string::npos);
     }
 
+    // DashboardData::Header has four string fields and populate_header() assigns two of them:
+    //
+    //     version   = "2.11"
+    //     timestamp = strftime(...)
+    //     title     -- never assigned
+    //     gpu_name  -- never assigned
+    //
+    // Both are streamed into the report, so every export carries
+    //     "title": "",
+    //     "gpu": ""
+    // and a reader has no way to tell which machine produced the numbers. The existing
+    // KernelCountDoesNotHideTheComputedSections case checks that version and timestamp are
+    // non-empty and says nothing about the other two.
+    TEST_F(DashboardExporterTest, TheExportIdentifiesTheReportAndTheDevice) {
+        exporter.add_kernel_count(1);
+        const auto data = exporter.get_data();
+
+        EXPECT_FALSE(data.header.title.empty()) << "the report has no title; to_json() writes \"title\": \"\"";
+        EXPECT_FALSE(data.header.gpu_name.empty()) << "the report names no device; to_json() writes \"gpu\": \"\"";
+    }
+
 }  // namespace cuda::performance::dashboard::test
