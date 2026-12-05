@@ -104,6 +104,34 @@ TEST_F(RetryTest, CircuitBreakerClosesAfterSuccessesInHalfOpen) {
     EXPECT_EQ(cb.state(), circuit_state::closed);
 }
 
+// half_open -> open on ANY failure. The probe that the timeout let through is the question "is
+// the dependency back?", and one failure answers no: the breaker must re-open rather than keep
+// letting requests through. The documented state machine says so --
+//
+//     - half_open -> open: On any failure
+//
+// -- and no case covered it. Measured by mutation: deleting that arm from
+// circuit_breaker::record_failure() left every circuit-breaker case green, which means a
+// half-open breaker could keep admitting failing requests indefinitely.
+TEST_F(RetryTest, HalfOpenBreakerReopensOnTheFirstFailedProbe) {
+    circuit_breaker_config config;
+    config.failure_threshold = 1;
+    config.half_open_success_threshold = 3;
+    config.reset_timeout = std::chrono::milliseconds {5};
+    circuit_breaker cb(config);
+
+    // Trip it, wait out the reset timeout, and let one probe through.
+    cb.record_failure();
+    std::this_thread::sleep_for(std::chrono::milliseconds {15});
+    ASSERT_TRUE(cb.allow_request());
+    ASSERT_EQ(cb.state(), circuit_state::half_open);
+
+    // The probe fails: back to open, and requests are refused again without another wait.
+    cb.record_failure();
+    EXPECT_EQ(cb.state(), circuit_state::open) << "a failed half-open probe must re-open the breaker, not leave it admitting requests";
+    EXPECT_FALSE(cb.allow_request()) << "the breaker is open, so it must refuse until the reset timeout elapses again";
+}
+
 TEST_F(RetryTest, RetryExecutorSucceedsOnFirstAttempt) {
     retry_config config;
     config.max_attempts = 3;
