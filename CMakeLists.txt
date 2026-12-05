@@ -922,6 +922,12 @@ if(NOVA_BUILD_TESTS_AND_BENCHMARKS)
       GIT_TAG v1.17.0
     )
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    # GoogleTest ships its own install() rules, and FetchContent_MakeAvailable pulls them in by
+    # default. Measured before this line: `cmake --install` on a normal build put 12 gtest and 9
+    # gmock headers under <prefix>/include, alongside the 175 the library actually provides --
+    # so a consumer of Nova got GoogleTest's headers in their include path, with no indication
+    # they were not Nova's. Nothing this project installs depends on them.
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
 endif()
 
