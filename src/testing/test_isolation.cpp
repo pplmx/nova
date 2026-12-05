@@ -7,6 +7,7 @@
 #include "cuda/observability/timeline.h"
 #include "cuda/error/timeout.hpp"
 #include "cuda/error/degrade.hpp"
+#include "cuda/async/stream_manager.h"
 #include "cuda/device/error.h"
 
 #include <cuda_runtime.h>
@@ -109,6 +110,12 @@ namespace cuda::testing {
                 register_singleton_resetter("BandwidthAnalyzer", [] { cuda::tools::BandwidthAnalyzer::instance().clear(); });
                 register_singleton_resetter("TimelineVisualizer", [] { cuda::tools::TimelineVisualizer::instance().clear(); });
                 register_singleton_resetter("TimelineExporter", [] { cuda::observability::TimelineExporter::instance().clear(); });
+                // Cached streams belong to the context that created them, and this reset runs BEFORE
+                // reset_cuda_context() -- which is the only moment destroying them is safe. Without
+                // the entry the manager keeps handles into a destroyed context and its destructor
+                // faults inside libcuda during exit. docs/ci.md's two rules cover this: a cache of
+                // CUDA handles registers a resetter, and no static destructor destroys them.
+                register_singleton_resetter("StreamManager", [] { cuda::async::global_stream_manager().release(); });
                 register_singleton_resetter("timeout_manager", [] { nova::error::timeout_manager::instance().reset(); });
                 register_singleton_resetter("degradation_manager", [] { nova::error::degradation_manager::instance().reset(); });
                 // Owns a CUDA stream and event per device. Without an entry its handles were

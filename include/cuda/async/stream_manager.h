@@ -53,7 +53,31 @@ namespace cuda::async {
     public:
         StreamManager() = default;
 
+        /// Drop every cached stream, destroying the handles on the context that owns them.
+        ///
+        /// Callers must run this while that context is still alive. The reset registry does:
+        /// reset_all_singletons() runs before cudaDeviceReset() for exactly this reason (see
+        /// docs/ci.md).
+        void release() {
+            streams_.clear();
+            priority_to_index_.clear();
+        }
+
+        /// The destructor deliberately drops the vector WITHOUT destroying the streams.
+        ///
+        /// global_stream_manager() is a process-wide object, so this runs during
+        /// __run_exit_handlers, with no ordering relative to the driver's own teardown. A
+        /// cudaStreamDestroy from there faults inside libcuda when the context is already gone,
+        /// which is the crash cublasDestroy produced on the same path.
+        ///
+        /// The other caches of CUDA handles in this tree -- MeshStreams, NcclContext, CusparseContext
+        /// and the per-device cuBLAS cache -- are all intentionally leaked for it. This one cannot
+        /// be leaked by allocating it with new because existing callers hold a reference, so the
+        /// handles are released instead and the vector is dropped empty.
         ~StreamManager() {
+            for (auto& stream : streams_) {
+                (void)stream.release();
+            }
             streams_.clear();
             priority_to_index_.clear();
         }
