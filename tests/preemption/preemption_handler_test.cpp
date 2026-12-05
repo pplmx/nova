@@ -404,4 +404,41 @@ namespace nova::preemption::test {
         }
     }
 
+    // The shutdown worker walks Signaling -> Checkpointing -> Finalizing -> Complete, and every
+    // existing case only asserts that the phase is not Idle. Mutating any one store away therefore
+    // leaves the suite green -- measured: deleting `phase.store(ShutdownPhase::Checkpointing)` from
+    // checkpoint_coordinated() was not caught by 40+ cases across three preemption suites.
+    //
+    // The stage callback is the observable used here: it is invoked once per phase, so the recorded
+    // sequence is the sequence the worker actually walked.
+    TEST(PreemptionHandlerTest, ShutdownWalksEveryPhaseInOrder) {
+        auto& coordinator = ShutdownCoordinator::instance();
+        coordinator.shutdown();  // start from Idle in case another case left it mid-flight
+
+        std::mutex seen_mutex;
+        std::vector<ShutdownPhase> seen;
+        coordinator.set_stage_callback([&](ShutdownPhase phase) {
+            std::lock_guard lock(seen_mutex);
+            seen.push_back(phase);
+        });
+
+        ShutdownConfig config;
+        config.coordinated_checkpoint = false;
+        coordinator.initialize(config);
+        coordinator.request_shutdown(0);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (coordinator.get_phase() != ShutdownPhase::Complete && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_EQ(coordinator.get_phase(), ShutdownPhase::Complete) << "the shutdown worker did not reach Complete";
+
+        std::lock_guard lock(seen_mutex);
+        const std::vector<ShutdownPhase> expected {ShutdownPhase::Signaling, ShutdownPhase::Checkpointing, ShutdownPhase::Finalizing};
+        EXPECT_EQ(seen, expected) << "the worker skipped a phase or ran them out of order";
+
+        coordinator.set_stage_callback(nullptr);
+        coordinator.shutdown();
+    }
+
 }  // namespace nova::preemption::test
