@@ -1,3 +1,4 @@
+#include <cuda/utility/json_escape.h>
 #include <cuda/performance/nvblox_metrics.h>
 
 #include "cuda/device/error.h"
@@ -143,7 +144,7 @@ namespace cuda::performance {
         std::ostringstream oss;
         oss << "kernel_name,latency_ns,throughput_gflops,sm_occupancy,arithmetic_intensity,memory_bandwidth_gbs,timestamp_ns\n";
         for (const auto& km : kernel_metrics_) {
-            oss << "\"" << km.name << "\"," << km.latency_ns << "," << std::fixed << std::setprecision(2) << km.throughput_gflops << "," << km.sm_occupancy << ","
+            oss << cuda::utility::csv_quote_field(km.name) << "," << km.latency_ns << "," << std::fixed << std::setprecision(2) << km.throughput_gflops << "," << km.sm_occupancy << ","
                 << km.arithmetic_intensity << "," << km.memory_bandwidth_gbs << "," << km.timestamp_ns << "\n";
         }
         return oss.str();

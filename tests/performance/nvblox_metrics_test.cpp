@@ -227,6 +227,25 @@ namespace cuda::performance::test {
         EXPECT_NE(csv.find("kernel1"), std::string::npos);
     }
 
+    // Same defect as the roofline exporter next door: the CSV writer wraps the caller-supplied
+    // kernel name in double quotes -- correct, since the field may hold a comma -- but passes the
+    // name through unchanged, so a name holding a quote closes the field early and shifts every
+    // later column by one. RFC 4180 escapes such a quote by doubling it.
+    //
+    // The case above uses "kernel1", which holds neither hazard.
+    TEST_F(NVBloxMetricsTest, AKernelNameWithAQuoteIsEscapedInCsv) {
+        auto& collector = NVBloxMetricsCollector::instance();
+
+        KernelMetrics km;
+        km.name = "matmul\"quoted";
+        km.latency_ns = 100;
+        collector.record_kernel(km);
+
+        const std::string csv = collector.to_csv();
+
+        EXPECT_NE(csv.find("\"matmul\"\"quoted\""), std::string::npos) << "the CSV field is not escaped by doubling:\n" << csv;
+    }
+
     TEST_F(NVBloxMetricsTest, Reset) {
         auto& collector = NVBloxMetricsCollector::instance();
 

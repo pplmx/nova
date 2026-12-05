@@ -2,7 +2,7 @@
 
 /**
  * @file json_escape.h
- * @brief The one place a string is made safe to write between JSON quotes
+ * @brief The one place a string is made safe to write into JSON or CSV
  *
  * Four modules grew their own copy of this function: the timeline exporter, the observability
  * tools, the flame-graph writer and the fusion profitability report. Three were byte-identical
@@ -73,6 +73,33 @@ namespace cuda::utility {
             }
         }
 
+        return result;
+    }
+
+    /**
+     * @brief Quote @p field for CSV, doubling any double quote inside it
+     *
+     * RFC 4180 escapes a literal quote by doubling it, and requires a field containing a quote, a
+     * comma or a newline to be wrapped in quotes. Wrapping without doubling -- which two exporters
+     * did -- lets a quote in the field close it early and shifts every later column by one. The
+     * field here is a caller-supplied kernel name.
+     *
+     * Commas and newlines are covered by the wrapping alone; only the quote needs the doubling.
+     *
+     * @param field the raw field text
+     * @return the field with surrounding quotes and inner quotes doubled
+     */
+    inline std::string csv_quote_field(const std::string& field) {
+        std::string result;
+        result.reserve(field.size() + 2);
+        result += '"';
+        for (const char c : field) {
+            if (c == '"') {
+                result += '"';
+            }
+            result += c;
+        }
+        result += '"';
         return result;
     }
 

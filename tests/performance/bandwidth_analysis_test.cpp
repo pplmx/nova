@@ -79,6 +79,34 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_NE(csv.find("kernel1"), std::string::npos);
     }
 
+    // The kernel name is caller-supplied -- add_point() takes it as a std::string -- and both
+    // exporters write it between delimiters without escaping what it contains.
+    //
+    // to_json() streams it between JSON quotes, so a quote in the name ends the value early and the
+    // document stops being JSON. to_csv() wraps it in double quotes (correct for CSV) but does not
+    // double the quotes inside, which is how CSV escapes a literal quote: a name holding one closes
+    // the field early and shifts every later column by one.
+    //
+    // Both existing cases use "kernel1", which contains neither hazard, so neither could see this.
+    TEST_F(RooflineModelTest, AKernelNameWithAQuoteIsEscapedInJson) {
+        model.add_point("matmul\"quoted", 1024, 64, 1000);
+
+        const std::string json = model.to_json();
+
+        EXPECT_NE(json.find("matmul\\\"quoted"), std::string::npos) << "the name is not escaped in the JSON:\n" << json;
+        EXPECT_EQ(json.find("\"name\": \"matmul\"quoted\""), std::string::npos) << "an unescaped quote survives in the JSON:\n" << json;
+    }
+
+    TEST_F(RooflineModelTest, AKernelNameWithAQuoteIsEscapedInCsv) {
+        model.add_point("matmul\"quoted", 1024, 64, 1000);
+
+        const std::string csv = model.to_csv();
+
+        // RFC 4180: a field carrying a double quote is wrapped in quotes AND every inner quote is
+        // doubled. So the field reads  "matmul""quoted"  on the wire.
+        EXPECT_NE(csv.find("\"matmul\"\"quoted\""), std::string::npos) << "the CSV field is not escaped by doubling:\n" << csv;
+    }
+
     class DevicePeaksTest : public ::testing::Test {};
 
     TEST_F(DevicePeaksTest, QueryDevice) {

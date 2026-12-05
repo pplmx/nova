@@ -55,4 +55,15 @@ namespace cuda::utility::test {
         EXPECT_EQ(escape_json_string("a\"b\\c\nd\te"), "a\\\"b\\\\c\\nd\\te");
     }
 
+    // ---- CSV quoting, the same hazard in a different format ----
+
+    TEST(JsonEscapeTest, CsvQuotingDoublesInnerQuotes) {
+        EXPECT_EQ(csv_quote_field("plain"), "\"plain\"");
+        EXPECT_EQ(csv_quote_field("a\"b"), "\"a\"\"b\"") << "RFC 4180 doubles a literal quote";
+        EXPECT_EQ(csv_quote_field(""), "\"\"");
+        // A comma and a newline need no doubling, only the surrounding quotes the helper adds.
+        EXPECT_EQ(csv_quote_field("a,b"), "\"a,b\"");
+        EXPECT_EQ(csv_quote_field("a\nb"), "\"a\nb\"");
+    }
+
 }  // namespace cuda::utility::test
