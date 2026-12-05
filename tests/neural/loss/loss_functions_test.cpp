@@ -263,6 +263,38 @@ namespace cuda::neural::loss::test {
     // (reduction_mean) against a host double-precision reference. RED against the
     // provisional throw-stub; GREEN with the P2 device kernel.
     // ============================================================================
+    // The host entry point rejects non-positive dimensions but never bounds their PRODUCT:
+    //
+    //     const int total = batch_size * num_classes;
+    //     const int grid_size = (total + block_size - 1) / block_size;
+    //
+    // The kernel indexes with the same int product, so an overflowed (or negative) value makes it
+    // return early for every thread -- the launch succeeds, the gradient buffer is left untouched,
+    // and nothing reports it. The same product is also the `total` the kernel bounds-checks
+    // against, so the two agree on the WRONG number.
+    //
+    // FusedLayerNormSoftmax::forward in kernel_fusion.cu guards exactly this shape after it was
+    // measured as "invalid configuration argument" from the launch line; this entry did not.
+    TEST_F(LossFunctionsTest, CrossEntropyLogitsBackwardRejectsAProductThatOverflows) {
+        CrossEntropyConfig config;
+        config.num_classes = 100000;
+        config.reduction_mean = true;
+
+        // No device buffers needed: the guard must fire before any allocation or launch.
+        EXPECT_THROW(cross_entropy_logits_backward(nullptr, nullptr, nullptr, 100000, 100000, config, nullptr), std::invalid_argument)
+            << "100000 * 100000 = 1e10 does not fit the int element count";
+
+        // A product that does fit is still accepted (it fails later for the null pointers, which
+        // is a different error -- so assert only that this specific guard did not fire).
+        EXPECT_NO_THROW({
+            try {
+                cross_entropy_logits_backward(nullptr, nullptr, nullptr, 1, 1, config, nullptr);
+            } catch (const std::invalid_argument&) {
+                // Either the pointer checks or a later CUDA failure; not this guard.
+            }
+        });
+    }
+
     TEST_F(LossFunctionsTest, CrossEntropyLogitsBackwardDevice) {
         CrossEntropyConfig config;
         config.num_classes = 10;

@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -185,9 +186,25 @@ namespace cuda::neural::loss {
                 "cross_entropy_logits_backward requires positive batch_size and "
                 "num_classes");
         }
+        // The two dimensions are checked positive above, but their PRODUCT was not, and that
+        // product is what both the grid size and the kernel's own bound are computed from:
+        //
+        //     const int total = batch_size * num_classes;
+        //     const int grid_size = (total + block_size - 1) / block_size;
+        //
+        // 100000 * 100000 = 1e10 overflows int. The overflowed value makes every thread's bound
+        // check unreachable, so the launch succeeds, the gradient buffer is never written, and
+        // nothing reports it. FusedLayerNormSoftmax::forward in kernel_fusion.cu carries the same
+        // guard for the same reason; this entry did not.
+        const auto total_wide = static_cast<long long>(batch_size) * static_cast<long long>(num_classes);
+        if (total_wide > static_cast<long long>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("cross_entropy_logits_backward: batch_size * num_classes = " + std::to_string(total_wide)
+                                        + " does not fit the int element count the launch and the kernel use");
+        }
+
         const float scale = config.reduction_mean ? 1.0f / static_cast<float>(batch_size) : 1.0f;
         const int block_size = 256;
-        const int total = batch_size * num_classes;
+        const int total = static_cast<int>(total_wide);
         const int grid_size = (total + block_size - 1) / block_size;
         cross_entropy_logits_backward_kernel<float><<<grid_size, block_size, 0, stream>>>(logits, targets, grad_logits, batch_size, num_classes, scale);
         // async launch errors surface on the next sync; check immediately so a
