@@ -155,6 +155,38 @@ namespace nova {
                 EXPECT_TRUE(result.symmetric);
             }
 
+            // MSECalibrator searches candidate scales in a loop bounded by the data RANGE:
+            //
+            //     for (float candidate_scale = 0.001f;
+            //          candidate_scale <= (max_val_ - min_val_);
+            //          candidate_scale *= 2.0f)
+            //
+            // When every sample is identical the range is exactly 0, the loop body never runs, and
+            // best_scale keeps its initialiser of 1.0f -- a step size 127 times the data's own
+            // magnitude. Quantizing 3.0 with it gives 3, dequantizing gives 3, so the round trip
+            // happens to be exact here; what is wrong is the scale: it claims the representable
+            // span is [-127, 127] for data that occupies a single point, and the next batch through
+            // the same calibrator would be quantized against that fiction.
+            //
+            // The existing ZeroRangeHandling case covers MinMaxCalibrator only, which has its own
+            // degenerate-range branch; MSE has none.
+            TEST_F(CalibratorTest, MSECalibratorHandlesAZeroRange) {
+                const size_t n = 64;
+                std::vector<float> data(n, 3.0f);
+
+                MSECalibrator calibrator(true);
+                const auto result = calibrator.calibrate(data.data(), n);
+
+                // The scale must reflect the data, not the 1.0f the search starts from.
+                EXPECT_GT(result.scale, 0.0f);
+                EXPECT_LT(result.scale, 1.0f) << "a 1.0 step for data of magnitude 3 spans [-127, 127]; the scale must come from the data";
+                EXPECT_LE(result.scale * 127.0f, 10.0f) << "the representable span must be in the same order as the data, got " << (result.scale * 127.0f);
+
+                // And the round trip through that scale must land on the original value.
+                const float dequantized = std::round(data[0] / result.scale) * result.scale;
+                EXPECT_NEAR(dequantized, data[0], result.scale) << "3.0 must survive the round trip";
+            }
+
             TEST_F(CalibratorTest, PerChannelCalibration) {
                 size_t n = 256;
                 auto data = create_test_data(-10.0f, 10.0f, n);

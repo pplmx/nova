@@ -298,7 +298,20 @@ namespace nova {
             float best_mse = std::numeric_limits<float>::max();
             float best_scale = 1.0f;
 
-            for (float candidate_scale = 0.001f; candidate_scale <= (max_val_ - min_val_); candidate_scale *= 2.0f) {
+            // The search bound is the data RANGE, so a zero range -- every sample identical, which
+            // the earlier guard expressly permits -- leaves the loop body never entered and
+            // best_scale at its 1.0f initialiser. That is a step 127 times the data's magnitude:
+            // it claims the representable span is [-127, 127] for data occupying one point, and
+            // the next batch quantized through the same calibrator inherits that fiction.
+            //
+            // A range of zero still has a magnitude to size the step from, and that is what the
+            // MinMax calibrator next door does with its own degenerate branch. The floor keeps
+            // the loop's first candidate reachable for very small but non-zero ranges too.
+            const float search_bound = std::max(max_val_ - min_val_, 0.0f);
+            const float magnitude = std::max(std::abs(min_val_), std::abs(max_val_));
+            const float upper_bound = std::max(search_bound, magnitude);
+
+            for (float candidate_scale = 0.001f; candidate_scale <= upper_bound && candidate_scale < std::numeric_limits<float>::infinity(); candidate_scale *= 2.0f) {
                 float mse = 0.0f;
                 for (size_t i = 0; i < std::min(n, static_cast<size_t>(10000)); ++i) {
                     float quantized = std::round(data[i] / candidate_scale) * candidate_scale;
