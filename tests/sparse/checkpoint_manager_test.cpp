@@ -568,4 +568,49 @@ namespace nova::checkpoint::test {
         EXPECT_TRUE(loaded_optimizer.empty()) << "a rejected load must not touch the optimizer map either";
     }
 
+    // set_max_checkpoints_to_keep(0) made cleanup_old_checkpoints() delete everything -- including
+    // the checkpoint that had just been written. The rotation loop is
+    //
+    //     while (checkpoints.size() > max_checkpoints_to_keep) { remove(front); }
+    //
+    // so a keep of 0 means "keep none", and save_checkpoint() then reports success while leaving
+    // nothing on disk. Measured: with keep 0, saving step 1 left 0 checkpoints and no error.
+    //
+    // A retention count of zero is not a retention policy; it silently discards every save. The
+    // setter now refuses it, and a negative count with it -- `size() > -1` is always true, so a
+    // negative value would have deleted the whole history on the first save as well.
+    TEST(CheckpointManagerTest, ARetentionCountThatKeepsNothingIsRefused) {
+        auto& manager = CheckpointManager::instance();
+        manager.initialize(std::make_shared<InMemoryBackend>(), nullptr);
+
+        EXPECT_THROW(manager.set_max_checkpoints_to_keep(0), std::invalid_argument) << "keep 0 deletes every checkpoint, including the one just saved";
+        EXPECT_THROW(manager.set_max_checkpoints_to_keep(-1), std::invalid_argument);
+
+        // A positive count is still accepted, and the rotation it drives still works.
+        EXPECT_NO_THROW(manager.set_max_checkpoints_to_keep(1));
+
+        const auto model = sample_tensors();
+        const auto optimizer = sample_tensors();
+        manager.save_checkpoint(1, model, optimizer);
+        manager.save_checkpoint(2, model, optimizer);
+        EXPECT_EQ(manager.available_checkpoints(), (std::vector<int> {2})) << "keep 1 retains only the newest";
+    }
+
+    // The same shape for the step interval. on_step_complete() checkpoints whenever
+    // `step - last >= interval`, so an interval of 0 saves on every single step -- a checkpoint per
+    // training step, which is the opposite of what an interval is for. A negative interval behaves
+    // the same way, since every difference clears it.
+    TEST(CheckpointManagerTest, ACheckpointIntervalOfZeroIsRefused) {
+        auto& manager = CheckpointManager::instance();
+        manager.initialize(std::make_shared<InMemoryBackend>(), nullptr);
+
+        EXPECT_THROW(manager.set_checkpoint_interval(0), std::invalid_argument) << "interval 0 saves on every step";
+        EXPECT_THROW(manager.set_checkpoint_interval(-5), std::invalid_argument);
+        EXPECT_NO_THROW(manager.set_checkpoint_interval(100));
+
+        // The full-checkpoint interval has the same meaning and the same hazard.
+        EXPECT_THROW(manager.set_full_checkpoint_interval(0), std::invalid_argument);
+        EXPECT_NO_THROW(manager.set_full_checkpoint_interval(500));
+    }
+
 }  // namespace nova::checkpoint::test

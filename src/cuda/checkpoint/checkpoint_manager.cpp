@@ -10,6 +10,8 @@
 #include <limits>
 #include <map>
 #include <openssl/sha.h>
+#include <stdexcept>
+#include <string>
 
 namespace nova::checkpoint {
 
@@ -177,10 +179,24 @@ namespace nova::checkpoint {
     }
 
     void CheckpointManager::set_checkpoint_interval(int steps) {
+        // on_step_complete() saves whenever `step - last >= interval`, so an interval of 0 -- or
+        // any negative value -- saves a checkpoint on every single training step. Nothing checked
+        // this; the setter stored the number and the schedule honoured it literally.
+        if (steps <= 0) {
+            throw std::invalid_argument("set_checkpoint_interval: interval must be positive, got " + std::to_string(steps));
+        }
         impl_->checkpoint_interval = steps;
     }
 
     void CheckpointManager::set_max_checkpoints_to_keep(int count) {
+        // cleanup_old_checkpoints() removes from the front while `size() > max_checkpoints_to_keep`,
+        // so a count of 0 deletes every checkpoint immediately after it is written -- save_checkpoint()
+        // reports success and leaves nothing on disk. A negative count is worse: `size() > -1` is
+        // always true, so it would delete the whole history. Measured with count 0: saving one
+        // checkpoint left 0 present and no error.
+        if (count <= 0) {
+            throw std::invalid_argument("set_max_checkpoints_to_keep: count must be positive, got " + std::to_string(count));
+        }
         impl_->max_checkpoints_to_keep = count;
     }
 
@@ -189,6 +205,11 @@ namespace nova::checkpoint {
     }
 
     void CheckpointManager::set_full_checkpoint_interval(int steps) {
+        // Same meaning and the same hazard as set_checkpoint_interval above: a non-positive
+        // interval makes every step a full checkpoint.
+        if (steps <= 0) {
+            throw std::invalid_argument("set_full_checkpoint_interval: interval must be positive, got " + std::to_string(steps));
+        }
         impl_->full_checkpoint_interval = steps;
     }
 
