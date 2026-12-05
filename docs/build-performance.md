@@ -266,7 +266,7 @@ and the resolution changes.
 
 Minimal reproduction, with no project headers involved:
 
-```cpp
+```cpp-expected-failure
 #include <cuda/std/cstdint>
 #include <mutex>
 namespace cuda { namespace std_shim { } }   // any cuda::std makes it happen

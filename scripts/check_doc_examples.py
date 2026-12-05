@@ -41,7 +41,12 @@ import sys
 import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+# A block marked ```cpp-expected-failure is a counter-example: the prose around it explains that
+# this code does NOT compile, so compiling it and reporting the failure is reporting the point.
+# docs/include-order.md opens with two such blocks (the include order that breaks, and a minimal
+# reproduction of it) before showing the one that works.
 BLOCK = re.compile(r"```cpp\n(.*?)```", re.S)
+COUNTER_EXAMPLE = re.compile(r"```cpp-expected-failure\n(.*?)```", re.S)
 
 # Errors that mean "this block is a fragment", not "this block is wrong".
 FRAGMENT_PATTERNS = [
@@ -113,7 +118,9 @@ def main() -> int:
         relative = str(md.relative_to(root))
         if any(relative.startswith(skip) for skip in args.skip):
             continue
-        for index, code in enumerate(BLOCK.findall(md.read_text(encoding="utf-8"))):
+        # Drop the counter-example blocks first, so the ```cpp matcher below never sees them.
+        text = COUNTER_EXAMPLE.sub("", md.read_text(encoding="utf-8"))
+        for index, code in enumerate(BLOCK.findall(text)):
             if "#include" not in code:
                 continue
             checked += 1

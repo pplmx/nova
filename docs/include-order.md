@@ -5,7 +5,7 @@ included in the same translation unit. Include Nova first and the problem does n
 
 ## What happens
 
-```cpp
+```cpp-expected-failure
 #include <cuda/std/cstdint>            // or #include <thrust/device_vector.h>
 #include <cuda/nccl/nccl_context.h>
 ```
@@ -34,7 +34,7 @@ namespaces first. libcu++ defines `cuda::std`. So:
 
 Minimal reproduction with no project headers involved:
 
-```cpp
+```cpp-expected-failure
 #include <cuda/std/cstdint>
 #include <mutex>
 namespace cuda { namespace std_shim { } }
