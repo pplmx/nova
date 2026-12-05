@@ -102,18 +102,33 @@ the demo still verifies the result. Options: `--chunk`, `--help`.
 ## Compilation
 
 Examples are built by the CMake targets above — no manual `g++`/`mpicc`
-invocation is required. For a manual build (shared lib), link against
-`cuda_impl` and the CUDA runtime:
+invocation is required, and a manual one does not work for the CUDA examples.
+
+`libcuda_impl.a` is a static archive of device-linked objects, and its `.cu` sources
+carry `__cudaRegisterLinkedBinary_*` stubs that only resolve through CUDA's device-link
+step. This command was documented as the way to build one by hand:
 
 ```bash
-g++ -std=c++23 \
-    -I include \
-    -I /usr/local/cuda/include \
-    examples/neural_net.cpp \
-    -L build/lib -lcuda_impl \
-    -L /usr/local/cuda/lib64 -lcudart \
-    -o neural_net
+g++ -std=c++23 -I include -I /usr/local/cuda/include examples/neural_net.cpp \
+    -L build/lib -lcuda_impl -L /usr/local/cuda/lib64 -lcudart -o neural_net
 ```
+
+and it fails at link time with a screenful of
+
+```text
+undefined reference to `__cudaRegisterLinkedBinary_f2b94c47_10_softmax_cu_e7542464'
+```
+
+Adding `-rdc=true` does not help; `g++` has no device-link phase at all. Use the CMake
+target:
+
+```bash
+cmake --build build --target neural_net
+```
+
+The same constraint applies to a project consuming an installed Nova — see README.md's
+"Use from Another Project", which sets `CUDA_SEPARABLE_COMPILATION` on the target for
+this reason.
 
 The `distributed_training` example does **not** require MPI; it is a plain
 single-process program (the library owns NCCL initialization).
