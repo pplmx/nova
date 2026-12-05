@@ -390,6 +390,54 @@ namespace cuda::inference {
         EXPECT_GE(result.kl_divergence, 0.0f);
     }
 
+    // verify_draft_tokens() recorded into the runner's LogProbTracker and never reset it -- only
+    // decode() does, at the top of its body. The tracker accumulates and
+    // compute_average_kl_divergence() divides by the whole history, so a second verification
+    // reported an average diluted by everything the first one recorded. Measured before the fix:
+    // two IDENTICAL verifications reported -0.032491285 and -0.043321714; after it both report the
+    // same number, because each call now describes only itself.
+    TEST_F(SpeculativeDecodingTest, EachVerificationReportsOnlyItsOwnKlDivergence) {
+        const int vocab_size = 64;
+        memory::Buffer<float> draft_logits(vocab_size);
+        memory::Buffer<float> target_logits(vocab_size);
+
+        // Peaked on the same token in both models: the KL contribution is 0.
+        std::vector<float> h_draft(vocab_size, -10.0f);
+        std::vector<float> h_target(vocab_size, -10.0f);
+        h_draft[3] = 0.0f;
+        h_target[3] = 0.0f;
+        draft_logits.copy_from(h_draft.data(), vocab_size);
+        target_logits.copy_from(h_target.data(), vocab_size);
+
+        std::vector<int> draft_tokens = {3};
+        stream::Stream stream;
+        const auto first = spec_runner->verify_draft_tokens(draft_tokens, draft_logits, target_logits, stream);
+        EXPECT_NEAR(first.kl_divergence, 0.0f, 1e-5f) << "identical distributions have no divergence";
+
+        // Same token, but the models disagree about the distribution around it: this call has a
+        // non-zero figure of its own.
+        std::vector<float> h_draft2(vocab_size, -20.0f);
+        std::vector<float> h_target2(vocab_size, 0.0f);
+        h_draft2[3] = 0.0f;
+        h_target2[3] = 0.0f;
+        draft_logits.copy_from(h_draft2.data(), vocab_size);
+        target_logits.copy_from(h_target2.data(), vocab_size);
+
+        const auto second = spec_runner->verify_draft_tokens(draft_tokens, draft_logits, target_logits, stream);
+        EXPECT_NE(second.kl_divergence, 0.0f) << "the models disagree, so this call has a contribution of its own";
+
+        // The decisive check: repeating the SAME verification must report the same number. While
+        // the tracker still carried history, the average was diluted by everything recorded
+        // before, so each repeat read differently from the last.
+        const auto third = spec_runner->verify_draft_tokens(draft_tokens, draft_logits, target_logits, stream);
+        EXPECT_FLOAT_EQ(third.kl_divergence, second.kl_divergence) << "two identical verifications must report the same divergence";
+
+        // And one verification after another must not accumulate in the tracker either: the
+        // history belongs to the call that produced it.
+        auto& tracker = spec_runner->get_logprob_tracker();
+        EXPECT_EQ(tracker.get_history().size(), draft_tokens.size()) << "the tracker holds one call's records, not every call's";
+    }
+
     TEST_F(SpeculativeDecodingTest, TreeAttentionMaskApplication) {
         // Tree attention is not implemented: requesting it must fail fast (a tree
         // mask is never silently dropped), it must not "apply" a no-op.

@@ -275,6 +275,17 @@ namespace cuda::inference {
         (void)stream;
         apply_tree_attention_mask(static_cast<int>(draft_tokens.size()), stream);
 
+        // The tracker accumulates and compute_average_kl_divergence() divides by the whole
+        // history, so without this reset a verification reported an average diluted by every
+        // verification before it. Measured: two IDENTICAL calls reported -0.032491285 and
+        // -0.043321714, and after three calls the tracker held three records for one drafted
+        // token per call. decode() already cleared it at the top of its body -- this entry point
+        // is callable on its own and did not, so the two disagreed about what the tracker holds.
+        //
+        // Each call now describes exactly the tokens it verified, which is what the figure it
+        // reports back is computed from.
+        logprob_tracker_.clear();
+
         VerificationResult result;
         result.tokens.reserve(draft_tokens.size());
         result.num_accepted = 0;
