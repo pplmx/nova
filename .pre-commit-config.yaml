@@ -35,6 +35,36 @@ repos:
         pass_filenames: true
         require_serial: true
 
+      # `make fmt-check` covers the whole tree but nothing ran it: the hooks above
+      # do not check formatting, so a file that fails it commits cleanly and the gap
+      # only shows up if someone runs the target by hand. Measured before this hook
+      # existed: tests/wrap_selfcheck_test.cpp carried four statements on one line
+      # and two one-line if bodies through 6b99435, and `make fmt-check` failed on
+      # that file and only that file.
+      #
+      # `--dry-run --Werror` rather than `-i`: a commit hook that rewrites the
+      # staged file leaves the commit holding the pre-rewrite content, which is the
+      # same reason the rumdl hook runs `check` instead of `fmt`.
+      - id: clang-format
+        name: clang-format check
+        language: system
+        entry: clang-format --dry-run --Werror --style=file
+        files: \.(cpp|cc|cxx|cu|cuh|h|hpp)$
+        # The scope matches `make fmt-check`, which scans SOURCE_DIRS
+        # (src include tests benchmark). Two exclusions:
+        #
+        #   data/     third-party headers (stb_image and friends) kept verbatim;
+        #             reformatting them makes the next upstream drop a conflict.
+        #   examples/ currently has 398 clang-format violations across its four
+        #             files. Bringing them into line is a formatting change of that
+        #             size, which does not belong in the commit that adds a hook --
+        #             and until it happens, including them would make every commit
+        #             that touches an example fail. The gap is real and recorded
+        #             here rather than hidden by widening `SOURCE_DIRS` to match.
+        exclude: ^(data|examples)/
+        pass_filenames: true
+        require_serial: true
+
       - id: rumdl
         name: rumdl fmt & check
         language: system
