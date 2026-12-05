@@ -211,6 +211,41 @@ namespace nova::memory::test {
         EXPECT_EQ(handler.get_recommended_tp_degree(), 1) << "tp degree cannot go below 1";
     }
 
+    // The clamp is only load-bearing once reductions_triggered reaches current_tp_degree. The
+    // existing case sets degree 1 with zero reductions, so 1 - 0 is already 1 and the std::max()
+    // never fires -- measured, removing it left that case green.
+    //
+    // The function's own sibling says why a non-positive answer is not a valid one:
+    // set_current_tp_degree() rejects them with "a degree of 0 or below is not a tensor-parallel
+    // group size". get_recommended_tp_degree() has to honour the same rule for the value it hands
+    // back, or it recommends a group size its own setter would refuse.
+    TEST(MemoryErrorHandlerTest, TensorParallelismRecommendationClampsWhenReductionsOutrunTheDegree) {
+        auto& handler = MemoryErrorHandler::instance();
+        handler.reset_telemetry();
+        handler.set_current_tp_degree(2);
+
+        // Two allocation failures, each of which counts as asking for a reduction.
+        for (int i = 0; i < 2; ++i) {
+            MemoryError error;
+            error.category = MemoryErrorCategory::AllocationFailure;
+            error.severity = MemoryErrorSeverity::Recoverable;
+            handler.handle_error(error);
+        }
+
+        const int recommended = handler.get_recommended_tp_degree();
+        EXPECT_GE(recommended, 1) << "2 minus 2 reductions recommends 0, which is not a tensor-parallel group size";
+        EXPECT_EQ(recommended, 1);
+
+        // A third reduction must not take it below the floor either.
+        MemoryError extra;
+        extra.category = MemoryErrorCategory::AllocationFailure;
+        extra.severity = MemoryErrorSeverity::Recoverable;
+        handler.handle_error(extra);
+        EXPECT_GE(handler.get_recommended_tp_degree(), 1);
+
+        handler.reset_telemetry();
+    }
+
     TEST(MemoryErrorHandlerTest, OutOfMemoryAsksForLessParallelismButNotCpuYet) {
         auto& handler = MemoryErrorHandler::instance();
         handler.reset_telemetry();
