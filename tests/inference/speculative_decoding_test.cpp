@@ -668,6 +668,68 @@ namespace cuda::inference {
         }
     }
 
+    // The draft is SAMPLED with the configured temperature and then VERIFIED without it:
+    //
+    //   generate_draft_tokens:  probs[i] = std::exp((logits[i] - max_logit) / temperature);
+    //   verify_draft_tokens:    sum += std::exp(logits[i] - max_logit);   // no temperature
+    //
+    // Speculative decoding's acceptance rule min(1, p_target/p_draft) is rejection sampling: it is
+    // only the correct ratio when p_draft is the distribution the token was actually drawn from.
+    // At temperature 1 the two coincide, which is the only temperature any existing case uses.
+    //
+    // The observable consequence is a reported probability that cannot be the one sampling used.
+    // With a strongly peaked distribution and a high temperature, a tail token is reachable by the
+    // sampler but softmax_prob() reports a probability so small that the ratio becomes degenerate.
+    TEST_F(SpeculativeDecodingTest, TheReportedDraftProbabilityIsTheOneSamplingUsed) {
+        const int vocab_size = 16;
+        SpeculativeDecodingConfig config;
+        config.draft_depth = 1;
+        config.vocab_size = vocab_size;
+        config.temperature = 8.0f;  // the draft is drawn from a distribution far from softmax(T=1)
+        config.acceptance_threshold = 0.0f;
+        spec_runner->configure(config);
+
+        // One dominant logit and a flat tail: at T = 8 the tail tokens carry real mass.
+        std::vector<float> h_logits(vocab_size, 0.0f);
+        h_logits[0] = 10.0f;
+
+        memory::Buffer<float> draft_logits(vocab_size);
+        memory::Buffer<float> target_logits(vocab_size);
+        draft_logits.copy_from(h_logits.data(), vocab_size);
+        target_logits.copy_from(h_logits.data(), vocab_size);
+
+        // The token the sampler would reach with measurable probability at T = 8, but essentially
+        // none at T = 1.
+        std::vector<int> draft_tokens = {5};
+
+        stream::Stream stream;
+        const auto result = spec_runner->verify_draft_tokens(draft_tokens, draft_logits, target_logits, stream);
+
+        ASSERT_EQ(result.tokens.size(), 1u);
+        const double reported = result.tokens[0].draft_prob;
+
+        // Recompute both readings by hand and see which one the reported figure is.
+        const auto softmax_at = [&](double temperature) {
+            std::vector<double> exps(vocab_size);
+            double sum = 0.0;
+            for (int i = 0; i < vocab_size; ++i) {
+                exps[static_cast<size_t>(i)] = std::exp((h_logits[static_cast<size_t>(i)] - 10.0) / temperature);
+                sum += exps[static_cast<size_t>(i)];
+            }
+            return exps[5] / sum;
+        };
+
+        const double at_configured_temperature = softmax_at(8.0);
+        const double at_unit_temperature = softmax_at(1.0);
+
+        ASSERT_GT(at_configured_temperature, 10.0 * at_unit_temperature) << "the two readings must be far enough apart for the assertion to mean something";
+
+        // The probability the caller is shown has to be the one the draft was drawn from, i.e. the
+        // configured temperature's.
+        EXPECT_NEAR(reported, at_configured_temperature, at_configured_temperature * 0.01)
+            << "reported " << reported << ", configured-temperature softmax gives " << at_configured_temperature << ", unit-temperature gives " << at_unit_temperature;
+    }
+
     TEST_F(SpeculativeDecodingTest, VerifyOutOfBoundsToken) {
         const int vocab_size = 256;
         memory::Buffer<float> draft_logits(vocab_size);

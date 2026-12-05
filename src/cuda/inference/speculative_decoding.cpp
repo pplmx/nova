@@ -87,16 +87,42 @@ namespace cuda::inference {
         // Host-side probability of `token_id` under the softmax of a single
         // next-token logits row (`n` entries, max-shifted for stability). Used by both
         // verify_draft_tokens() (one shared row) and decode() (per-position rows).
-        float softmax_prob(const float* logits, int n, int token_id) {
+        /// Probability of `token_id` under the softmax of one logits row, at `temperature`.
+        ///
+        /// The temperature is not optional and has no default: the draft is SAMPLED with
+        /// `sample_from_logits(..., temperature, ...)`, so the probability attached to a drafted
+        /// token has to come from the same distribution, or the acceptance ratio min(1, p/q) is
+        /// comparing two different ones. This function ignored the temperature entirely, which
+        /// agreed with the sampler only at T == 1. Measured with a peaked 16-token distribution at
+        /// T = 8: the token the sampler could reach at 0.0541 was reported at 4.537e-05 -- the
+        /// unit-temperature value, 1192 times smaller.
+        ///
+        /// `temperature <= 0` is greedy sampling (the argmax), which `sample_from_logits` handles as
+        /// a separate branch; there is no distribution to report for it, so the same degeneracy is
+        /// reproduced here: every other token has probability 0.
+        float softmax_prob(const float* logits, int n, int token_id, float temperature) {
             float max_logit = logits[0];
             for (int i = 1; i < n; ++i) {
                 max_logit = std::max(max_logit, logits[i]);
             }
+
+            if (temperature <= 0.0f) {
+                // Greedy: the argmax holds all the mass. Ties are broken toward the lowest index,
+                // matching the sampling loop's `>` comparison.
+                int argmax = 0;
+                for (int i = 1; i < n; ++i) {
+                    if (logits[i] > logits[argmax]) {
+                        argmax = i;
+                    }
+                }
+                return (token_id == argmax) ? 1.0f : 0.0f;
+            }
+
             float sum = 0.0f;
             for (int i = 0; i < n; ++i) {
-                sum += std::exp(logits[i] - max_logit);
+                sum += std::exp((logits[i] - max_logit) / temperature);
             }
-            return std::exp(logits[token_id] - max_logit) / sum;
+            return std::exp((logits[token_id] - max_logit) / temperature) / sum;
         }
 
     }  // anonymous namespace
@@ -314,6 +340,10 @@ namespace cuda::inference {
         // Both drafts share this single logits pair (the caller supplies one row
         // per model), so each token is scored against the same probabilities —
         // this is the single-position contract of verify_draft_tokens().
+        //
+        // Resolved exactly as generate_draft_tokens() resolves it, so the probability reported
+        // here is the one the draft was drawn from.
+        const float sampling_temperature = config_.temperature > 0.0f ? config_.temperature : 0.8f;
         constexpr float epsilon = 1e-8f;
         for (size_t i = 0; i < draft_tokens.size(); ++i) {
             int token_id = draft_tokens[i];
@@ -321,8 +351,8 @@ namespace cuda::inference {
                 continue;
             }
 
-            const float draft_prob = softmax_prob(draft_data, static_cast<int>(n), token_id);
-            const float target_prob = softmax_prob(target_data, static_cast<int>(n), token_id);
+            const float draft_prob = softmax_prob(draft_data, static_cast<int>(n), token_id, sampling_temperature);
+            const float target_prob = softmax_prob(target_data, static_cast<int>(n), token_id, sampling_temperature);
 
             float acceptance;
             if (draft_prob > epsilon) {
@@ -431,11 +461,13 @@ namespace cuda::inference {
         // Verify each draft token against the logits of its own position.
         std::vector<int> output_tokens;
         int num_accepted = 0;
+        // Same resolution as generate_draft_tokens() and verify_draft_tokens().
+        const float sampling_temperature = config_.temperature > 0.0f ? config_.temperature : 0.8f;
         constexpr float epsilon = 1e-8f;
         for (int j = 0; j < k; ++j) {
             const int token_id = draft_tokens_[static_cast<size_t>(j)];
-            const float draft_prob = softmax_prob(h_draft[static_cast<size_t>(j)].data(), vocab_size, token_id);
-            const float target_prob = softmax_prob(h_target[static_cast<size_t>(j)].data(), vocab_size, token_id);
+            const float draft_prob = softmax_prob(h_draft[static_cast<size_t>(j)].data(), vocab_size, token_id, sampling_temperature);
+            const float target_prob = softmax_prob(h_target[static_cast<size_t>(j)].data(), vocab_size, token_id, sampling_temperature);
 
             float acceptance;
             if (draft_prob > epsilon) {
