@@ -103,13 +103,26 @@ namespace nova::comm {
             }
 
             int get_retry_delay_ms(int attempt) {
-                auto base_delay = static_cast<int>(config.initial_delay.count());
+                const int base_delay = static_cast<int>(config.initial_delay.count());
+                const int ceiling = static_cast<int>(config.max_delay.count());
+
+                // Grow first, then jitter, then clamp. The clamp used to run before the jitter,
+                // so the returned delay could reach 1.5x max_delay -- measured with a 500 ms
+                // maximum, the worst of 200 draws at attempt 6 was 743 ms. A maximum the function
+                // routinely exceeds is not a maximum: a caller sizing a watchdog from it
+                // under-provisions by half.
                 auto delay = static_cast<int>(base_delay * std::pow(config.backoff_multiplier, attempt - 1));
-                delay = std::min(delay, static_cast<int>(config.max_delay.count()));
+                delay = std::min(delay, ceiling);
 
                 if (config.use_jitter) {
-                    std::uniform_int_distribution<int> dist(0, delay / 2);
-                    delay += dist(rng);
+                    // Spread the delay DOWNWARD from the clamped value, so jitter varies the result
+                    // without ever exceeding the ceiling. Adding a positive offset and clamping the
+                    // sum produces a constant once the base reaches the maximum -- every draw would
+                    // land on the ceiling and the jitter would stop doing anything, which is what
+                    // the first version of this fix did.
+                    const int spread = std::max(0, delay / 2);
+                    std::uniform_int_distribution<int> dist(0, spread);
+                    delay -= dist(rng);
                 }
 
                 return delay;

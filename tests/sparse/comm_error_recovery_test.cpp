@@ -36,6 +36,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -363,6 +364,52 @@ namespace nova::comm::test {
 
         EXPECT_EQ(caller_invocations, 0) << "the callback passed to initialize() is not registered with the monitor, by design limitation";
         recovery.shutdown();
+    }
+
+    // RetryHandler::State::get_retry_delay_ms() clamps and THEN adds jitter:
+    //
+    //     delay = std::min(delay, max_delay);
+    //     if (use_jitter) { delay += dist(0, delay / 2); }
+    //
+    // so the returned delay can reach 1.5x max_delay. A maximum the function routinely exceeds is
+    // not a maximum, and a caller sizing a watchdog from it under-provisions by half.
+    //
+    // State is a public nested type with a public method, so the arithmetic is reachable without
+    // going through the singleton's retry loop.
+    TEST(RetryHandlerTest, JitterDoesNotPushTheDelayPastItsMaximum) {
+        RetryHandler::State state;
+        state.config.initial_delay = std::chrono::milliseconds(100);
+        state.config.max_delay = std::chrono::milliseconds(500);
+        state.config.backoff_multiplier = 2.0;
+
+        // Without jitter the clamp is exact, which is the behaviour the ceiling should keep.
+        state.config.use_jitter = false;
+        EXPECT_EQ(state.get_retry_delay_ms(1), 100);
+        EXPECT_EQ(state.get_retry_delay_ms(3), 400);
+        EXPECT_EQ(state.get_retry_delay_ms(6), 500) << "the clamp caps the exponential growth";
+
+        // With jitter every draw must still respect the same ceiling.
+        state.config.use_jitter = true;
+        const int ceiling = static_cast<int>(state.config.max_delay.count());
+        for (int attempt = 1; attempt <= 8; ++attempt) {
+            for (int draw = 0; draw < 200; ++draw) {
+                const int delay = state.get_retry_delay_ms(attempt);
+                EXPECT_LE(delay, ceiling) << "attempt " << attempt << " draw " << draw << " returned " << delay << " ms, above the " << ceiling << " ms maximum";
+                EXPECT_GE(delay, 0);
+            }
+        }
+
+        // The backoff must still grow, and jitter must still vary the result: a "fix" that dropped
+        // jitter entirely would satisfy the bound while losing the feature.
+        state.config.use_jitter = false;
+        EXPECT_LT(state.get_retry_delay_ms(1), state.get_retry_delay_ms(3)) << "the delay still grows with attempts";
+
+        state.config.use_jitter = true;
+        std::set<int> observed;
+        for (int draw = 0; draw < 200; ++draw) {
+            observed.insert(state.get_retry_delay_ms(4));
+        }
+        EXPECT_GT(observed.size(), 1u) << "jitter must still spread the delay across a range";
     }
 
 }  // namespace nova::comm::test
