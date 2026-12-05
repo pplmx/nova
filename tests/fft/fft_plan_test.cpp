@@ -104,3 +104,25 @@ TEST(FFTPlanTransformCoverageTest, EveryTransformTypeWorksAtEveryRank) {
         EXPECT_NO_THROW({ cuda::fft::FFTPlan plan(8, 8, 8, cuda::fft::Direction::Forward, type); }) << "3D rejected transform type " << as_int;
     }
 }
+
+// make_fft_plan<T> is the typed entry point: its only job is to hand back a plan for T. It ignored
+// T completely and always built a RealToComplex plan, so make_fft_plan<double> returned a
+// single-precision plan while type() reported RealToComplex. A caller following the header -- get a
+// double plan, then call forward(const double*, cuDoubleComplex*) -- reached the double overload on
+// a C2R plan; measured before the fix, type() was RealToComplex (0) for a double plan.
+//
+// The two existing users only ever needed a length, which is why nothing noticed: the plan's
+// length is right either way, and only the transform type differs.
+TEST(FFTPlanFactoryTest, MakeFftPlanSelectsTheTypeTheCallerAskedFor) {
+    const auto float_plan = cuda::fft::make_fft_plan<float>(64, cuda::fft::Direction::Forward);
+    EXPECT_EQ(float_plan.type(), cuda::fft::TransformType::RealToComplex) << "float is the single-precision real transform";
+    EXPECT_EQ(float_plan.size(), 64u);
+
+    const auto double_plan = cuda::fft::make_fft_plan<double>(64, cuda::fft::Direction::Forward);
+    EXPECT_EQ(double_plan.type(), cuda::fft::TransformType::DoubleRealToComplex) << "a double plan must not be the single-precision transform";
+    EXPECT_EQ(double_plan.size(), 64u);
+
+    EXPECT_EQ(float_plan.direction(), cuda::fft::Direction::Forward);
+    EXPECT_EQ(double_plan.direction(), cuda::fft::Direction::Forward);
+    EXPECT_NE(float_plan.type(), double_plan.type()) << "the two instantiations must not return the same transform type";
+}

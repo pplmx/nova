@@ -1,6 +1,7 @@
 #include "cuda/fft/fft.h"
 
 #include <limits>
+#include <type_traits>
 
 #include "cuda/device/error.h"
 
@@ -250,7 +251,21 @@ namespace cuda::fft {
 
     template <typename T>
     FFTPlan make_fft_plan(size_t size, Direction dir) {
-        return FFTPlan(size, dir, TransformType::RealToComplex);
+        // The template parameter IS the precision of the transform: T=float means the
+        // single-precision real transform, T=double the double-precision one. This returned
+        // TransformType::RealToComplex for every T, so make_fft_plan<double> handed back a
+        // single-precision plan while type() reported it as such. A caller following the header --
+        // make_fft_plan<double>, then forward(const double*, cuDoubleComplex*) -- reached the
+        // double overload on a C2R plan.
+        //
+        // Measured before: make_fft_plan<double>(64).type() was RealToComplex (0x2a) where
+        // DoubleRealToComplex (0x6a) is the plan that was asked for.
+        if constexpr (std::is_same_v<T, double>) {
+            return FFTPlan(size, dir, TransformType::DoubleRealToComplex);
+        } else {
+            static_assert(std::is_same_v<T, float>, "make_fft_plan supports float and double only");
+            return FFTPlan(size, dir, TransformType::RealToComplex);
+        }
     }
 
 }  // namespace cuda::fft
