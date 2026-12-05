@@ -14,7 +14,7 @@
  * @code
  * RCMReorderer<float> reorderer;
  * auto result = reorderer.reorder(A);
- * std::cout << "Bandwidth reduced by " << result.bandwidth_reduction_ratio << "x\n";
+ * std::cout << "Bandwidth reduced by " << (result.bandwidth_reduction_ratio * 100.0) << "%\n";
  * @endcode
  *
  * @see krylov.hpp For iterative solvers that benefit from reordering
@@ -64,7 +64,18 @@ namespace nova::sparse {
         /** @brief Reordered matrix bandwidth */
         int reordered_bandwidth = 0;
 
-        /** @brief Ratio of original to reordered bandwidth */
+        /**
+         * @brief Fraction of the original bandwidth that the reordering removed, in [0, 1]
+         *
+         * Computed as `1 - reordered / original` when the original bandwidth is non-zero, and left
+         * at 0.0 otherwise. So 0.0 means "nothing was removed" -- which is also what an
+         * un-reordered matrix reports -- and a fully collapsed bandwidth would report 1.0.
+         *
+         * This used to say "Ratio of original to reordered bandwidth", which describes
+         * `original / reordered` and would report 1.0 for a matrix whose bandwidth did not change.
+         * The example above prints the value as "Bandwidth reduced by N x", and N is not a multiple
+         * here either. Both read as though the field were a ratio; it is a fraction removed.
+         */
         double bandwidth_reduction_ratio = 0.0;
     };
 

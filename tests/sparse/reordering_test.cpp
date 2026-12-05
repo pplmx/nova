@@ -307,6 +307,13 @@ namespace nova {
                 EXPECT_GT(result.original_bandwidth, 0) << "a tridiagonal 10x10 matrix has a non-zero bandwidth";
                 EXPECT_GE(result.bandwidth_reduction_ratio, 0.0);
                 EXPECT_LE(result.bandwidth_reduction_ratio, 1.0);
+
+                // A tridiagonal matrix already has bandwidth 1, and RCM cannot do better than
+                // that, so the ratio here is exactly "nothing was removed". Pinned directly:
+                // the two bounds above accept anything in [0, 1], and a reorderer that reported
+                // 0 for every input would pass them. Measured: original 1, reordered 1, ratio 0.
+                EXPECT_EQ(result.reordered_bandwidth, 1) << "a tridiagonal 10x10 already has bandwidth 1";
+                EXPECT_DOUBLE_EQ(result.bandwidth_reduction_ratio, 0.0) << "bandwidth is already minimal, so the fraction removed is zero";
             }
 
             TEST_F(RCMReordererTest, ReorderingResultPermutationIsPermutation) {
