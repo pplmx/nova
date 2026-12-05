@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+
+#include <cmath>
 #include "cuda/inference/speculative_decoding.h"
 #include "cuda/inference/block_manager.h"
 
@@ -132,6 +134,29 @@ namespace cuda::inference {
 
         float avg_kl = tracker.compute_average_kl_divergence();
         EXPECT_NEAR(avg_kl, 0.0f, 0.001f);
+    }
+
+    // compute_average_kl_divergence() divides by history_.size(). Before any sample is recorded
+    // that is 0.0f / 0, which is NaN, and NaN propagates through every comparison a caller makes
+    // -- `if (avg_kl < threshold)` is false for NaN, so an "average divergence is acceptable"
+    // check silently reads as unacceptable, or `std::isfinite` checks fail for a tracker that has
+    // simply not run yet.
+    //
+    // Measured by mutation: deleting the empty-history guard left every tracker case green.
+    TEST(LogProbTracker, AnEmptyTrackerReportsFiniteValues) {
+        LogProbTracker tracker;
+
+        EXPECT_EQ(tracker.compute_average_kl_divergence(), 0.0f) << "no samples averaged must be 0, not NaN";
+        EXPECT_EQ(tracker.compute_total_kl_divergence(), 0.0f);
+        EXPECT_TRUE(std::isfinite(tracker.compute_average_kl_divergence()));
+        EXPECT_EQ(tracker.num_accepted(), 0);
+        EXPECT_EQ(tracker.num_rejected(), 0);
+
+        // And after clear() it is back to the empty state, not a stale average.
+        tracker.record(1, -0.5f, -0.9f, true);
+        tracker.clear();
+        EXPECT_EQ(tracker.compute_average_kl_divergence(), 0.0f);
+        EXPECT_TRUE(std::isfinite(tracker.compute_average_kl_divergence()));
     }
 
     TEST(LogProbTracker, Clear) {
