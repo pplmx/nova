@@ -404,14 +404,55 @@ namespace cuda::topology {
     AlgorithmConfig CollectiveSelector::from_env() {
         AlgorithmConfig config;
 
+        // NCCL_ALGO is a comma-separated list, not a single name: set_nccl_env above writes
+        // "Tree,LL128" whenever the caller supplies a tuning fragment, and NCCL itself accepts
+        // "Ring,Tree". Comparing the whole string against "Tree" therefore matched nothing and
+        // left the default Ring in place -- measured: NCCL_ALGO held [Tree,LL128] and from_env()
+        // returned Ring, so an algorithm the library had just published read back as a different
+        // one. Split the list and take the first entry that names a known algorithm; an entry that
+        // merely starts with a name ("Treehouse") is not that algorithm.
         const char* nccl_algo = std::getenv("NCCL_ALGO");
-        if (nccl_algo) {
-            if (std::strcmp(nccl_algo, "Ring") == 0) {
-                config.algorithm = CollectiveAlgorithm::Ring;
-            } else if (std::strcmp(nccl_algo, "Tree") == 0) {
-                config.algorithm = CollectiveAlgorithm::Tree;
-            } else if (std::strcmp(nccl_algo, "CollNet") == 0) {
-                config.algorithm = CollectiveAlgorithm::CollNet;
+        if (nccl_algo != nullptr && *nccl_algo != '\0') {
+            const std::string list = nccl_algo;
+            size_t begin = 0;
+            while (begin <= list.size()) {
+                const size_t comma = list.find(',', begin);
+                const size_t end = comma == std::string::npos ? list.size() : comma;
+
+                // Surrounding blanks are ordinary in a hand-written value such as "Tree, LL128".
+                size_t first = begin;
+                size_t last = end;
+                while (first < last && (list[first] == ' ' || list[first] == '\t')) {
+                    ++first;
+                }
+                while (last > first && (list[last - 1] == ' ' || list[last - 1] == '\t')) {
+                    --last;
+                }
+
+                const std::string entry = list.substr(first, last - first);
+                // The tuning fragment is whatever follows the algorithm, so a caller who set the
+                // variable by hand gets it back too rather than silently losing it.
+                const std::string remainder = comma == std::string::npos ? std::string() : list.substr(comma + 1);
+
+                if (entry == "Ring") {
+                    config.algorithm = CollectiveAlgorithm::Ring;
+                } else if (entry == "Tree") {
+                    config.algorithm = CollectiveAlgorithm::Tree;
+                } else if (entry == "CollNet") {
+                    config.algorithm = CollectiveAlgorithm::CollNet;
+                } else if (entry == "Pipeline") {
+                    config.algorithm = CollectiveAlgorithm::Pipeline;
+                } else {
+                    // Not a name this enum knows. Keep looking: "NVLS,Tree" names Tree second.
+                    if (comma == std::string::npos) {
+                        break;
+                    }
+                    begin = comma + 1;
+                    continue;
+                }
+
+                config.nccl_tuning_env = remainder;
+                break;
             }
         }
 

@@ -183,4 +183,42 @@ namespace cuda::topology::test {
         EXPECT_EQ(restored.algorithm, original.algorithm) << "what set_nccl_env publishes must be what from_env reads back";
     }
 
+    // The round-trip above passes only because it leaves nccl_tuning_env empty. With a tuning
+    // fragment set, set_nccl_env publishes "Tree,LL128" -- the comma-separated form NCCL accepts
+    // -- and from_env compares the whole string against "Tree", so it matched nothing and fell
+    // through to the default. Measured before the fix: published=[Tree,LL128] read back Ring,
+    // i.e. an algorithm that had just been published was read back as a different one.
+    TEST(CollectiveSelectorEnvTest, RoundTripSurvivesATuningFragment) {
+        ScopedEnv algo("NCCL_ALGO");
+
+        AlgorithmConfig original;
+        original.algorithm = CollectiveAlgorithm::Tree;
+        original.nccl_tuning_env = "LL128";
+        CollectiveSelector::set_nccl_env(original);
+
+        const std::string published = algo.value();
+        ASSERT_EQ(published.find("Tree"), 0u) << "the algorithm leads the list: " << published;
+
+        const auto restored = CollectiveSelector::from_env();
+        EXPECT_EQ(restored.algorithm, original.algorithm) << "read back " << published << " and got a different algorithm than was published";
+        EXPECT_EQ(restored.nccl_tuning_env, "LL128") << "the rest of the list is the tuning fragment and must survive the round trip";
+    }
+
+    // NCCL_ALGO is a comma-separated list, and the algorithm is not always first: a value the
+    // user set by hand, "Ring,Tree", names two. Answering "Ring" is right; the point is that the
+    // parser finds a name in the list rather than requiring the whole string to equal it.
+    TEST(CollectiveSelectorEnvTest, FromEnvFindsTheAlgorithmInAList) {
+        ScopedEnv algo("NCCL_ALGO");
+
+        setenv("NCCL_ALGO", "Tree,LL128", 1);
+        EXPECT_EQ(CollectiveSelector::from_env().algorithm, CollectiveAlgorithm::Tree) << "the algorithm is the first entry of the list";
+
+        setenv("NCCL_ALGO", "Ring,Tree", 1);
+        EXPECT_EQ(CollectiveSelector::from_env().algorithm, CollectiveAlgorithm::Ring) << "the first recognised entry wins";
+
+        // An unrecognised value leaves the default rather than half-matching a substring.
+        setenv("NCCL_ALGO", "Treehouse", 1);
+        EXPECT_EQ(CollectiveSelector::from_env().algorithm, CollectiveAlgorithm::Ring) << "\"Treehouse\" is not the algorithm \"Tree\"";
+    }
+
 }  // namespace cuda::topology::test
