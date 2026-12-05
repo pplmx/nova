@@ -100,14 +100,28 @@ produces roughly 22,600 diagnostics on this tree -- magic numbers, uppercase lit
 identifier length -- and `ninja` stops at the first translation unit that fails. Measured: the target
 exits 2 without ever reporting anything a developer can act on.
 
-Of those diagnostics, 30 are `clang-analyzer-*` (the passes that find real bugs). Two of them are in
-product code and both are false positives:
+Of those diagnostics, 30 are `clang-analyzer-*` (the passes that find real bugs). Two of them were in
+product code, and both were false positives:
 
 - `include/cuda/error/timeout.hpp` -- `message(int ev)` casts a runtime value to `timeout_error_code`
   and has a `default` arm. Out-of-range is the intended input, not a defect.
 - `src/cuda/quantize/calibrator.cpp` -- a `float` loop counter (`candidate_scale *= 2.0f`). Doubling
   is exact in binary floating point and the loop always terminates (worst case 138 iterations), so
   there is no drift and no hang.
+
+Neither fires on the current tree. Running the analyzer passes alone over both translation units
+reports 0 warnings for each:
+
+```bash
+clang-tidy -p build-ninja --checks='-*,clang-analyzer-*' src/cuda/error/timeout.cpp
+clang-tidy -p build-ninja --checks='-*,clang-analyzer-*' src/cuda/quantize/calibrator.cpp
+```
+
+The calibrator's counter is still a `float`; what changed is the loop
+bound, which now includes `candidate_scale < std::numeric_limits<float>::infinity()` (added in the
+round that made a zero-range input start the search at its magnitude), and that comparison gives the
+analyzer a termination it can see. The entries stay as a record of why they were dismissed, but they
+are no longer diagnostics anyone will see.
 
 Rather than leave the command above as an instruction that cannot succeed, this note records the
 state. Narrowing the check set is a project decision about what static analysis should mean here, not
