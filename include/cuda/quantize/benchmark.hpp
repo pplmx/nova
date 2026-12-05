@@ -15,6 +15,7 @@
  * @endcode
  */
 
+#include <cuda/utility/json_escape.h>
 #include <cuda/quantize/qat.hpp>
 #include <cuda/quantize/calibrator.hpp>
 #include <cuda/quantize/int8_kernels.hpp>
@@ -48,7 +49,7 @@ namespace nova {
 
                 void save_json(std::ostream& os) const {
                     os << "{\n";
-                    os << "  \"name\": \"" << name << "\",\n";
+                    os << "  \"name\": \"" << ::cuda::utility::escape_json_string(name) << "\",\n";
                     os << "  \"throughput_gbps\": " << throughput_gbps << ",\n";
                     os << "  \"latency_us\": " << latency_us << ",\n";
                     os << "  \"relative_error\": " << relative_error << ",\n";

@@ -1,3 +1,4 @@
+#include <cuda/utility/json_escape.h>
 #include "cuda/performance/profiler.h"
 
 #include "cuda/device/error.h"
@@ -210,7 +211,7 @@ namespace cuda::performance {
         for (size_t i = 0; i < kernel_metrics_.size(); ++i) {
             const auto& m = kernel_metrics_[i];
             out << "    {\n";
-            out << "      \"name\": \"" << m.name << "\",\n";
+            out << "      \"name\": \"" << cuda::utility::escape_json_string(m.name) << "\",\n";
             out << "      \"time_ms\": " << std::fixed << std::setprecision(3) << m.time_ms << ",\n";
             out << "      \"bytes_transferred\": " << m.bytes_transferred << ",\n";
             out << "      \"bandwidth_gbps\": " << m.bandwidth_gbps << "\n";
@@ -222,8 +223,8 @@ namespace cuda::performance {
         for (size_t i = 0; i < collective_metrics_.size(); ++i) {
             const auto& m = collective_metrics_[i];
             out << "    {\n";
-            out << "      \"name\": \"" << m.name << "\",\n";
-            out << "      \"op_type\": \"" << m.op_type << "\",\n";
+            out << "      \"name\": \"" << cuda::utility::escape_json_string(m.name) << "\",\n";
+            out << "      \"op_type\": \"" << cuda::utility::escape_json_string(m.op_type) << "\",\n";
             out << "      \"time_ms\": " << m.time_ms << ",\n";
             out << "      \"num_ranks\": " << m.num_ranks << "\n";
             out << "    }" << (i < collective_metrics_.size() - 1 ? "," : "") << "\n";

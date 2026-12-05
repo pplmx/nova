@@ -20,6 +20,7 @@
 #ifndef NOVA_CUDA_SPARSE_ROOFLINE_HPP
 #define NOVA_CUDA_SPARSE_ROOFLINE_HPP
 
+#include <cuda/utility/json_escape.h>
 #include "sparse_matrix.hpp"
 
 #include <cuda_runtime.h>
@@ -245,7 +246,7 @@ namespace nova {
             std::string to_json(const RooflineMetrics& m, Precision p = Precision::FP32) const {
                 std::ostringstream oss;
                 oss << "{\n";
-                oss << "  \"kernel_name\": \"" << (m.kernel_name ? m.kernel_name : "unknown") << "\",\n";
+                oss << "  \"kernel_name\": \"" << cuda::utility::escape_json_string(m.kernel_name ? m.kernel_name : "unknown") << "\",\n";
                 oss << "  \"arithmetic_intensity\": " << m.arithmetic_intensity << ",\n";
                 oss << "  \"achieved_gflops\": " << m.achieved_gflops << ",\n";
                 oss << "  \"peak_gflops\": " << m.peak_gflops << ",\n";
@@ -371,7 +372,7 @@ namespace nova {
                 std::ostringstream oss;
                 oss << "{\n";
                 oss << "  \"metadata\": {\n";
-                oss << "    \"device_name\": \"" << device_name_ << "\",\n";
+                oss << "    \"device_name\": \"" << cuda::utility::escape_json_string(device_name_) << "\",\n";
                 oss << "    \"compute_capability\": \"" << device_peaks_.compute_capability_major << "." << device_peaks_.compute_capability_minor << "\",\n";
                 oss << "    \"precision\": \"" << precision_to_string(precision_) << "\",\n";
                 oss << "    \"timestamp\": \"" << get_timestamp() << "\"\n";
@@ -388,7 +389,7 @@ namespace nova {
                 for (size_t i = 0; i < kernels_.size(); ++i) {
                     const auto& m = kernels_[i];
                     oss << "    {\n";
-                    oss << "      \"name\": \"" << (m.kernel_name ? m.kernel_name : "unknown") << "\",\n";
+                    oss << "      \"name\": \"" << cuda::utility::escape_json_string(m.kernel_name ? m.kernel_name : "unknown") << "\",\n";
                     oss << "      \"arithmetic_intensity\": " << m.arithmetic_intensity << ",\n";
                     oss << "      \"achieved_gflops\": " << m.achieved_gflops << ",\n";
                     oss << "      \"peak_gflops\": " << m.peak_gflops << ",\n";

@@ -2,9 +2,11 @@
 #include <cmath>
 #include <stdexcept>
 #include <fstream>
+#include <sstream>
 #include "cuda/performance/profiler.h"
 
 #include "cuda_alloc_injection.h"
+#include "test_temp_paths.h"
 
 namespace cuda::performance {
 
@@ -172,6 +174,43 @@ namespace cuda::performance {
         Profiler::instance().record_collective("allreduce", "NCCL", 2.0f, 2);
 
         EXPECT_NO_THROW(Profiler::instance().export_json("/tmp/profiler_test.json"));
+    }
+
+    // The exporter streams both metric names -- and the collective op_type -- straight between
+    // JSON quotes:
+    //
+    //     out << "      \"name\": \"" << m.name << "\",\n";
+    //     out << "      \"op_type\": \"" << m.op_type << "\",\n";
+    //
+    // Both arrive through record_kernel(name, ...) and record_collective(name, op_type, ...), which
+    // take them from the caller. A quote in either one ends the JSON value early and the document
+    // stops being parseable, and the export reports nothing because it returns void.
+    //
+    // The case above only asserts that export_json does not throw, which it cannot do for a
+    // malformed name -- the writer never validates.
+    TEST_F(ProfilerTest, ExportJsonEscapesAMetricNameWithAQuote) {
+        auto& profiler = Profiler::instance();
+        profiler.reset();
+
+        profiler.record_kernel("matmul\"quoted", 1.5f);
+        profiler.record_collective("allreduce\"quoted", "sum\"type", 2.5f, 4);
+
+        const std::string path = nova::test::temp_path("nova_profiler_escape_", ".json");
+        ASSERT_NO_THROW(profiler.export_json(path));
+
+        std::ifstream in(path);
+        ASSERT_TRUE(in.good()) << "export_json did not create " << path;
+        std::ostringstream buffer;
+        buffer << in.rdbuf();
+        const std::string json = buffer.str();
+        in.close();
+        std::remove(path.c_str());
+
+        ASSERT_FALSE(json.empty());
+        EXPECT_NE(json.find("matmul\\\"quoted"), std::string::npos) << "the kernel name is not escaped:\n" << json;
+        EXPECT_NE(json.find("allreduce\\\"quoted"), std::string::npos) << "the collective name is not escaped:\n" << json;
+        EXPECT_NE(json.find("sum\\\"type"), std::string::npos) << "the op_type is not escaped:\n" << json;
+        EXPECT_EQ(json.find("matmul\"quoted"), std::string::npos) << "an unescaped quote survives:\n" << json;
 
         std::ifstream file("/tmp/profiler_test.json");
         if (file.good()) {

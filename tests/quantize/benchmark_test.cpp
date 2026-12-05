@@ -44,6 +44,22 @@ namespace nova {
                     EXPECT_NE(output.find("25.30"), std::string::npos);
                 }
 
+                // save_json() streams the benchmark's name between JSON quotes with no escaping.
+                // The name is a public field the caller sets, so a quote in it ends the value early
+                // and the document stops being JSON. The case below uses "Test", which holds no
+                // hazard.
+                TEST_F(BenchmarkResultTest, SaveJsonEscapesANameWithAQuote) {
+                    BenchmarkResult result;
+                    result.name = "matmul\"quoted";
+
+                    std::ostringstream os;
+                    result.save_json(os);
+                    const std::string json = os.str();
+
+                    EXPECT_NE(json.find("matmul\\\"quoted"), std::string::npos) << "the name is not escaped:\n" << json;
+                    EXPECT_EQ(json.find("\"name\": \"matmul\"quoted\""), std::string::npos) << "an unescaped quote survives:\n" << json;
+                }
+
                 TEST_F(BenchmarkResultTest, SaveJsonValidFormat) {
                     BenchmarkResult result;
                     result.name = "Test";
