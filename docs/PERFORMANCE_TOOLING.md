@@ -281,13 +281,20 @@ std::string trace = generator.to_chrome_trace();```
 ## CMake Configuration
 
 ```cmake
-# Enable performance tooling
-set(NOVA_ENABLE_NVBLOX ON)
-
 # Build with CUDA
 find_package(CUDAToolkit REQUIRED)
-target_link_libraries(your_target PRIVATE cuda_impl)
+find_package(nova REQUIRED)
+target_link_libraries(your_target PRIVATE Nova::cuda_impl)
 ```
+
+The target is `Nova::cuda_impl`, not `cuda_impl`: an installed package exports its
+targets under the namespace its `install(EXPORT ...)` names, and linking the bare name
+fails with "the target was not found". `find_package(nova REQUIRED)` is what makes the
+name available at all.
+
+This block also used to open with `set(NOVA_ENABLE_NVBLOX ON)`, which does nothing --
+that option has no reader anywhere in the build. It is not the switch that turns
+performance tooling on.
 
 ## NVTX Domains
 
