@@ -4,6 +4,7 @@
 #include "cuda/device/error.h"
 #include "cuda/memory/unique_ptr.h"
 #include <fstream>
+#include <limits>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -426,12 +427,26 @@ namespace nova {
                 throw ::std::invalid_argument("PerChannelCalibrator::calibrate_per_channel: shape[" + ::std::to_string(channel_dim_) + "]=" + ::std::to_string(num_channels)
                                               + " must give a positive channel count");
             }
-            int inner_size = 1;
+            // inner_size is the stride between channels and the sample count handed to
+            // calibrate(), so it has to be a faithful number. The extent checks above reject zero
+            // and negative dimensions but say nothing about their PRODUCT: {2, 100000, 100000}
+            // passes all of them and overflows int, which turns the stride -- and the n passed to
+            // calibrate() -- into a wrong, possibly negative value. A negative n makes calibrate()
+            // treat the channel as empty.
+            //
+            // Accumulated in long long and checked against INT_MAX before narrowing, since int is
+            // what the rest of the class and the kernels use.
+            long long inner_size_wide = 1;
             for (size_t i = 0; i < shape.size(); ++i) {
                 if (static_cast<int>(i) != channel_dim_) {
-                    inner_size *= shape[i];
+                    inner_size_wide *= shape[i];
+                    if (inner_size_wide > static_cast<long long>(std::numeric_limits<int>::max())) {
+                        throw ::std::invalid_argument("PerChannelCalibrator::calibrate_per_channel: the inner extents multiply to " + ::std::to_string(inner_size_wide)
+                                                      + ", past the " + ::std::to_string(std::numeric_limits<int>::max()) + " the element count is carried in");
+                    }
                 }
             }
+            const int inner_size = static_cast<int>(inner_size_wide);
 
             for (int c = 0; c < num_channels; ++c) {
                 size_t offset = static_cast<size_t>(c) * inner_size;

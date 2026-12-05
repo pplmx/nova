@@ -363,6 +363,29 @@ namespace nova {
                 EXPECT_NO_THROW(calibrator.calibrate_per_channel(data.data(), {2, 4}, nullptr)) << "a well-formed shape must still work";
             }
 
+            // inner_size is accumulated in an int:
+            //
+            //     int inner_size = 1;
+            //     for (...) { if (i != channel_dim_) inner_size *= shape[i]; }
+            //
+            // The extent checks above reject a zero or negative dimension, but nothing bounds the
+            // PRODUCT. {2, 100000, 100000} passes every one of them and overflows int, so
+            // inner_size becomes a wrong -- possibly negative -- number that is then used as
+            // both the per-channel offset stride and the sample count handed to calibrate().
+            // A negative value reaches calibrate() as n and silently calibrates nothing.
+            TEST_F(CalibratorTest, PerChannelCalibratorRejectsAnInnerSizeThatOverflows) {
+                std::vector<float> data(64, 1.5f);
+
+                PerChannelCalibrator calibrator(0, true);
+
+                // 100000 * 100000 = 1e10, far past INT_MAX.
+                EXPECT_THROW(calibrator.calibrate_per_channel(data.data(), {2, 100000, 100000}, nullptr), std::invalid_argument)
+                    << "the product of the inner extents must fit in the type used to stride with";
+
+                // The same shape one dimension at a time is still a legal channel layout.
+                EXPECT_NO_THROW(calibrator.calibrate_per_channel(data.data(), {2, 4, 4}, nullptr));
+            }
+
             // Regression: the non-symmetric branch derived zero_point from the RAW scale and
             // only then clamped the scale, so a degenerate range divided by zero. Measured on
             // 64 samples:
