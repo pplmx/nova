@@ -212,7 +212,18 @@ namespace cuda::memory {
         std::vector<KVCacheBlock> blocks_;
         std::vector<int> free_list_;
         std::unordered_map<int64_t, std::vector<int>> sequence_blocks_;
-        std::unordered_map<uint64_t, int> prefix_cache_;
+        /// Prefix cache: hash of a registered prefix -> the block that starts it and how many
+        /// tokens that prefix covers.
+        ///
+        /// The value used to be the block index alone, which cannot express the length. Every
+        /// lookup therefore reported the block's CAPACITY as the match length -- a 32-token
+        /// prefix spanning two 16-token blocks reported 16 -- and a caller would skip prompts it
+        /// had never stored.
+        struct PrefixCacheEntry {
+            int first_block;
+            int num_tokens;
+        };
+        std::unordered_map<uint64_t, PrefixCacheEntry> prefix_cache_;
         mutable std::recursive_mutex mutex_;
         KVCacheStats stats_;
 
@@ -513,12 +524,16 @@ namespace cuda::memory {
         auto it = prefix_cache_.find(hash);
 
         if (it != prefix_cache_.end()) {
-            const int block_idx = it->second;
-            const KVCacheBlock& block = blocks_[block_idx];
+            const KVCacheBlock& block = blocks_[it->second.first_block];
 
             if (block.in_use && block.sequence_id >= 0) {
                 stats_.prefix_cache_hits++;
-                return PrefixMatch {.sequence_id = block.sequence_id, .num_matching_tokens = block.num_tokens, .first_block_index = 0};
+                // The registered prefix's own length, not the block's capacity. A 32-token prefix
+                // spanning two 16-token blocks used to report 16, and the caller would skip a
+                // prompt it had never stored. Capped by the lookup so an entry registered for a
+                // longer prefix cannot claim more than was asked for.
+                const int matching_tokens = std::min(prefix_length, it->second.num_tokens);
+                return PrefixMatch {.sequence_id = block.sequence_id, .num_matching_tokens = matching_tokens, .first_block_index = 0};
             }
         }
 
@@ -540,7 +555,7 @@ namespace cuda::memory {
 
         const uint64_t hash = compute_prefix_hash(data, num_tokens);
         const int first_block = it->second.front();
-        prefix_cache_[hash] = first_block;
+        prefix_cache_[hash] = PrefixCacheEntry {.first_block = first_block, .num_tokens = num_tokens};
     }
 
     inline KVCacheStats KVCacheAllocator::get_stats() const {

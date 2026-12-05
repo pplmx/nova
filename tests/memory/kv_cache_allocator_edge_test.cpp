@@ -309,6 +309,30 @@ namespace cuda::memory::test {
         EXPECT_EQ(match->sequence_id, 1);
     }
 
+    // find_prefix_match() reports how many tokens the match covers, and that is what a caller uses
+    // to decide how much of its prompt it can skip. It returned block.num_tokens, which is the
+    // block's CAPACITY (config_.block_size_tokens, set once when the pool is built) and says
+    // nothing about the prefix that was looked up.
+    //
+    // Measured before the fix: a 5-token prefix looked up against a 16-token block reported
+    // num_matching_tokens = 16 -- the caller is told three times as much of its prompt is cached
+    // as actually is, and would skip tokens that were never stored.
+    TEST_F(KVCacheAllocatorEdgeTest, APrefixMatchReportsTheTokensThatActuallyMatched) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+
+        // One block holds block_size_tokens; the prefix we register is shorter than that.
+        const int cache_tokens = 32;
+        allocator->allocate(1, cache_tokens);
+
+        std::vector<float> prefix_data(static_cast<size_t>(cache_tokens) * config_.num_heads * config_.head_dim, 0.5f);
+        allocator->update_prefix_cache(1, prefix_data.data(), cache_tokens);
+
+        const auto match = allocator->find_prefix_match(prefix_data.data(), cache_tokens);
+        ASSERT_TRUE(match.has_value()) << "the prefix was just registered";
+        EXPECT_EQ(match->sequence_id, 1);
+        EXPECT_EQ(match->num_matching_tokens, cache_tokens) << "the match covers the tokens that were looked up, not the block's capacity of " << config_.block_size_tokens;
+    }
+
     TEST_F(KVCacheAllocatorEdgeTest, PrefixCacheMiss) {
         auto allocator = std::make_unique<KVCacheAllocator>(config_);
 
