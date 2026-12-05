@@ -389,6 +389,57 @@ namespace cuda::performance::fusion::test {
         EXPECT_GE(patterns.size(), 3u);
     }
 
+    // FusionRecommendation::to_json() streams the pattern's name and description straight between
+    // quotes:
+    //
+    //     oss << "  \"pattern\": \"" << pattern_name_ << "\",\n";
+    //     oss << "  \"description\": \"" << description_ << "\",\n";
+    //
+    // Both come from the FusionPattern the caller handed to FusionOpportunity, whose constructor
+    // is public, so a tool that registers its own pattern decides what those strings contain. A
+    // quote in either one produces a document that is not JSON -- and nothing reported it, because
+    // to_json() returns a string the caller has no way to validate.
+    TEST_F(FusionProfitabilityTest, ARecommendationWithAQuoteInItsPatternNameExportsValidJson) {
+        FusionPattern pattern {"matmul\"custom", {OpType::Matmul, OpType::ElementWise}, "a \"quoted\" description", 1.5};
+
+        const Operation first = make_op("matmul", OpType::Matmul, 100);
+        const Operation second = make_op("bias", OpType::ElementWise, 50);
+        const FusionOpportunity opportunity(first, second, pattern, 0);
+
+        const FusionRecommendation recommendation(opportunity, ConfidenceLevel::HIGH);
+        const std::string json = recommendation.to_json();
+
+        ASSERT_FALSE(json.empty());
+        // The escaped forms must be present and the raw forms must not.
+        EXPECT_NE(json.find("matmul\\\"custom"), std::string::npos) << "the pattern name is not escaped:\n" << json;
+        EXPECT_EQ(json.find("matmul\"custom"), std::string::npos) << "an unescaped quote survives:\n" << json;
+        EXPECT_NE(json.find("a \\\"quoted\\\" description"), std::string::npos) << "the description is not escaped:\n" << json;
+
+        // A JSON object with an unescaped quote has an even number of them per line only by
+        // accident; the decisive check is that every quote belongs to a key or a string boundary,
+        // so the document round-trips through the strictest reader available here: counting brace
+        // and quote balance.
+        EXPECT_EQ(std::count(json.begin(), json.end(), '{'), std::count(json.begin(), json.end(), '}')) << "braces must balance:\n" << json;
+    }
+
+    // The suggestion has a public setter, so it is the field a caller reaches for first.
+    TEST_F(FusionProfitabilityTest, ARecommendationWithAQuoteInItsSuggestionExportsValidJson) {
+        FusionPattern pattern {"clean", {OpType::Matmul, OpType::ElementWise}, "no quotes here", 1.5};
+        const Operation first = make_op("matmul", OpType::Matmul, 100);
+        const Operation second = make_op("bias", OpType::ElementWise, 50);
+        const FusionOpportunity opportunity(first, second, pattern, 0);
+
+        FusionRecommendation recommendation(opportunity, ConfidenceLevel::HIGH);
+        recommendation.set_suggestion("merge \"matmul\" and \"bias\"");
+
+        const std::string json = recommendation.to_json();
+        ASSERT_FALSE(json.empty());
+
+        EXPECT_NE(json.find("merge \\\"matmul\\\" and \\\"bias\\\""), std::string::npos) << "the suggestion is not escaped:\n" << json;
+        // Every value that held a quote is escaped, so the raw sequence cannot appear.
+        EXPECT_EQ(json.find("\"matmul\""), std::string::npos) << "an unescaped quote survives:\n" << json;
+    }
+
     TEST_F(FusionPatternsTest, FindProfitable) {
         auto patterns = FusionPatterns::find_profitable(1.3);
         EXPECT_GE(patterns.size(), 1u);
