@@ -123,12 +123,45 @@ namespace cuda::testing::test {
             const auto layer = static_cast<LayerBoundary>(i);
             EXPECT_STRNE(layer_boundary_name(layer), "Unknown") << "layer " << i << " has no name";
             // Round trip through the parser.
-            EXPECT_EQ(parse_layer_boundary(layer_boundary_name(layer)), layer);
+            EXPECT_EQ(parse_layer_boundary(layer_boundary_name(layer)), std::optional<LayerBoundary>(layer));
         }
 
         // Past the enum: the name must say Unknown rather than indexing LAYER_NAMES out of bounds.
         const auto past_the_end = static_cast<LayerBoundary>(kCount);
         EXPECT_STREQ(layer_boundary_name(past_the_end), "Unknown");
+    }
+
+    // parse_layer_boundary() mapped every unrecognised name to LayerBoundary::Memory:
+    //
+    //     for (...) { if (name == LAYER_NAMES[i]) return ...; }
+    //     return LayerBoundary::Memory;
+    //
+    // Memory is a real layer, so a caller that mistyped a layer name got a valid, wrong answer
+    // instead of being told the name is not a layer. An error injector aimed at "Inferrence" would
+    // arm the Memory layer and silently do nothing where the test meant it to fire.
+    //
+    // The module could not even round trip its own output: layer_boundary_name() returns "Unknown"
+    // for a value past the enum, and parsing that string back gave LayerBoundary::Memory.
+    //
+    // The existing round-trip case only feeds it names the table produced, so it could not see any
+    // of this. It now compares optionals, which is the same check with the new return type.
+    TEST(LayerBoundaryRangeTest, AnUnknownNameIsReportedRatherThanMappedToALayer) {
+        // "Unknown" is what the sibling accessor returns for a value past the enum, so this is not
+        // a hypothetical input: the module produces it.
+        EXPECT_EQ(parse_layer_boundary("Unknown"), std::nullopt) << "layer_boundary_name() emits this for a value past the enum; it must not parse back as a layer";
+
+        EXPECT_EQ(parse_layer_boundary("Inferrence"), std::nullopt) << "a misspelled layer name must not resolve to a layer";
+        EXPECT_EQ(parse_layer_boundary(""), std::nullopt) << "an empty name must not resolve to a layer";
+        EXPECT_EQ(parse_layer_boundary("memory"), std::nullopt) << "the table is case-sensitive; a lowercase name is not a match";
+
+        // The valid names all still resolve, so this case is about the unrecognised ones only.
+        constexpr size_t kCount = static_cast<size_t>(LayerBoundary::Production) + 1;
+        for (size_t i = 0; i < kCount; ++i) {
+            const auto layer = static_cast<LayerBoundary>(i);
+            const auto parsed = parse_layer_boundary(layer_boundary_name(layer));
+            ASSERT_TRUE(parsed.has_value()) << "layer " << i << " is in the table but did not parse";
+            EXPECT_EQ(*parsed, layer);
+        }
     }
 
 }  // namespace cuda::testing::test

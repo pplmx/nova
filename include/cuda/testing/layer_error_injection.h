@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <functional>
+#include <optional>
 #include <string>
 
 #include "cuda/production/error_injection.h"
@@ -65,7 +66,16 @@ namespace cuda::testing {
     };
 
     const char* layer_boundary_name(LayerBoundary layer);
-    LayerBoundary parse_layer_boundary(const std::string& name);
+
+    /// Look up a layer by name, or nullopt when the name is not one of them.
+    ///
+    /// This used to return LayerBoundary::Memory for anything it did not recognise, so a caller
+    /// that mistyped a layer name -- or passed the "Unknown" that layer_boundary_name() itself
+    /// returns for an out-of-range value -- silently got a valid, wrong layer. An injector aimed
+    /// at "Inferrence" armed the Memory layer and did nothing where the test meant it to fire.
+    /// Returns optional for the same reason parse_sysfs_int() in topology_map.cpp does: "the
+    /// caller named something that does not exist" is an answer, not a layer.
+    std::optional<LayerBoundary> parse_layer_boundary(const std::string& name);
 
     class ScopedLayerErrorInjection {
     public:

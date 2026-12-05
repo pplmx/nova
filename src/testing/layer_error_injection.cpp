@@ -1,6 +1,7 @@
 #include "cuda/testing/layer_error_injection.h"
 
 #include <array>
+#include <optional>
 
 namespace cuda::testing {
 
@@ -116,13 +117,17 @@ namespace cuda::testing {
         return "Unknown";
     }
 
-    LayerBoundary parse_layer_boundary(const std::string& name) {
+    std::optional<LayerBoundary> parse_layer_boundary(const std::string& name) {
         for (size_t i = 0; i < kLayerCount; ++i) {
             if (name == LAYER_NAMES[i]) {
                 return static_cast<LayerBoundary>(i);
             }
         }
-        return LayerBoundary::Memory;
+        // Not a layer. Returning LayerBoundary::Memory here made every unrecognised name a
+        // valid-looking Memory layer, including "Unknown" -- the very string
+        // layer_boundary_name() returns for an out-of-range value, so the module could not round
+        // trip its own output.
+        return std::nullopt;
     }
 
     ScopedLayerErrorInjection::ScopedLayerErrorInjection(LayerBoundary layer, cuda::production::ErrorTarget target, cudaError_t error)
