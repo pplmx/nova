@@ -111,7 +111,7 @@ namespace cuda::performance {
                 oss << ",\n";
             }
             first_metric = false;
-            oss << "    \"" << name << "\": [";
+            oss << "    \"" << cuda::utility::escape_json_string(name) << "\": [";
             bool first_sample = true;
             for (const auto& sample : samples) {
                 if (!first_sample) {

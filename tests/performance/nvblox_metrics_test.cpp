@@ -233,6 +233,27 @@ namespace cuda::performance::test {
     // later column by one. RFC 4180 escapes such a quote by doubling it.
     //
     // The case above uses "kernel1", which holds neither hazard.
+    // The metric name becomes a JSON KEY in to_json(), not a value:
+    //
+    //     oss << "    \"" << name << "\": [";
+    //
+    // and it arrives from add_sample(name, value), where the caller decides it. A quote in the
+    // name breaks the key, and with it the whole document -- the surrounding object can no longer
+    // be parsed even though every value inside it is well formed.
+    //
+    // The earlier sweeps for this defect looked at strings written between quotes as VALUES, which
+    // is why a key escaped nothing and nothing noticed.
+    TEST_F(NVBloxMetricsTest, AMetricNameWithAQuoteIsEscapedInJson) {
+        auto& collector = NVBloxMetricsCollector::instance();
+        collector.add_sample("metric\"quoted", 1.5);
+
+        const std::string json = collector.to_json();
+
+        ASSERT_FALSE(json.empty());
+        EXPECT_NE(json.find("metric\\\"quoted"), std::string::npos) << "the metric name key is not escaped:\n" << json;
+        EXPECT_EQ(json.find("\"metric\"quoted\""), std::string::npos) << "an unescaped quote survives in the key:\n" << json;
+    }
+
     TEST_F(NVBloxMetricsTest, AKernelNameWithAQuoteIsEscapedInCsv) {
         auto& collector = NVBloxMetricsCollector::instance();
 
