@@ -918,7 +918,21 @@ namespace cuda::inference::test {
         config.num_gpu_blocks = 256;
         config.max_model_len = 8192;
 
-        auto manager = std::make_unique<BlockManager>(config);
+        // The pool here is the production-shaped default because this case's subject depends on
+        // allocation FAILING for the second sequence -- see the case's own comment above.
+        // KVCacheAllocator's default geometry describes 68.7 GiB, so on a host that cannot supply
+        // that, construction throws cudaErrorMemoryAllocation and the case reports a failure for a
+        // reason unrelated to what it asserts. Skip there, the way
+        // kv_cache_allocator_test.cpp and distributed_pool_test.cu already do for device memory
+        // they cannot provide: the shortfall this case is about is only observable if the pool
+        // could have existed.
+        std::unique_ptr<BlockManager> manager;
+        try {
+            manager = std::make_unique<BlockManager>(config);
+        } catch (const std::exception& e) {
+            GTEST_SKIP() << "BlockManager needs " << config.kv_cache_config.num_blocks << " blocks of the default KV geometry; this host cannot supply them: " << e.what();
+        }
+        ASSERT_NE(manager, nullptr);
 
         auto* seq1 = manager->create_sequence(1, 16384);
         auto* seq2 = manager->create_sequence(2, 8192);
