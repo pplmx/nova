@@ -177,6 +177,41 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(parse_op_type("bias_add"), OpType::ElementWise);
     }
 
+    // parse_op_type() matches substrings in a fixed order, and two of its keyword sets overlap:
+    //
+    //     Pooling   : "pool" | "max" | "avg"
+    //     Reduction : "reduce" | "sum" | "max"
+    //
+    // "max" is in BOTH, and Pooling is tested first, so every name containing "max" is classified
+    // Pooling -- including ones that name a reduction. Measured: "max_reduce" and "reduce_max"
+    // both came back Pooling, while "reduce_sum" (no "max") came back Reduction.
+    //
+    // The existing case only tries "max_pool" and "reduce_sum", the two names that do not
+    // overlap, so it could not see the collision.
+    TEST_F(FusionAnalyzerTest, AMaxReductionIsNotClassifiedAsPooling) {
+        // "reduce" is unambiguous in both keyword sets: only Reduction lists it. A name holding
+        // both "max" and "reduce" is a reduction, because pooling has nothing to reduce.
+        EXPECT_EQ(parse_op_type("max_reduce"), OpType::Reduction) << "\"max_reduce\" names a reduction";
+        EXPECT_EQ(parse_op_type("reduce_max"), OpType::Reduction) << "\"reduce_max\" names a reduction";
+        EXPECT_EQ(parse_op_type("max_reduce_sum"), OpType::Reduction) << "both keywords, still a reduction";
+
+        // A name with "max" and no reduction keyword is still a pooling.
+        EXPECT_EQ(parse_op_type("max_pool"), OpType::Pooling);
+        EXPECT_EQ(parse_op_type("global_max"), OpType::Pooling);
+        EXPECT_EQ(parse_op_type("avg_pool"), OpType::Pooling);
+
+        // And a reduction without "max" is unaffected.
+        EXPECT_EQ(parse_op_type("reduce_sum"), OpType::Reduction);
+        EXPECT_EQ(parse_op_type("sum"), OpType::Reduction);
+
+        // "softmax" contains the substring "max". Before softmax was tested ahead of the
+        // max-keyword families, it could only be reached if neither Pooling nor Reduction claimed
+        // it first; the keyword precedence fix moved those tests, so this pins that softmax still
+        // wins over them.
+        EXPECT_EQ(parse_op_type("softmax"), OpType::Softmax);
+        EXPECT_EQ(parse_op_type("softmax_forward"), OpType::Softmax);
+    }
+
     TEST_F(FusionAnalyzerTest, ToStringOpType) {
         EXPECT_EQ(to_string(OpType::Matmul), "Matmul");
         EXPECT_EQ(to_string(OpType::Conv), "Conv");

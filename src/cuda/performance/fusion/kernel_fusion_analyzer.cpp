@@ -131,17 +131,30 @@ namespace cuda::performance::fusion {
             || lower.find("sigmoid") != std::string::npos) {
             return OpType::Activation;
         }
-        if (lower.find("pool") != std::string::npos || lower.find("max") != std::string::npos || lower.find("avg") != std::string::npos) {
-            return OpType::Pooling;
+        if (lower.find("softmax") != std::string::npos) {
+            return OpType::Softmax;
         }
-        if (lower.find("reduce") != std::string::npos || lower.find("sum") != std::string::npos || lower.find("max") != std::string::npos) {
+
+        // "max" appears in three different families and one of them is inside a word: it is
+        // listed for both Pooling and Reduction, and it is a substring of "softmax". With the
+        // substring tests in this order, Pooling won every time, so "max_reduce" classified as
+        // Pooling and "softmax" would too (measured: max_reduce -> Pooling).
+        //
+        // The unambiguous names are tested first, and "max" on its own only decides between the
+        // two families that claim it once the distinguishing keyword is gone:
+        //   - "reduce"/"sum" present -> a reduction, whatever else the name contains
+        //   - "pool"/"avg" present   -> a pooling
+        //   - bare "max"             -> a pooling (global max), which is how it read before
+        const bool names_reduction = lower.find("reduce") != std::string::npos || lower.find("sum") != std::string::npos;
+        const bool names_pooling = lower.find("pool") != std::string::npos || lower.find("avg") != std::string::npos;
+        if (names_reduction) {
             return OpType::Reduction;
+        }
+        if (names_pooling || lower.find("max") != std::string::npos) {
+            return OpType::Pooling;
         }
         if (lower.find("add") != std::string::npos || lower.find("mul") != std::string::npos || lower.find("bias") != std::string::npos) {
             return OpType::ElementWise;
-        }
-        if (lower.find("softmax") != std::string::npos) {
-            return OpType::Softmax;
         }
         if (lower.find("layernorm") != std::string::npos || lower.find("norm") != std::string::npos) {
             return OpType::LayerNorm;
