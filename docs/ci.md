@@ -161,19 +161,32 @@ bash ./scripts/coverage/coverage_summary.sh build-coverage
 ## Reading a failing local run
 
 A parallel `ctest` run on a machine with other GPU work reports failures that
-say nothing about the code. Measured on this host, 2506 tests:
+say nothing about the code. Measured on this host with the current suite:
 
-| Run                                    | Failures |
-| -------------------------------------- | -------- |
-| `-j32`, four GPUs, all shared          | 30       |
-| `-j6`, three GPUs with no other tenant | 10       |
-| those 10, alone on one GPU             | 0        |
+| Run                                        | Failures |
+| ------------------------------------------ | -------- |
+| `ctest -j1` (2810 registrations)           | 0        |
+| `ctest -j4`, one GPU, another tenant on it | 6        |
+| `nova-tests` in one process, all cases     | 0        |
+| each of those 6, run alone                 | 0        |
 
-The ten are all in three inference suites (`ChunkedPrefillTest`,
-`LongPromptIntegrationTest`, `BeamSpeculativeIntegrationTest`), and they pass
-17/17 when nothing else is allocating on the device. Their assertion output is
-a `cudaMalloc` failure from `include/cuda/memory/buffer-inl.h`, not a wrong
-value. Before treating a failure as a defect, re-run that one case alone:
+The six are spread across six unrelated suites (`DistributedMemoryPoolTest`,
+`FlashAttentionEdgeCaseTest`, `IntegrationTest`, `LinalgTest`,
+`BoundaryConditionHarnessTest`, `ProfilerDeadlockTest`) -- not confined to one
+subsystem, and `LinalgTest.CholeskyAcceptsAnEmptyMatrix` is a CPU-side case that
+fails in its own `SetUp()` when a fourth concurrent process cannot get device
+memory for the fixture. What they share is that each needs a device allocation at
+startup, not a common code path.
+
+An earlier revision of this table measured 2506 tests and reported that all the
+parallel-run failures lived in three inference suites. That was true of that
+revision; it stopped being true as suites were added, which is the hazard of
+recording a count rather than the shape. The shape is: a case whose `SetUp()`
+allocates will fail under enough parallelism on a shared device, and its assertion
+output will be a `cudaMalloc` failure from `include/cuda/memory/buffer-inl.h`, not
+a wrong value.
+
+Before treating a failure as a defect, re-run that one case alone:
 
 ```bash
 CUDA_VISIBLE_DEVICES=N ./bin/nova-tests --gtest_filter='Suite.Case'
