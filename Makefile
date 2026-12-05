@@ -1,6 +1,6 @@
 .PHONY: help init build build-ninja configure configure-ninja clean clean-build clean-ninja \
 	run run-ninja test test-ninja test-one test-patterns benchmark image \
-	lint fmt fmt-check sanitize prek
+	lint fmt fmt-check sanitize tsan prek
 
 DEFAULT_GOAL := help
 APP_NAME := nova
