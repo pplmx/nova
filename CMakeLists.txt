@@ -109,8 +109,14 @@ option(NOVA_BUILD_TESTS_AND_BENCHMARKS
 option(NOVA_ENABLE_UNITY_BUILD "Enable unity build to speed up compilation" ON)
 
 # NVBlox support (optional)
-# Enable NVIDIA Nsight Compute profiling integration
-option(NOVA_ENABLE_NVBLOX "Enable NVBlox for kernel-level profiling" ON)
+#
+# Declares an intent that nothing implements: no CMakeLists reads this variable and
+# nvblox_metrics.cpp is compiled unconditionally at line 611, so the option changes
+# nothing whether it is ON or OFF. Left in place rather than deleted because removing
+# a documented variable is a decision about whether the integration is still planned;
+# what it should not do in the meantime is read as though turning it on enables
+# something.
+option(NOVA_ENABLE_NVBLOX "Enable NVBlox for kernel-level profiling (nothing reads this yet)" OFF)
 
 # ccache support for faster rebuilds
 #
