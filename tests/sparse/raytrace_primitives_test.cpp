@@ -182,6 +182,71 @@ namespace cuda::raytrace::test {
     }
 
     // Regression: same undeclared-symbol defect as the box variant.
+    // The zero-PRIMITIVE case differs from the zero-ray case, and only the latter was covered: the
+    // existing edge case calls the batch with (0 rays, 0 boxes), which returns early because there
+    // are no rays. With rays but no boxes there is one answer per ray and it is "missed", and the
+    // implementation fills the caller's buffer rather than returning without writing anything --
+    // a distinction the all-zero input cannot reach.
+    //
+    // The results buffer starts deliberately poisoned: if the fill does not happen, a stale "hit"
+    // would survive and the assertion below would catch it rather than reading an uninitialised
+    // zero that happens to look like a miss.
+    TEST(RayBoxBatchTest, NoBoxesMarksEveryRayAsAMiss) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const std::vector<Ray> rays = {
+            Ray(Vec3(0.0f, 0.0f, -5.0f), Vec3(0.0f, 0.0f, 1.0f)),
+            Ray(Vec3(1.0f, 2.0f, -3.0f), Vec3(0.0f, 0.0f, 1.0f)),
+            Ray(Vec3(-2.0f, 0.5f, 4.0f), Vec3(0.0f, 0.0f, -1.0f)),
+        };
+
+        DeviceArray<Ray> d_rays(rays);
+
+        // Three poisoned results: hit == true with a bogus distance.
+        std::vector<AABB::BoxHit> poison(rays.size(), AABB::BoxHit {true, 123.0f, 456.0f, Vec3(9.0f, 9.0f, 9.0f)});
+        DeviceArray<AABB::BoxHit> d_results(poison);
+
+        ray_box_intersect_batch(d_rays.data(), nullptr, d_results.data(), rays.size(), 0, nullptr);
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+
+        const auto results = d_results.to_host();
+        ASSERT_EQ(results.size(), rays.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            EXPECT_FALSE(results[i].hit) << "ray " << i << " has no box to hit; the poison must have been overwritten";
+            EXPECT_NEAR(results[i].t_near, 0.0f, 1e-6f) << "a miss carries no distance";
+        }
+    }
+
+    // The sphere batch has the same contract and the same uncovered branch.
+    TEST(RaySphereBatchTest, NoSpheresMarksEveryRayAsAMiss) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const std::vector<Ray> rays = {
+            Ray(Vec3(0.0f, 0.0f, -5.0f), Vec3(0.0f, 0.0f, 1.0f)),
+            Ray(Vec3(1.0f, 2.0f, -3.0f), Vec3(0.0f, 0.0f, 1.0f)),
+        };
+
+        DeviceArray<Ray> d_rays(rays);
+
+        std::vector<Sphere::SphereHit> poison(rays.size(), Sphere::SphereHit {true, 111.0f, 222.0f, Vec3(7.0f, 7.0f, 7.0f), false});
+        DeviceArray<Sphere::SphereHit> d_results(poison);
+
+        ray_sphere_intersect_batch(d_rays.data(), nullptr, d_results.data(), rays.size(), 0, nullptr);
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+
+        const auto results = d_results.to_host();
+        ASSERT_EQ(results.size(), rays.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            EXPECT_FALSE(results[i].hit) << "ray " << i << " has no sphere to hit";
+            EXPECT_NEAR(results[i].t_enter, 0.0f, 1e-6f);
+            EXPECT_FALSE(results[i].inside);
+        }
+    }
+
     TEST(RaySphereBatchTest, IsCallableThroughThePublicHeader) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
