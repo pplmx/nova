@@ -164,8 +164,8 @@ namespace cuda::performance::bandwidth {
             if (i > 0) {
                 oss << ",\n";
             }
-            oss << "    {\"name\": \"" << cuda::utility::escape_json_string(p.kernel_name) << "\", " << "\"arithmetic_intensity\": " << std::fixed << std::setprecision(4) << p.arithmetic_intensity << ", "
-                << "\"performance_gflops\": " << p.performance_gflops << "}";
+            oss << "    {\"name\": \"" << cuda::utility::escape_json_string(p.kernel_name) << "\", " << "\"arithmetic_intensity\": " << std::fixed << std::setprecision(4)
+                << p.arithmetic_intensity << ", " << "\"performance_gflops\": " << p.performance_gflops << "}";
         }
 
         oss << "\n  ]\n";
@@ -173,14 +173,13 @@ namespace cuda::performance::bandwidth {
         return oss.str();
     }
 
-
     std::string RooflineModel::to_csv() const {
         std::ostringstream oss;
         oss << "kernel_name,arithmetic_intensity,performance_gflops,flops,bytes,latency_us\n";
 
         for (const auto& p : points_) {
-            oss << "\"" << cuda::utility::csv_quote_field(p.kernel_name) << "\"," << std::fixed << std::setprecision(4) << p.arithmetic_intensity << "," << p.performance_gflops << "," << p.flops << ","
-                << p.bytes_accessed << "," << (p.latency_ns / 1000.0) << "\n";
+            oss << "\"" << cuda::utility::csv_quote_field(p.kernel_name) << "\"," << std::fixed << std::setprecision(4) << p.arithmetic_intensity << "," << p.performance_gflops
+                << "," << p.flops << "," << p.bytes_accessed << "," << (p.latency_ns / 1000.0) << "\n";
         }
 
         return oss.str();
