@@ -289,6 +289,48 @@ TEST_F(TimeoutTest, ConfigDefaultTimeoutIsUsedWhenNotSpecified) {
     manager.end_operation(id);
 }
 
+// get_config() builds its answer in a function-local static and returns a reference to it:
+//
+//     const timeout_config& timeout_manager::get_config() const {
+//         static timeout_config config;
+//         ...
+//         return config;
+//     }
+//
+// Every caller therefore receives a reference to the SAME object. A caller that holds the
+// reference across a later get_config() -- or across another thread's call, since the write is
+// guarded but the object is shared -- sees the second caller's values through the reference it
+// took first. The existing case copies by value (`auto config = ...`), which hides it.
+//
+// A getter that hands out a reference has to hand out something that stays valid and unchanged
+// until the caller is done with it.
+TEST_F(TimeoutTest, TwoConfigReadsDoNotAliasTheSameObject) {
+    auto& manager = timeout_manager::instance();
+
+    timeout_config first;
+    first.default_timeout = std::chrono::milliseconds {111};
+    first.max_concurrent_operations = 11;
+    manager.set_config(first);
+
+    const timeout_config& a = manager.get_config();
+
+    timeout_config second;
+    second.default_timeout = std::chrono::milliseconds {222};
+    second.max_concurrent_operations = 22;
+    manager.set_config(second);
+
+    const timeout_config& b = manager.get_config();
+
+    EXPECT_EQ(a.default_timeout.count(), 111) << "the reference taken before the second set_config still reads it";
+    EXPECT_EQ(a.max_concurrent_operations, 11u);
+    EXPECT_EQ(b.default_timeout.count(), 222);
+    EXPECT_EQ(b.max_concurrent_operations, 22u);
+
+    // Restore a sane config for the rest of the suite.
+    timeout_config defaults;
+    manager.set_config(defaults);
+}
+
 TEST_F(TimeoutTest, ConcurrentOperationsAreHandled) {
     auto& manager = timeout_manager::instance();
     constexpr size_t num_ops = 100;

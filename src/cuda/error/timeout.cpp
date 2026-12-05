@@ -137,9 +137,13 @@ namespace nova::error {
         }
     }
 
-    const timeout_config& timeout_manager::get_config() const {
-        static timeout_config config;
+    timeout_config timeout_manager::get_config() const {
+        // By value, not a reference to a function-local static. The static made every call return
+        // the same object, so a caller holding the reference it took first saw the values a later
+        // call wrote into it -- and with a mutex guarding the write but not the object, two threads
+        // could interleave on it.
         std::lock_guard<std::mutex> lock(mutex_);
+        timeout_config config;
         config.default_timeout = default_timeout_;
         config.max_concurrent_operations = max_concurrent_;
         return config;

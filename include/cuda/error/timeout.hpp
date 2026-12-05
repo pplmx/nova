@@ -308,7 +308,12 @@ namespace nova::error {
         void set_config(const timeout_config& config);
 
         /** @brief Get current configuration */
-        [[nodiscard]] const timeout_config& get_config() const;
+        /// A snapshot of the current configuration.
+        ///
+        /// Returned BY VALUE. It used to return a reference to a function-local static that each
+        /// call overwrote, so two callers held references to the same object and the second call
+        /// changed what the first was still reading.
+        [[nodiscard]] timeout_config get_config() const;
 
         /** @brief Get count of currently active tracked operations */
         [[nodiscard]] size_t active_count() const;
