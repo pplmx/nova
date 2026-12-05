@@ -703,7 +703,6 @@ namespace cuda::memory::test {
     TEST_F(KVCacheAllocatorTest, AMisalignedPrefillChunkFillsItsWholeSpan) {
         auto allocator = std::make_unique<KVCacheAllocator>(config_);
 
-        const int tokens_per_block = config_.block_size_tokens;  // 16
         const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
 
         // ChunkedPrefill::offset indexes the embedding buffer as well as the sequence, so the

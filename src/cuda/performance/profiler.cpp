@@ -31,7 +31,12 @@ namespace cuda::performance {
             cudaEventDestroy(start_);
             start_ = nullptr;
             stop_ = nullptr;
-            CUDA_CHECK(err);
+            // Thrown directly, NOT through CUDA_CHECK: the macro expands to
+            //     cudaError_t err = err;
+            // because its own parameter shadows this local, so the exception carried an
+            // indeterminate value instead of the failure that got us here. gcc reports it as
+            // "'err' may be used uninitialized" pointing at the macro's throw line.
+            throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
         }
         valid_ = true;
     }

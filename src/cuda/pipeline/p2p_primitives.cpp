@@ -48,7 +48,14 @@ namespace cuda::pipeline {
                 cudaEventDestroy(send_event_);
                 send_event_ = nullptr;
             }
-            CUDA_CHECK(err);
+            // Thrown directly, NOT through CUDA_CHECK. The macro expands to
+            //     cudaError_t err = err;
+            // because its parameter is also called `err` -- the inner declaration shadows the
+            // lambda's parameter and initialises itself, so the exception carried an
+            // indeterminate value instead of the failure that got us here. gcc reports it as
+            // "'err' is used uninitialized" on this exact line (and "may be used uninitialized"
+            // on the throw below it).
+            throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
         };
 
         cudaError_t err = cudaSetDevice(dst_device_);
