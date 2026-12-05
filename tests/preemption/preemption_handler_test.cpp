@@ -380,6 +380,12 @@ namespace nova::preemption::test {
 
         m.shutdown();
         ShutdownCoordinator::instance().shutdown();  // leave the singleton reusable
+
+        // The lambda above captures `ran`, a local of this frame, and the coordinator runs
+        // callbacks from its own thread. shutdown() now drops them, so this is belt and braces --
+        // but a case that registers a stack-capturing callback should say so rather than rely on
+        // the teardown path being complete.
+        m.set_checkpoint_callback(nullptr);
     }
 
     // The begin -> checkpoint -> finalize worker used to be a detached thread, so nothing ever

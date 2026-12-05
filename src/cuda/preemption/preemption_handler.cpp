@@ -353,6 +353,17 @@ namespace nova::preemption {
         if (impl_->shutdown_in_progress.load() && !impl_->shutdown_complete.load()) {
             return;
         }
+        // Drop the callbacks with the rest of the state. They are supplied by the caller and
+        // usually capture something that stops existing when the caller's scope ends, so keeping
+        // them across a shutdown leaves the next round invoking a dangling std::function. ASan
+        // reports the consequence as stack-use-after-return: a test that registers a callback
+        // capturing a local, shuts down, and returns, while the next case's shutdown still calls
+        // it.
+        {
+            std::lock_guard lock(impl_->callback_mutex);
+            impl_->checkpoint_callback = nullptr;
+            impl_->stage_callback = nullptr;
+        }
         impl_->phase.store(ShutdownPhase::Idle);
         impl_->shutdown_in_progress.store(false);
         impl_->shutdown_complete.store(false);
