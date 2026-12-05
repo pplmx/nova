@@ -192,8 +192,10 @@ namespace cuda::numeric {
             }
 
             if (fa * fc < 0) {
+                // `fb = fc` used to be here. fb is read only by the two checks above this loop --
+                // the endpoint-is-a-root test and the bracket test -- and the loop decides with
+                // fa * fc, so the assignment was never read again.
                 b = c;
-                fb = fc;
             } else {
                 a = c;
                 fa = fc;
