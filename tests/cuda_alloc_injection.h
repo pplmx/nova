@@ -82,6 +82,14 @@ namespace cuda_test {
     /// Zeroes the stream counter. Call before the code under test.
     void reset_stream_count();
 
+    /// Fails every cudaFree from the nth onward, with cudaErrorInvalidValue.
+    ///
+    /// For destructors that must not throw when a free fails. The alternative used to be
+    /// cudaDeviceReset(), which destroys the process context and leaves every other live handle
+    /// dangling -- the binary then segfaulted during static destruction.
+    void fail_free_after(int n);
+    void stop_failing_frees();
+
     /// Fails every cudaMallocAsync from the nth onward. Stream-ordered allocations have their own arm
     /// because they are a different API: the free is asynchronous and takes the stream.
     void fail_async_allocation_after(int n);

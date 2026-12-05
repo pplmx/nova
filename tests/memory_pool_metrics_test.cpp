@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include "cuda/memory/memory_pool.h"
 
+#include "cuda_alloc_injection.h"
+
 class MemoryPoolMetricsTest : public ::testing::Test {
 protected:
     void SetUp() override { (void)cudaDeviceSynchronize(); }
@@ -19,11 +21,22 @@ TEST_F(MemoryPoolMetricsTest, InitialMetricsAreZero) {
     EXPECT_EQ(metrics.misses, 0);
 }
 
-// The destructor is implicitly noexcept, and clear() throws when cudaFree fails. A cudaFree can
-// fail -- measured, freeing a block allocated before cudaDeviceReset() returns "invalid argument"
-// -- so the old destructor could reach std::terminate during teardown. Destroying a pool whose
-// blocks belong to a torn-down context must not kill the process.
-TEST_F(MemoryPoolMetricsTest, DestructorDoesNotThrowWhenTheContextIsGone) {
+// The destructor is implicitly noexcept, and a cudaFree that fails inside one reaches
+// std::terminate unless the failure is ignored. This case makes cudaFree fail and destroys the
+// pool.
+//
+// It used to do that by calling cudaDeviceReset(), which destroys the whole process context. That
+// is a much bigger hammer than the case needs, and it damaged everything else holding a handle
+// from the destroyed context: global_stream_manager()'s streams stayed live, and the binary
+// segfaulted during static destruction when their destructors called cudaStreamDestroy on handles
+// belonging to a context that no longer existed. Measured: every full run ended 139 at
+// StreamManager::~StreamManager, reproducibly, and the crash disappeared only when this case was
+// excluded.
+//
+// fail_free_after() makes cudaFree report cudaErrorInvalidValue -- the same error a dead context
+// produces -- without touching the context, so the behaviour under test is unchanged and the rest
+// of the process is left intact.
+TEST_F(MemoryPoolMetricsTest, DestructorDoesNotThrowWhenAFreeFails) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
     config.max_blocks = 2;
@@ -32,13 +45,13 @@ TEST_F(MemoryPoolMetricsTest, DestructorDoesNotThrowWhenTheContextIsGone) {
     auto* pool = new cuda::memory::MemoryPool(config);
     pool->allocate(1024);  // now owns a real block
 
-    // Destroy the context the block belongs to, so the pool's cudaFree is bound to fail.
-    (void)cudaDeviceReset();
-
+    // Every free from here on fails, so the pool's destructor hits the failure it must survive.
+    cuda_test::fail_free_after(0);
     EXPECT_NO_THROW(delete pool) << "teardown must not throw out of a noexcept destructor";
+    cuda_test::stop_failing_frees();
 
-    // Leave the process in a state the remaining cases can use.
-    (void)cudaFree(nullptr);
+    // The context is untouched, so the device still works for the remaining cases.
+    EXPECT_EQ(cudaSetDevice(0), cudaSuccess);
 }
 
 // synchronize_stream(stream_id) ignores its argument: the pool records the integer a caller passed

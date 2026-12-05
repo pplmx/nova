@@ -47,6 +47,13 @@ namespace {
     thread_local int g_async_attempts = 0;
     thread_local int g_live_async = 0;
 
+    /// cudaFree. A destructor is implicitly noexcept, so a free that fails inside one runs into
+    /// std::terminate unless the destructor ignores the return. That behaviour used to be tested by
+    /// calling cudaDeviceReset(), which destroys the whole process context -- see
+    /// MemoryPoolMetricsTest.DestructorDoesNotThrowWhenTheContextIsGone for what that cost.
+    thread_local int g_free_fail_from = -1;
+    thread_local int g_free_attempts = 0;
+
     /// cudaMemsetAsync. This is the failure point for code that allocates scratch, fills it, and
     /// releases it later: the fill is between the two, so failing it exercises the unwind without
     /// needing a broken stream or a bad pointer.
@@ -79,6 +86,11 @@ extern "C" cudaError_t __wrap_cudaMalloc(void** ptr, size_t size) {
 }
 
 extern "C" cudaError_t __wrap_cudaFree(void* ptr) {
+    const int attempt = g_free_attempts++;
+    if (g_free_fail_from >= 0 && attempt >= g_free_fail_from) {
+        // Report the error a torn-down context produces, without touching the context.
+        return cudaErrorInvalidValue;
+    }
     const cudaError_t status = __real_cudaFree(ptr);
     if (status == cudaSuccess && ptr != nullptr) {
         --g_live_allocations;
@@ -210,6 +222,15 @@ namespace cuda_test {
 
     void stop_failing_memsets() {
         g_memset_fail_from = -1;
+    }
+
+    void fail_free_after(int n) {
+        g_free_fail_from = n < 0 ? 0 : n;
+        g_free_attempts = 0;
+    }
+
+    void stop_failing_frees() {
+        g_free_fail_from = -1;
     }
 
     void fail_async_allocation_after(int n) {
