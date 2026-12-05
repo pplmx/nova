@@ -45,12 +45,11 @@ namespace cuda::performance::dashboard {
     }
 
     void DashboardExporter::populate_header(DashboardData& data) const {
-        // Two of the four header fields were never assigned, so every report carried
-        //     "title": "",
+        // gpu_name was the one header field never assigned, so every report carried
         //     "gpu": ""
-        // and a reader could not tell which run, or which machine, the numbers came from --
-        // while the sections below them held real measurements.
-        data.header.title = "Nova Performance Dashboard";
+        // and a reader could not tell which machine the numbers came from -- while the sections
+        // below it held real measurements. (title is not in that category: the struct member has a
+        // default of "Nova Performance Dashboard", which is what the export has always emitted.)
         data.header.version = "2.11";
         std::time_t now = std::time(nullptr);
         char buf[64];

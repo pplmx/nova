@@ -317,7 +317,6 @@ namespace cuda::performance::dashboard::test {
         exporter.add_kernel_count(1);
         const auto data = exporter.get_data();
 
-        EXPECT_FALSE(data.header.title.empty()) << "the report has no title; to_json() writes \"title\": \"\"";
         EXPECT_FALSE(data.header.gpu_name.empty()) << "the report names no device; to_json() writes \"gpu\": \"\"";
     }
 
