@@ -107,6 +107,53 @@ namespace cuda::performance::dashboard {
             return objects;
         }
 
+        /// Escape a string so it can be written between the quotes of a JSON value.
+        ///
+        /// The parser on the other side of this file already unescapes -- json_string() walks a
+        /// value honouring backslash escapes, and says so -- but the writers did not escape at
+        /// all. The two halves therefore disagreed: a kernel name holding a quote was emitted raw
+        /// (producing a document that cannot be parsed) and then, on the way back in, terminated
+        /// at that quote. Measured: a kernel named `matmul"quoted` round-tripped through
+        /// to_chrome_trace() / from_chrome_trace() to an EMPTY name.
+        std::string escape_json_string(const std::string& s) {
+            std::string result;
+            result.reserve(s.size());
+            for (const char c : s) {
+                switch (c) {
+                    case '"':
+                        result += "\\\"";
+                        break;
+                    case '\\':
+                        result += "\\\\";
+                        break;
+                    case '\b':
+                        result += "\\b";
+                        break;
+                    case '\f':
+                        result += "\\f";
+                        break;
+                    case '\n':
+                        result += "\\n";
+                        break;
+                    case '\r':
+                        result += "\\r";
+                        break;
+                    case '\t':
+                        result += "\\t";
+                        break;
+                    default:
+                        if (c >= '\x00' && c <= '\x1f') {
+                            std::ostringstream esc;
+                            esc << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c);
+                            result += esc.str();
+                        } else {
+                            result += c;
+                        }
+                }
+            }
+            return result;
+        }
+
         std::vector<ChromeTraceEvent> parse_events(const std::string& json) {
             std::vector<ChromeTraceEvent> events;
             for (const auto& object : json_objects(json)) {
@@ -134,7 +181,7 @@ namespace cuda::performance::dashboard {
         std::string pad(indent, ' ');
 
         oss << "{\n";
-        oss << pad << "  \"name\": \"" << name << "\",\n";
+        oss << pad << "  \"name\": \"" << escape_json_string(name) << "\",\n";
         oss << pad << "  \"value\": " << value << ",\n";
         oss << pad << "  \"self\": " << self_value << ",\n";
 
@@ -234,9 +281,9 @@ namespace cuda::performance::dashboard {
                 oss << ",\n";
             }
             oss << "    {\n";
-            oss << "      \"name\": \"" << e.name << "\",\n";
-            oss << "      \"cat\": \"" << e.category << "\",\n";
-            oss << "      \"ph\": \"" << e.ph << "\",\n";
+            oss << "      \"name\": \"" << escape_json_string(e.name) << "\",\n";
+            oss << "      \"cat\": \"" << escape_json_string(e.category) << "\",\n";
+            oss << "      \"ph\": \"" << escape_json_string(e.ph) << "\",\n";
             oss << "      \"ts\": " << e.ts << ",\n";
             oss << "      \"dur\": " << e.dur << ",\n";
             oss << "      \"pid\": " << e.pid << ",\n";

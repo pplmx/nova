@@ -78,6 +78,58 @@ namespace cuda::performance::dashboard::test {
         EXPECT_EQ(node.value, 567u) << "the duration must survive the round trip";
     }
 
+    // The parser unescapes: json_string() walks a value honouring backslash escapes "so an
+    // escaped quote inside a kernel name does not terminate the value early". The writer did not
+    // escape at all -- to_chrome_trace() and FlameGraphNode::to_json() both stream e.name / name
+    // straight between quotes -- so the two halves disagreed, and a name containing a quote
+    // produced a trace that cannot be parsed back.
+    //
+    // Measured: a kernel named  matmul"quoted  round-trips to an EMPTY name, because the parser
+    // stops the value at the embedded quote.
+    TEST_F(FlameGraphGeneratorTest, AKernelNameWithAQuoteSurvivesTheRoundTrip) {
+        FlameGraphGenerator source;
+        ChromeTraceEvent e;
+        e.name = "matmul\"quoted";
+        e.category = "gpu";
+        e.ph = "X";
+        e.ts = 1;
+        e.dur = 42;
+        source.add_event(e);
+
+        const std::string trace = source.to_chrome_trace();
+        ASSERT_FALSE(trace.empty());
+
+        // The written document must escape the embedded quote rather than emit it raw.
+        EXPECT_NE(trace.find("matmul\\\"quoted"), std::string::npos) << "the name is not escaped in the trace:\n" << trace;
+
+        const auto recovered = FlameGraphGenerator::from_chrome_trace(trace);
+        ASSERT_EQ(recovered.event_count(), 1u);
+
+        // The tree is root -> category -> kernel name, so the event name is two levels down.
+        const auto root = recovered.build_flame_graph();
+        ASSERT_EQ(root.children.size(), 1u) << "one category";
+        const auto& category_node = root.children.front();
+        ASSERT_EQ(category_node.children.size(), 1u) << "one kernel under it";
+        EXPECT_EQ(category_node.children.front().name, "matmul\"quoted") << "the name must come back unchanged";
+    }
+
+    // FlameGraphNode::to_json() has the same writer and the same gap.
+    TEST_F(FlameGraphGeneratorTest, AFlameGraphNodeNameWithAQuoteIsEscapedInJson) {
+        FlameGraphGenerator source;
+        ChromeTraceEvent e;
+        e.name = "conv\"quoted";
+        e.category = "gpu";
+        e.ph = "X";
+        e.ts = 1;
+        e.dur = 7;
+        source.add_event(e);
+
+        const std::string json = source.to_json();
+        ASSERT_FALSE(json.empty());
+
+        EXPECT_NE(json.find("conv\\\"quoted"), std::string::npos) << "the node name is not escaped in the flame-graph JSON:\n" << json;
+    }
+
     TEST_F(FlameGraphGeneratorTest, ParserReadsJsonIntoEvents) {
         NVTraceParser parser;
         const std::string json = R"([
