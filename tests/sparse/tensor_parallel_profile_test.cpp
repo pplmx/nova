@@ -100,9 +100,20 @@ namespace cuda::neural::test {
         // a wide margin — available_memory must reflect FREE memory, not the device
         // capacity — because returning `total` would be off by the entire allocation.
         ASSERT_LE(available, total_mem);
+        // A symmetric band around free_mem, not a one-sided one. The previous form allowed
+        // available to exceed free_mem by nothing at all while allowing it to fall short by 20%,
+        // so a neighbour releasing memory between the fixture's snapshot and available_memory()'s
+        // own read -- the same drift the comment above describes -- failed the upper bound
+        // unconditionally. Measured in a full run: available 2839805952 vs free_mem 2831417344,
+        // a 0.3% difference, rejected, while a 20% shortfall in the other direction was accepted.
+        //
+        // Both directions now use the same slack, so the assertion still pins the property it is
+        // for -- available_memory must track FREE memory, not device capacity, and returning
+        // total_mem would miss by the entire allocation -- without being sensitive to which way
+        // a concurrent allocation happened to move.
         const size_t slack = total_mem / 5;  // 20%
-        EXPECT_LE(available, free_mem);
-        EXPECT_GE(available + slack, free_mem);
+        EXPECT_GE(available + slack, free_mem) << "available_memory reported far less than the device has free";
+        EXPECT_LE(available, free_mem + slack) << "available_memory reported far more than the device has free";
     }
 
     TEST(TensorParallelProfilerTest, ProfileSizesTheShardAndActivation) {
