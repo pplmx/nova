@@ -33,8 +33,11 @@
 
 #include <cmath>
 #include <stdexcept>
-#include <unistd.h>
 #include <string>
+
+// ::getpid() below is used only to build a unique kernel name. <unistd.h> has no MSVC
+// equivalent, so go through the portable helper docs/ci.md points at instead.
+#include "test_temp_paths.h"
 
 namespace cuda::performance::test {
 
@@ -193,7 +196,7 @@ namespace cuda::performance::test {
 
         // A name no other case uses: record_end only fires the callback for a record that has a
         // start event and has not already completed, and the profiler is a process-wide singleton.
-        const std::string name = "throwing_callback_kernel_" + std::to_string(::getpid());
+        const std::string name = "throwing_callback_kernel_" + std::to_string(nova::test::process_id());
         EXPECT_NO_THROW({
             ScopedKernelProfile scope(name, nullptr);
             // Destruction at the end of this block invokes record_end, which calls the callback.
@@ -215,7 +218,7 @@ namespace cuda::performance::test {
         auto& profiler = KernelProfiler::instance();
         profiler.enable();
 
-        const std::string name = "reentrant_callback_kernel_" + std::to_string(::getpid());
+        const std::string name = "reentrant_callback_kernel_" + std::to_string(nova::test::process_id());
         EXPECT_NO_THROW({
             ScopedKernelProfile scope(name, nullptr);
             profiler.set_callback([&name](const std::string& kernel_name, uint64_t) {
@@ -243,7 +246,7 @@ namespace cuda::performance::test {
         int invocations = 0;
         profiler.set_callback([&invocations](const std::string&, uint64_t) { ++invocations; });
 
-        const std::string name = "latency_round_trip_" + std::to_string(::getpid());
+        const std::string name = "latency_round_trip_" + std::to_string(nova::test::process_id());
         { ScopedKernelProfile scope(name, nullptr); }
 
         EXPECT_GT(profiler.get_kernel_latency_ns(name), 0u) << "the pair must record a latency, not discard the record";
