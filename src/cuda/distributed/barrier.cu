@@ -128,8 +128,6 @@ namespace cuda::distributed {
     }
 
     void MeshBarrier::synchronize_devices(const std::vector<int>& devices) {
-        const int n = static_cast<int>(devices.size());
-
         // True single-GPU fallback (device_count <= 1): device sync.
         if (!initialized_) {
             CUDA_CHECK(cudaDeviceSynchronize());

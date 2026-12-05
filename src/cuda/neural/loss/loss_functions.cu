@@ -91,8 +91,9 @@ namespace cuda::neural::loss {
             return 0.0f;
         }
 
-        int block_size = 256;
-        int grid_size = (batch_size * num_classes + block_size - 1) / block_size;
+        // grid_size was computed here and never used: the launch below sizes its own grid
+        // from the same product, so this was a second copy of the arithmetic, not a
+        // parameter anything read.
 
         std::vector<float> log_probs(batch_size * num_classes);
         float total_loss = 0.0f;
