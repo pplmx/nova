@@ -386,4 +386,55 @@ namespace nova::memory::test {
         EXPECT_NE(note.find("NVML"), std::string::npos);
     }
 
+    // set_memory_threshold() stored both numbers without checking their relationship. The monitor
+    // reads them in this order:
+    //
+    //     health.is_healthy = utilization < critical;
+    //     if (utilization >= critical)        "Critical: ..."
+    //     else if (utilization >= warning)    "Warning: ..."
+    //
+    // With warning above critical, the Warning branch is unreachable: every utilization that would
+    // have warned is already past critical, so a device crossing the warning line jumps straight to
+    // "Critical" and is reported unhealthy. The reverse pair is valid, so the setter has to reject
+    // the ambiguous one rather than storing it.
+    TEST(DeviceHealthMonitorTest, AnInvertedThresholdPairIsRefused) {
+        auto& monitor = DeviceHealthMonitor::instance();
+
+        // warning must stay strictly below critical, and both are fractions of the device.
+        EXPECT_THROW(monitor.set_memory_threshold(0.95f, 0.80f), std::invalid_argument) << "warning above critical makes the warning state unreachable";
+        EXPECT_THROW(monitor.set_memory_threshold(0.90f, 0.90f), std::invalid_argument) << "equal thresholds leave no warning band";
+
+        // Out-of-range fractions cannot describe a utilization ratio either.
+        EXPECT_THROW(monitor.set_memory_threshold(-0.1f, 0.9f), std::invalid_argument);
+        EXPECT_THROW(monitor.set_memory_threshold(0.5f, 1.5f), std::invalid_argument);
+
+        // A valid pair is still accepted, and a rejected call must not have half-applied.
+        EXPECT_NO_THROW(monitor.set_memory_threshold(0.5f, 0.9f));
+        EXPECT_NO_THROW(monitor.set_memory_threshold(0.8f, 0.95f));
+    }
+
+    // set_current_tp_degree() feeds get_recommended_tp_degree(), which does
+    // `std::max(1, current - reductions)`. A degree of 0 or below cannot describe a tensor-parallel
+    // group, and storing one makes the recommendation arithmetic start from a nonsense value.
+    TEST(MemoryErrorHandlerTest, ANonPositiveTpDegreeIsRefused) {
+        auto& handler = MemoryErrorHandler::instance();
+
+        EXPECT_THROW(handler.set_current_tp_degree(0), std::invalid_argument);
+        EXPECT_THROW(handler.set_current_tp_degree(-4), std::invalid_argument);
+
+        // A positive degree is accepted and reads back through the recommendation.
+        EXPECT_NO_THROW(handler.set_current_tp_degree(8));
+        EXPECT_GE(handler.get_recommended_tp_degree(), 1) << "the recommendation is never below one device";
+    }
+
+    // set_check_interval() drives the monitor thread's sleep. A zero or negative interval makes
+    // the loop spin without sleeping, so the thread busy-polls every device as fast as it can.
+    TEST(DeviceHealthMonitorTest, ANonPositiveCheckIntervalIsRefused) {
+        auto& monitor = DeviceHealthMonitor::instance();
+
+        EXPECT_THROW(monitor.set_check_interval(std::chrono::milliseconds {0}), std::invalid_argument) << "a zero interval busy-polls the device";
+        EXPECT_THROW(monitor.set_check_interval(std::chrono::milliseconds {-5}), std::invalid_argument);
+        EXPECT_NO_THROW(monitor.set_check_interval(std::chrono::milliseconds {250}));
+    }
+
 }  // namespace nova::memory::test

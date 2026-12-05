@@ -1,3 +1,5 @@
+#include <stdexcept>
+#include <string>
 #include "cuda/memory_error/memory_error_handler.h"
 
 #include <algorithm>
@@ -175,10 +177,33 @@ namespace nova::memory {
     }
 
     void DeviceHealthMonitor::set_check_interval(std::chrono::milliseconds interval) {
+        // The monitor thread sleeps on this value at the end of every pass. Zero or negative makes
+        // the sleep a no-op, so the thread busy-polls cudaMemGetInfo on every device as fast as it
+        // can -- a monitoring feature that becomes the load it is meant to watch.
+        if (interval.count() <= 0) {
+            throw std::invalid_argument("set_check_interval: interval must be positive, got " + std::to_string(interval.count()) + " ms");
+        }
         impl_->check_interval_ms.store(interval.count());
     }
 
     void DeviceHealthMonitor::set_memory_threshold(float warning_threshold, float critical_threshold) {
+        // The monitor evaluates these in order:
+        //     is_healthy = utilization < critical;
+        //     if (utilization >= critical) "Critical"
+        //     else if (utilization >= warning) "Warning"
+        //
+        // So warning must stay strictly below critical. With the pair inverted, the Warning branch
+        // is unreachable: anything that would warn is already past critical, and a device jumps
+        // straight from Healthy to Critical with no intermediate state. Equal values leave no
+        // warning band at all. Nothing checked either case; the pair was stored as given.
+        if (!(warning_threshold >= 0.0f) || !(critical_threshold <= 1.0f)) {
+            throw std::invalid_argument("set_memory_threshold: thresholds are fractions of the device, got warning=" + std::to_string(warning_threshold)
+                                        + " critical=" + std::to_string(critical_threshold));
+        }
+        if (warning_threshold >= critical_threshold) {
+            throw std::invalid_argument("set_memory_threshold: warning threshold (" + std::to_string(warning_threshold) + ") must be strictly below critical ("
+                                        + std::to_string(critical_threshold) + "); otherwise the warning state can never be reported");
+        }
         impl_->warning_threshold.store(warning_threshold);
         impl_->critical_threshold.store(critical_threshold);
     }
@@ -309,6 +334,12 @@ namespace nova::memory {
     }
 
     void MemoryErrorHandler::set_current_tp_degree(int degree) {
+        // get_recommended_tp_degree() computes std::max(1, current - reductions), so a degree of 0
+        // or below is not a tensor-parallel group size; storing one makes the recommendation
+        // arithmetic start from a value that cannot describe the deployment.
+        if (degree <= 0) {
+            throw std::invalid_argument("set_current_tp_degree: degree must be positive, got " + std::to_string(degree));
+        }
         impl_->current_tp_degree.store(degree);
     }
 
