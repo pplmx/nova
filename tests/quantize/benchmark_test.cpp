@@ -267,6 +267,20 @@ namespace nova {
                     QuantizationBenchmark bench;
                     auto result = bench.benchmark_accuracy_comparison(original, quantized, "kl");
 
+                    // The metric string selects the formula, and an unrecognised one fell through
+                    // both branches with relative_error left at its 0.0 initialiser -- which reads
+                    // as "the quantized tensor is identical to the original". A caller that
+                    // misspells the metric, or that reaches this with a name from another API,
+                    // is told the quantization was perfect.
+                    EXPECT_THROW(bench.benchmark_accuracy_comparison(original, quantized, "l1"), std::invalid_argument)
+                        << "an unknown metric must be reported, not answered with zero error";
+                    EXPECT_THROW(bench.benchmark_accuracy_comparison(original, quantized, ""), std::invalid_argument);
+                    EXPECT_THROW(bench.benchmark_accuracy_comparison(original, quantized, "L2"), std::invalid_argument) << "the metric names are case-sensitive; L2 is not l2";
+
+                    // The two recognised names still work.
+                    EXPECT_NO_THROW(bench.benchmark_accuracy_comparison(original, quantized, "l2"));
+                    EXPECT_NO_THROW(bench.benchmark_accuracy_comparison(original, quantized, "kl"));
+
                     EXPECT_EQ(result.name, "Accuracy (kl)");
                 }
 

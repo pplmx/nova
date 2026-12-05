@@ -6,6 +6,7 @@
 #include <cuda/quantize/calibrator.hpp>
 #include "cuda/device/error.h"
 #include <cuda_runtime.h>
+#include <stdexcept>
 #include <algorithm>
 #include <numeric>
 #include <random>
@@ -357,6 +358,13 @@ namespace nova {
                     result.relative_error = original.empty() ? 0.0f : compute_l2_error(original, quantized) / std::sqrt(static_cast<float>(original.size()));
                 } else if (metric == "kl") {
                     result.relative_error = compute_kl_divergence(original, quantized);
+                } else {
+                    // An unrecognised metric used to fall through both branches, leaving
+                    // relative_error at its 0.0 initialiser -- which reads as "the quantized tensor
+                    // is identical to the original". A caller that misspells the name, or passes one
+                    // from another API, was told the quantization was perfect. The parameter was
+                    // never documented, so there is no other value it could legitimately mean.
+                    throw ::std::invalid_argument("benchmark_accuracy_comparison: unknown metric \"" + metric + "\"; the recognised names are \"l2\" and \"kl\"");
                 }
 
                 return result;
