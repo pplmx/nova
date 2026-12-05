@@ -43,7 +43,7 @@ namespace cuda::performance::fusion {
 
             auto applicable_patterns = get_applicable_patterns(op1);
             for (const auto& pattern : applicable_patterns) {
-                if (matches_pattern(op1, op2, pattern)) {
+                if (matches_pattern(ops, i, pattern)) {
                     opportunities.emplace_back(op1, op2, pattern, i);
                 }
             }
@@ -64,24 +64,29 @@ namespace cuda::performance::fusion {
         return applicable;
     }
 
-    bool KernelFusionAnalyzer::matches_pattern(const Operation& op1, const Operation& op2, const FusionPattern& pattern) const {
+    bool KernelFusionAnalyzer::matches_pattern(const std::vector<Operation>& ops, size_t start, const FusionPattern& pattern) const {
         if (pattern.ops.size() < 2) {
             return false;
         }
 
-        if (op1.type != pattern.ops[0]) {
+        // The whole pattern has to be present, op for op, starting at `start`. The previous version
+        // was handed only two operations and decided Matmul and Conv pairs with
+        // `return op2.type == OpType::ElementWise`, ignoring the pattern entirely -- so a
+        // [Matmul, ElementWise] pair claimed matmul_bias_act_relu, _gelu and _silu as well as
+        // matmul_bias (measured: four opportunities for one pair), and a [Conv, ElementWise] pair
+        // claimed conv_bias_act_relu and conv_bias_act_gelu, neither of which is in that input.
+        // The three-activation patterns need a third operation that was never present.
+        if (start + pattern.ops.size() > ops.size()) {
             return false;
         }
 
-        if (op1.type == OpType::Matmul || op1.type == OpType::Conv) {
-            return op2.type == OpType::ElementWise;
+        for (size_t k = 0; k < pattern.ops.size(); ++k) {
+            if (ops[start + k].type != pattern.ops[k]) {
+                return false;
+            }
         }
 
-        if (pattern.ops.size() >= 2) {
-            return op2.type == pattern.ops[1];
-        }
-
-        return false;
+        return true;
     }
 
     FusionOpportunity::FusionOpportunity(const Operation& first, const Operation& second, const FusionPattern& pattern, size_t index)

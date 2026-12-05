@@ -93,6 +93,72 @@ namespace cuda::performance::fusion::test {
         EXPECT_GT(opportunities[0].potential_latency_saved_ns(), 0u);
     }
 
+    // matches_pattern() special-cased Matmul and Conv with:
+    //
+    //     if (op1.type == OpType::Matmul || op1.type == OpType::Conv) {
+    //         return op2.type == OpType::ElementWise;
+    //     }
+    //
+    // which ignores the pattern. detect_opportunities() hands it one adjacent pair, so the pair
+    // [Matmul, ElementWise] matched every matmul pattern at once and produced FOUR matmul-family
+    // opportunities for a two-operation input. Only one of them ("matmul_bias") is a pattern the
+    // input can satisfy; the three matmul_bias_act_* patterns need a third op (an Activation) and
+    // are otherwise identical in their first two ops.
+    //
+    // The general branch right below already required op2 == pattern.ops[1]. Requiring the same
+    // of Matmul and Conv removes the duplicates without weakening anything: every pattern this
+    // special case accepted had ops[1] == ElementWise anyway.
+    TEST_F(FusionAnalyzerTest, AMatmulBiasPairIsNotReportedOncePerMatmulPattern) {
+        analyzer.add_operation(make_op("matmul", OpType::Matmul, 100));
+        analyzer.add_operation(make_op("bias", OpType::ElementWise, 50));
+
+        const auto opportunities = analyzer.detect_opportunities();
+
+        // One adjacent pair can be one opportunity: the pair is reported against the pattern its
+        // first two ops identify. matmul_bias_act_relu/_gelu/_silu have the same two-op prefix,
+        // and the two-op window cannot tell them apart, so claiming all four is claiming more
+        // than was observed.
+        std::vector<std::string> names;
+        for (const auto& opportunity : opportunities) {
+            names.push_back(opportunity.pattern().name);
+        }
+        ASSERT_EQ(opportunities.size(), 1u) << "one pair must yield one opportunity, got:" << [&] {
+            std::string joined;
+            for (const auto& n : names) {
+                joined += " " + n;
+            }
+            return joined;
+        }();
+        EXPECT_EQ(opportunities[0].pattern().name, "matmul_bias") << "the pattern whose ops the pair actually satisfies";
+    }
+
+    // The Conv special case had the same shape, and here the consequence is starker: the pattern
+    // set contains no two-operation Conv pattern at all. Both conv entries are
+    // conv_bias_act_relu and conv_bias_act_gelu, which need a third op (an Activation). A
+    // [Conv, ElementWise] pair therefore satisfies NEITHER, and the old rule -- which accepted any
+    // Conv followed by any ElementWise -- reported two opportunities for a fusion that cannot
+    // happen.
+    TEST_F(FusionAnalyzerTest, AConvBiasPairWithNoActivationMatchesNoPattern) {
+        analyzer.add_operation(make_op("conv", OpType::Conv, 100));
+        analyzer.add_operation(make_op("bias", OpType::ElementWise, 50));
+
+        const auto opportunities = analyzer.detect_opportunities();
+
+        EXPECT_TRUE(opportunities.empty()) << "both conv patterns require a following Activation, which this input does not have";
+
+        // With the activation present, the pattern does match -- which is what makes the check
+        // above about the missing op rather than about Conv never matching.
+        analyzer.add_operation(make_op("relu", OpType::Activation, 20));
+        const auto with_activation = analyzer.detect_opportunities();
+
+        ASSERT_FALSE(with_activation.empty()) << "conv + bias + relu is conv_bias_act_relu";
+        for (const auto& opportunity : with_activation) {
+            EXPECT_EQ(opportunity.pattern().ops.size(), 3u) << "the two three-op conv patterns are the only candidates";
+        }
+        const bool named_relu = std::any_of(with_activation.begin(), with_activation.end(), [](const FusionOpportunity& o) { return o.pattern().name == "conv_bias_act_relu"; });
+        EXPECT_TRUE(named_relu) << "the full sequence matches conv_bias_act_relu";
+    }
+
     TEST_F(FusionAnalyzerTest, ClearOperations) {
         analyzer.add_operation(make_op("matmul", OpType::Matmul, 100));
         analyzer.clear();
