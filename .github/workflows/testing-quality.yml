@@ -108,6 +108,12 @@ jobs:
       - name: Check doc links resolve
         run: python3 scripts/check_doc_links.py
 
+      # ```cmake blocks are not compiled by check_doc_examples.py, which only handles
+      # ```cpp. PERFORMANCE_TOOLING.md linked a bare `cuda_impl` -- an installed package
+      # exports under Nova:: -- and nothing read the block for as long as the page existed.
+      - name: Check doc cmake blocks name real targets
+        run: python3 scripts/check_doc_cmake.py
+
   fuzz-corpus-baseline:
     name: Fuzz Corpus Baseline
     # Pure file inspection, no GPU, but it ran on a self-hosted runner and
