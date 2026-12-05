@@ -198,8 +198,12 @@ tsan:
 		-DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
 		-DNOVA_ENABLE_NCCL=OFF -DNOVA_ENABLE_MPI=OFF
 	@cmake --build build-tsan --parallel
-# -j2 rather than the -j8 the other targets use. MemoryPoolMetricsTest's context-gone case calls
-# cudaDeviceReset() on purpose, and a parallel TSan run let that reset land on another case's device.
+# -j2 rather than the -j8 the other targets use. ResetLikeExecuteIsolated in
+# context_reset_recovery_test.cu calls cudaDeviceReset() on purpose -- destroying the process's
+# CUDA context is the condition it exists to exercise -- and running that beside other cases lets
+# the reset land on their device. (This used to name MemoryPoolMetricsTest, whose context-gone case
+# did the same thing; that case now fails cudaFree through the test injection layer instead, so the
+# hazard moved to the test that still resets.)
 # Serial runs are clean: 99/99 for MemoryPool* and TimeoutTest at -j1.
 	@TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" \
 		ctest --test-dir build-tsan --output-on-failure -j2

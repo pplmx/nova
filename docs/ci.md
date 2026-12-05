@@ -82,8 +82,12 @@ reason it exists -- an earlier attempt that instrumented only the tests reported
 nothing while a race inside `MemoryPool` was live.
 
 `-j2` rather than the `-j8` the other targets use, because
-`MemoryPoolMetricsTest`'s context-gone case calls `cudaDeviceReset()` on purpose
-and a parallel run let that reset land on another case's device.
+`context_reset_recovery_test.cu` calls `cudaDeviceReset()` on purpose -- destroying
+the process's CUDA context is the condition it exists to exercise -- and a parallel
+run let that reset land on another case's device. (The note used to name
+`MemoryPoolMetricsTest`, whose context-gone case did the same thing; that case now
+fails `cudaFree` through the test injection layer instead, so the hazard moved to the
+test that still resets.)
 
 It needs the GPU to itself. Running it beside `ctest` in another build directory
 makes both runs meaningless -- the device is shared, and cases that synchronise or
