@@ -6,7 +6,10 @@
 
 TEST(WrapSelfCheck, StreamWrapperIntercepts) {
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { (void)cudaGetLastError(); GTEST_SKIP() << "no device"; }
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
+        (void)cudaGetLastError();
+        GTEST_SKIP() << "no device";
+    }
     (void)cudaGetLastError();
 
     cuda_test::reset_stream_count();
@@ -22,18 +25,24 @@ TEST(WrapSelfCheck, StreamWrapperIntercepts) {
 
 TEST(WrapSelfCheck, AsyncWrapperIntercepts) {
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { (void)cudaGetLastError(); GTEST_SKIP() << "no device"; }
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
+        (void)cudaGetLastError();
+        GTEST_SKIP() << "no device";
+    }
     (void)cudaGetLastError();
 
     cuda_test::reset_async_allocation_count();
     cuda_test::fail_async_allocation_after(1);
-    void* p1 = nullptr; void* p2 = nullptr;
+    void* p1 = nullptr;
+    void* p2 = nullptr;
     const cudaError_t a = cudaMallocAsync(&p1, 64, nullptr);
     const cudaError_t b = cudaMallocAsync(&p2, 64, nullptr);
     cuda_test::stop_failing_async_allocations();
     EXPECT_EQ(a, cudaSuccess);
     EXPECT_NE(b, cudaSuccess) << "wrapper did not intercept the second allocation";
     EXPECT_EQ(cuda_test::live_async_allocation_count(), 1);
-    if (a == cudaSuccess) cudaFreeAsync(p1, nullptr);
+    if (a == cudaSuccess) {
+        cudaFreeAsync(p1, nullptr);
+    }
     (void)cudaDeviceSynchronize();
 }
