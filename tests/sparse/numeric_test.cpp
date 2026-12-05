@@ -198,7 +198,12 @@ namespace cuda::numeric::test {
     }
 
     TEST(LinearInterpolationTest, CoefficientsDescribeTheSegments) {
-        // Points (0,1), (1,3), (2,7): slopes 2 and 4, intercepts 1 and -1.
+        // Points (0,1), (1,3), (2,7): slopes 2 and 4. The intercepts are on the LOCAL variable
+        // the header documents (t = xv - x[i]), so each segment's constant term is its own left
+        // knot: 1 and 3. It used to hold the global intercept y - slope*x instead, which
+        // coincides with the local one only where x[i] == 0 -- which is exactly the first knot
+        // here, so this case could not tell the two apart for segment 0 and pinned the global
+        // value for segment 1.
         const float x[] = {0.0f, 1.0f, 2.0f};
         const float y[] = {1.0f, 3.0f, 7.0f};
 
@@ -210,9 +215,71 @@ namespace cuda::numeric::test {
         result.coeffs.copy_to(coeffs.data(), coeffs.size());
 
         EXPECT_NEAR(coeffs[0], 2.0f, 1e-5f) << "slope of the first segment";
-        EXPECT_NEAR(coeffs[1], 1.0f, 1e-5f) << "intercept of the first segment";
+        EXPECT_NEAR(coeffs[1], 1.0f, 1e-5f) << "value at the start of the first segment";
         EXPECT_NEAR(coeffs[2], 4.0f, 1e-5f) << "slope of the second segment";
-        EXPECT_NEAR(coeffs[3], -1.0f, 1e-5f) << "intercept of the second segment";
+        EXPECT_NEAR(coeffs[3], 3.0f, 1e-5f) << "value at the start of the second segment";
+    }
+
+    // The layout is documented once and shared with cubic_spline_interpolation next door, whose
+    // constant term is y[i] on the same local variable. linear_interpolation wrote a global
+    // intercept instead, so a caller evaluating the documented formula got the wrong answer for
+    // every segment whose left knot is not zero. Measured with knots x = {1, 2, 3}, y = {10, 20,
+    // 30} and the documented formula evaluated at the shared knot x = 2:
+    //
+    //     documented: coeffs[0] * (2 - 1) + coeffs[1] = 10 * 1 + 0 = 10
+    //     actual y at x = 2                                       = 20
+    //
+    // The two forms differ by slope * x[i], so the error grows with the offset of the domain --
+    // an interpolant over [100, 200] was off by a full hundred times the slope.
+    TEST(LinearInterpolationTest, CoefficientsUseTheLocalVariableTheHeaderDocuments) {
+        // Deliberately not starting at zero: that is the only way to tell the local form from
+        // the global one.
+        const float x[] = {1.0f, 2.0f, 3.0f};
+        const float y[] = {10.0f, 20.0f, 30.0f};
+
+        const auto result = linear_interpolation(x, y, 3);
+        ASSERT_EQ(result.coeffs.size(), 4u);
+
+        std::vector<float> coeffs(4);
+        result.coeffs.copy_to(coeffs.data(), coeffs.size());
+
+        // Segment i evaluated as the header documents it: coeffs[2i] * (xv - x[i]) + coeffs[2i+1].
+        for (size_t i = 0; i + 1 < 3; ++i) {
+            const float at_left = coeffs[i * 2] * 0.0f + coeffs[i * 2 + 1];
+            const float at_right = coeffs[i * 2] * (x[i + 1] - x[i]) + coeffs[i * 2 + 1];
+            EXPECT_NEAR(at_left, y[i], 1e-5f) << "segment " << i << " must reproduce its left knot";
+            EXPECT_NEAR(at_right, y[i + 1], 1e-5f) << "segment " << i << " must reproduce its right knot";
+        }
+
+        // A midpoint of the first segment, to pin the form at a non-knot abscissa too.
+        const float midpoint = 1.5f;
+        const float evaluated = coeffs[0] * (midpoint - x[0]) + coeffs[1];
+        EXPECT_NEAR(evaluated, 15.0f, 1e-5f) << "linear interpolation between (1, 10) and (2, 20) at x = 1.5 is 15";
+    }
+
+    // cubic_spline_interpolation documents and implements the local form. The two interpolants
+    // have to agree on the layout, because a caller switches between them without changing how it
+    // evaluates the coefficients.
+    TEST(LinearInterpolationTest, UsesTheSameLayoutAsTheCubicSpline) {
+        const float x[] = {2.0f, 4.0f, 6.0f};
+        const float y[] = {1.0f, 5.0f, 9.0f};
+
+        const auto linear = linear_interpolation(x, y, 3);
+        const auto spline = cubic_spline_interpolation(x, y, 3);
+        ASSERT_EQ(linear.coeffs.size(), 4u);
+        ASSERT_EQ(spline.coeffs.size(), 12u);
+
+        std::vector<float> linear_coeffs(4);
+        std::vector<float> spline_coeffs(12);
+        linear.coeffs.copy_to(linear_coeffs.data(), linear_coeffs.size());
+        spline.coeffs.copy_to(spline_coeffs.data(), spline_coeffs.size());
+
+        // Both must reproduce the knots from their own layout. The spline's constant term is
+        // coeffs[4i+3]; the linear one must be the same number for the two to be interchangeable.
+        for (size_t i = 0; i + 1 < 3; ++i) {
+            EXPECT_NEAR(spline_coeffs[i * 4 + 3], y[i], 1e-4f) << "the spline's constant term is its left knot's value";
+            EXPECT_NEAR(linear_coeffs[i * 2 + 1], spline_coeffs[i * 4 + 3], 1e-4f) << "segment " << i << ": both interpolants must place the same constant term";
+        }
     }
 
     // Regression: cubic_spline_interpolation had no n < 2 guard, so n == 0 walked off

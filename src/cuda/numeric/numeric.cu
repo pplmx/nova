@@ -286,10 +286,18 @@ namespace cuda::numeric {
             }
         }
 
+        // The coefficients are on the LOCAL variable t = xv - x[i], which is what the header
+        // documents and what cubic_spline_interpolation beside it writes. They used to hold the
+        // global intercept y[i] - slope * x[i], so a caller evaluating the documented formula
+        // got a wrong answer for every segment whose left knot was not zero -- the two forms
+        // differ by slope * x[i]. Measured with x = {1, 2, 3}, y = {10, 20, 30}: the documented
+        // formula evaluates segment 0 at x = 2 to 10, where the data says 20. Keeping x[i]
+        // makes the constant term the segment's own left value, which is what the spline stores
+        // and what makes the two interpolants interchangeable to a caller.
         float* h_coeffs = static_cast<float*>(malloc((n - 1) * 2 * sizeof(float)));
         for (size_t i = 0; i < n - 1; ++i) {
             h_coeffs[i * 2] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-            h_coeffs[i * 2 + 1] = y[i] - h_coeffs[i * 2] * x[i];
+            h_coeffs[i * 2 + 1] = y[i];
         }
 
         CUDA_CHECK(cudaMemcpy(result.coeffs.data(), h_coeffs, (n - 1) * 2 * sizeof(float), cudaMemcpyHostToDevice));
