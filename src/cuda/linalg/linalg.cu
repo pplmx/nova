@@ -176,7 +176,18 @@ namespace cuda::linalg {
     }  // namespace
 
     void svd(const float* A, size_t m, size_t n, SVDResult& result, SVDMode mode) {
-        (void)mode;  // every mode returns the thin factorization (see below)
+        // The mode parameter reached nothing: `(void)mode;` sat here and every mode returned the
+        // thin factorization, so a caller who asked for the FULL decomposition got buffers sized
+        // for the thin one -- U is m*min_dim rather than m*m -- and had no way to notice. A mode
+        // that is accepted and ignored is worse than one that is rejected.
+        //
+        // Thin and Full are implemented below. Randomized is not: it would need a randomized
+        // range finder and a different accuracy contract, so it is reported rather than answered
+        // with a different factorization. This mirrors the signal module, where an unimplemented
+        // BoundaryMode is rejected instead of silently returning the zero-padded result.
+        if (mode == SVDMode::Randomized) {
+            throw std::invalid_argument("svd: SVDMode::Randomized is not implemented; use Thin or Full");
+        }
         const size_t min_dim = (m < n) ? m : n;
         result.U = memory::Buffer<float>(0);
         result.S = memory::Buffer<float>(0);
@@ -200,7 +211,12 @@ namespace cuda::linalg {
         std::vector<float> hA(m * n);
         CUDA_CHECK(cudaMemcpy(hA.data(), A, m * n * sizeof(float), cudaMemcpyDeviceToHost));
 
-        std::vector<float> hU(m * min_dim, 0.0f);
+        // Full asks for the complete left basis, so the working buffer has to hold m columns; the
+        // first min_dim of them receive the singular vectors below, the rest are filled with an
+        // orthonormal basis of the left null space further down.
+        const bool full = (mode == SVDMode::Full);
+        const size_t u_cols = full ? m : min_dim;
+        std::vector<float> hU(m * u_cols, 0.0f);
         std::vector<float> hS(min_dim, 0.0f);
         std::vector<float> hVt(min_dim * n, 0.0f);
 
@@ -233,7 +249,7 @@ namespace cuda::linalg {
                         for (size_t j = 0; j < n; ++j) {
                             acc += hA[i * n + j] * sg.V[j * n + c];
                         }
-                        hU[i * min_dim + k] = acc / hS[k];
+                        hU[i * u_cols + k] = acc / hS[k];
                     }
                 }
                 for (size_t j = 0; j < n; ++j) {
@@ -263,7 +279,7 @@ namespace cuda::linalg {
                 hS[k] = order[k].first;
                 const size_t c = order[k].second;
                 for (size_t i = 0; i < m; ++i) {
-                    hU[i * min_dim + k] = sg.V[i * m + c];
+                    hU[i * u_cols + k] = sg.V[i * m + c];
                 }
                 if (hS[k] > tol) {
                     for (size_t j = 0; j < n; ++j) {
@@ -277,7 +293,46 @@ namespace cuda::linalg {
             }
         }
 
-        result.U = memory::Buffer<float>(m * min_dim);
+        if (full && u_cols > min_dim) {
+            // Complete the basis: Gram-Schmidt each canonical axis against the singular vectors
+            // already placed and against whatever has already been added, keeping only what is
+            // linearly independent. The singular vectors are orthonormal, so this yields an
+            // orthonormal set that spans the same m-dimensional space; the extra columns belong to
+            // the null space of the zero singular values, which is exactly what the full
+            // decomposition adds.
+            size_t next = min_dim;
+            for (size_t axis = 0; axis < m && next < m; ++axis) {
+                std::vector<float> candidate(m, 0.0f);
+                candidate[axis] = 1.0f;
+
+                for (size_t pass = 0; pass < 2; ++pass) {
+                    for (size_t col = 0; col < next; ++col) {
+                        float proj = 0.0f;
+                        for (size_t i = 0; i < m; ++i) {
+                            proj += candidate[i] * hU[i * u_cols + col];
+                        }
+                        for (size_t i = 0; i < m; ++i) {
+                            candidate[i] -= proj * hU[i * u_cols + col];
+                        }
+                    }
+                }
+
+                float norm = 0.0f;
+                for (size_t i = 0; i < m; ++i) {
+                    norm += candidate[i] * candidate[i];
+                }
+                norm = std::sqrt(norm);
+                if (norm < 1e-5f) {
+                    continue;  // this axis is already spanned
+                }
+                for (size_t i = 0; i < m; ++i) {
+                    hU[i * u_cols + next] = candidate[i] / norm;
+                }
+                ++next;
+            }
+        }
+
+        result.U = memory::Buffer<float>(m * u_cols);
         result.S = memory::Buffer<float>(min_dim);
         result.Vt = memory::Buffer<float>(min_dim * n);
         result.U.copy_from(hU.data(), hU.size());

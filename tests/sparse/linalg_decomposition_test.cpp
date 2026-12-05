@@ -66,6 +66,10 @@ namespace cuda::linalg::test {
 
             const float* data() const { return ptr_; }
 
+            /// Copy the device matrix back to host. Used by the SVD mode cases, which compare the
+            /// factorization against the input they handed in.
+            void copy_to(float* host, size_t count) const { cudaMemcpy(host, ptr_, count * sizeof(float), cudaMemcpyDeviceToHost); }
+
         private:
             std::vector<float> data_;
             float* ptr_ = nullptr;
@@ -342,6 +346,97 @@ namespace cuda::linalg::test {
         ASSERT_NO_THROW(cholesky_decomposition(matrix.data(), 2, result));
 
         EXPECT_FALSE(result.is_positive_definite) << "an indefinite matrix must not be reported as factorizable";
+    }
+
+    // svd() takes an SVDMode and reads nothing: `(void)mode;` sat at the top of the function, so all
+    // three modes returned the same thin factorization. A caller asking for the FULL decomposition
+    // got thin buffers -- U sized m*min_dim and Vt sized min_dim*n -- while the enum in the header
+    // promises three different shapes. This is the same class of defect the signal module fixed for
+    // BoundaryMode: a mode that is accepted and ignored is worse than one that is rejected, because
+    // the caller has no way to find out.
+    //
+    // Full and Thin are implemented; Randomized is not, and now says so instead of quietly doing
+    // something else.
+    TEST(SvdModeTest, TheRequestedModeDeterminesTheBufferShapes) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        // 3x2: m > n, so min_dim == 2 and the two modes must differ.
+        DeviceMatrix matrix = {1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+
+        SVDResult thin;
+        ASSERT_NO_THROW(svd(matrix.data(), 3, 2, thin, SVDMode::Thin));
+        EXPECT_EQ(thin.U.size(), 3u * 2u) << "thin U is m x min_dim";
+        EXPECT_EQ(thin.S.size(), 2u) << "thin S holds min_dim values";
+        EXPECT_EQ(thin.Vt.size(), 2u * 2u) << "thin Vt is min_dim x n";
+
+        SVDResult full;
+        ASSERT_NO_THROW(svd(matrix.data(), 3, 2, full, SVDMode::Full));
+        EXPECT_EQ(full.U.size(), 3u * 3u) << "full U is m x m";
+        EXPECT_EQ(full.S.size(), 2u) << "S holds min(m, n) values in either mode";
+        EXPECT_EQ(full.Vt.size(), 2u * 2u) << "full Vt is n x n";
+
+        EXPECT_NE(thin.U.size(), full.U.size()) << "the mode must change something, or it is being ignored";
+    }
+
+    // What Full mode has to add is a complete orthonormal basis: the singular vectors it shares
+    // with Thin, unchanged, plus enough extra columns to span m. This checks the basis directly
+    // rather than reproducing A, so it says nothing about how the input matrix is laid out --
+    // that is a separate question about the header's wording and does not belong in a case about
+    // the mode parameter.
+    TEST(SvdModeTest, TheFullModeAddsOrthonormalColumnsToTheSameSingularVectors) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        // 3x2: full U is 3x3, thin U is 3x2, so full contributes exactly one extra column.
+        DeviceMatrix matrix = {1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+
+        SVDResult thin;
+        SVDResult full;
+        ASSERT_NO_THROW(svd(matrix.data(), 3, 2, thin, SVDMode::Thin));
+        ASSERT_NO_THROW(svd(matrix.data(), 3, 2, full, SVDMode::Full));
+
+        std::vector<float> thin_u(thin.U.size());
+        std::vector<float> full_u(full.U.size());
+        thin.U.copy_to(thin_u.data(), thin_u.size());
+        full.U.copy_to(full_u.data(), full_u.size());
+
+        const size_t m = 3;
+        const size_t thin_cols = 2;
+        const size_t full_cols = 3;
+
+        // The leading columns are the same factorization: Full adds to Thin, it does not replace it.
+        for (size_t i = 0; i < m; ++i) {
+            for (size_t k = 0; k < thin_cols; ++k) {
+                EXPECT_NEAR(full_u[i * full_cols + k], thin_u[i * thin_cols + k], 1e-5f) << "Full must keep the singular vectors at row " << i << " column " << k;
+            }
+        }
+
+        // Every column of the full basis is unit length and orthogonal to every other.
+        for (size_t a = 0; a < full_cols; ++a) {
+            for (size_t b = a; b < full_cols; ++b) {
+                float dot = 0.0f;
+                for (size_t i = 0; i < m; ++i) {
+                    dot += full_u[i * full_cols + a] * full_u[i * full_cols + b];
+                }
+                const float expected = (a == b) ? 1.0f : 0.0f;
+                EXPECT_NEAR(dot, expected, 1e-4f) << "columns " << a << " and " << b << " of the full basis";
+            }
+        }
+    }
+
+    TEST(SvdModeTest, RandomizedIsRejectedRatherThanSilentlyThin) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        DeviceMatrix matrix = {1.0f, 0.0f, 0.0f, 1.0f};
+        SVDResult result;
+
+        EXPECT_THROW(svd(matrix.data(), 2, 2, result, SVDMode::Randomized), std::invalid_argument)
+            << "an unimplemented mode must be reported, not silently answered with a different one";
     }
 
 }  // namespace cuda::linalg::test
