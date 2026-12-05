@@ -55,6 +55,19 @@ namespace cuda::performance::dashboard {
 
         struct KernelSection {
             size_t kernel_count {0};
+
+            /// The three fields below have no writer and no reader.
+            ///
+            /// `add_kernel_count(size_t)` is the only mutator this class offers for the kernel
+            /// section, and it sets kernel_count alone; to_data() and to_json() emit that one
+            /// field. A scan of src/, include/ and tests/ finds each of these three names in this
+            /// declaration and nowhere else, so they cannot be anything but zero.
+            ///
+            /// They are left in place rather than deleted because removing a field from a public
+            /// struct is an interface decision: either something was meant to fill them (in which
+            /// case the missing mutator is the thing to add) or they are leftovers (in which case
+            /// deleting them is the cleanup). Both answers belong to whoever owns the dashboard's
+            /// reported fields. What they must not do meanwhile is read as populated data.
             double total_latency_us {0.0};
             double average_occupancy {0.0};
             double peak_throughput_gflops {0.0};
