@@ -141,6 +141,35 @@ namespace cuda::observability::test {
         EXPECT_NE(json.find("exclusive-probe"), std::string::npos);
     }
 
+    // Every exported record carries ph "X", which is Chrome's COMPLETE event: by the format's
+    // definition it carries its own "dur". The writer emitted that field only when the duration was
+    // positive:
+    //
+    //     if (e.dur > 0) { file << "  \"dur\": " << e.dur << ",\n"; }
+    //
+    // so an event measured as exactly zero -- which record_event(name, cat, 0) produces on purpose,
+    // and which a begin/end pair taken in the same nanosecond produces by accident -- was written
+    // without a duration while still claiming to be complete. A trace consumer reading an "X"
+    // record with no "dur" has no length to draw.
+    //
+    // The existing duration case never reach zero: it times real work, so `dur > 0` always held.
+    TEST_F(TimelineTest, AZeroDurationIsStillExportedAsADuration) {
+        auto& timeline = TimelineExporter::instance();
+        timeline.clear();
+        timeline.record_event("instant", "gpu", 0);
+
+        const std::string path = "/tmp/nova_timeline_zero_dur.json";
+        ASSERT_TRUE(timeline.export_to_file(path));
+        std::ifstream in(path);
+        ASSERT_TRUE(in.good());
+        std::ostringstream buffer;
+        buffer << in.rdbuf();
+        const std::string json = buffer.str();
+
+        EXPECT_NE(json.find("\"ph\": \"X\""), std::string::npos) << "the record is still a complete event: " << json;
+        EXPECT_NE(json.find("\"dur\": 0"), std::string::npos) << "a complete event needs its duration even when it is zero: " << json;
+    }
+
     TEST_F(TimelineTest, ClearResetsEventCount) {
         NOVA_TIMELINE_SCOPED("test", "cat");
         EXPECT_EQ(TimelineExporter::instance().event_count(), 1);

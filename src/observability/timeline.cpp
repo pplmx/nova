@@ -127,9 +127,12 @@ namespace cuda::observability {
             file << "    \"name\": \"" << escape_json_string(e.name) << "\",\n";
             file << "    \"cat\": \"" << escape_json_string(e.cat) << "\",\n";
             file << "    \"ts\": " << e.ts << ",\n";
-            if (e.dur > 0) {
-                file << "    \"dur\": " << e.dur << ",\n";
-            }
+            // Always written, including when it is zero. Every record here carries ph "X" --
+            // Chrome's COMPLETE event -- which is defined as having its own duration. Writing the
+            // field only for positive values produced "X" records with no length at all for a
+            // duration of exactly zero, which record_event(name, cat, 0) asks for on purpose and a
+            // begin/end pair taken in the same nanosecond produces by accident.
+            file << "    \"dur\": " << e.dur << ",\n";
             file << "    \"pid\": " << e.pid << ",\n";
             file << "    \"tid\": " << e.tid << ",\n";
             file << "    \"ph\": \"" << e.ph << "\"\n";
