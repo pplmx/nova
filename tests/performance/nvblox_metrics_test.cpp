@@ -390,6 +390,27 @@ namespace cuda::performance::test {
         BandwidthAggregator bw_agg_;
     };
 
+    // Both accessors guard the empty case, and nothing exercises it. The guard in get_peak() is the
+    // load-bearing one: without it the body is
+    //
+    //     return *std::max_element(samples_.begin(), samples_.end());
+    //
+    // which dereferences end() on an empty vector -- undefined behaviour, not merely a wrong number.
+    // get_average() would divide by zero through compute_mean() and return NaN.
+    //
+    // Measured by mutation: removing either guard left every aggregator and metric case green, because
+    // the existing cases only ever hold samples.
+    TEST_F(MetricAggregatorTest, AnEmptyAggregatorReportsZeroRatherThanReadingPastTheEnd) {
+        EXPECT_EQ(ai_agg_.get_average(), 0.0) << "an aggregator with no samples must report 0, not NaN";
+        EXPECT_EQ(ai_agg_.get_peak(), 0.0) << "get_peak() dereferences max_element()'s result; on an empty vector that is end()";
+
+        // The same after a reset, which is how every batch starts.
+        ai_agg_.add_sample(1024, 64);
+        ai_agg_.reset();
+        EXPECT_EQ(ai_agg_.get_average(), 0.0);
+        EXPECT_EQ(ai_agg_.get_peak(), 0.0);
+    }
+
     TEST_F(MetricAggregatorTest, ArithmeticIntensity) {
         ai_agg_.add_sample(1024, 64);
         ai_agg_.add_sample(2048, 128);
