@@ -100,7 +100,6 @@ namespace cuda::observability {
         TimelineExporter& operator=(const TimelineExporter&) = delete;
 
         int64_t get_timestamp_ns();
-        std::string escape_json_string(const std::string& s);
 
         mutable std::mutex mutex_;
         std::vector<ChromeTraceEvent> events_;

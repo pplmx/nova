@@ -1,3 +1,4 @@
+#include <cuda/utility/json_escape.h>
 #include "cuda/observability/timeline.h"
 
 #include <chrono>
@@ -20,45 +21,6 @@ namespace cuda::observability {
         auto now = std::chrono::system_clock::now();
         auto epoch = now.time_since_epoch();
         return std::chrono::duration_cast<std::chrono::nanoseconds>(epoch).count();
-    }
-
-    std::string TimelineExporter::escape_json_string(const std::string& s) {
-        std::string result;
-        result.reserve(s.size());
-        for (char c : s) {
-            switch (c) {
-                case '"':
-                    result += "\\\"";
-                    break;
-                case '\\':
-                    result += "\\\\";
-                    break;
-                case '\b':
-                    result += "\\b";
-                    break;
-                case '\f':
-                    result += "\\f";
-                    break;
-                case '\n':
-                    result += "\\n";
-                    break;
-                case '\r':
-                    result += "\\r";
-                    break;
-                case '\t':
-                    result += "\\t";
-                    break;
-                default:
-                    if ('\x00' <= c && c <= '\x1f') {
-                        std::ostringstream oss;
-                        oss << "\\u" << std::hex << std::setw(4) << std::setfill('0') << (int)c;
-                        result += oss.str();
-                    } else {
-                        result += c;
-                    }
-            }
-        }
-        return result;
     }
 
     void TimelineExporter::begin_event(const char* name, const char* category) {
@@ -124,8 +86,8 @@ namespace cuda::observability {
         for (size_t i = 0; i < events_.size(); ++i) {
             const auto& e = events_[i];
             file << "  {\n";
-            file << "    \"name\": \"" << escape_json_string(e.name) << "\",\n";
-            file << "    \"cat\": \"" << escape_json_string(e.cat) << "\",\n";
+            file << "    \"name\": \"" << cuda::utility::escape_json_string(e.name) << "\",\n";
+            file << "    \"cat\": \"" << cuda::utility::escape_json_string(e.cat) << "\",\n";
             file << "    \"ts\": " << e.ts << ",\n";
             // Always written, including when it is zero. Every record here carries ph "X" --
             // Chrome's COMPLETE event -- which is defined as having its own duration. Writing the

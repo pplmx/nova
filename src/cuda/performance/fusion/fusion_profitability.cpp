@@ -1,3 +1,4 @@
+#include <cuda/utility/json_escape.h>
 #include <cuda/performance/fusion/fusion_profitability.h>
 
 #include <algorithm>
@@ -76,69 +77,18 @@ namespace cuda::performance::fusion {
         profitability_score_ = speedup;
     }
 
-    namespace {
-
-        /// Escape a string so it can be written between the quotes of a JSON value.
-        ///
-        /// Four fields of to_json() are caller-supplied strings -- pattern name, description,
-        /// confidence label and suggestion -- and every one was streamed between quotes raw. The
-        /// pattern name and description come from the FusionPattern handed to FusionOpportunity,
-        /// whose constructor is public; the suggestion has a public setter. A quote in any of them
-        /// produced a document that is not JSON, and nothing reported it, because to_json() hands
-        /// back a string the caller has no way to validate.
-        std::string escape_json_string(const std::string& s) {
-            std::string result;
-            result.reserve(s.size());
-            for (const char c : s) {
-                switch (c) {
-                    case '"':
-                        result += "\\\"";
-                        break;
-                    case '\\':
-                        result += "\\\\";
-                        break;
-                    case '\b':
-                        result += "\\b";
-                        break;
-                    case '\f':
-                        result += "\\f";
-                        break;
-                    case '\n':
-                        result += "\\n";
-                        break;
-                    case '\r':
-                        result += "\\r";
-                        break;
-                    case '\t':
-                        result += "\\t";
-                        break;
-                    default:
-                        if (c >= '\x00' && c <= '\x1f') {
-                            std::ostringstream esc;
-                            esc << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c);
-                            result += esc.str();
-                        } else {
-                            result += c;
-                        }
-                }
-            }
-            return result;
-        }
-
-    }  // namespace
-
     std::string FusionRecommendation::to_json() const {
         std::ostringstream oss;
         oss << "{\n";
-        oss << "  \"pattern\": \"" << escape_json_string(pattern_name_) << "\",\n";
-        oss << "  \"description\": \"" << escape_json_string(description_) << "\",\n";
-        oss << "  \"confidence\": \"" << escape_json_string(to_string(confidence_)) << "\",\n";
+        oss << "  \"pattern\": \"" << utility::escape_json_string(pattern_name_) << "\",\n";
+        oss << "  \"description\": \"" << utility::escape_json_string(description_) << "\",\n";
+        oss << "  \"confidence\": \"" << utility::escape_json_string(to_string(confidence_)) << "\",\n";
         oss << "  \"profitability_score\": " << std::fixed << std::setprecision(3) << profitability_score_ << ",\n";
         oss << "  \"before_latency_us\": " << before_latency_us_ << ",\n";
         oss << "  \"after_latency_us\": " << after_latency_us_ << ",\n";
         oss << "  \"latency_saved_us\": " << latency_saved_us_ << ",\n";
         oss << "  \"speedup_factor\": " << std::fixed << std::setprecision(2) << speedup_factor_ << ",\n";
-        oss << "  \"suggestion\": \"" << escape_json_string(suggestion_) << "\"\n";
+        oss << "  \"suggestion\": \"" << utility::escape_json_string(suggestion_) << "\"\n";
         oss << "}";
         return oss.str();
     }

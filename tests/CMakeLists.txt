@@ -138,6 +138,7 @@ add_executable(nova-tests
     sparse/ilu_preconditioner_test.cpp
     sparse/hyb_matrix_test.cpp
     sparse/header_self_containment_test.cpp
+    sparse/json_escape_test.cpp
     sparse/benchmark_dequantization_test.cpp
     sparse/declared_but_unimplemented_test.cpp
     sparse/documented_examples_test.cpp

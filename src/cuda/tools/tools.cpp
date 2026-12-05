@@ -1,3 +1,4 @@
+#include <cuda/utility/json_escape.h>
 #include "cuda/tools/bank_conflict_analyzer.h"
 #include "cuda/tools/timeline_visualizer.h"
 #include "cuda/performance/device_info.h"
@@ -9,58 +10,6 @@
 #include <stdexcept>
 
 namespace cuda::tools {
-
-    namespace {
-
-        /// Escape a string so it can be written between the quotes of a JSON value.
-        ///
-        /// Both exporters below wrote event names straight into the document. A name holding a
-        /// quote ended the value early, a backslash started an escape sequence JSON never asked
-        /// for, and a newline split the object across lines -- the file then does not parse, and
-        /// neither writer reported anything because both return void. Measured with the name
-        /// `quote"inside\and<newline>newline`: the exporter emitted the three raw and the result
-        /// is not JSON. The sibling exporter in src/observability/timeline.cpp escapes every
-        /// string it writes; this mirrors that escaping rather than inventing a second one.
-        std::string escape_json_string(const std::string& s) {
-            std::string result;
-            result.reserve(s.size());
-            for (const char c : s) {
-                switch (c) {
-                    case '"':
-                        result += "\\\"";
-                        break;
-                    case '\\':
-                        result += "\\\\";
-                        break;
-                    case '\b':
-                        result += "\\b";
-                        break;
-                    case '\f':
-                        result += "\\f";
-                        break;
-                    case '\n':
-                        result += "\\n";
-                        break;
-                    case '\r':
-                        result += "\\r";
-                        break;
-                    case '\t':
-                        result += "\\t";
-                        break;
-                    default:
-                        if (c >= '\x00' && c <= '\x1f') {
-                            std::ostringstream oss;
-                            oss << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c);
-                            result += oss.str();
-                        } else {
-                            result += c;
-                        }
-                }
-            }
-            return result;
-        }
-
-    }  // namespace
 
     BankConflictResult analyze_bank_conflicts(const void* shared_mem_ptr, size_t data_size, const BankConflictConfig& config) {
         BankConflictResult result;
@@ -360,9 +309,9 @@ namespace cuda::tools {
         for (size_t i = 0; i < traces.size(); ++i) {
             const auto& t = traces[i];
             file << "  {\n";
-            file << "    \"name\": \"" << escape_json_string(t.name) << "\",\n";
-            file << "    \"cat\": \"" << escape_json_string(t.cat) << "\",\n";
-            file << "    \"ph\": \"" << escape_json_string(t.ph) << "\",\n";
+            file << "    \"name\": \"" << utility::escape_json_string(t.name) << "\",\n";
+            file << "    \"cat\": \"" << utility::escape_json_string(t.cat) << "\",\n";
+            file << "    \"ph\": \"" << utility::escape_json_string(t.ph) << "\",\n";
             file << "    \"pid\": " << t.pid << ",\n";
             file << "    \"tid\": " << t.tid << ",\n";
             file << "    \"ts\": " << t.ts << ",\n";
@@ -390,7 +339,7 @@ namespace cuda::tools {
         for (size_t i = 0; i < traces.size(); ++i) {
             const auto& t = traces[i];
             file << "    {\n";
-            file << "      \"name\": \"" << escape_json_string(t.name) << "\",\n";
+            file << "      \"name\": \"" << utility::escape_json_string(t.name) << "\",\n";
             file << "      \"duration_ms\": " << std::fixed << std::setprecision(3) << (t.dur / 1000.0) << "\n";
             file << "    }";
             if (i < traces.size() - 1) {
