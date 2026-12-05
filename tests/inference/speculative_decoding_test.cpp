@@ -13,6 +13,19 @@ namespace cuda::inference {
             config.max_model_len = 2048;
             config.block_size = 16;
             config.num_gpu_blocks = 32;
+            // Without this the block geometry is BlockManagerConfig's PRODUCTION default -- 32
+            // heads, head_dim 128, 32 layers, 4096 blocks -- which backs
+            // 4096 * 16 * 32 * 128 * 32 * 2 * 4B = 68.7 GiB and was allocated per process. On a
+            // host where that much is not free the constructor throws and every case in this
+            // suite skips, which is what happened here: the whole suite reported SKIPPED and the
+            // guard below turned a real allocation failure into "no test ran".
+            //
+            // Only num_gpu_blocks was set, and that is not what sizes the KV cache. The geometry
+            // is, and a unit-test-sized one is about 1 MiB: 4 heads, head_dim 64, 1 layer,
+            // 1024 blocks. This is the same fix tests/inference/block_manager_edge_test.cpp got in
+            // 04434b5; this suite was simply missed.
+            config.kv_cache_config = memory::KVCacheAllocatorConfig {
+                .num_heads = 4, .head_dim = 64, .block_size_tokens = 16, .num_blocks = 1024, .num_layers = 1, .eviction_threshold_pct = 10, .enable_prefix_caching = true};
             try {
                 block_manager = std::make_unique<BlockManager>(config);
             } catch (const std::exception&) {
