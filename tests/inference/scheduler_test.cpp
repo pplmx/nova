@@ -147,6 +147,66 @@ namespace cuda::inference::test {
         EXPECT_EQ(seq_after->num_tokens, tokens_before + 1);
     }
 
+    // on_token_generated() is the entry point a decode loop calls once per generated token, and
+    // nothing tested it -- the case named TokenGenerated beside this one only calls
+    // append_tokens() directly, so it never touches the scheduler method.
+    //
+    // The method reported a length to the SequenceManager computed as seq->num_tokens + 1, but it
+    // never advanced num_tokens itself: append_tokens() was not called, so every later call
+    // recomputed 0 + 1. It then compared the STALE num_tokens against max_tokens, so a sequence
+    // asked for 64 tokens and handed 64 generated ones stayed Running forever. Measured before the
+    // fix: after max_tokens calls the finished count was 0.
+    TEST_F(SchedulerTest, GeneratingMaxTokensCompletesTheSequence) {
+        auto scheduler = std::make_unique<Scheduler>(config_);
+
+        const int max_tokens = 8;
+        const int64_t seq_id = scheduler->add_request(max_tokens);
+        scheduler->get_batch();
+
+        for (int i = 0; i < max_tokens; ++i) {
+            scheduler->on_token_generated(seq_id);
+        }
+
+        EXPECT_EQ(scheduler->get_sequence_manager().get_num_finished_sequences(), 1u) << "a sequence that generated its max_tokens is finished";
+        EXPECT_EQ(scheduler->get_sequence_manager().get_num_active_sequences(), 0u);
+    }
+
+    // The count has to advance one per call, or the completion test above could pass on a bound
+    // that happens to coincide. Read it back from the BlockManager, which is the owner.
+    TEST_F(SchedulerTest, EachGeneratedTokenAdvancesTheTokenCount) {
+        auto scheduler = std::make_unique<Scheduler>(config_);
+
+        const int64_t seq_id = scheduler->add_request(64);
+        scheduler->get_batch();
+
+        for (int expected = 1; expected <= 5; ++expected) {
+            scheduler->on_token_generated(seq_id);
+
+            const auto* seq = scheduler->get_block_manager().get_sequence(seq_id);
+            ASSERT_NE(seq, nullptr);
+            EXPECT_EQ(seq->num_tokens, expected) << "after " << expected << " generated tokens";
+        }
+    }
+
+    // One token short of max_tokens is not the end: only reaching it finishes the sequence.
+    TEST_F(SchedulerTest, TheLastTokenCompletesAndTheOneBeforeDoesNot) {
+        auto scheduler = std::make_unique<Scheduler>(config_);
+
+        const int max_tokens = 4;
+        const int64_t seq_id = scheduler->add_request(max_tokens);
+        scheduler->get_batch();
+
+        for (int i = 0; i < max_tokens - 1; ++i) {
+            scheduler->on_token_generated(seq_id);
+        }
+        EXPECT_EQ(scheduler->get_sequence_manager().get_num_finished_sequences(), 0u) << max_tokens - 1 << " of " << max_tokens << " tokens is not complete";
+        EXPECT_EQ(scheduler->get_sequence_manager().get_state(seq_id), SequenceState::Running);
+
+        scheduler->on_token_generated(seq_id);
+        EXPECT_EQ(scheduler->get_sequence_manager().get_num_finished_sequences(), 1u);
+        EXPECT_EQ(scheduler->get_sequence_manager().get_state(seq_id), SequenceState::Finished);
+    }
+
     TEST_F(SchedulerTest, MultipleBatches) {
         auto scheduler = std::make_unique<Scheduler>(config_);
 

@@ -239,16 +239,42 @@ namespace cuda::inference {
     }
 
     inline void Scheduler::on_token_generated(int64_t seq_id) {
-        auto length_it = seq_manager_.config().max_sequence_length;
-        (void)length_it;
+        // This never advanced anything: it read the sequence's CURRENT token count, reported that
+        // plus one to the SequenceManager, and compared the stale count against max_tokens. The
+        // sequence's own count was the BlockManager's, and nothing here appended to it, so every
+        // call recomputed 0 + 1 and the completion test could never become true -- a sequence
+        // asked for N tokens and handed N generated ones stayed Running for the life of the
+        // process. Measured before the fix: after max_tokens calls to this method, the finished
+        // count was 0 and the active count was 1.
+        //
+        // append_tokens() is the owner of that count: it advances num_tokens and grows the block
+        // table, and it refuses to run past max_tokens. The stale read also had a second effect
+        // worth naming -- it wrote a number into the SequenceManager that disagreed with the
+        // BlockManager's, so the two views of the same sequence could not be reconciled.
+        const Sequence* seq = block_manager_.get_sequence(seq_id);
+        if (seq == nullptr) {
+            return;
+        }
 
-        auto seq = block_manager_.get_sequence(seq_id);
-        if (seq) {
-            seq_manager_.update_sequence(seq_id, seq->num_tokens + 1);
+        // Already at the limit: there is nothing left to append, and append_tokens() would throw.
+        // This is the state a decode loop reaches after it has taken its last token.
+        if (seq->num_tokens >= seq->max_tokens) {
+            on_sequence_complete(seq_id);
+            return;
+        }
 
-            if (seq->num_tokens >= seq->max_tokens) {
-                on_sequence_complete(seq_id);
-            }
+        block_manager_.append_tokens(seq_id, 1);
+
+        // Re-read rather than reuse `seq`: the pointer stays valid, but the count it points at is
+        // the thing that just changed, and reading it back is what makes the two agree.
+        const Sequence* updated = block_manager_.get_sequence(seq_id);
+        if (updated == nullptr) {
+            return;
+        }
+        seq_manager_.update_sequence(seq_id, updated->num_tokens);
+
+        if (updated->num_tokens >= updated->max_tokens) {
+            on_sequence_complete(seq_id);
         }
     }
 
