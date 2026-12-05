@@ -280,16 +280,15 @@ namespace cuda::tools {
         }
 
         for (const auto& event : events_) {
-            TraceEvent trace;
-            trace.name = event.name;
-            trace.cat = event.bytes_transferred > 0 ? "memory" : "kernel";
-            trace.ph = "X";
-            trace.pid = 1;
-            trace.tid = 0;
-
+            // Built as one aggregate initialiser rather than field by field. gcc at -O3 reports
+            // "'*(const size_t*)((char*)&trace +56)' may be used uninitialized" when the fields
+            // are assigned individually: that offset is the padding between the three
+            // std::strings and the first int, and the compiler's analysis loses track of it
+            // across the string assignments. Assigning them all in the declaration lets it see
+            // the whole object is initialised.
             long long start_us = std::chrono::duration_cast<std::chrono::microseconds>(event.cpu_start.time_since_epoch()).count();
-            trace.ts = start_us - base_ts;
-            trace.dur = static_cast<long long>(event.gpu_duration_ms * 1000);
+            const TraceEvent trace {
+                event.name, event.bytes_transferred > 0 ? "memory" : "kernel", "X", 1, 0, start_us - base_ts, static_cast<long long>(event.gpu_duration_ms * 1000)};
 
             traces.push_back(trace);
         }
