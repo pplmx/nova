@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+
+#include <type_traits>
 #include <cuda/sparse/preconditioner.hpp>
 #include <cuda/sparse/matrix.hpp>
 #include <vector>
@@ -59,8 +61,17 @@ namespace nova {
                 }
             };
 
+            // Constructing and discarding an object asserts nothing: the case cannot fail, and
+            // a class that stopped being default-constructible would fail the build instead of
+            // this test. The property worth pinning is the trait, which a compile-time assert
+            // can state and enforce.
             TEST_F(ILUPreconditionerTest, DefaultConstructor) {
+                static_assert(std::is_default_constructible_v<ILUPreconditioner<double>>,
+                              "ILUPreconditioner must stay default-constructible: the interface declares "
+                              "one and callers reach it through the Preconditioner base");
+                static_assert(std::is_base_of_v<Preconditioner<double>, ILUPreconditioner<double>>, "it is a Preconditioner, and setup()/apply() are called through that base");
                 ILUPreconditioner<double> prec;
+                (void)prec;
             }
 
             // ILU is not implemented: setup and both apply overloads fail fast with a
