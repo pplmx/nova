@@ -9,12 +9,12 @@ Scope: `include/` and `src/` as of the commit that adds this file. Numbers move;
 
 ## Size
 
-| Measure                       | Value                    | How to reproduce                                                                           |
-| ----------------------------- | ------------------------ | ------------------------------------------------------------------------------------------ |
-| Product code                  | 55,128 lines / 314 files | `find include src -name '*.h*' -o -name '*.cpp' -o -name '*.cu' \| xargs wc -l \| tail -1` |
-| Test code                     | 62,717 lines             | `find tests -name '*.c*' \| xargs wc -l \| tail -1`                                        |
-| Modules under `include/cuda/` | 35                       | `ls -d include/cuda/*/ \| wc -l`                                                           |
-| Test cases                    | 2,646                    | `ctest --test-dir build-ninja -N \| tail -1`                                               |
+| Measure                       | Value             | How to reproduce                                                                           |
+| ----------------------------- | ----------------- | ------------------------------------------------------------------------------------------ |
+| Product code                  | 57,351 lines      | `find include src -name '*.h*' -o -name '*.cpp' -o -name '*.cu' \| xargs wc -l \| tail -1` |
+| Test code                     | 67,961 lines      | `find tests -name '*.c*' \| xargs wc -l \| tail -1`                                        |
+| Modules under `include/cuda/` | 36                | `ls -d include/cuda/*/ \| wc -l`                                                           |
+| Test cases                    | 2,820             | `ctest --test-dir build-ninja -N \| tail -1`                                               |
 
 Tests outweigh product code. That is the single most important number here: it means the tree is
 cheap to change, which is what makes the rest of this document actionable rather than theoretical.

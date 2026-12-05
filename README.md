@@ -28,7 +28,7 @@ cmake --build build --parallel
 > translation unit. Nova declares its types inside `namespace cuda::`, and libcu++ also defines
 > `cuda::std`, so a libcu++ include that comes first makes unqualified `std::` inside Nova resolve to
 > `cuda::std` and the header stops compiling. See [docs/include-order.md](docs/include-order.md) for
-> the reproduction, the scope (99 of 177 headers) and the workaround.
+> the reproduction, how many headers are affected, and the workaround.
 
 ### Basic Sparse Matrix-Vector Multiply
 
@@ -295,7 +295,7 @@ The v2.x release adds production features for inference and scientific computing
 
 ## Testing
 
-**2808 registered tests across multiple test suites:**
+**2820 registered tests across multiple test suites:**
 
 ```sh
 # Full test suite

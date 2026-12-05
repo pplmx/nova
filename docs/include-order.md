@@ -86,6 +86,10 @@ way, across 13 modules -- `performance` (13), `nccl`
 `inference` (4), `pipeline` (3), and others. Counted by compiling each header with
 `#include <cuda/std/cstdint>` placed before it.
 
+Both numbers are from that measurement. `include/` now holds 175 headers, so the ratio has moved
+slightly since; re-run the compilation sweep to refresh both figures together rather than updating
+one and leaving the other.
+
 The same shadowing is why the `ci` preset's unity build fails; see
 [build-performance.md](build-performance.md#the-ci-preset-currently-fails-to-build).
 
