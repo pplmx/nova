@@ -630,17 +630,27 @@ namespace cuda::inference::test {
     }
 
     TEST_F(DynamicBlockSizingTest, ForwardBatchWithDifferentBlockSizes) {
+        // Both configs need the per-block geometry as well as the block counts. Setting only
+        // num_blocks leaves heads/head_dim/layers at BlockManagerConfig's production defaults
+        // (32 x 128 x 32), which backs 128 * 16 * 32 * 128 * 32 * 2 * 4B = 2.1 GiB for config16 and
+        // the same for config32 -- allocated up front, twice, in one case. Where that does not fit,
+        // the constructor throws "CUDA error: out of memory" from buffer-inl.h and this single case
+        // fails while the rest of the suite (which uses small_block_manager_config()) passes.
+        //
+        // The subject here is that two managers with DIFFERENT block sizes can each forward a batch,
+        // so the geometry has to differ only in block_size / block_size_tokens.
         BlockManagerConfig config16;
         config16.block_size = 16;
         config16.num_gpu_blocks = 256;
-        config16.kv_cache_config.num_blocks = 128;
+        config16.kv_cache_config = memory::KVCacheAllocatorConfig {
+            .num_heads = 4, .head_dim = 64, .block_size_tokens = 16, .num_blocks = 128, .num_layers = 1, .eviction_threshold_pct = 10, .enable_prefix_caching = true};
         auto manager16 = std::make_unique<BlockManager>(config16);
 
         BlockManagerConfig config32;
         config32.block_size = 32;
         config32.num_gpu_blocks = 256;
-        config32.kv_cache_config.block_size_tokens = 32;
-        config32.kv_cache_config.num_blocks = 64;
+        config32.kv_cache_config = memory::KVCacheAllocatorConfig {
+            .num_heads = 4, .head_dim = 64, .block_size_tokens = 32, .num_blocks = 64, .num_layers = 1, .eviction_threshold_pct = 10, .enable_prefix_caching = true};
         auto manager32 = std::make_unique<BlockManager>(config32);
 
         manager16->create_sequence(1, 64);

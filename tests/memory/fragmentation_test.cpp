@@ -6,12 +6,22 @@ namespace cuda::memory {
     class FragmentationTest : public ::testing::Test {
     protected:
         void SetUp() override {
+            // Unit-test-sized geometry, not the production shape: 32 heads x head_dim 128 x 32
+            // layers over 256 blocks backs 256 * 16 * 32 * 128 * 32 * 2 * 4B = 4.3 GiB, which the
+            // allocator takes up front. On a host where another process holds most of each card
+            // that throws "CUDA error: out of memory" from buffer-inl.h in SetUp() and every case
+            // here fails before reaching its subject.
+            //
+            // Fragmentation is a property of the free list, not of the per-block geometry, so
+            // shrinking heads/head_dim/layers changes nothing these cases measure. Same reduction
+            // as streaming_cache_test.cpp, block_manager_edge_test.cpp and
+            // speculative_decoding_test.cpp.
             KVCacheAllocatorConfig config {
-                .num_heads = 32,
-                .head_dim = 128,
+                .num_heads = 4,
+                .head_dim = 64,
                 .block_size_tokens = 16,
                 .num_blocks = 256,
-                .num_layers = 32,
+                .num_layers = 1,
             };
             allocator = std::make_unique<KVCacheAllocator>(config);
         }
