@@ -58,6 +58,26 @@ namespace nova {
 
             NOVA_HD uint8_t to_bits() const { return value; }
 
+            /// This encoding is NOT OCP FP8 E4M3, and the difference is easy to trip over.
+            ///
+            /// OCP E4M3 uses exponent 15 for finite values and spends only the all-ones mantissa on
+            /// NaN, so its range runs to 448:
+            ///
+            ///     OCP          0x78..0x7E = 256..448 finite, 0x7F = NaN, no infinity at all
+            ///     this file    0x7C = inf, 0x7D = NaN, and 240 is the largest finite value
+            ///
+            /// Everything from 256 to 448 is therefore unrepresentable here and saturates to
+            /// infinity. Measured: 256, 288, 320, 352, 384, 416 and 448 all encode as 0x7C and
+            /// decode as inf. A caller that assumes the OCP layout -- a reasonable assumption given
+            /// the E4M3 name -- will see infinities where it expected finite values in the top
+            /// binade, and its guard for `x > 448` will never fire.
+            ///
+            /// This is a deliberate encoding, not a bug being excused: fp8_kernels_test.cpp pins
+            /// the saturation behaviour ("the format saturates to infinity rather than clamping to a
+            /// finite value"), and code outside this header reads POS_INF and NAN_VAL. Changing it
+            /// would change what every quantised tensor means, so it needs a decision about the
+            /// format rather than a fix. What was missing is this note: the constants below carried
+            /// no explanation anywhere in the tree except one test comment about a different case.
             static constexpr uint8_t POS_INF = 0x7C;
             static constexpr uint8_t NEG_INF = 0xFC;
             static constexpr uint8_t NAN_VAL = 0x7D;

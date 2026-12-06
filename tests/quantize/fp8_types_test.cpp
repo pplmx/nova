@@ -86,10 +86,41 @@ namespace nova {
                 EXPECT_EQ(static_cast<float>(val), -0.0f);
             }
 
+            // This case used to assert only `EXPECT_GE(recovered, MIN_NORMAL)`, which an infinity
+            // satisfies -- so it passed for a value saturated to inf and could not have noticed a
+            // wrong answer. It now pins what saturating past the top of the range actually does.
             TEST_F(FP8TypesTest, E4M3OverflowClamping) {
                 FP8E4M3 val(FP8E4M3::MAX_NORMAL * 2.0f);
                 float recovered = static_cast<float>(val);
-                EXPECT_GE(recovered, FP8E4M3::MIN_NORMAL);
+                EXPECT_TRUE(std::isinf(recovered)) << "past the top of the range this encoding saturates to infinity, not to a finite value; got " << recovered;
+                EXPECT_FALSE(std::signbit(recovered)) << "a positive overflow stays positive";
+            }
+
+            // The exact boundary of this file's encoding, which is not OCP E4M3's.
+            //
+            // OCP E4M3 keeps exponent 15 for finite values and spends only the all-ones mantissa on
+            // NaN, so it reaches 448. This encoding spends 0x7C on infinity and 0x7D on NaN, which
+            // makes 240 the largest finite value; everything from 256 to 448 saturates to inf.
+            //
+            // Pinning both sides means the divergence is a checked fact rather than something a
+            // reader has to derive from the constants. Measured: 240 encodes as 0x77 and decodes
+            // back exactly, while 256, 288, 320, 352, 384, 416 and 448 all encode as POS_INF.
+            TEST_F(FP8TypesTest, E4M3TopOfRangeIsTwoFortyNotTheOcpFourFortyEight) {
+                EXPECT_FLOAT_EQ(FP8E4M3::MAX_NORMAL, 240.0f);
+
+                // The largest finite value round-trips.
+                const FP8E4M3 top(240.0f);
+                EXPECT_EQ(top.to_bits(), 0x77u) << "240 is exponent 14, mantissa 7";
+                EXPECT_FLOAT_EQ(static_cast<float>(top), 240.0f);
+                EXPECT_FLOAT_EQ(static_cast<float>(FP8E4M3::from_bits(0x77)), 240.0f) << "and the decoder agrees";
+
+                // Every representable-in-OCP value above it saturates here instead.
+                for (const float ocp_value : {256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f}) {
+                    const FP8E4M3 q(ocp_value);
+                    EXPECT_EQ(q.to_bits(), FP8E4M3::POS_INF) << ocp_value << " is finite in OCP E4M3 and must saturate to POS_INF in this encoding, but encoded as 0x" << std::hex
+                                                             << static_cast<unsigned>(q.to_bits());
+                    EXPECT_TRUE(std::isinf(static_cast<float>(q)));
+                }
             }
 
             TEST_F(FP8TypesTest, E4M3SmallValueHandling) {
