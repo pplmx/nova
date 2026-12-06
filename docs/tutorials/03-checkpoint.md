@@ -127,9 +127,11 @@ manager.initialize(backend, nullptr);
 
 Checkpoints are written atomically to prevent corruption:
 
-```cpp
-manager.set_atomic_writes(true);
-```
+Not configurable. CheckpointManager writes each checkpoint through its
+StorageBackend, and atomicity is the backend's concern rather than a per-manager
+flag -- `FileStorageBackend` writes and then renames. There is no
+`set_atomic_writes()` method, as the note in the previous section already said;
+this block used to call it anyway.
 
 ### Compression
 
@@ -139,11 +141,16 @@ checkpoint directory means compressing the files it writes, outside the manager.
 
 ### Async Saves
 
-Non-blocking checkpoint saves:
+Not available. `save_checkpoint()` is synchronous and there is no `save_async()`
+entry point. What the manager does offer, for a save you want to force from
+another point in the loop, is an explicit trigger:
 
 ```cpp
-manager.save_async("checkpoint_name", state, callback);
+manager.trigger_emergency_checkpoint();
 ```
+
+This section used to show `manager.save_async("checkpoint_name", state, callback)`,
+which does not exist.
 
 ## Checkpoint Metadata
 

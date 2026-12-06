@@ -59,8 +59,8 @@ initialize_data(local_data);
 // All-reduce across GPUs. all_reduce is a static method on DistributedReduce, not a free function
 // in cuda::distributed, and it takes (send, recv, count, op, dtype) -- there is no root rank.
 cuda::distributed::DistributedReduce::all_reduce(
-    local_data.device_data(),                  // send buffer
-    local_data.device_data(),                  // recv buffer (in place)
+    local_data.data(),                         // send buffer: Buffer::data() is the device pointer
+    local_data.data(),                         // recv buffer (in place)
     size,                                      // element count
     cuda::distributed::ReductionOp::Sum        // reduction operator
 );
@@ -70,19 +70,34 @@ cuda::distributed::DistributedReduce::all_reduce(
 
 Enable direct GPU-to-GPU transfers:
 
+Two different types do the two halves of this, which the earlier version of
+this block ran together into one `mesh` object:
+
+- `cuda::mesh::DeviceMesh` **reports** capability: `can_access_peer(src, dst)`.
+- `cuda::mesh::PeerCopy` **acts** on it: `enable_peer_access`, `copy` /
+  `copy_async`.
+
 ```cpp
-// Check if peer access is available
-if (mesh.can_access_peer(src_device, dst_device)) {
-    // Enable peer access
-    mesh.enable_peer_access(src_device, dst_device);
+#include <cuda/mesh/device_mesh.h>
+#include <cuda/mesh/peer_copy.h>
 
-    // Perform direct copy
-    mesh.peer_copy(dst_device, dst, src_device, src, size);
+auto& mesh = cuda::mesh::DeviceMesh::instance();
+cuda::mesh::PeerCopy copier;
 
-    // Disable when done
-    mesh.disable_peer_access(src_device, dst_device);
+// Query capability on the mesh, then let the copier enable and use it.
+if (mesh.can_access_peer(src_device, dst_device) && copier.peer_access_available(src_device, dst_device)) {
+    copier.enable_peer_access(src_device, dst_device);
+
+    // Bytes, then (dst_device, src_device) in that order.
+    copier.copy(dst, src, bytes, dst_device, src_device);
 }
 ```
+
+There is no `disable_peer_access()`: enabling is idempotent and the enabled pairs
+stay cached for the lifetime of the `PeerCopy` object. This block previously
+called `mesh.enable_peer_access`, `mesh.peer_copy` and `mesh.disable_peer_access`,
+none of which DeviceMesh has -- it only queries -- and `peer_copy` is not a
+method name on either type.
 
 ## Multi-GPU Matmul
 
