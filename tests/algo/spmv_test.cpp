@@ -10,8 +10,21 @@ namespace cuda::algo::spmv::test {
 
     class SpMVTest : public ::testing::Test {
     protected:
-        void SetUp() override {}
-        void TearDown() override {}
+        // Drain any sticky CUDA error left by a previous case in the same process.
+        //
+        // multiply_csr() ends in CUDA_CHECK(cudaGetLastError()), which reports whatever the last
+        // CUDA call left behind. A preceding case that provoked an error and did not clear it --
+        // an intentionally failing launch, an aborted stream capture -- therefore made THIS case
+        // fail with an error it did not cause. Measured once: MultiplyCSRSimple threw
+        // "spmv.cu:99 - CUDA error: invalid argument" in a batch where the same case passed alone
+        // and in 24 later batch runs.
+        //
+        // The neighbouring SpmvEmptyTest and SpmvNegativeExtentTest already call
+        // (void)cudaGetLastError() for exactly this reason; this fixture had empty hooks.
+        void SetUp() override { (void)cudaGetLastError(); }
+
+        // And leave none behind for whoever runs next.
+        void TearDown() override { (void)cudaGetLastError(); }
     };
     // multiply_csr sized its grid as ceil(num_rows / block_size), which is zero for an empty
     // matrix. CUDA rejects a zero-block launch, and the CUDA_CHECK below turned that into an
