@@ -94,6 +94,16 @@ jobs:
       - name: Check README includes resolve
         run: python3 scripts/check_readme_includes.py
 
+      # tests/sparse/header_self_containment_test.cpp covers the five headers that once failed to
+      # compile alone. The other ~170 had no such check, so a header that named a type without
+      # including what declares it would compile inside the library (something else pulled the
+      # dependency in first) and fail for the first user who included it directly. This walks every
+      # header, compiles each as the sole include of a translation unit, and confirms with nvcc that
+      # the ones using CUDA built-ins really are device headers rather than host headers with a
+      # missing include.
+      - name: Check every header is self-contained
+        run: python3 scripts/check_headers_self_contained.py
+
       # Nine rounds of checking these blocks by hand found nine defects, none of them visible by
       # reading: a nonexistent cg() function, a nine-argument call to a six-argument forward(),
       # a private CheckpointManager constructor used as if public. This runs the same check.
