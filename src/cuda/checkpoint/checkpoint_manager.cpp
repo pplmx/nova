@@ -312,7 +312,13 @@ namespace nova::checkpoint {
         size_t model_total_size = model_file.size();
         std::vector<char> model_blob(sizeof(size_t) + model_file.size());
         std::memcpy(model_blob.data(), &model_total_size, sizeof(size_t));
-        std::memcpy(model_blob.data() + sizeof(size_t), model_file.data(), model_file.size());
+
+        // memcpy takes a nonnull pointer even when the count is zero, and an empty vector's data()
+        // is allowed to be null. UBSan reports it and nothing else does: no crash, no wrong bytes,
+        // just undefined behaviour on every save whose manifest has no model tensors.
+        if (!model_file.empty()) {
+            std::memcpy(model_blob.data() + sizeof(size_t), model_file.data(), model_file.size());
+        }
         impl.backend->write(ckpt_dir + "/model.bin", model_blob.data(), model_blob.size());
 
         offset = 0;
@@ -347,7 +353,11 @@ namespace nova::checkpoint {
         size_t optimizer_total_size = optimizer_file.size();
         std::vector<char> optimizer_blob(sizeof(size_t) + optimizer_file.size());
         std::memcpy(optimizer_blob.data(), &optimizer_total_size, sizeof(size_t));
-        std::memcpy(optimizer_blob.data() + sizeof(size_t), optimizer_file.data(), optimizer_file.size());
+
+        // Same reason as the model blob above.
+        if (!optimizer_file.empty()) {
+            std::memcpy(optimizer_blob.data() + sizeof(size_t), optimizer_file.data(), optimizer_file.size());
+        }
         impl.backend->write(ckpt_dir + "/optimizer.bin", optimizer_blob.data(), optimizer_blob.size());
 
         impl.last_checkpoint_step = step;

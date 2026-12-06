@@ -215,6 +215,36 @@ namespace nova::checkpoint::test {
 
     // A checkpoint whose bytes no longer match what was written is damaged and must not be loaded:
     // the alternative is putting rotten weights into a training run and calling it a restore.
+    // Saving a checkpoint with no tensors reached two memcpy calls with a null source.
+    //
+    //     std::memcpy(model_blob.data() + sizeof(size_t), model_file.data(), model_file.size());
+    //
+    // An empty vector's data() is allowed to be null, and memcpy's second argument is declared
+    // nonnull even for a zero count. The copy does nothing either way, so nothing observable
+    // changes -- UBSan reports it and no test looks. Measured with `make sanitize`:
+    //
+    //   checkpoint_manager.cpp:315:20: runtime error: null pointer passed as argument 2,
+    //                                 which is declared to never be null
+    //   checkpoint_manager.cpp:350:20: runtime error: null pointer passed as argument 2, ...
+    //
+    // Every existing case saves at least one tensor, so none of them reached it.
+    TEST(CheckpointManagerTest, SavingAnEmptyManifestIsWellDefined) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+
+        const std::map<std::string, std::vector<float>> nothing;
+
+        EXPECT_NO_THROW(manager.save_checkpoint(1, nothing, nothing)) << "an empty manifest must save without undefined behaviour";
+        EXPECT_GT(backend->blob_count(), 0u) << "the checkpoint files should still be written";
+
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        EXPECT_TRUE(manager.load_checkpoint("ckpt_1", loaded_model, loaded_optimizer)) << "an empty checkpoint must load back";
+        EXPECT_TRUE(loaded_model.empty());
+        EXPECT_TRUE(loaded_optimizer.empty());
+    }
+
     // save_checkpoint() has always computed a per-tensor SHA-256; until it was serialised into the
     // manifest, load_checkpoint() had nothing to compare against.
     TEST(CheckpointManagerTest, LoadRejectsACheckpointWhosePayloadNoLongerMatches) {
