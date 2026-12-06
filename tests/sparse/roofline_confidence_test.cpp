@@ -19,7 +19,6 @@
  * on the same ratios on any part: 0.1 and 0.5 memory-bound, 1.0 and 1.05 balanced, 1.5, 3.99
  * and 80 compute-bound.
  */
-
 #include <cuda/sparse/roofline.hpp>
 
 #include <gtest/gtest.h>
@@ -86,6 +85,47 @@ namespace nova::sparse::test {
                     << "confidence out of range at peak " << peak << ", ai " << ai << ": " << result.confidence_percent;
             }
         }
+    }
+
+    // classify() and classify_with_confidence() answer the same question about the same object,
+    // so they must agree. They did not: the plain classifier split at 0.9/1.1 and the confidence
+    // one at 0.85/1.15, so a ratio of 0.87 was MEMORY_BOUND from one and BALANCED from the other,
+    // and 1.11 was COMPUTE_BOUND from one and BALANCED from the other. Nine of 200 sampled ratios
+    // disagreed, and a caller picking whichever method it happened to find got a different answer
+    // for the same kernel.
+    TEST(RooflineConfidenceTest, BothClassifiersAgreeOnEveryRatio) {
+        const RooflineAnalyzer analyzer;
+        const auto peaks = analyzer.device_peaks();
+        if (!(peaks.memory_bandwidth_gbps > 0.0) || !(peaks.fp32_peak_gflops > 0.0)) {
+            GTEST_SKIP() << "no usable CUDA device peaks to classify against";
+        }
+
+        for (int i = 1; i <= 400; ++i) {
+            const double ratio = i / 100.0;  // 0.01 .. 4.00, both thresholds and both sides
+            const double ai = ai_for_ratio(ratio, peaks.memory_bandwidth_gbps, peaks.fp32_peak_gflops);
+            const auto plain = analyzer.classify(ai, peaks.fp32_peak_gflops);
+            const auto with_confidence = analyzer.classify_with_confidence(ai, peaks.fp32_peak_gflops);
+            EXPECT_EQ(plain, with_confidence.bound) << "the two classifiers disagree at ratio " << ratio << " (ai " << ai << ")";
+        }
+    }
+
+    // The BALANCED band is 0.9/1.1, which is what classify() and RooflineModel::classify_point()
+    // both use. Pin the edges so widening one of them is a deliberate change.
+    TEST(RooflineConfidenceTest, TheBalancedBandEdgesAreWhereClassifySplits) {
+        const RooflineAnalyzer analyzer;
+        const auto peaks = analyzer.device_peaks();
+        if (!(peaks.memory_bandwidth_gbps > 0.0) || !(peaks.fp32_peak_gflops > 0.0)) {
+            GTEST_SKIP() << "no usable CUDA device peaks to classify against";
+        }
+
+        const auto bound_at = [&](double ratio) {
+            return analyzer.classify_with_confidence(ai_for_ratio(ratio, peaks.memory_bandwidth_gbps, peaks.fp32_peak_gflops), peaks.fp32_peak_gflops).bound;
+        };
+
+        EXPECT_EQ(bound_at(0.89), PerformanceBound::MEMORY_BOUND);
+        EXPECT_EQ(bound_at(0.99), PerformanceBound::BALANCED);
+        EXPECT_EQ(bound_at(1.01), PerformanceBound::BALANCED);
+        EXPECT_EQ(bound_at(1.11), PerformanceBound::COMPUTE_BOUND);
     }
 
 }  // namespace nova::sparse::test

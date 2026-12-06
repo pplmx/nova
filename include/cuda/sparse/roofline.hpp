@@ -188,16 +188,37 @@ namespace nova {
                 return spmv_arithmetic_intensity<T>(A.nnz(), A.num_rows());
             }
 
-            PerformanceBound classify(double arithmetic_intensity, double peak_gflops) const {
-                double bandwidth_ceiling = arithmetic_intensity * peaks_.memory_bandwidth_gbps;
+            /// Half-width of the BALANCED band, as a fraction of the ratio at which the two
+            /// ceilings are equal.
+            ///
+            /// 0.9/1.1 is the convention this repository already uses: classify() below and
+            /// RooflineModel::classify_point() in cuda/performance/bandwidth/roofline_model.cpp
+            /// both split there. classify_with_confidence() had invented its own 0.85/1.15, so the
+            /// same analyzer answered the same question two ways: a ratio of 0.87 was MEMORY_BOUND
+            /// from classify() and BALANCED from classify_with_confidence(), and 1.11 was
+            /// COMPUTE_BOUND from one and BALANCED from the other. Nine of 200 sampled ratios
+            /// disagreed. Both thresholds now live here, and the bound comes from one place.
+            static constexpr double kBalancedBand = 0.1;
 
-                if (bandwidth_ceiling < peak_gflops * 0.9) {
-                    return PerformanceBound::MEMORY_BOUND;
-                } else if (bandwidth_ceiling > peak_gflops * 1.1) {
-                    return PerformanceBound::COMPUTE_BOUND;
-                } else {
-                    return PerformanceBound::BALANCED;
+            /// Which side of the ridge a workload sits on, from its two ceilings.
+            ///
+            /// UNKNOWN when the peak is not a positive number: it cannot bound anything, and
+            /// dividing by it made the classification depend on the sign of the input.
+            static PerformanceBound classify_ceilings(double bandwidth_ceiling, double peak_gflops) {
+                if (!(peak_gflops > 0.0) || !std::isfinite(bandwidth_ceiling)) {
+                    return PerformanceBound::UNKNOWN;
                 }
+                if (bandwidth_ceiling < peak_gflops * (1.0 - kBalancedBand)) {
+                    return PerformanceBound::MEMORY_BOUND;
+                }
+                if (bandwidth_ceiling > peak_gflops * (1.0 + kBalancedBand)) {
+                    return PerformanceBound::COMPUTE_BOUND;
+                }
+                return PerformanceBound::BALANCED;
+            }
+
+            PerformanceBound classify(double arithmetic_intensity, double peak_gflops) const {
+                return classify_ceilings(arithmetic_intensity * peaks_.memory_bandwidth_gbps, peak_gflops);
             }
 
             PerformanceBound classify(const RooflineMetrics& m) const { return classify(m.arithmetic_intensity, m.peak_gflops); }
@@ -214,14 +235,9 @@ namespace nova {
                 double bandwidth_ceiling = ai * peaks_.memory_bandwidth_gbps;
                 result.bandwidth_ceiling = bandwidth_ceiling;
                 result.compute_ceiling = peak_gflops;
+                result.bound = classify_ceilings(bandwidth_ceiling, peak_gflops);
 
-                // A peak that is not a positive number cannot bound anything. Dividing by it made
-                // ratio inf, NaN or negative depending on ai: a zero peak reported COMPUTE_BOUND at
-                // 100% confidence for any positive intensity, and a negative peak reported
-                // MEMORY_BOUND for all three. Both are answers the caller cannot distinguish from a
-                // real measurement, so say UNKNOWN instead of inventing one.
-                if (!(peak_gflops > 0.0) || !std::isfinite(bandwidth_ceiling)) {
-                    result.bound = PerformanceBound::UNKNOWN;
+                if (result.bound == PerformanceBound::UNKNOWN) {
                     result.confidence_percent = 0.0;
                     return result;
                 }
@@ -238,15 +254,19 @@ namespace nova {
                 // Clamping is the right repair rather than rescaling: past a ratio of 1 the bound
                 // is COMPUTE by an ever-wider margin, and "how much more compute-bound than the
                 // threshold" is not information a percentage can carry. Confidence saturates.
-                if (ratio < 0.85) {
-                    result.bound = PerformanceBound::MEMORY_BOUND;
-                    result.confidence_percent = (1.0 - ratio) * 100.0;
-                } else if (ratio > 1.15) {
-                    result.bound = PerformanceBound::COMPUTE_BOUND;
-                    result.confidence_percent = (ratio - 1.0) * 50.0 + 50.0;
-                } else {
-                    result.bound = PerformanceBound::BALANCED;
-                    result.confidence_percent = 100.0 - std::abs(ratio - 1.0) * 200.0;
+                switch (result.bound) {
+                    case PerformanceBound::MEMORY_BOUND:
+                        result.confidence_percent = (1.0 - ratio) * 100.0;
+                        break;
+                    case PerformanceBound::COMPUTE_BOUND:
+                        result.confidence_percent = (ratio - 1.0) * 50.0 + 50.0;
+                        break;
+                    case PerformanceBound::BALANCED:
+                        result.confidence_percent = 100.0 - std::abs(ratio - 1.0) * 200.0;
+                        break;
+                    default:
+                        result.confidence_percent = 0.0;
+                        break;
                 }
 
                 // Saturation, written so a NaN from a non-finite ratio also lands in range: the
