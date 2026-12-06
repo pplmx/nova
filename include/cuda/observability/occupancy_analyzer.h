@@ -17,6 +17,12 @@ namespace cuda::observability {
 
     struct OccupancyAnalysis {
         double theoretical_occupancy;
+        /// Never written: set to 0.0 once and never assigned again, so it reads 0 for a real
+        /// kernel as well as a null one. The only case touching it asserts 0.0 for a null kernel,
+        /// which is correct there and cannot notice that the value is 0 everywhere.
+        /// Achieved occupancy is a runtime measurement (ncu reads hardware counters); analyze()
+        /// can only answer the theoretical ceiling. OccupancyMetrics in kernel_stats.h carries
+        /// the same field with the same limitation and says so; this header did not.
         double achieved_occupancy;
         int active_blocks_per_sm;
         int max_blocks_per_sm;
