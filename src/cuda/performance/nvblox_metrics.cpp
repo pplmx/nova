@@ -130,9 +130,17 @@ namespace cuda::performance {
                 oss << ",\n";
             }
             first_kernel = false;
-            oss << "    {\"name\": \"" << km.name << "\", " << "\"latency_ns\": " << km.latency_ns << ", " << "\"throughput_gflops\": " << std::fixed << std::setprecision(2)
-                << km.throughput_gflops << ", " << "\"sm_occupancy\": " << km.sm_occupancy << ", " << "\"arithmetic_intensity\": " << km.arithmetic_intensity << ", "
-                << "\"memory_bandwidth_gbs\": " << km.memory_bandwidth_gbs << "}";
+            // Escaped like the CSV writer below already did: km.name comes from record_kernel(),
+            // whose KernelMetrics::name is any string a profiler label carries. A quote in it ended
+            // the JSON value early, so `gemm"quoted` produced
+            //
+            //     {"name": "gemm"quoted", "latency_ns": ...}
+            //
+            // and the document stopped parsing. This is the same omission that was fixed in
+            // include/cuda/sparse/roofline.hpp's two writers and in kernel_stats.cpp.
+            oss << "    {\"name\": \"" << cuda::utility::escape_json_string(km.name) << "\", " << "\"latency_ns\": " << km.latency_ns << ", "
+                << "\"throughput_gflops\": " << std::fixed << std::setprecision(2) << km.throughput_gflops << ", " << "\"sm_occupancy\": " << km.sm_occupancy << ", "
+                << "\"arithmetic_intensity\": " << km.arithmetic_intensity << ", " << "\"memory_bandwidth_gbs\": " << km.memory_bandwidth_gbs << "}";
         }
         oss << "\n  ]\n";
         oss << "}\n";

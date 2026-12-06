@@ -267,6 +267,29 @@ namespace cuda::performance::test {
         EXPECT_NE(csv.find("\"matmul\"\"quoted\""), std::string::npos) << "the CSV field is not escaped by doubling:\n" << csv;
     }
 
+    // The sweep above covered the metric name as a JSON KEY and the kernel name in CSV, and missed
+    // the kernel name as a JSON VALUE -- the third of the three places a caller-supplied string
+    // reaches an exporter. Measured before the fix, with km.name = "gemm\"quoted":
+    //
+    //     {"name": "gemm"quoted", "latency_ns": 1000, ...}
+    //
+    // which ends the value at the embedded quote and leaves the document unparseable. The name
+    // arrives from record_kernel(), whose KernelMetrics::name is whatever a profiler label says.
+    TEST_F(NVBloxMetricsTest, AKernelNameWithAQuoteIsEscapedInJson) {
+        auto& collector = NVBloxMetricsCollector::instance();
+
+        KernelMetrics km;
+        km.name = "gemm\"quoted";
+        km.latency_ns = 1000;
+        collector.record_kernel(km);
+
+        const std::string json = collector.to_json();
+
+        ASSERT_FALSE(json.empty());
+        EXPECT_NE(json.find("\"name\": \"gemm\\\"quoted\""), std::string::npos) << "the kernel name value is not escaped:\n" << json;
+        EXPECT_EQ(json.find("\"gemm\"quoted\""), std::string::npos) << "an unescaped quote survives in the value:\n" << json;
+    }
+
     TEST_F(NVBloxMetricsTest, Reset) {
         auto& collector = NVBloxMetricsCollector::instance();
 
