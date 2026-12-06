@@ -98,7 +98,14 @@ namespace cuda::performance {
         std::vector<double> d2d_samples_;
         double peak_h2d_ {0.0};
         double peak_d2h_ {0.0};
-        double peak_d2d_ {90.0 * 1024.0 * 1024.0 * 1024.0 / 1e9};
+
+        /// Default device-to-device peak, in decimal GB/s.
+        ///
+        /// This was written as `90.0 * 1024^3 / 1e9`, which is a bytes-to-GiB conversion
+        /// applied to a plain GB/s literal: it evaluates to 96.64, not 90. The d2d utilization
+        /// is a sample over this peak, so a transfer at exactly 90 GB/s against the intended
+        /// default reported 93.13% instead of 100%.
+        double peak_d2d_ {90.0};
     };
 
     class MetricAggregatorPipeline {

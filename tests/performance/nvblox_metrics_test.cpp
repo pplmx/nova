@@ -484,6 +484,22 @@ namespace cuda::performance::test {
         EXPECT_DOUBLE_EQ(bw_agg_.get_h2d_utilization_percent(), 50.0);
     }
 
+    // The d2d peak default was written as `90.0 * 1024^3 / 1e9`, which applies a bytes-to-GiB
+    // conversion to a plain GB/s literal and evaluates to 96.64 rather than 90. A transfer at
+    // exactly 90 GB/s -- the rate the default names -- then reported 93.13% instead of 100.
+    //
+    // Every existing case calls set_peak_bandwidths() first, so none of them touched the
+    // default. This one does not, which is the point.
+    TEST_F(MetricAggregatorTest, TheDefaultD2dPeakIsTheNumberItSays) {
+        BandwidthAggregator aggregator;
+
+        // 90 GB of transfer in one second is 90 GB/s.
+        aggregator.add_sample(90e9, 1e9, BandwidthAggregator::TransferType::DeviceToDevice);
+
+        EXPECT_DOUBLE_EQ(aggregator.get_d2d_utilization_percent(), 100.0)
+            << "a transfer at the default peak's own rate must be 100% of it; 93.13% is what a 1024^3 divisor on a GB/s literal produces";
+    }
+
     TEST_F(MetricAggregatorTest, BandwidthSummary) {
         bw_agg_.add_sample(1e9, 1e9, BandwidthAggregator::TransferType::HostToDevice);
 
