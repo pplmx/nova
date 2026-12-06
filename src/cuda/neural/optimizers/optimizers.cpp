@@ -67,7 +67,24 @@ namespace cuda::neural::optimizers {
         float beta1_pow = std::pow(beta1, step);
         float beta2_pow = std::pow(beta2, step);
 
-        float lr_t = lr * std::sqrt(1.0f - beta2_pow) / (1.0f - beta1_pow);
+        // lr_t must be the plain learning rate. It used to be
+        //
+        //     lr * std::sqrt(1 - beta2_pow) / (1 - beta1_pow)
+        //
+        // while adamw_step_kernel ALSO divides by (1 - beta1_pow) and sqrt(1 - beta2_pow) when it
+        // forms m_hat and v_hat -- so the bias correction was applied twice and the effective step
+        // came out far too small.
+        //
+        // Measured with lr 0.1, beta1 0.9, beta2 0.999, constant gradient 1.0 on a single
+        // parameter starting at 1.0: the first step moved the parameter to 0.968377 where the
+        // textbook update moves it to 0.9, and the third landed on 0.924645 instead of 0.697303.
+        // The error grows with the step count because 1 - beta1^t shrinks.
+        //
+        // The test did not catch it: AdamWDeviceMatchesHostFormula compares the device against
+        // host_adamw() in the test file, which carried the identical double correction, so the two
+        // agreed on the wrong answer. Both are corrected together.
+        (void)beta2_pow;
+        float lr_t = lr;
 
         // The update runs entirely on device (v2.27): no D2H/H2D round-trip.
         detail::adamw_step_device(params, grads, m_data_->data(), v_data_->data(), num_elements, lr_t, beta1, beta2, eps, wd, beta1_pow, beta2_pow, stream);

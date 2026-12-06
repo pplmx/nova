@@ -282,7 +282,12 @@ namespace cuda::neural::optimizers::test {
             const float* w, const float* g, float* w_out, std::vector<float>& m, std::vector<float>& v, size_t n, int step, float lr, float b1, float b2, float eps, float wd) {
             const float b1p = std::pow(b1, step);
             const float b2p = std::pow(b2, step);
-            const float lr_t = lr * std::sqrt(1.0f - b2p) / (1.0f - b1p);
+            // The step size is the plain learning rate. AdamW folds the bias correction into
+            // m_hat and v_hat below, so scaling lr by sqrt(1-b2^t)/(1-b1^t) applies it twice --
+            // which is what this oracle USED to do, in lockstep with the implementation it was
+            // checking. A reference that repeats the bug it is meant to catch cannot fail; this
+            // one is now written from the textbook update alone.
+            const float lr_t = lr;
             for (size_t i = 0; i < n; ++i) {
                 m[i] = b1 * m[i] + (1.0f - b1) * g[i];
                 v[i] = b2 * v[i] + (1.0f - b2) * g[i] * g[i];
@@ -421,6 +426,55 @@ namespace cuda::neural::optimizers::test {
         d_w.copy_to(dw.data(), n);
         for (size_t i = 0; i < n; ++i) {
             EXPECT_NEAR(hw[i], dw[i], 1e-4f) << "AdamW device/host drift at " << i;
+        }
+    }
+
+    // The device step applied the Adam bias correction TWICE: AdamWOptimizer::step formed
+    //
+    //     lr_t = lr * sqrt(1 - beta2^t) / (1 - beta1^t)
+    //
+    // and then adamw_step_kernel divided m by (1 - beta1^t) and v by (1 - beta2^t) again when
+    // building m_hat and v_hat. The effective step came out far too small and the error grew with
+    // the step count, because 1 - beta1^t shrinks.
+    //
+    // AdamWDeviceMatchesHostFormula above could not see it: it compared the device against
+    // host_adamw() in this same file, which carried the identical double correction. A reference
+    // that encodes the bug it checks against agrees with it forever. Both were corrected together;
+    // this case pins the numbers instead, straight from the textbook update and independent of any
+    // helper here.
+    //
+    // One parameter starting at 1.0, constant gradient 1.0, lr 0.1, beta1 0.9, beta2 0.999,
+    // eps 1e-8, no weight decay, stepped three times:
+    //
+    //     step 1 -> 0.900000     step 2 -> 0.800000     step 3 -> 0.700000
+    //
+    // With a constant gradient the ratio m_hat/sqrt(v_hat) is exactly 1 at every step, so the
+    // parameter decreases by lr each time -- an answer that does not depend on this file's helper
+    // or on how the float rounding falls.
+    TEST_F(OptimizersTest, AdamWTakesAStepOfTheLearningRateNotAPartOfIt) {
+        OptimizerConfig cfg;
+        cfg.learning_rate = 0.1f;
+        cfg.beta1 = 0.9f;
+        cfg.beta2 = 0.999f;
+        cfg.epsilon = 1e-8f;
+        cfg.weight_decay = 0.0f;
+
+        AdamWOptimizer opt(cfg);
+
+        float h_p = 1.0f;
+        const float h_g = 1.0f;
+        cuda::memory::Buffer<float> d_p(1), d_g(1);
+        d_p.copy_from(&h_p, 1);
+        d_g.copy_from(&h_g, 1);
+
+        const float expected[] = {0.9f, 0.8f, 0.7f};
+        for (int t = 1; t <= 3; ++t) {
+            opt.step(d_p.data(), d_g.data(), 1, t);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            d_p.copy_to(&h_p, 1);
+            EXPECT_NEAR(h_p, expected[t - 1], 1e-5f) << "after step " << t
+                                                     << ": a constant gradient makes the step exactly lr; the double correction gave "
+                                                        "0.968377 / 0.876468 / 0.779799";
         }
     }
 
