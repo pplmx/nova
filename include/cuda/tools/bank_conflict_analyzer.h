@@ -16,6 +16,9 @@ namespace cuda::tools {
     };
 
     struct BankConflictResult {
+        /// Conflict degree for a warp-wide strided access: gcd(stride, 32), the number of
+        /// threads contending for each shared-memory bank. 1 is conflict-free; 32 is worst.
+        /// Zero means the analysis did not run: stride <= 1, or fewer bytes than one bank holds.
         int potential_conflicts = 0;
         int suggested_padding = 0;
         std::string analysis;

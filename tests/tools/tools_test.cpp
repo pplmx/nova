@@ -82,7 +82,7 @@ namespace cuda::tools::test {
         config.num_threads = 64;
 
         auto result = analyze_bank_conflicts(nullptr, 4096, config);
-        EXPECT_GE(result.potential_conflicts, 0);
+        EXPECT_EQ(result.potential_conflicts, 32);
         EXPECT_GE(result.suggested_padding, 0);
         EXPECT_FALSE(result.analysis.empty());
     }

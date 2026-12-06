@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <sstream>
+#include <numeric>
 #include <stdexcept>
 
 namespace cuda::tools {
@@ -21,7 +22,7 @@ namespace cuda::tools {
         int stride = config.num_threads > 0 ? config.num_threads : config.block_size;
 
         if (stride > 1 && elements_per_bank > 0) {
-            result.potential_conflicts = (elements_per_bank / stride) * stride;
+            result.potential_conflicts = std::gcd(stride, num_banks);
         }
 
         result.suggested_padding = bank_width;
