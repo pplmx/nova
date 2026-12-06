@@ -70,19 +70,33 @@ g++ -std=c++23 -I include -I /usr/local/cuda/include \
 `cuda::memory::Buffer<T>` manages GPU memory:
 
 ```cpp
-// Create buffer
-cuda::memory::Buffer<float> buffer(size);
+// Allocate device memory for `count` elements.
+cuda::memory::Buffer<float> buffer(count);
 
-// Access host memory
-float* host = buffer.host_data();
+// The device pointer, and the element count.
+float* device = buffer.data();
+size_t elements = buffer.size();
 
-// Access device memory
-float* device = buffer.device_data();
+// Host <-> device transfers. There is no host-side copy inside Buffer: the pointer
+// argument is a host pointer, and the count is in ELEMENTS, not bytes.
+buffer.copy_from(host_ptr, count);   // host -> device
+buffer.copy_to(host_ptr, count);     // device -> host
 
-// Sync data between host and device
-buffer.sync_to_device();   // host -> device
-buffer.sync_to_host();     // device -> host
+// fill() writes one value to every element; release() gives up ownership of the
+// device pointer without freeing it.
+buffer.fill(0.0f);
+float* owned = buffer.release();
+
+// Buffer is move-only: the copy constructor and copy assignment are deleted, and
+// the destructor calls cudaFree.
+cuda::memory::Buffer<float> moved = std::move(buffer);
 ```
+
+That is the whole interface -- `data`, `size`, `copy_from`, `copy_to`, `fill`,
+`resize`, `release`. This block used to show `host_data()`, `device_data()`,
+`sync_to_device()` and `sync_to_host()`, none of which exist: `Buffer` owns
+device memory only, so there is no host-side copy to sync from, and code copied
+from that version did not compile.
 
 ### Error Handling
 
@@ -95,12 +109,18 @@ NOVA_CHECK(cudaMemcpy(dst, src, size, cudaMemcpyDeviceToDevice));
 
 ### Algorithms
 
-Available algorithms:
+Available algorithms, with the header each one actually lives in:
 
-- `cuda::algo::reduce` - Sum/min/max reduction
-- `cuda::algo::scan` - Prefix sum (inclusive/exclusive)
-- `cuda::algo::sort` - Bitonic/odd-even merge sort
-- `cuda::algo::histogram` - Histogram computation
+- `cuda::algo::reduce_sum` / `reduce_max` -- `include/cuda/algo/reduce.h`
+- `cuda::algo::scan` -- `include/parallel/scan.h`
+- `cuda::sort` -- `include/cuda/algo/sort.h` (namespace `cuda::sort`, not
+  `cuda::algo::sort`)
+- `computeHistogram` / `equalizeHistogram` -- `include/parallel/histogram.h`, in
+  the global namespace
+
+The previous list gave all four as `cuda::algo::*`, which matched the header
+path of none of them: `scan` and `histogram` are not under `include/cuda/algo/`
+at all, and `sort.h` opens `namespace cuda::sort`.
 
 ## Next Steps
 
