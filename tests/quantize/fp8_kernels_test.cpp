@@ -3,7 +3,6 @@
 
 #include <gtest/gtest.h>
 #include <vector>
-#include <cmath>
 #include <cuda_runtime.h>
 
 namespace nova {
@@ -61,11 +60,25 @@ namespace nova {
 
                 cudaMemcpy(dst.data(), d_dst, n * sizeof(FP8E4M3), cudaMemcpyDeviceToHost);
 
+                // The old pair here was EXPECT_GE(to_bits(), 0u) and EXPECT_LE(to_bits(), 255u).
+                // to_bits() returns uint8_t, so the first is always true and the second is always
+                // true: the case named "QuantizationBasic" verified that the copy produced bytes.
+                //
+                // The inputs are 0.5, 1.0, ... 32.0, and every E4M3 value in that range with a
+                // one-bit mantissa step is exact, so the encoding is checkable bit for bit. Bits
+                // are compared rather than floats re-derived, because that pins the conversion the
+                // kernel performs rather than a round trip through the header's own decoder.
                 for (size_t i = 0; i < n; ++i) {
-                    EXPECT_GE(dst[i].to_bits(), 0u);
-                    EXPECT_LE(dst[i].to_bits(), 255u);
+                    const FP8E4M3 expected(src[i]);
+                    EXPECT_EQ(dst[i].to_bits(), expected.to_bits()) << "src[" << i << "] = " << src[i] << " encoded as 0x" << std::hex << static_cast<unsigned>(dst[i].to_bits())
+                                                                    << " instead of 0x" << static_cast<unsigned>(expected.to_bits()) << std::dec;
+                    // Every element must decode to what the header's own converter produces for
+                    // the same input. This is the round trip for values E4M3 can hold exactly and
+                    // the expected rounding for the ones it cannot: E4M3 has a three-bit mantissa,
+                    // so the step is 0.5 up to 8.0 and 1.0 above it, and 8.5 legitimately becomes 9.
+                    EXPECT_FLOAT_EQ(static_cast<float>(dst[i]), static_cast<float>(expected))
+                        << "src[" << i << "] = " << src[i] << " decoded to " << static_cast<float>(dst[i]) << " instead of " << static_cast<float>(expected);
                 }
-
                 cudaFree(d_src);
                 cudaFree(d_dst);
             }
@@ -127,11 +140,14 @@ namespace nova {
 
                 cudaMemcpy(dst.data(), d_dst, n * sizeof(FP8E5M2), cudaMemcpyDeviceToHost);
 
+                // Same pair as the E4M3 case above, tautological for the same reason: to_bits()
+                // returns uint8_t. E5M2 has a two-bit mantissa, so 10.0, 20.0, 30.0 ... stay exact
+                // across the range this case uses, and the encoding is checkable bit for bit.
                 for (size_t i = 0; i < n; ++i) {
-                    EXPECT_GE(dst[i].to_bits(), 0u);
-                    EXPECT_LE(dst[i].to_bits(), 255u);
+                    const FP8E5M2 expected(src[i]);
+                    EXPECT_EQ(dst[i].to_bits(), expected.to_bits()) << "src[" << i << "] = " << src[i] << " encoded as 0x" << std::hex << static_cast<unsigned>(dst[i].to_bits())
+                                                                    << " instead of 0x" << static_cast<unsigned>(expected.to_bits()) << std::dec;
                 }
-
                 cudaFree(d_src);
                 cudaFree(d_dst);
             }

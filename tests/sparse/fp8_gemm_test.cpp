@@ -298,12 +298,24 @@ namespace nova::quantize::test {
         EXPECT_NEAR(gb[3], 6.0f, 0.3f) << "grad_b[1][1] = A[0][1] + A[1][1]";
     }
 
-    TEST(Fp8GemmTest, WorkspaceSizeIsPositiveForAUsableShape) {
+    // `EXPECT_GE(bytes, 0u)` was always true: get_workspace_size() returns size_t, so the case
+    // named "IsPositiveForAUsableShape" never checked that the answer was positive, and could not
+    // have caught a query that returned 0 for a shape the forward pass accepts.
+    //
+    // The figure is computable from the shape, so pin it. A 16x16x16 problem holds a (16*16)
+    // FP8 operand, a (16*16) FP8 operand and a (16*16) FP32 result, each rounded up to a 256-byte
+    // alignment boundary: 256 + 256 + 1024 = 1536.
+    TEST(Fp8GemmTest, WorkspaceSizeCoversTheThreeBuffersForAUsableShape) {
         // The workspace query takes the same shape the forward pass accepts. The
         // blocked kernel it refers to is unused, but the query must still answer
         // sensibly for a valid shape.
         const size_t bytes = FP8GEMM::get_workspace_size(16, 16, 16, FP8GEMM::Config(1, 1, 1));
-        EXPECT_GE(bytes, 0u);
+        EXPECT_EQ(bytes, 1536u) << "16x16 FP8 A + 16x16 FP8 B + 16x16 FP32 C, each 256-aligned";
+
+        // And it has to grow with the shape, which a constant would not.
+        const size_t larger = FP8GEMM::get_workspace_size(64, 64, 64, FP8GEMM::Config(1, 1, 1));
+        EXPECT_GT(larger, bytes) << "a 4x larger problem needs more workspace";
+        EXPECT_EQ(larger, 64u * 64u + 64u * 64u + 64u * 64u * 4u) << "4096 + 4096 + 16384, all already 256-aligned";
     }
 
     TEST(Fp8GemmTest, HandlesShapesThatAreNotAMultipleOfTheBlockSize) {
