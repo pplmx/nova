@@ -573,6 +573,14 @@ namespace cuda::nccl {
             std::vector<float> h_send(kCount, 1.0f);
             send.copy_from(h_send.data(), kCount);
 
+            // The value check is the point. If the empty handle above left a group open, NCCL's
+            // depth is already 1, so this handle's Start raises it to 2 and its End lowers it back
+            // to 1 -- the group is never actually ended and the collective is never launched. No
+            // call reports an error in that state, so a status-only assertion passes anyway; what
+            // changes is that recv never receives the sum.
+            const float expected = static_cast<float>(ndev) * 1.0f;
+            std::vector<float> h_recv(kCount, -1.0f);
+
             {
                 NcclGroupHandle group(*context_, stream);
                 group.add_all_reduce(send.data(), recv.data(), kCount, ncclFloat32, ncclSum);
@@ -581,6 +589,11 @@ namespace cuda::nccl {
             }
 
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            recv.copy_to(h_recv.data(), kCount);
+            for (size_t i = 0; i < kCount; ++i) {
+                EXPECT_FLOAT_EQ(h_recv[i], expected) << "element " << i << " was never reduced, so the collective did not run";
+            }
+
             CUDA_CHECK(cudaStreamDestroy(stream));
         });
     }
