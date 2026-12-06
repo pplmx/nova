@@ -149,6 +149,59 @@ namespace cuda::neural::fusion::test {
 
     // ------------------------------------------------- fused matmul + bias -----
 
+    // All three fused_matmul_bias* entry points sized their launch from
+    //
+    //     int n = batch_size * num_features;
+    //
+    // and validated only that both dimensions were positive. The product was never bounded, so it
+    // wrapped, and what that does depends on where the wrapped value lands:
+    //
+    //     batch 50000 x features 50000 = 2.5e9  -> n = -1794967296, grid negative -> rejected
+    //     batch 65536 x features 65536 = 4.29e9 -> n = 0, grid 0                   -> rejected
+    //     batch 100000 x features 50000 = 5e9   -> n = 705032704, grid 2754034     -> LAUNCHES
+    //
+    // The first two surface as "invalid configuration argument" from the launch line, which names
+    // neither argument. The third is the one this case exists for: the wrapped n is still positive,
+    // so the launch succeeds and writes 705032704 of the 5e9 elements, leaving the rest of the
+    // caller's output untouched with no error reported anywhere.
+    //
+    // cross_entropy_logits_backward (loss/loss_functions.cu) and FusedLayerNormSoftmax::forward both
+    // gained this guard earlier; these three entries were the ones left out.
+    TEST(FusedMatmulBiasTest, RejectsAnElementCountThatOverflowsInt) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        DeviceArray d_bias(std::vector<float>(1, 0.0f));
+
+        // No device buffers for the operands: the guard must fire before the launch, so a dangling
+        // pointer is the right thing to pass -- if it were dereferenced, this case would crash
+        // rather than fail an assertion.
+        for (auto call : {&fused_matmul_bias, &fused_matmul_bias_relu, &fused_matmul_bias_sigmoid}) {
+            // The silently-partial case first: 100000 * 50000 wraps to a POSITIVE 705032704.
+            EXPECT_THROW(call(nullptr, d_bias.data(), nullptr, 100000, 50000, nullptr), std::invalid_argument)
+                << "a product that wraps to a positive value must not launch a partial pass";
+            // And the two that wrap to a non-positive extent.
+            EXPECT_THROW(call(nullptr, d_bias.data(), nullptr, 50000, 50000, nullptr), std::invalid_argument);
+            EXPECT_THROW(call(nullptr, d_bias.data(), nullptr, 65536, 65536, nullptr), std::invalid_argument);
+        }
+
+        // A product that does fit still runs, so the guard is not rejecting every call.
+        const std::vector<float> matmul = {1.0f, 2.0f, 3.0f, 4.0f};
+        const std::vector<float> bias = {0.5f, -1.0f};
+        DeviceArray d_matmul(matmul);
+        DeviceArray d_bias2(bias);
+        DeviceArray d_out(matmul.size());
+        EXPECT_NO_THROW(fused_matmul_bias(d_matmul.data(), d_bias2.data(), d_out.data(), 2, 2, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        const auto result = d_out.read();
+        const std::vector<float> expected = {1.5f, 1.0f, 3.5f, 3.0f};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_NEAR(result[i], expected[i], 1e-6f) << "element " << i;
+        }
+    }
+
     TEST(FusedMatmulBiasTest, AddsTheBiasPerFeature) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

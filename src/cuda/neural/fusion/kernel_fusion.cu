@@ -15,6 +15,33 @@ namespace cuda::neural::fusion {
 
     namespace {
 
+        /// Element count shared by the three fused_matmul_bias* entry points, checked for overflow.
+        ///
+        /// Each of them computed `int n = batch_size * num_features` and sized its grid from it,
+        /// and each validated only that both dimensions were positive. The product was not bounded,
+        /// so it wrapped. What that does to the launch depends on where the wrapped value lands:
+        ///
+        ///     batch 50000 x features 50000 = 2.5e9  -> n = -1794967296, grid negative
+        ///     batch 65536 x features 65536 = 4.29e9 -> n = 0, grid 0
+        ///     batch 100000 x features 50000 = 5e9   -> n = 705032704, grid 2754034
+        ///
+        /// The first two are rejected by the driver as "invalid configuration argument", naming
+        /// neither argument. The third is the dangerous one: the wrapped value is still positive,
+        /// so the launch SUCCEEDS and writes 705032704 of the 5e9 elements, leaving the rest of the
+        /// caller's output untouched with no error anywhere. Every kernel here bounds itself with
+        /// the same wrapped `n`, so the threads that do run agree they are in range.
+        ///
+        /// cross_entropy_logits_backward (loss/loss_functions.cu) and FusedLayerNormSoftmax::forward
+        /// just below both carry this guard already; these three were the ones left out.
+        inline int checked_element_count(const char* entry_point, int batch_size, int num_features) {
+            const auto total = static_cast<long long>(batch_size) * static_cast<long long>(num_features);
+            if (total > static_cast<long long>(::std::numeric_limits<int>::max())) {
+                throw ::std::invalid_argument(::std::string(entry_point) + ": batch_size * num_features = " + ::std::to_string(total)
+                                              + " does not fit the int element count the launch and the kernel use");
+            }
+            return static_cast<int>(total);
+        }
+
         template <typename T>
         __global__ void matmul_bias_kernel(const T* matmul_out, const T* bias, T* output, int batch_size, int num_features) {
             int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -187,7 +214,7 @@ namespace cuda::neural::fusion {
         if (batch_size <= 0 || num_features <= 0) {
             return;
         }
-        int n = batch_size * num_features;
+        const int n = checked_element_count("fused_matmul_bias", batch_size, num_features);
         int block_size = 256;
         int grid_size = (n + block_size - 1) / block_size;
 
@@ -202,7 +229,7 @@ namespace cuda::neural::fusion {
         if (batch_size <= 0 || num_features <= 0) {
             return;
         }
-        int n = batch_size * num_features;
+        const int n = checked_element_count("fused_matmul_bias_relu", batch_size, num_features);
         int block_size = 256;
         int grid_size = (n + block_size - 1) / block_size;
 
@@ -217,7 +244,7 @@ namespace cuda::neural::fusion {
         if (batch_size <= 0 || num_features <= 0) {
             return;
         }
-        int n = batch_size * num_features;
+        const int n = checked_element_count("fused_matmul_bias_sigmoid", batch_size, num_features);
         int block_size = 256;
         int grid_size = (n + block_size - 1) / block_size;
 
