@@ -76,6 +76,8 @@ For symmetric positive definite matrices:
 ```cpp
 #include "cuda/sparse/krylov.hpp"
 
+#include <iostream>
+
 nova::sparse::SolverConfig<float> config{
     .relative_tolerance = 1e-6f,
     .max_iterations = 1000,
