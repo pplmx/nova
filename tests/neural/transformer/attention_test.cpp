@@ -8,6 +8,7 @@
 
 #include "cuda_alloc_injection.h"
 
+#include <stdexcept>
 #include <vector>
 
 namespace cuda::neural::transformer::test {
@@ -146,6 +147,52 @@ namespace cuda::neural::transformer::test {
         cuda::memory::Buffer<float> encoding(16 * 32);
         pos_enc.get_encoding(encoding.data(), 16, stream_);
 
+        cudaStreamSynchronize(stream_);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
+    // forward() sized its launch from
+    //
+    //     const int total = batch_size * seq_len * config_.embed_dim;
+    //
+    // and validated only that each of the three was positive. The product was never bounded, so it
+    // wrapped, and what follows depends on where the wrapped value lands. With the default
+    // embed_dim of 512:
+    //
+    //     batch 2048 x seq 2048 = 2.1e9   -> total = -2147483648, grid negative -> rejected
+    //     batch 8192 x seq 1024 = 4.29e9  -> total = 0, grid 0                   -> rejected
+    //     batch 100000 x seq 100 = 5.12e9 -> total = 825032704, grid 3222784    -> LAUNCHES
+    //
+    // The first two surface as "invalid configuration argument" from the launch line, naming no
+    // argument. The third is why this case exists: 825032704 is still positive, so the launch
+    // succeeds, add_positional_kernel bounds every thread by the same wrapped total, and the tail of
+    // the caller's output is silently never written.
+    TEST_F(PositionalEncodingTest, ForwardRejectsAnElementCountThatOverflowsInt) {
+        PositionalEncodingConfig config;
+        config.type = PositionalEncodingType::Sinusoidal;
+        config.max_seq_len = 8;
+        config.embed_dim = 512;
+
+        PositionalEncoding pos_enc(config);
+
+        // The guard has to fire before anything is touched, so null buffers are the right thing to
+        // pass: a dereference would crash the case rather than fail an assertion.
+        // 100000 * 100 * 512 wraps to the POSITIVE 825032704 -- the silently-partial case.
+        EXPECT_THROW(pos_enc.forward(nullptr, nullptr, 100000, 100, stream_), std::invalid_argument)
+            << "a product that wraps to a positive value must not launch a pass that writes part of the output";
+        // And the two that wrap to a non-positive extent.
+        EXPECT_THROW(pos_enc.forward(nullptr, nullptr, 2048, 2048, stream_), std::invalid_argument);
+        EXPECT_THROW(pos_enc.forward(nullptr, nullptr, 8192, 1024, stream_), std::invalid_argument);
+        (void)cudaGetLastError();
+
+        // A product that fits still runs, so the guard has not simply disabled forward().
+        const int batch = 2;
+        const int seq = 8;
+        cuda::memory::Buffer<float> input(batch * seq * config.embed_dim);
+        cuda::memory::Buffer<float> output(batch * seq * config.embed_dim);
+        input.fill(0.5f);
+        output.fill(0.0f);
+        EXPECT_NO_THROW(pos_enc.forward(input.data(), output.data(), batch, seq, stream_));
         cudaStreamSynchronize(stream_);
         EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     }

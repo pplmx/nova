@@ -5,6 +5,8 @@
 #include <cublas_v2.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 
 #include "cuda/device/error.h"
 
@@ -159,7 +161,27 @@ namespace cuda::neural::transformer {
         // the encoding was memcpy'd OVER the input — the first
         // sequence's embeddings were discarded and later batch rows got no encoding
         // at all.
-        const int total = batch_size * seq_len * config_.embed_dim;
+        //
+        // The extent below is an int product of three arguments that are only checked for being
+        // positive above, so a large enough request wraps it. With the default embed_dim of 512:
+        //
+        //     batch 2048 x seq 2048 = 2.1e9  -> total = -2147483648, grid negative -> rejected
+        //     batch 8192 x seq 1024 = 4.29e9 -> total = 0, grid 0                   -> rejected
+        //     batch 100000 x seq 100 = 5.12e9 -> total = 825032704, grid 3222784   -> LAUNCHES
+        //
+        // The first two surface as "invalid configuration argument" from the launch. The third is
+        // the one worth rejecting explicitly: 825032704 is still positive, so the launch succeeds,
+        // add_positional_kernel bounds every thread by the same wrapped value, and the tail of the
+        // caller's output is never written while nothing reports it.
+        //
+        // The same guard exists in kernel_fusion.cu's checked_element_count and in
+        // cross_entropy_logits_backward in loss/loss_functions.cu.
+        const auto total_wide = static_cast<long long>(batch_size) * static_cast<long long>(seq_len) * static_cast<long long>(config_.embed_dim);
+        if (total_wide > static_cast<long long>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("PositionalEncoding::forward: batch_size * seq_len * embed_dim = " + std::to_string(total_wide)
+                                        + " does not fit the int element count the launch and the kernel use");
+        }
+        const int total = static_cast<int>(total_wide);
         const int block = 256;
         const int grid = (total + block - 1) / block;
         add_positional_kernel<float><<<grid, block, 0, stream>>>(input, output, d_encoding_buffer_, batch_size, seq_len, config_.embed_dim);
