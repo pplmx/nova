@@ -1,8 +1,10 @@
 #include "cuda/neural/sync_batch_norm.h"
 
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <cstdint>
 
 #include "cuda/device/reduce_kernels.h"
 #include "cuda/distributed/reduce.h"
@@ -17,6 +19,27 @@
 namespace cuda::neural {
 
     namespace {
+
+        /// Element count shared by this file's entry points, checked for int overflow.
+        ///
+        /// Every one of them computes `int n = batch_size * num_features * spatial_size` and sizes
+        /// its launches from it, and each kernel then bounds itself with `if (idx >= n) return;`.
+        /// When the product wraps, those two facts combine badly: a wrapped-negative n makes every
+        /// thread return immediately, so the launch reports success while computing nothing at all.
+        /// A wrapped value that stays positive is worse still -- the pass runs over part of the
+        /// range and the tail of the caller's buffer is silently left untouched.
+        ///
+        /// backward() has carried this guard since it was fixed (and tests/sparse/
+        /// syncbn_overflow_test.cpp pins it). forward_training(), forward_inference() and the free
+        /// sync_batch_norm_forward_inference() did not, so they computed the same product unguarded;
+        /// this helper is what all four use now.
+        inline int checked_element_count(const char* entry_point, int batch_size, int num_features, int spatial_size) {
+            const int64_t total = static_cast<int64_t>(batch_size) * static_cast<int64_t>(num_features) * static_cast<int64_t>(spatial_size);
+            if (total > static_cast<int64_t>(::std::numeric_limits<int>::max())) {
+                throw ::std::invalid_argument(::std::string(entry_point) + ": batch_size * num_features * spatial_size overflows int, got " + ::std::to_string(total));
+            }
+            return static_cast<int>(total);
+        }
 
         template <typename T>
         __global__ void compute_mean_kernel(const T* input, T* mean, int batch_size, int num_features, int spatial_size, T inv_n) {
@@ -404,7 +427,7 @@ namespace cuda::neural {
                 + ::std::to_string(batch_size) + " spatial_size=" + ::std::to_string(spatial_size));
         }
 
-        int n = batch_size * num_features_ * spatial_size;
+        const int n = checked_element_count("SyncBatchNorm::forward_training", batch_size, num_features_, spatial_size);
         float inv_n = 1.0f / static_cast<float>(batch_size * spatial_size);
 
         int block_size = 256;
@@ -470,7 +493,7 @@ namespace cuda::neural {
                 + ::std::to_string(batch_size) + " spatial_size=" + ::std::to_string(spatial_size));
         }
 
-        int n = batch_size * num_features_ * spatial_size;
+        const int n = checked_element_count("SyncBatchNorm::forward_inference", batch_size, num_features_, spatial_size);
         int block_size = 256;
 
         inference_normalize_kernel<float>
@@ -512,17 +535,7 @@ namespace cuda::neural {
         // The element count below is an int product. This is the one failure mode here that would
         // not announce itself: an overflow makes n negative, every kernel's `if (idx >= n) return;`
         // then fires immediately, and the launch succeeds while doing nothing.
-        {
-            const int64_t elements = static_cast<int64_t>(batch_size) * static_cast<int64_t>(num_features_) * static_cast<int64_t>(spatial_size);
-            if (elements > static_cast<int64_t>(::std::numeric_limits<int>::max())) {
-                throw ::std::invalid_argument(
-                    "SyncBatchNorm::backward: batch_size * num_features * spatial_size "
-                    "overflows int, got "
-                    + ::std::to_string(elements));
-            }
-        }
-
-        int n = batch_size * num_features_ * spatial_size;
+        const int n = checked_element_count("SyncBatchNorm::backward", batch_size, num_features_, spatial_size);
         int block_size = 256;
         int grid_size = (num_features_ + block_size - 1) / block_size;
         float inv_n = 1.0f / static_cast<float>(batch_size * spatial_size);
@@ -646,7 +659,7 @@ namespace cuda::neural {
                 + ::std::to_string(batch_size) + " spatial_size=" + ::std::to_string(spatial_size));
         }
 
-        int n = batch_size * num_features * spatial_size;
+        const int n = checked_element_count("sync_batch_norm_forward_inference", batch_size, num_features, spatial_size);
         int block_size = 256;
 
         inference_normalize_kernel<float>

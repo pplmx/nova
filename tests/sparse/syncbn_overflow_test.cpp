@@ -135,4 +135,67 @@ namespace syncbn_overflow_test {
         EXPECT_EQ(cudaFree(d_scratch), cudaSuccess);
     }
 
+    // backward() was the only one of this file's element-count call sites with an overflow guard.
+    // forward_training(), forward_inference() and the free sync_batch_norm_forward_inference()
+    // computed the same `int n = batch_size * num_features * spatial_size` and sized their launches
+    // from it with no bound at all.
+    //
+    // The failure mode is the one this file already describes for backward(): every kernel opens
+    // with `if (idx >= n) return;`, so a wrapped-negative n makes every thread return and the launch
+    // reports success while computing nothing. A wrapped value that stays POSITIVE is worse -- the
+    // pass covers part of the range and the tail of the caller's buffer is silently left untouched.
+    //
+    // As with the cases above, these stop at the guard and never reach a launch.
+    TEST_F(SyncBnOverflowTest, ForwardTrainingRejectsACountPastInt) {
+        cuda::neural::SyncBatchNorm norm(/*num_features=*/2);
+
+        float placeholder = 0.0f;
+        // 2 * 2 * 2^30 = 2^32, past INT_MAX.
+        EXPECT_THROW(norm.forward_training(&placeholder, &placeholder, /*batch_size=*/2, /*spatial_size=*/1073741824), std::invalid_argument)
+            << "a count past INT_MAX must be rejected before any launch";
+    }
+
+    TEST_F(SyncBnOverflowTest, ForwardInferenceRejectsACountPastInt) {
+        cuda::neural::SyncBatchNorm norm(/*num_features=*/2);
+
+        float placeholder = 0.0f;
+        EXPECT_THROW(norm.forward_inference(&placeholder, &placeholder, /*batch_size=*/2, /*spatial_size=*/1073741824), std::invalid_argument);
+    }
+
+    TEST_F(SyncBnOverflowTest, FreeForwardInferenceRejectsACountPastInt) {
+        // The free entry point takes gamma/beta/running stats explicitly. All of them are only
+        // read after the guard, so the same one-element placeholders are enough.
+        float placeholder = 0.0f;
+        EXPECT_THROW(cuda::neural::sync_batch_norm_forward_inference(&placeholder,
+                                                                     &placeholder,
+                                                                     &placeholder,
+                                                                     &placeholder,
+                                                                     &placeholder,
+                                                                     &placeholder,
+                                                                     /*batch_size=*/2,
+                                                                     /*num_features=*/2,
+                                                                     /*spatial_size=*/1073741824,
+                                                                     /*eps=*/1e-5f),
+                     std::invalid_argument);
+    }
+
+    // The mirror of ACountInsideIntIsNotReportedAsAnOverflow for the forward path: a count that
+    // fits must still run. Without this, a guard that rejected every call would pass the three
+    // cases above.
+    TEST_F(SyncBnOverflowTest, ForwardInferenceAcceptsACountInsideInt) {
+        cuda::neural::SyncBatchNorm norm(/*num_features=*/2);
+
+        constexpr int kBatch = 2;
+        constexpr int kSpatial = 4;
+        constexpr int kElements = kBatch * 2 * kSpatial;  // 16, does not overflow
+
+        float* d_scratch = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_scratch, kElements * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMemset(d_scratch, 0, kElements * sizeof(float)), cudaSuccess);
+
+        EXPECT_NO_THROW(norm.forward_inference(d_scratch, d_scratch, /*batch_size=*/kBatch, /*spatial_size=*/kSpatial));
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess) << "the launch must not fault";
+        EXPECT_EQ(cudaFree(d_scratch), cudaSuccess);
+    }
+
 }  // namespace syncbn_overflow_test
