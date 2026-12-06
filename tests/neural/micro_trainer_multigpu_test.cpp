@@ -107,7 +107,10 @@ namespace {
             }
             const double b1p = std::pow(static_cast<double>(beta1), step);
             const double b2p = std::pow(static_cast<double>(beta2), step);
-            const double lr_t = static_cast<double>(lr) * std::sqrt(1.0 - b2p) / (1.0 - b1p);
+            // Plain lr: the bias correction is applied to m_hat/v_hat below. Scaling lr by
+            // sqrt(1-b2^t)/(1-b1^t) too applies it twice -- the same defect AdamWOptimizer::step
+            // had, copied into this oracle. Both were fixed together.
+            const double lr_t = static_cast<double>(lr);
             for (size_t i = 0; i < n; ++i) {
                 const double g = dw[i];
                 m[i] = beta1 * m[i] + (1.0 - beta1) * g;

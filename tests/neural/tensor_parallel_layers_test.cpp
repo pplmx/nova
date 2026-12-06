@@ -445,7 +445,11 @@ namespace {
                          float wd) {
         const double b1p = std::pow(static_cast<double>(beta1), step);
         const double b2p = std::pow(static_cast<double>(beta2), step);
-        const double lr_t = static_cast<double>(lr) * std::sqrt(1.0 - b2p) / (1.0 - b1p);
+        // Plain lr: the bias correction lives in m_hat/v_hat below. This line used to scale lr by
+        // sqrt(1-b2^t)/(1-b1^t) as well, mirroring the same double correction that
+        // AdamWOptimizer::step applied -- so this oracle agreed with the bug. Both were fixed
+        // together; a reference that repeats the implementation cannot catch it.
+        const double lr_t = static_cast<double>(lr);
         for (size_t i = 0; i < n; ++i) {
             const double g = dw[i];
             m[i] = beta1 * m[i] + (1.0 - beta1) * g;
