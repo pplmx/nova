@@ -322,6 +322,45 @@ TEST_F(HealthMonitorTest, TheMemorySnapshotReportsWhatItsNamesSay) {
     EXPECT_LE(mem.fragmentation_percent, 100.0f);
 }
 
+// HealthMetrics and MemorySnapshot both carry fields that nothing ever computes, and to_json()
+// emits them next to the ones that are real, so a reader of the payload cannot tell which is
+// which. Measured with no allocation held: utilization_percent, temperature_celsius and
+// power_usage_watts read 0 because the code assigns those literals, not because the numbers are
+// factually zero, and peak_allocated_bytes, pool_size_bytes and fragmentation_percent are left at
+// the `MemorySnapshot snapshot {}` initialisers.
+//
+// This pins the current contract rather than asserting a behaviour: when one of these is filled
+// in for real, this case has to change deliberately. The maintained fields are asserted non-zero
+// (or non-trivial) first, so the case cannot pass because nothing was measured at all.
+TEST_F(HealthMonitorSerialTest, TheUncomputedHealthFieldsStayAtTheirInitialisers) {
+    cuda::production::HealthMonitor monitor;
+
+    const auto health = monitor.get_health_snapshot();
+
+    // The real figures, for contrast.
+    EXPECT_GT(health.memory_total_mb, 0.0f) << "the device has memory";
+    EXPECT_GT(health.memory_used_mb, 0.0f) << "this process holds memory at this point";
+
+    // get_health_snapshot() assigns these three literals under an `if (cudaGetDeviceProperties(...)
+    // == cudaSuccess)` guard that changes nothing either way.
+    EXPECT_FLOAT_EQ(health.utilization_percent, 0.0f) << "assigned 0.0f; no SM-occupancy query exists in this function";
+    EXPECT_FLOAT_EQ(health.temperature_celsius, 0.0f) << "assigned 0.0f; no thermal query exists in this function";
+    EXPECT_FLOAT_EQ(health.power_usage_watts, 0.0f) << "assigned 0.0f; no power query exists in this function";
+
+    const auto mem = monitor.get_memory_snapshot();
+    EXPECT_GT(mem.allocated_bytes, 0u) << "allocated is computed";
+    EXPECT_EQ(mem.peak_allocated_bytes, 0u) << "left at MemorySnapshot's initialiser";
+    EXPECT_EQ(mem.pool_size_bytes, 0u) << "left at MemorySnapshot's initialiser";
+    EXPECT_FLOAT_EQ(mem.fragmentation_percent, 0.0f) << "left at MemorySnapshot's initialiser";
+
+    // to_json() emits the uncomputed ones beside the computed ones, which is why a reader has no
+    // way to tell them apart without this knowledge.
+    const std::string json = monitor.to_json();
+    EXPECT_NE(json.find("\"utilization_percent\":0"), std::string::npos) << json;
+    EXPECT_NE(json.find("\"temperature_celsius\":0"), std::string::npos) << json;
+    EXPECT_NE(json.find("\"power_usage_watts\":0"), std::string::npos) << json;
+}
+
 // to_json() emits memory_used_mb and memory_allocated_bytes side by side. They come from two
 // separate cudaMemGetInfo calls and two different roundings, so they are allowed to differ -- but
 // not by an order of magnitude, and memory_used_mb cannot exceed the device total.
