@@ -1145,4 +1145,29 @@ namespace cuda::inference::test {
         EXPECT_GT(free_after, free_before) << "Freeing a beam sequence must return KV blocks to the pool";
     }
 
+    // create_sequence() never compared max_tokens against max_model_len, and the GPU block table is
+    // laid out as num_cpu_blocks slots of max_blocks_per_sequence_ ints each. max_blocks_per_sequence_
+    // is derived from max_model_len, so a sequence that asked for more tokens than the model length
+    // built a block table longer than its slot: update_block_table_gpu() copies
+    // block_table.size() ints at seq_index*max_blocks_per_sequence_, which lands in the NEXT
+    // sequence's table and, for the last index, past the end of the buffer.
+    //
+    // Measured with max_model_len 8192 and block_size 16: the slot is 512 ints and
+    // create_sequence(id, 10000) asks for 625, so index 3 ends 113 ints past a 2048-int buffer when
+    // num_cpu_blocks is 4. Nothing read max_model_len anywhere else, so the corruption was silent.
+    TEST_F(BlockManagerEdgeTest, CreateSequenceRejectsMoreTokensThanTheModelLength) {
+        auto manager = std::make_unique<BlockManager>(config_);
+
+        EXPECT_THROW(manager->create_sequence(1, config_.max_model_len + 1), std::invalid_argument) << "a sequence longer than max_model_len has no block table slot to write into";
+        EXPECT_THROW(manager->create_sequence(2, config_.max_model_len * 2), std::invalid_argument);
+
+        // The boundary itself is fine: max_tokens == max_model_len fills the slot exactly.
+        auto* seq = manager->create_sequence(3, config_.max_model_len);
+        ASSERT_NE(seq, nullptr);
+        EXPECT_EQ(seq->max_tokens, config_.max_model_len);
+
+        // And a refused sequence must not have been half-registered.
+        EXPECT_EQ(manager->get_sequence(1), nullptr) << "a refused create_sequence must leave no sequence behind";
+    }
+
 }  // namespace cuda::inference::test

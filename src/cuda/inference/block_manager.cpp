@@ -64,6 +64,19 @@ namespace cuda::inference {
             throw std::runtime_error("Sequence " + std::to_string(sequence_id) + " already exists");
         }
 
+        // max_tokens sizes this sequence's block table, and the GPU block table holds num_cpu_blocks
+        // slots of max_blocks_per_sequence_ ints each. A sequence asking for more blocks than that
+        // has no slot of its own: update_block_table_gpu() copies block_table.size() ints at
+        // seq_index*max_blocks_per_sequence_, so the overrun lands in the NEXT sequence's table,
+        // and for the last index past the end of the buffer. Measured with max_model_len 8192,
+        // block_size 16, num_cpu_blocks 4: the slot is 512 ints, create_sequence(id, 10000) builds
+        // a 625-int table, and index 3 ends 113 ints past the buffer. Nothing else reads
+        // max_model_len, so the corruption was silent.
+        if (max_tokens > config_.max_model_len) {
+            throw std::invalid_argument("BlockManager::create_sequence: max_tokens " + std::to_string(max_tokens) + " exceeds max_model_len "
+                                        + std::to_string(config_.max_model_len));
+        }
+
         auto seq = std::make_unique<Sequence>(sequence_id, max_tokens);
         seq->created_at = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 
