@@ -141,6 +141,7 @@ add_executable(nova-tests
     sparse/json_escape_test.cpp
     memory_error_sticky_test.cpp
     sparse/roofline_escaping_test.cpp
+    sparse/roofline_confidence_test.cpp
     sparse/benchmark_dequantization_test.cpp
     sparse/declared_but_unimplemented_test.cpp
     sparse/documented_examples_test.cpp

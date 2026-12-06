@@ -24,6 +24,7 @@
 #include "sparse_matrix.hpp"
 
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <string>
@@ -214,8 +215,29 @@ namespace nova {
                 result.bandwidth_ceiling = bandwidth_ceiling;
                 result.compute_ceiling = peak_gflops;
 
+                // A peak that is not a positive number cannot bound anything. Dividing by it made
+                // ratio inf, NaN or negative depending on ai: a zero peak reported COMPUTE_BOUND at
+                // 100% confidence for any positive intensity, and a negative peak reported
+                // MEMORY_BOUND for all three. Both are answers the caller cannot distinguish from a
+                // real measurement, so say UNKNOWN instead of inventing one.
+                if (!(peak_gflops > 0.0) || !std::isfinite(bandwidth_ceiling)) {
+                    result.bound = PerformanceBound::UNKNOWN;
+                    result.confidence_percent = 0.0;
+                    return result;
+                }
+
                 double ratio = bandwidth_ceiling / peak_gflops;
 
+                // The three formulas below are unclamped and the ratio is unbounded, so confidence
+                // left this struct as a number the field's own name contradicts. On this host's
+                // A100 (1899 GB/s, 19492 GFLOPS fp32 as get_device_peaks() reports them) intensity
+                // 40 gives ratio 3.90 and confidence 194.9%, and intensity 200 gives 974.3%. The
+                // compute-bound branch passes 100 as soon as the ratio passes 2, which here is
+                // intensity 20.5 -- ordinary for a GEMM, not an edge case.
+                //
+                // Clamping is the right repair rather than rescaling: past a ratio of 1 the bound
+                // is COMPUTE by an ever-wider margin, and "how much more compute-bound than the
+                // threshold" is not information a percentage can carry. Confidence saturates.
                 if (ratio < 0.85) {
                     result.bound = PerformanceBound::MEMORY_BOUND;
                     result.confidence_percent = (1.0 - ratio) * 100.0;
@@ -225,6 +247,14 @@ namespace nova {
                 } else {
                     result.bound = PerformanceBound::BALANCED;
                     result.confidence_percent = 100.0 - std::abs(ratio - 1.0) * 200.0;
+                }
+
+                // Saturation, written so a NaN from a non-finite ratio also lands in range: the
+                // negated comparison is false for NaN, which falls into the first branch.
+                if (!(result.confidence_percent > 0.0)) {
+                    result.confidence_percent = 0.0;
+                } else if (result.confidence_percent > 100.0) {
+                    result.confidence_percent = 100.0;
                 }
 
                 return result;
