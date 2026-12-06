@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <functional>
+#include <type_traits>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -144,9 +145,25 @@ namespace nova::comm {
             int attempt = 0;
             while (true) {
                 try {
-                    auto result = func();
-                    impl_->record_success();
-                    return result;
+                    // Both shapes have to be supported. execute_with_retry() advertises
+                    // std::invoke_result_t<Func>, but `auto result = func(); ... return result;`
+                    // is ill-formed when Func returns void, so an operation retried for its side
+                    // effect could not be passed here at all:
+                    //
+                    //     error: deduced type 'void' for 'result' is incomplete
+                    //
+                    // retry_executor::execute() in error/retry.hpp carried the same defect and the
+                    // same fix. Branching inside the try keeps the retry loop, the circuit-breaker
+                    // bookkeeping and the exhausted-attempts path shared by both shapes.
+                    if constexpr (std::is_void_v<std::invoke_result_t<Func>>) {
+                        func();
+                        impl_->record_success();
+                        return;
+                    } else {
+                        auto result = func();
+                        impl_->record_success();
+                        return result;
+                    }
                 } catch (const std::exception&) {
                     ++attempt;
                     if (attempt >= impl_->config.max_attempts) {

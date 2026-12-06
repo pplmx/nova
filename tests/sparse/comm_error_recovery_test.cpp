@@ -184,6 +184,41 @@ namespace nova::comm::test {
         EXPECT_EQ(attempts, 3);
     }
 
+    // execute_with_retry() advertises `std::invoke_result_t<Func>`, but its body did
+    //
+    //     auto result = func();
+    //     impl_->record_success();
+    //     return result;
+    //
+    // which is ill-formed when Func returns void. An operation retried for its side effect -- the
+    // shape this helper exists for -- therefore did not compile:
+    //
+    //     error: deduced type 'void' for 'result' is incomplete
+    //
+    // The three cases above all return a value (42, 7, and an explicit -> int), so the void path
+    // was never instantiated. retry_executor::execute() in cuda/error/retry.hpp had the identical
+    // defect and the identical fix.
+    TEST(RetryHandlerTest, AVoidCallableIsRetriedToo) {
+        auto& handler = RetryHandler::instance();
+        RetryHandler::RetryConfig config;
+        config.max_attempts = 3;
+        config.initial_delay = std::chrono::milliseconds(1);
+        config.max_delay = std::chrono::milliseconds(1);
+        config.use_jitter = false;
+        handler.set_config(config);
+        handler.reset_circuit_breaker();
+
+        int attempts = 0;
+        EXPECT_NO_THROW(handler.execute_with_retry(
+            [&attempts] {
+                if (++attempts < 2) {
+                    throw std::runtime_error("transient");
+                }
+            },
+            "void-operation"));
+        EXPECT_EQ(attempts, 2) << "a void operation must be retried the same way a value-returning one is";
+    }
+
     TEST(RetryHandlerTest, ExhaustedRetriesPropagateTheLastError) {
         auto& handler = RetryHandler::instance();
         RetryHandler::RetryConfig config;
