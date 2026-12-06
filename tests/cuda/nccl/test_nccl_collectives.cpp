@@ -546,6 +546,45 @@ namespace cuda::nccl {
         });
     }
 
+    // The sharpest form of the constructor/execute split: a handle that queues nothing.
+    //
+    // Its destructor skips execute() because has_operations() is false, so with ncclGroupStart() in
+    // the constructor this object opened a NCCL group and nothing in its lifetime ever closed it.
+    // The next handle's collective is then issued inside a group that was never ended.
+    //
+    // This is the case the previous commit's ARepeatedExecuteDoesNotLeakAnOpenGroup could not reach:
+    // that one executed the first handle, which at least called ncclGroupEnd() once.
+    TEST_F(NcclCollectivesTest, AnEmptyHandleDoesNotLeaveAGroupOpen) {
+        const int ndev = context_->device_count();
+
+        run_per_rank(ndev, [&](int d) {
+            cudaStream_t stream;
+            CUDA_CHECK(cudaStreamCreate(&stream));
+
+            {
+                NcclGroupHandle group(*context_, stream);
+                EXPECT_FALSE(group.has_operations()) << "nothing was queued";
+                // Leaving the scope runs the destructor, which does nothing because the queue is
+                // empty -- the path that used to leave the group open.
+            }
+
+            cuda::memory::Buffer<float> send(kCount);
+            cuda::memory::Buffer<float> recv(kCount);
+            std::vector<float> h_send(kCount, 1.0f);
+            send.copy_from(h_send.data(), kCount);
+
+            {
+                NcclGroupHandle group(*context_, stream);
+                group.add_all_reduce(send.data(), recv.data(), kCount, ncclFloat32, ncclSum);
+                const auto result = group.execute();
+                EXPECT_TRUE(result.ok()) << "a handle opened after an empty one failed: " << result.error_message;
+            }
+
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaStreamDestroy(stream));
+        });
+    }
+
     // ncclGroupStart() ran in the CONSTRUCTOR and ncclGroupEnd() in execute_internal(), so a
     // handle that never reached the end call left NCCL's group nesting depth one level too deep
     // for the rest of the process. Two paths did that: a second execute() (the `executed_` early

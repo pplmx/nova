@@ -50,9 +50,16 @@ namespace cuda::nccl {
     class NcclGroupHandle {
     public:
         /**
-         * @brief Construct group handle and begin NCCL group
+         * @brief Construct a handle that will batch operations on @p stream
          * @param ctx Initialized NCCL context
          * @param stream CUDA stream for all operations
+         *
+         * Construction does NOT begin a NCCL group. ncclGroupStart() and ncclGroupEnd() are both
+         * issued inside execute(), around the loop that enqueues the queued operations. They used
+         * to straddle the object's lifetime -- start in this constructor, end in execute() -- so
+         * every path that left execute() before its end call (a second execute(), or a context
+         * without NCCL) left the process one level deep into a group that nothing would close, and
+         * later collectives from any handle were issued into it.
          */
         explicit NcclGroupHandle(NcclContext& ctx, cudaStream_t stream);
 
