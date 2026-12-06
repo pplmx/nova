@@ -160,8 +160,8 @@ Kept because the pattern is more useful than the tidiness:
 | "`stream/` is a dead module, delete 183 lines"    | 32 includers, 212 uses in signatures. Deleting it breaks the public API.                          |
 | "`.gitignore` has no `core.*` rule"               | The rule is at `.gitignore:166` and works.                                                        |
 | "`quantize`, `sparse`, `gnn` are bare namespaces" | All three are `nova::` — `quantize` and `gnn` use nested `namespace nova { namespace quantize {`. |
-| "No circular dependencies"                        | Three, listed above.                                                                              |
-| "74 commits"                                      | 921.                                                                                              |
+| "No circular dependencies"                        | Two, listed above (`device <-> memory`, `distributed <-> nccl`).                                  |
+| "74 commits"                                      | 921 at the time of that correction (`git rev-list --count HEAD` grows).                           |
 
 Four of the five came from the same mistake: a single-line `grep` was treated as proof of a global
 fact. `grep 'namespace quantize'` does not match `namespace nova {` followed by `namespace quantize
@@ -175,11 +175,25 @@ worth doing:
 
 1. **Move `observability/logger.hpp` to `nova::observability`** (or move the file to a `logging/`
    directory). One file, removes the only mixed-root module.
+
 2. **Break the two cycles.** `device/error.h` is a leaf concept that `memory` needs; moving the
    error types into their own module, or having `memory` use the canonical `CUDA_CHECK` from
    `device/error.h` without the reverse include, would make the layers acyclic.
-3. **Unify the namespace roots.** 26 modules are `cuda::*` and 7 are `nova::*`. Unification touches
-   248 files and 1,020 `cuda::` references and fixes no defect. It is a large diff for consistency
+
+3. **Unify the namespace roots.** 28 modules are `cuda::*` and 8 are `nova::*`. Unification touches
+   475 files and 3,112 `cuda::` references and fixes no defect:
+
+   ```sh
+   rg -l 'cuda::' src include tests examples | wc -l    # 475
+   rg -o 'cuda::' src include tests examples | wc -l    # 3112
+   for d in include/cuda/*/; do
+     rg -o 'namespace (nova|cuda)' "$d" -g '*.h*' | sed 's/.*namespace //' | sort | uniq -c | sort -rn | head -1
+   done | awk '{print $2}' | sort | uniq -c                # 28 cuda, 8 nova
+   ```
+
+   This paragraph used to say 26 modules, 248 files and 1,020 references. The module split moved by
+   two on each side as modules were added, and the file/reference counts are now roughly twice what
+   was stated, which matters for the recommendation below rather than being cosmetic. It is a large diff for consistency
    alone; do it only if the tree is about to be published or handed to another team.
 
 Not on this list: merging the stream wrappers, and deleting header-only modules. Both were
