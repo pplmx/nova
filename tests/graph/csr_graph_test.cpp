@@ -133,6 +133,29 @@ TEST_F(CSRGraphTest, ParameterizedConstruction) {
     EXPECT_EQ(graph.edges(), 20);
 }
 
+// Both dimensions are ints that the constructor cast straight to size_t for its three arrays:
+//
+//     row_offsets = new int[static_cast<size_t>(num_vertices) + 1];
+//     columns     = new int[static_cast<size_t>(num_edges)];
+//     weights     = new float[static_cast<size_t>(num_edges)];
+//
+// A negative argument therefore became an enormous request rather than a refusal. Measured:
+// CSRGraph(-1, -1) allocates zero ints for the vertex table (static_cast<size_t>(-1) + 1 wraps to
+// 0) and then throws std::bad_alloc on the edge table, so the caller is told the host ran out of
+// memory when the real problem was the argument. The neighbouring KVCacheAllocator rejects a
+// negative block count in its constructor for the same reason.
+TEST_F(CSRGraphTest, NegativeDimensionsAreRefusedRatherThanAllocated) {
+    EXPECT_THROW(CSRGraph(-1, -1), std::invalid_argument) << "a negative dimension is a caller error, not an out-of-memory condition";
+    EXPECT_THROW(CSRGraph(-1, 10), std::invalid_argument);
+    EXPECT_THROW(CSRGraph(10, -1), std::invalid_argument) << "the edge count is the one that would ask for 2^64-1 ints";
+
+    // Zero is still a legal, empty graph -- the guard must not reject it.
+    EXPECT_NO_THROW((CSRGraph(0, 0)));
+    CSRGraph empty(0, 0);
+    EXPECT_EQ(empty.vertices(), 0);
+    EXPECT_EQ(empty.edges(), 0);
+}
+
 TEST_F(CSRGraphTest, MemoryUsageIsPositive) {
     auto adj = create_simple_graph();
     auto graph = create_csr_from_adjacency(adj);

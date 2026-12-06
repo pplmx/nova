@@ -29,6 +29,23 @@ namespace cuda::graph {
           d_row_offsets(nullptr),
           d_columns(nullptr),
           d_weights(nullptr) {
+        // Both dimensions are ints that were cast straight to size_t for the allocations below,
+        // which turns a negative into an enormous request rather than a refusal:
+        //
+        //     CSRGraph(-1, -1) -> new int[static_cast<size_t>(-1) + 1]  == new int[0]
+        //                      -> new int[static_cast<size_t>(-1)]      == new int[2^64-1]
+        //
+        // Measured: the vertex table silently allocates zero ints while the edge table throws
+        // std::bad_alloc, so the failure names neither the argument nor the limit. The neighbouring
+        // KVCacheAllocator rejects a negative block count in its own constructor for the same
+        // reason. A graph is also meaningless with a negative count, so this is a caller error the
+        // library can name rather than one it should absorb into an allocation attempt.
+        if (num_vertices < 0) {
+            throw ::std::invalid_argument("CSRGraph: num_vertices must not be negative, got " + ::std::to_string(num_vertices));
+        }
+        if (num_edges < 0) {
+            throw ::std::invalid_argument("CSRGraph: num_edges must not be negative, got " + ::std::to_string(num_edges));
+        }
         // Three allocations in a row. If the second or third throws bad_alloc, this constructor never
         // runs its destructor, so everything taken before the throw has no owner. The sizes come
         // straight from the arguments, so a caller that asks for a graph larger than the host can hold
