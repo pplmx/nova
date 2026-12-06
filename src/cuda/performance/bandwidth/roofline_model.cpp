@@ -15,7 +15,22 @@ namespace cuda::performance::bandwidth {
             return peaks;
         }
 
-        peaks.hbm_bandwidth_gbs = static_cast<double>(prop.memoryClockRate) * 1e3 * static_cast<double>(prop.memoryBusWidth) / 8.0 / 1e9;
+        // Peak bandwidth in GB/s = clock * bus_width_bytes * 2.
+        //
+        // The factor 2 is the double data rate every GDDR and HBM part uses: one word per
+        // clock edge, two edges per clock. Without it the figure is exactly half the real
+        // one, and on this host (A100-80GB, 1593 MHz, 5120-bit bus) query() reported
+        // 1019.5 GB/s against a published 2039 GB/s.
+        //
+        // This is the same omission that was found and fixed in
+        // src/observability/bandwidth_tracker.cpp (see device_bandwidth_formula_test.cpp);
+        // device_info.h's get_device_properties and the sparse roofline.hpp both carry the
+        // factor, so this file was the last one halving the number. It matters here because
+        // ridge_point() divides the FP64 peak by this bandwidth and every
+        // memory-bound/compute-bound classification is measured against that ridge: a
+        // half-sized denominator doubles the ridge point and made the model call compute
+        // workloads memory-bound.
+        peaks.hbm_bandwidth_gbs = 2.0 * static_cast<double>(prop.memoryClockRate) * 1e3 * static_cast<double>(prop.memoryBusWidth) / 8.0 / 1e9;
 
         // Peak FP64 in GFLOPS = SMs * (FP64 cores per SM) * 2 * clock.
         //
@@ -52,7 +67,12 @@ namespace cuda::performance::bandwidth {
         const double clock_hz = static_cast<double>(prop.clockRate) * 1e3;
         peaks.fp64_gflops = static_cast<double>(prop.multiProcessorCount) * fp64_cores_per_sm * 2.0 * clock_hz / 1e9;
         peaks.fp32_gflops = peaks.fp64_gflops * 2.0;
-        peaks.fp16_gflops = peaks.fp64_gflops * 2.0;
+
+        // fp16 was assigned the fp32 rate, so the field carried a number nothing had computed
+        // for it. The sibling table in include/cuda/sparse/roofline.hpp gives 512 FP16 ops per
+        // SM per clock against 128 for FP32 -- the 4x ratio Ampere's FP16 vector path has
+        // (A100: 78 TFLOPS FP16 against 19.5 FP32) -- so use the same ratio here.
+        peaks.fp16_gflops = peaks.fp32_gflops * 4.0;
 
         return peaks;
     }

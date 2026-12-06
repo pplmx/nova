@@ -38,10 +38,10 @@ namespace cuda::performance::bandwidth::test {
     }
 
     // `EXPECT_GE(points.size(), 0u)` was tautological for a size_t, and the input made it worse:
-    // 1024 flops over 64 bytes is an intensity of 16, which is ABOVE the ridge point (9.56 on the
-    // default peaks), so this kernel is compute-bound. get_memory_bound_points() therefore
-    // returned zero points and the case named "MemoryBoundClassification" verified nothing about
-    // memory-bound classification at all.
+    // 1024 flops over 64 bytes is an intensity of 16, which is ABOVE the ridge point (4.78 on the
+    // default peaks of this host's A100-80GB: 9745.9 GFLOPS fp64 over 2039.0 GB/s), so this kernel
+    // is compute-bound. get_memory_bound_points() therefore returned zero points and the case named
+    // "MemoryBoundClassification" verified nothing about memory-bound classification at all.
     TEST_F(RooflineModelTest, MemoryBoundClassification) {
         // Intensity 64/1024 = 0.0625, comfortably below the ridge point.
         model.add_point("kernel1", 64, 1024, 1000);
@@ -365,6 +365,56 @@ namespace cuda::performance::bandwidth::test {
         // every GPU built it is between roughly 1 and 1000.
         EXPECT_GT(model.ridge_point(), 0.1) << "ridge point is not a plausible arithmetic intensity";
         EXPECT_LT(model.ridge_point(), 1e6) << "ridge point is orders of magnitude too large";
+    }
+
+    // Regression: DevicePeaks::query() derived the HBM peak without the double-data-rate
+    // factor of two, so every bandwidth figure it reported was exactly half the real one.
+    //
+    //     peaks.hbm_bandwidth_gbs = clock * bus_width / 8 / 1e9
+    //
+    // On an A100-80GB (1593 MHz, 5120-bit bus) that gives 1019.5 GB/s against a published
+    // 2039 GB/s. The same omission was found and fixed in bandwidth_tracker.cpp; device_info.h
+    // and sparse/roofline.hpp both carry the factor, so this file was the last one halving it.
+    //
+    // The consequence is the ridge point, which is fp64_gflops / hbm_bandwidth_gbs: a
+    // half-sized denominator doubles it, and every point below the doubled ridge is reported
+    // memory-bound. The expected value here is computed from the device attributes rather
+    // than from a constant, so the case makes the same claim on any part.
+    TEST(BandwidthAnalysisTest, HbmPeakIncludesTheDoubleDataRateFactor) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        cudaDeviceProp prop {};
+        ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+
+        // clock (GHz) * bytes per transfer * 2 transfers per clock, computed independently of
+        // the code under test.
+        const double expected = (prop.memoryClockRate / 1e6) * (prop.memoryBusWidth / 8.0) * 2.0;
+        ASSERT_GT(expected, 0.0) << "the device must expose a clock and a bus width";
+
+        const auto peaks = DevicePeaks::query(0);
+
+        EXPECT_NEAR(peaks.hbm_bandwidth_gbs, expected, expected * 0.01) << "reported " << peaks.hbm_bandwidth_gbs << " GB/s against " << expected << " GB/s from the attributes of "
+                                                                        << prop.name << "; half the expected value is a missing DDR factor";
+    }
+
+    // fp16_gflops was assigned the same value as fp32_gflops. Every part this table supports
+    // runs FP16 vector math at twice the FP32 rate per SM, so the two being equal is the
+    // tell that the field was never computed. On an A100 the published FP16 vector figure is
+    // 78 TFLOPS against 19.5 for FP32.
+    TEST(BandwidthAnalysisTest, Fp16PeakIsNotJustTheFp32Peak) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const auto peaks = DevicePeaks::query(0);
+        ASSERT_GT(peaks.fp32_gflops, 0.0);
+
+        EXPECT_GT(peaks.fp16_gflops, peaks.fp32_gflops * 1.5)
+            << "fp16 " << peaks.fp16_gflops << " GFLOPS equals fp32 " << peaks.fp32_gflops << " GFLOPS, so the fp16 field carries the fp32 number";
     }
 
 }  // namespace cuda::performance::bandwidth::test
