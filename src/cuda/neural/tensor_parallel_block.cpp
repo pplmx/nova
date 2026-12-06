@@ -113,14 +113,41 @@ namespace cuda::neural {
             return static_cast<int>(product);
         }
 
+        /// Element count for a [m x hidden] activation, refusing anything that does not fit an int.
+        ///
+        /// checked_row_count() above bounds `batch * seq`, but both callers then compute
+        ///
+        ///     const int total = m * hidden_;
+        ///
+        /// and pass it to elementwise_add() as the element count. That second product was unguarded,
+        /// and it wraps for ordinary shapes: m = 1000000 with hidden = 4096 is 4.1e9, which comes back
+        /// as -198967296. elementwise_add() sizes its grid from it and only skips a ZERO grid, so a
+        /// negative one reaches the launch and the whole add is skipped while the call reports
+        /// success -- the block then returns `output` untouched.
+        ///
+        /// The scratch buffers are sized in size_t by ensure_scratch(), so they are not the problem
+        /// here; this bounds the count the kernels are actually handed.
+        int checked_element_count(int m, int hidden) {
+            const auto product = static_cast<long long>(m) * static_cast<long long>(hidden);
+            if (product > static_cast<long long>(std::numeric_limits<int>::max())) {
+                throw ::std::invalid_argument("TransformerBlock: rows * hidden = " + std::to_string(m) + " * " + std::to_string(hidden)
+                                              + " does not fit the int element count the kernels are sized with");
+            }
+            return static_cast<int>(product);
+        }
+
     }  // namespace
 
     void TransformerBlock::forward(const float* input, float* output, int batch, int seq) {
         // All activations are [batch*seq x hidden]; LayerNorm normalizes per row
         // (sequence positions are independent rows), so the row count is m.
         const int m = checked_row_count(batch, seq);
+        // Before ensure_scratch(): that allocates m * hidden_ floats, so a shape whose element count
+        // overflows int would first be asked to allocate its way past the problem -- 2.1e9 elements
+        // is 8.4 GB of scratch -- and fail there with an unrelated out-of-memory instead of naming
+        // the shape. Ordering the guard first is what makes it reachable at all.
+        const int total = checked_element_count(m, hidden_);
         ensure_scratch(m);
-        const int total = m * hidden_;
         ln1_->forward(input, h1_->data(), m);
         attn_->forward(h1_->data(), a_->data(), batch, seq);
         cuda::neural::elementwise_add(input, a_->data(), h2_->data(), total);
@@ -147,8 +174,12 @@ namespace cuda::neural {
                                     int seq) {
         // Same m = batch*seq row semantics as forward (LayerNorm is per-row).
         const int m = checked_row_count(batch, seq);
+        // Before ensure_scratch(): that allocates m * hidden_ floats, so a shape whose element count
+        // overflows int would first be asked to allocate its way past the problem -- 2.1e9 elements
+        // is 8.4 GB of scratch -- and fail there with an unrelated out-of-memory instead of naming
+        // the shape. Ordering the guard first is what makes it reachable at all.
+        const int total = checked_element_count(m, hidden_);
         ensure_scratch(m);
-        const int total = m * hidden_;
         // out = h2 + m_out with m_out = MLP(h3), h3 = LN2(h2):
         //   MLP backward consumes dout (dL/dm_out), giving dL/dh3 (MLP grad-input)
         //   and the MLP weight grads.

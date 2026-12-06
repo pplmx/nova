@@ -566,6 +566,62 @@ TEST_F(TransformerBlockTest, ForwardRejectsShapesWhoseRowCountOverflows) {
     EXPECT_THROW(block.forward(d_x.data(), d_y.data(), 8, 0), std::invalid_argument) << "a zero sequence length must be refused";
 }
 
+// The row-count guard above bounds `batch * seq`, but both callers then multiply that row count by
+// hidden_ and hand the result to elementwise_add() as an element count:
+//
+//     const int m = checked_row_count(batch, seq);
+//     ensure_scratch(m);
+//     const int total = m * hidden_;          // <- unguarded
+//
+// That second product wraps for ordinary shapes. m = 1000000 with hidden = 4096 is 4.1e9, which
+// comes back as -198967296. elementwise_add() sizes its grid from the count and only skips a ZERO
+// grid, so a negative one reaches the launch, the add is skipped, and the call reports success --
+// the block returns with `output` never written.
+//
+// Note which buffer is NOT at fault: ensure_scratch() sizes the scratch in size_t, so the
+// allocations are large but well-formed. What was wrong is the count the kernels are handed.
+TEST_F(TransformerBlockTest, ForwardRejectsAnElementCountThatOverflows) {
+    // hidden 4096 with a row count of 1000000 is the overflow; the other dims stay tiny so the
+    // only thing that could fail is the element-count guard.
+    const int hidden = 4096, heads = 4, hd = 2, inter = 16;
+    TransformerBlock block(uninitialized_ctx(), hidden, heads, hd, inter, 1e-5f);
+
+    std::vector<float> x(1, 0.0f), y(1, 0.0f);
+    cuda::memory::Buffer<float> d_x(1), d_y(1);
+    d_x.copy_from(x.data(), x.size());
+
+    // 1000000 rows * 4096 = 4.1e9, past INT_MAX, and the wrapped value is negative.
+    EXPECT_THROW(block.forward(d_x.data(), d_y.data(), /*batch=*/1000, /*seq=*/1000), std::invalid_argument)
+        << "rows * hidden past INT_MAX must be refused before the kernels are sized with it";
+
+    // The same bound has to hold on the backward path, which computes the identical product.
+    // Argument order follows the header: input, grad_output, grad_input, dln1_gamma, dln1_beta,
+    // dwq, dwk, dwv, dwo, dln2_gamma, dln2_beta, dwg, dwu, dwd, batch, seq.
+    //
+    // One-element placeholders throughout: the guard now runs BEFORE ensure_scratch() allocates the
+    // m * hidden_ scratch, so nothing here is dereferenced. Sizing these to the real shapes would
+    // need 8.4 GB of scratch, which is the reason the ordering mattered in the first place.
+    cuda::memory::Buffer<float> d_one(1);
+    EXPECT_THROW(block.backward(d_x.data(),
+                                d_y.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                d_one.data(),
+                                /*batch=*/1000,
+                                /*seq=*/1000),
+                 std::invalid_argument)
+        << "the backward path sizes the same product and must refuse it before allocating scratch";
+}
+
 // Device block backward == host fp64 block reference (grad-input + 11 grads).
 TEST_F(TransformerBlockTest, BlockBackwardMatchesHostReference) {
     const int m = 8, hidden = 8, heads = 4, hd = 2, inter = 16, qkv = hidden;
