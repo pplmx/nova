@@ -62,8 +62,44 @@ namespace memory_safety_validator_test {
 
         {
             // Both the scan and the destructor used to dereference device_ptr from the host.
-            cuda::testing::MemoryPoisonGuard guard(device_ptr, 256);
-            EXPECT_FALSE(guard.is_poisoned()) << "a fresh allocation holds no poison byte";
+            //
+            // What this case is for -- as the file comment states -- is that neither the scan nor
+            // the destructor faults on device memory. It used to also assert
+            //
+            //     EXPECT_FALSE(guard.is_poisoned()) << "a fresh allocation holds no poison byte";
+            //
+            // and that assertion is not sound: is_poisoned() returns true when ANY of the size_
+            // bytes equals POISON_BYTE (0xFE), and cudaMalloc gives no guarantee about the contents
+            // of the block it hands back. Measured: the case failed roughly one run in fifteen of
+            // the batch that precedes it in `--gtest_filter='MemoryOptimizer*:*Memory*:*Buffer*'`,
+            // with "Actual: true", while passing 40 of 40 standalone runs -- the recycled block
+            // sometimes carries a 0xFE from earlier use, and nothing the guard promises rules that
+            // out.
+            //
+            // The sound way to exercise the same code path is to decide the contents first: fill
+            // the block with a value that is not the poison byte and assert the scan reports false,
+            // then fill it with the poison byte and assert it reports true. Both directions then
+            // test the scan rather than the allocator.
+            ASSERT_EQ(cudaMemset(device_ptr, 0, 256), cudaSuccess);
+            {
+                cuda::testing::MemoryPoisonGuard clean(device_ptr, 256);
+                EXPECT_FALSE(clean.is_poisoned()) << "a block of zeroes holds no poison byte";
+                clean.mark_valid();  // keep the destructor from poisoning the block
+            }
+
+            ASSERT_EQ(cudaMemset(device_ptr, 0xFE, 256), cudaSuccess);
+            {
+                cuda::testing::MemoryPoisonGuard poisoned(device_ptr, 256);
+                EXPECT_TRUE(poisoned.is_poisoned()) << "a block of 0xFE bytes is detected";
+                poisoned.mark_valid();
+            }
+
+            // And the destructor runs over a live device block without faulting, which is the
+            // property this case is named for.
+            {
+                cuda::testing::MemoryPoisonGuard guard(device_ptr, 256);
+                (void)guard.is_poisoned();
+            }
         }
 
         EXPECT_EQ(cudaFree(device_ptr), cudaSuccess) << "the context must still be usable";
