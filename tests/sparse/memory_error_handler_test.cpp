@@ -280,6 +280,39 @@ namespace nova::memory::test {
         handler.reset_telemetry();
     }
 
+    // MemoryError's fields had no default initialisers, and handle_error() reads all of them.
+    //
+    // The macros in this test file fill in only the fields a case cares about, which is the
+    // natural way to use a plain struct -- and the library's own handle_error() then branches on
+    // severity, calls should_reduce_parallelism(), runs every callback, and finishes with
+    // get_cuda_error_string(), which hands cuda_error to cudaGetErrorString(). Reading an
+    // indeterminate cudaError_t is undefined behaviour, not merely "some value". UBSan reported it
+    // during a full sanitizer run as
+    //
+    //     memory_error_handler.h:26:54: runtime error: load of value 1084227584, which is not a
+    //     valid value for type 'cudaError'
+    //
+    // 1084227584 is the bit pattern of 5.0f, left on the stack by an earlier frame.
+    //
+    // The values below are the contract now: a partially filled MemoryError reads as "no CUDA
+    // error, warning severity, unknown device, zero bytes" rather than as whatever the stack held.
+    TEST(MemoryErrorHandlerTest, APartiallyFilledErrorReadsAsItsDefaults) {
+        MemoryError error;
+        error.category = MemoryErrorCategory::AllocationFailure;
+        error.severity = MemoryErrorSeverity::Recoverable;
+
+        EXPECT_EQ(error.cuda_error, cudaSuccess) << "an unset CUDA error must not be indeterminate";
+        EXPECT_EQ(error.device_id, -1) << "an unset device is not device 0";
+        EXPECT_EQ(error.attempted_size, 0u);
+        EXPECT_TRUE(error.message.empty());
+        EXPECT_STREQ(error.get_cuda_error_string().c_str(), cudaGetErrorString(cudaSuccess)) << "the string must follow the initialised value";
+
+        // And handle_error() can be called with it without reading anything indeterminate. This is
+        // the call that used to consume the uninitialised cuda_error.
+        MemoryErrorHandler::instance().handle_error(error);
+        MemoryErrorHandler::instance().reset_telemetry();
+    }
+
     TEST(MemoryErrorHandlerTest, FatalErrorGoesStraightToCpuFallback) {
         auto& handler = MemoryErrorHandler::instance();
         handler.reset_telemetry();
