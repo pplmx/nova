@@ -290,6 +290,65 @@ namespace cuda::performance::test {
         EXPECT_EQ(json.find("\"gemm\"quoted\""), std::string::npos) << "an unescaped quote survives in the value:\n" << json;
     }
 
+    // KernelMetrics carries six launch-geometry fields and neither exporter wrote them out:
+    // measured with block 256x1x1 and grid 1024x1x1, to_json() and to_csv() both contained no
+    // field beginning with "block" or "grid". The values survive record_kernel() -- it stores the
+    // whole struct -- so the omission was in the writers, and a caller who recorded a launch
+    // configuration got a report that silently dropped it. That geometry is what sm_occupancy
+    // beside it is interpreted against.
+    //
+    // The two exporters also disagreed in the other direction: CSV emitted timestamp_ns and JSON
+    // did not. Both now emit every field of KernelMetrics, so this pins the set rather than one
+    // format.
+    TEST_F(NVBloxMetricsTest, BothExportersCarryEveryKernelField) {
+        auto& collector = NVBloxMetricsCollector::instance();
+
+        KernelMetrics km;
+        km.name = "saxpy";
+        km.latency_ns = 1234;
+        km.timestamp_ns = 987654321;
+        km.block_x = 256;
+        km.block_y = 2;
+        km.block_z = 1;
+        km.grid_x = 1024;
+        km.grid_y = 8;
+        km.grid_z = 1;
+        collector.record_kernel(km);
+
+        const std::string json = collector.to_json();
+        ASSERT_FALSE(json.empty());
+
+        // Each geometry value appears with its own key, so a writer that emitted the field without
+        // the recorded value (or the value under another key) does not pass.
+        const std::pair<const char*, uint32_t> expected[] = {
+            {"block_x", 256},
+            {"block_y", 2},
+            {"block_z", 1},
+            {"grid_x", 1024},
+            {"grid_y", 8},
+            {"grid_z", 1},
+        };
+
+        for (const auto& [key, value] : expected) {
+            const std::string pair = std::string("\"") + key + "\": " + std::to_string(value);
+            EXPECT_NE(json.find(pair), std::string::npos) << "to_json() does not carry " << key << ":\n" << json;
+        }
+        EXPECT_NE(json.find("\"timestamp_ns\": 987654321"), std::string::npos) << "to_json() drops the sample's timestamp:\n" << json;
+
+        const std::string csv = collector.to_csv();
+        const std::string header = csv.substr(0, csv.find('\n'));
+        for (const auto& [key, value] : expected) {
+            (void)value;
+            EXPECT_NE(header.find(key), std::string::npos) << "to_csv() has no " << key << " column:\n" << header;
+        }
+        EXPECT_NE(header.find("timestamp_ns"), std::string::npos) << "to_csv() has no timestamp_ns column:\n" << header;
+
+        // And the row must line up with the header it just grew.
+        const auto fields = [](const std::string& line) { return static_cast<size_t>(std::count(line.begin(), line.end(), ',')) + 1; };
+        ASSERT_GT(csv.size(), header.size() + 1);
+        EXPECT_EQ(fields(csv.substr(header.size() + 1)), fields(header)) << "a data row does not match the header's column count:\n" << csv;
+    }
+
     TEST_F(NVBloxMetricsTest, Reset) {
         auto& collector = NVBloxMetricsCollector::instance();
 

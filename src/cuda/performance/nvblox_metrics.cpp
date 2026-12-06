@@ -138,9 +138,17 @@ namespace cuda::performance {
             //
             // and the document stopped parsing. This is the same omission that was fixed in
             // include/cuda/sparse/roofline.hpp's two writers and in kernel_stats.cpp.
+            // The launch geometry is emitted too. KernelMetrics carries block_x/y/z and grid_x/y/z,
+            // record_kernel() stores them, and neither exporter wrote them out: measured with
+            // block 256x1x1 and grid 1024x1x1, both to_json() and to_csv() contained no field
+            // beginning with "block" or "grid". That geometry is the input an occupancy analysis
+            // needs -- sm_occupancy is reported next to it and cannot be checked without it -- so a
+            // caller who recorded the launch configuration got a report that silently dropped it.
             oss << "    {\"name\": \"" << cuda::utility::escape_json_string(km.name) << "\", " << "\"latency_ns\": " << km.latency_ns << ", "
-                << "\"throughput_gflops\": " << std::fixed << std::setprecision(2) << km.throughput_gflops << ", " << "\"sm_occupancy\": " << km.sm_occupancy << ", "
-                << "\"arithmetic_intensity\": " << km.arithmetic_intensity << ", " << "\"memory_bandwidth_gbs\": " << km.memory_bandwidth_gbs << "}";
+                << "\"throughput_gflops\": " << std::fixed << std::setprecision(2) << km.throughput_gflops << ", \"sm_occupancy\": " << km.sm_occupancy << ", "
+                << "\"arithmetic_intensity\": " << km.arithmetic_intensity << ", " << "\"memory_bandwidth_gbs\": " << km.memory_bandwidth_gbs << ", "
+                << "\"block_x\": " << km.block_x << ", \"block_y\": " << km.block_y << ", \"block_z\": " << km.block_z << ", " << "\"grid_x\": " << km.grid_x
+                << ", \"grid_y\": " << km.grid_y << ", \"grid_z\": " << km.grid_z << ", " << "\"timestamp_ns\": " << km.timestamp_ns << "}";
         }
         oss << "\n  ]\n";
         oss << "}\n";
@@ -150,10 +158,14 @@ namespace cuda::performance {
     std::string NVBloxMetricsCollector::to_csv() const {
         std::lock_guard<std::mutex> lock(mutex_);
         std::ostringstream oss;
-        oss << "kernel_name,latency_ns,throughput_gflops,sm_occupancy,arithmetic_intensity,memory_bandwidth_gbs,timestamp_ns\n";
+        // The same fields to_json() emits for a kernel, in the same order, plus nothing extra: the
+        // two exporters used to disagree (JSON dropped the launch geometry and timestamp_ns, CSV
+        // dropped the geometry), so a reader had to know which format answered which question.
+        oss << "kernel_name,latency_ns,throughput_gflops,sm_occupancy,arithmetic_intensity,memory_bandwidth_gbs,timestamp_ns,block_x,block_y,block_z,grid_x,grid_y,grid_z\n";
         for (const auto& km : kernel_metrics_) {
             oss << cuda::utility::csv_quote_field(km.name) << "," << km.latency_ns << "," << std::fixed << std::setprecision(2) << km.throughput_gflops << "," << km.sm_occupancy
-                << "," << km.arithmetic_intensity << "," << km.memory_bandwidth_gbs << "," << km.timestamp_ns << "\n";
+                << "," << km.arithmetic_intensity << "," << km.memory_bandwidth_gbs << "," << km.timestamp_ns << "," << km.block_x << "," << km.block_y << "," << km.block_z << ","
+                << km.grid_x << "," << km.grid_y << "," << km.grid_z << "\n";
         }
         return oss.str();
     }
