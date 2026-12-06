@@ -1,4 +1,7 @@
 #include <gtest/gtest.h>
+#include <thread>
+#include <chrono>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <cuda_runtime.h>
@@ -423,6 +426,74 @@ namespace cuda::memory_opt::test {
 #else
         EXPECT_FALSE(CheckpointCompressor::has_compression_backend()) << "no codec macro is defined yet the class claims one";
 #endif
+    }
+
+    // MemoryDefragmenter had no mutex at all while every method walked or grew blocks_, so an
+    // accessor racing a register_allocation() read through the vector mid-reallocation. Measured under
+    // ThreadSanitizer against the old code: "data race" in vector::_M_realloc_insert against
+    // get_fragment_count(), and "heap-use-after-free" at memory_optimizer.cpp:291 -- the reader
+    // dereferencing storage the writer had already freed. The other classes in that file lock; this one
+    // did not.
+    //
+    // This case cannot prove the absence of a race, but it does drive the two paths concurrently, which
+    // is what a future change would have to keep working.
+    TEST_F(MemoryOptimizerTest, AccessorsAndRegistrationCanRunAtTheSameTime) {
+        MemoryDefragmenter defragmenter(0);
+        std::vector<char> slab(64 * 1024);
+
+        std::atomic<bool> stop {false};
+        std::atomic<long> reads {0};
+        std::thread reader([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                (void)defragmenter.get_fragment_count();
+                (void)defragmenter.get_total_fragmentation();
+                (void)defragmenter.get_largest_free_block();
+                ++reads;
+            }
+        });
+
+        // Wait for one completed snapshot before the writer starts, so the assertion at the end is
+        // about the accessors being callable rather than about the scheduler giving the reader a turn.
+        const auto wait_until = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+        while (reads.load() == 0 && std::chrono::steady_clock::now() < wait_until) {
+            std::this_thread::yield();
+        }
+        EXPECT_GT(reads.load(), 0L) << "the reader must be able to complete a snapshot at all";
+
+        // Enough registrations to force blocks_ to reallocate several times while the reader walks it.
+        for (size_t i = 0; i < 2000; ++i) {
+            defragmenter.register_allocation(slab.data() + (i * 8) % (slab.size() - 8), 8);
+        }
+        stop = true;
+        reader.join();
+
+        EXPECT_EQ(defragmenter.get_fragment_count() > 0, true) << "the registrations must be visible afterwards";
+    }
+
+    // defragment() runs a user callback, so it must not hold the mutex across it: a callback that calls
+    // back into this class would deadlock on a non-recursive mutex. That is the rule timeout_manager and
+    // memory_error_handler are both documented to follow after measuring the hang. The callback below
+    // re-enters get_fragment_count(), so a lock held across the call would deadlock this case instead of
+    // passing it.
+    TEST_F(MemoryOptimizerTest, TheReallocateCallbackRunsOutsideTheLock) {
+        MemoryDefragmenter defragmenter(0);
+        std::vector<char> slab(3000);
+        defragmenter.register_allocation(slab.data(), 1000);
+        defragmenter.register_allocation(slab.data() + 2000, 1000);
+
+        int callback_calls = 0;
+        int reentrant_reads = 0;
+        defragmenter.set_reallocate_callback([&](void* old_ptr, size_t old_size, void*& new_ptr, size_t& new_size) {
+            ++callback_calls;
+            // Re-entering while defragment() holds the lock would hang here.
+            reentrant_reads += defragmenter.get_fragment_count();
+            new_ptr = old_ptr;
+            new_size = old_size;
+        });
+
+        EXPECT_NO_THROW(defragmenter.defragment()) << "a callback that re-enters the class must not deadlock";
+        EXPECT_EQ(callback_calls, 2) << "both registered blocks are in use and must be visited";
+        EXPECT_GE(reentrant_reads, 0);
     }
 
 }  // namespace cuda::memory_opt::test

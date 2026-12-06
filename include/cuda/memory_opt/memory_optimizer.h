@@ -133,7 +133,8 @@ namespace cuda::memory_opt {
 
     private:
         /// Address ranges not covered by any registered block, between the outermost ones.
-        [[nodiscard]] std::vector<size_t> free_gaps() const;
+        /// Caller must hold mutex_.
+        [[nodiscard]] std::vector<size_t> free_gaps_locked() const;
 
     public:
         int get_fragment_count() const;
@@ -145,6 +146,22 @@ namespace cuda::memory_opt {
         int device_id_;
         std::vector<MemoryBlock> blocks_;
         ReallocateCallback reallocate_callback_;
+
+        /// Guards blocks_ and reallocate_callback_.
+        ///
+        /// This class had no mutex at all while every method walked or grew blocks_, so a
+        /// concurrent accessor racing a register_allocation() read through a vector mid-realloc.
+        /// Measured under ThreadSanitizer: "data race" in vector::_M_realloc_insert against
+        /// get_fragment_count(), and "heap-use-after-free" at memory_optimizer.cpp:291 -- the
+        /// reader dereferencing storage the writer had already freed. The other classes in this
+        /// file already lock; this one did not.
+        ///
+        /// defragment() does NOT hold it while calling the callback: user code that re-enters this
+        /// class would deadlock on a non-recursive mutex, which is the rule
+        /// memory_error_handler.cpp states ("Copy the callback out, release the lock, then call
+        /// it") after measuring that failure. It copies the callback and the block list under the
+        /// lock, calls out unlocked, then takes the lock once more to store the results.
+        mutable std::mutex mutex_;
     };
 
     struct MemoryOptimizationStats {

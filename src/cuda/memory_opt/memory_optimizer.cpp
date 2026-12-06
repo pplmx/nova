@@ -191,6 +191,7 @@ namespace cuda::memory_opt {
         : device_id_(device_id) {}
 
     void MemoryDefragmenter::register_allocation(void* ptr, size_t size) {
+        std::lock_guard<std::mutex> lock(mutex_);
         MemoryBlock block;
         block.ptr = ptr;
         block.size = size;
@@ -200,6 +201,7 @@ namespace cuda::memory_opt {
     }
 
     void MemoryDefragmenter::unregister_allocation(void* ptr) {
+        std::lock_guard<std::mutex> lock(mutex_);
         for (auto it = blocks_.begin(); it != blocks_.end(); ++it) {
             if (it->ptr == ptr) {
                 blocks_.erase(it);
@@ -209,21 +211,54 @@ namespace cuda::memory_opt {
     }
 
     void MemoryDefragmenter::defragment() {
-        std::sort(blocks_.begin(), blocks_.end(), [](const MemoryBlock& a, const MemoryBlock& b) { return reinterpret_cast<size_t>(a.ptr) < reinterpret_cast<size_t>(b.ptr); });
+        // The callback is user code and must not run under mutex_: it may call back into this
+        // class, and a non-recursive mutex makes that a deadlock -- the rule the timeout_manager
+        // and memory_error_handler callbacks are documented to follow. So the block list and the
+        // callback are copied out under the lock, the reallocation runs unlocked, and the results
+        // are written back under the lock.
+        //
+        // The copy is sorted the same way the old in-place sort sorted blocks_, so the order the
+        // callback observes is unchanged. A block unregistered while the callback was running is
+        // skipped on the way back rather than resurrected.
+        std::vector<MemoryBlock> snapshot;
+        ReallocateCallback callback;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot = blocks_;
+            callback = reallocate_callback_;
+        }
 
-        for (auto& block : blocks_) {
-            if (!block.in_use || !reallocate_callback_) {
+        if (!callback) {
+            return;
+        }
+
+        std::sort(snapshot.begin(), snapshot.end(), [](const MemoryBlock& a, const MemoryBlock& b) { return reinterpret_cast<size_t>(a.ptr) < reinterpret_cast<size_t>(b.ptr); });
+
+        std::vector<std::pair<void*, MemoryBlock>> results;
+        results.reserve(snapshot.size());
+        for (const auto& block : snapshot) {
+            if (!block.in_use) {
                 continue;
             }
 
             void* new_ptr = block.ptr;
             size_t new_size = block.size;
-            reallocate_callback_(block.ptr, block.size, new_ptr, new_size);
+            callback(block.ptr, block.size, new_ptr, new_size);
 
-            if (new_ptr != block.ptr) {
-                block.ptr = new_ptr;
+            MemoryBlock updated = block;
+            updated.ptr = new_ptr;
+            updated.size = new_size;
+            results.emplace_back(block.ptr, updated);
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& [original_ptr, updated] : results) {
+            for (auto& block : blocks_) {
+                if (block.ptr == original_ptr) {
+                    block = updated;
+                    break;
+                }
             }
-            block.size = new_size;
         }
     }
 
@@ -236,7 +271,7 @@ namespace cuda::memory_opt {
     /// of the first allocation, read as free bytes. Measured on this host.
     ///
     /// Shared because the two accessors had the same bug in the same shape and would otherwise drift.
-    std::vector<size_t> MemoryDefragmenter::free_gaps() const {
+    std::vector<size_t> MemoryDefragmenter::free_gaps_locked() const {
         std::vector<std::pair<size_t, size_t>> ranges;
         ranges.reserve(blocks_.size());
         for (const auto& block : blocks_) {
@@ -260,22 +295,25 @@ namespace cuda::memory_opt {
     }
 
     size_t MemoryDefragmenter::get_total_fragmentation() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         size_t total = 0;
-        for (const size_t gap : free_gaps()) {
+        for (const size_t gap : free_gaps_locked()) {
             total += gap;
         }
         return total;
     }
 
     size_t MemoryDefragmenter::get_largest_free_block() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         size_t largest = 0;
-        for (const size_t gap : free_gaps()) {
+        for (const size_t gap : free_gaps_locked()) {
             largest = std::max(largest, gap);
         }
         return largest;
     }
 
     int MemoryDefragmenter::get_fragment_count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (blocks_.empty()) {
             return 0;
         }
@@ -295,6 +333,7 @@ namespace cuda::memory_opt {
     }
 
     void MemoryDefragmenter::set_reallocate_callback(ReallocateCallback callback) {
+        std::lock_guard<std::mutex> lock(mutex_);
         reallocate_callback_ = callback;
     }
 
