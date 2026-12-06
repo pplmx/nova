@@ -54,6 +54,28 @@ TEST_F(TensorParallelTest, EstimateMemoryPerGPU) {
     EXPECT_EQ(mem_4gpu, mem_1gpu / 4);
 }
 
+// estimate_memory_per_gpu() is a constexpr inline in a public header, and its divisions were
+// unguarded. estimate_memory_per_gpu(4096, 0) died with SIGFPE (measured, the process exited 136
+// from a floating-point exception) rather than returning. The one internal caller loops from
+// `tp >= 1`, so the crash was reachable only from outside the library -- which is exactly the
+// caller a public header cannot make assumptions about.
+//
+// A negative hidden_dim did not crash but returned 44: the cast to size_t wrapped and the product
+// of two wrapped values landed on a small number. 44 bytes is not an estimate of anything.
+//
+// Both now return 0, the answer max_tp_for_budget() already uses for "does not fit".
+TEST_F(TensorParallelTest, ADegreeOrDimensionThatIsNotPositiveReturnsZeroInsteadOfCrashing) {
+    // These would abort the process before the guard existed, so reaching the assertions at all
+    // is part of what the case checks.
+    EXPECT_EQ(TensorParallelProfiler::estimate_memory_per_gpu(4096, 0), 0u) << "a zero TP degree divided by zero";
+    EXPECT_EQ(TensorParallelProfiler::estimate_memory_per_gpu(4096, -1), 0u) << "a negative TP degree is not a degree";
+    EXPECT_EQ(TensorParallelProfiler::estimate_memory_per_gpu(0, 1), 0u) << "no hidden dimension, no weights";
+    EXPECT_EQ(TensorParallelProfiler::estimate_memory_per_gpu(-1, 1), 0u) << "a negative dimension wrapped through size_t and reported 44 bytes";
+
+    // And the valid path still answers.
+    EXPECT_GT(TensorParallelProfiler::estimate_memory_per_gpu(4096, 4), 0u);
+}
+
 TEST_F(TensorParallelTest, StrategyEnumValues) {
     EXPECT_EQ(static_cast<int>(TensorParallelStrategy::ColumnParallel), 0);
     EXPECT_EQ(static_cast<int>(TensorParallelStrategy::RowParallel), 1);

@@ -83,17 +83,36 @@ namespace cuda::neural {
 
         /**
          * @brief Estimate memory for given hidden_dim and TP degree
-         * @param hidden_dim Hidden dimension
-         * @param tp_degree TP degree
-         * @return Memory per GPU in bytes
+         * @param hidden_dim Hidden dimension; must be positive
+         * @param tp_degree TP degree; must be positive
+         * @return Memory per GPU in bytes, or 0 when either argument is not positive
+         *
+         * Both non-positive arguments return 0 rather than computing.
+         *
+         * tp_degree = 0 divided by zero: this is a constexpr inline in a public header, so any
+         * caller can reach it, and estimate_memory_per_gpu(4096, 0) died with SIGFPE (measured,
+         * exit 136) instead of returning. The one internal caller in tensor_parallel_profile.cpp
+         * loops from `tp >= 1`, so the crash was reachable only from outside -- which is exactly
+         * the caller a public header cannot make assumptions about.
+         *
+         * hidden_dim = -1 returned 44: the cast to size_t wrapped, and the product of two wrapped
+         * values happened to land on a small number. It is not a crash, but 44 bytes is not an
+         * estimate of anything, and a caller that passed a negative dimension has a bug worth
+         * surfacing as a zero rather than as a plausible-looking figure.
+         *
+         * 0 is the answer the sibling max_tp_for_budget() already uses for "does not fit".
          */
         [[nodiscard]]
         static constexpr size_t estimate_memory_per_gpu(int hidden_dim, int tp_degree) {
+            if (hidden_dim <= 0 || tp_degree <= 0) {
+                return 0;
+            }
+
             constexpr size_t BYTES_PER_FLOAT = sizeof(float);
 
-            size_t qkv_weight = static_cast<size_t>(hidden_dim) * static_cast<size_t>(hidden_dim) * 3 * BYTES_PER_FLOAT / tp_degree;
+            size_t qkv_weight = static_cast<size_t>(hidden_dim) * static_cast<size_t>(hidden_dim) * 3 * BYTES_PER_FLOAT / static_cast<size_t>(tp_degree);
 
-            size_t mlp_weight = static_cast<size_t>(hidden_dim) * static_cast<size_t>(hidden_dim) * 8 * BYTES_PER_FLOAT / tp_degree;
+            size_t mlp_weight = static_cast<size_t>(hidden_dim) * static_cast<size_t>(hidden_dim) * 8 * BYTES_PER_FLOAT / static_cast<size_t>(tp_degree);
 
             return qkv_weight + mlp_weight;
         }
