@@ -165,6 +165,61 @@ namespace nova::error::test {
         EXPECT_EQ(guard.info().code, cudaErrorMemoryAllocation);
     }
 
+    // The declaration of check() says "If an error has already been recorded, subsequent checks are
+    // ignored". The implementation assigned info_.code on every call, so the guard reported the LAST
+    // code it was shown while its exception had already carried the first. Measured: code 2
+    // (cudaErrorMemoryAllocation) after the first check, 1 (cudaErrorInvalidValue) after the second.
+    //
+    // The second call must not throw either: the caller is already unwinding from the first
+    // exception, and a second throw from a later check() replaces the operation, file and line of
+    // the real failure with those of a call that never ran.
+    TEST(CudaErrorTest, TheFirstRecordedFailureWins) {
+        cuda_error_guard guard("first", 0, nullptr, __FILE__, __LINE__);
+
+        EXPECT_THROW(guard.check(cudaErrorMemoryAllocation), cuda_exception);
+        ASSERT_FALSE(guard.ok());
+        ASSERT_EQ(guard.info().code, cudaErrorMemoryAllocation);
+
+        // A later check with a different code changes nothing, and does not throw.
+        EXPECT_NO_THROW(guard.check(cudaErrorInvalidValue));
+        EXPECT_EQ(guard.info().code, cudaErrorMemoryAllocation) << "the first failure is the one this guard reports";
+        EXPECT_FALSE(guard.ok());
+
+        // Neither does a later check that would itself have succeeded.
+        EXPECT_NO_THROW(guard.check(cudaSuccess));
+        EXPECT_EQ(guard.info().code, cudaErrorMemoryAllocation) << "a success after a failure must not overwrite the failure";
+
+        [[maybe_unused]] cudaError_t drained = cudaGetLastError();
+    }
+
+    // A cuda_error_guard that had recorded a failure called cudaGetLastError() in its destructor
+    // and threw the result away.
+    //
+    // cudaGetLastError() CLEARS the sticky error it returns, so a guard consumed a failure the
+    // caller had planted and not yet read. Measured: cudaMemcpy(nullptr, ...) planted
+    // cudaErrorInvalidValue, a guard recorded a different error and went out of scope, and the
+    // caller's own cudaGetLastError() then returned cudaSuccess -- their check silently passed.
+    //
+    // The guard has no reason to touch that slot: its own failure was already thrown by check(),
+    // and whoever called the API last owns the sticky error.
+    TEST(CudaErrorTest, TheDestructorDoesNotConsumeSomeoneElsesStickyError) {
+        // Start from a clean slot so the planted error is unambiguously ours.
+        [[maybe_unused]] cudaError_t drained = cudaGetLastError();
+
+        // Plant an error without reading it, the way a caller who has not checked yet would.
+        const cudaError_t planted = cudaErrorInvalidValue;
+        [[maybe_unused]] cudaError_t ignore = cudaMemcpy(nullptr, nullptr, 16, cudaMemcpyDeviceToDevice);
+
+        {
+            cuda_error_guard guard("a different failure", 0, nullptr, __FILE__, __LINE__);
+            EXPECT_THROW(guard.check(cudaErrorMemoryAllocation), cuda_exception);
+            // Leaving the scope runs the destructor.
+        }
+
+        const cudaError_t still_there = cudaGetLastError();
+        EXPECT_EQ(still_there, planted) << "the guard's destructor consumed the caller's sticky error, so their check would pass";
+    }
+
     // A real failing CUDA call through the macro, not just the guard in isolation.
     // Draining sticky error state afterwards keeps the failure from leaking into
     // later tests.

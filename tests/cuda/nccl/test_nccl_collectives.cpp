@@ -635,8 +635,15 @@ namespace cuda::nccl {
                 EXPECT_NE(second.error_message.find("Already executed"), std::string::npos) << second.error_message;
             }
 
-            // A second handle in the same process still has to work. If the first left a group
-            // open, this is where NCCL notices.
+            // A second handle in the same process still has to work, and "work" means the values.
+            //
+            // This case used to assert only result.ok() here, and that is precisely the assertion a
+            // leaked group survives: with NCCl's depth stuck at 1, this handle's Start raises it to
+            // 2 and its End lowers it to 1, so the collective is never launched and every call
+            // still returns success. The reduction arriving is the only observable difference.
+            const float expected = static_cast<float>(ndev) * 1.0f;
+            std::vector<float> h_recv(kCount, -1.0f);
+
             {
                 NcclGroupHandle group(*context_, stream);
                 group.add_all_reduce(send.data(), recv.data(), kCount, ncclFloat32, ncclSum);
@@ -645,6 +652,11 @@ namespace cuda::nccl {
             }
 
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            recv.copy_to(h_recv.data(), kCount);
+            for (size_t i = 0; i < kCount; ++i) {
+                EXPECT_FLOAT_EQ(h_recv[i], expected) << "element " << i << " was never reduced, so this handle's collective did not run";
+            }
+
             CUDA_CHECK(cudaStreamDestroy(stream));
         });
     }
