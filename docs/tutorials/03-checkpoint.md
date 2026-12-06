@@ -35,22 +35,37 @@ struct TrainingState {
     float loss;
 };
 
-// Create state
-TrainingState state = load_or_init_state();
+// Parameters are passed as maps of tensor name -> values. There is no generic
+// "serialize any state" entry point: the manager writes these two maps.
+std::map<std::string, std::vector<float>> model_params = {
+    {"layer0.weight", {0.1f, 0.2f, 0.3f}},
+    {"layer0.bias", {0.01f, 0.02f}},
+};
+std::map<std::string, std::vector<float>> optimizer_states = {
+    {"layer0.weight.m", {0.0f, 0.0f, 0.0f}},
+    {"layer0.bias.m", {0.0f, 0.0f}},
+};
 
-// Save checkpoint
-manager.save("training_checkpoint", state, []() {
-    // This lambda is called to serialize state
-    return serialize_to_bytes(state);
-});
+// Save at a step; the step number is part of the checkpoint's identity and is
+// what load_latest_checkpoint() sorts on.
+manager.save_checkpoint(/*step=*/1000, model_params, optimizer_states);
 ```
 
 ## Loading State
 
 ```cpp
-// Load checkpoint
-auto bytes = manager.load("training_checkpoint");
-TrainingState state = deserialize_from_bytes<TrainingState>(bytes);
+// Load by path. The maps are filled in place and the return value says whether
+// the checkpoint was found and read.
+std::map<std::string, std::vector<float>> loaded_params;
+std::map<std::string, std::vector<float>> loaded_optimizer_states;
+if (!manager.load_checkpoint("training_checkpoint/step_1000.ckpt", loaded_params, loaded_optimizer_states)) {
+    // no such checkpoint
+}
+
+// Or take the newest one without knowing its step.
+if (!manager.load_latest_checkpoint(loaded_params, loaded_optimizer_states)) {
+    // nothing to resume from
+}
 ```
 
 ## Complete Training Loop Example
