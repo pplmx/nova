@@ -177,25 +177,41 @@ namespace cuda::memory {
         EXPECT_TRUE(local_manager->should_evict_async());
     }
 
-    TEST_F(StreamingCacheTest, ShouldEvictAsyncNearThreshold) {
+    // This case used to pick its own assertion from the quantity under test:
+    //
+    //     auto free_ratio = ...;
+    //     if (free_ratio < 0.1f) { EXPECT_TRUE(...); } else { EXPECT_FALSE(...); }
+    //
+    // and should_evict_async() is exactly `free_ratio < 0.1f`. Whichever way the implementation
+    // answered, the case took the branch that agreed with it, so it could not fail. Measured with
+    // the 200 allocations below: 56 of 256 free is 21.9%, the else branch ran, and the
+    // "near threshold" state the name describes was never exercised.
+    //
+    // The threshold is a free ratio of 0.1, so pin a state on each side and read the same
+    // get_stats() numbers the implementation reads. 0.1 * 256 = 25.6 blocks, so 25 free (9.8%)
+    // must ask for eviction and 26 free (10.2%) must not.
+    TEST_F(StreamingCacheTest, ShouldEvictAsyncCrossesAtTenPercentFree) {
         auto config = StreamingCacheConfig {
             .enable_prefetch = true,
             .enable_async_eviction = true,
         };
         auto local_manager = std::make_unique<StreamingCacheManager>(allocator.get(), config);
 
-        for (int i = 0; i < 200; ++i) {
+        const int total_blocks = allocator->get_stats().total_blocks;
+        ASSERT_EQ(total_blocks, 256);
+
+        // 231 allocations leave 25 blocks free: 9.77%, below the threshold.
+        for (int i = 0; i < 231; ++i) {
             allocator->allocate(i, 16);
         }
+        ASSERT_EQ(allocator->get_stats().free_blocks, 25) << "the arrangement this case relies on";
+        EXPECT_TRUE(local_manager->should_evict_async()) << "25 of 256 free is 9.8%, below the 10% threshold";
 
-        auto stats = allocator->get_stats();
-        auto free_ratio = static_cast<float>(stats.free_blocks) / stats.total_blocks;
-
-        if (free_ratio < 0.1f) {
-            EXPECT_TRUE(local_manager->should_evict_async());
-        } else {
-            EXPECT_FALSE(local_manager->should_evict_async());
-        }
+        // Freeing one block brings it to 26 of 256 = 10.16%, above the threshold. The comparison
+        // is strict (`< 0.1f`), so this side must not ask for eviction.
+        allocator->free(0);
+        ASSERT_EQ(allocator->get_stats().free_blocks, 26) << "the arrangement this case relies on";
+        EXPECT_FALSE(local_manager->should_evict_async()) << "26 of 256 free is 10.2%, above the 10% threshold";
     }
 
     TEST_F(StreamingCacheTest, EvictImportanceWeighted) {
