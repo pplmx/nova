@@ -36,6 +36,7 @@
 #include <mutex>
 #include <cstdint>
 #include <functional>
+#include <type_traits>
 #include <random>
 #include <thread>
 
@@ -189,8 +190,20 @@ namespace nova::error {
          * @brief Execute function with retry logic
          * @tparam Func Callable type
          * @param func Function to execute
-         * @return Result of func() on success
+         * @return Result of func() on success, or nothing when Func returns void
          * @throws std::runtime_error if max attempts exceeded or circuit open
+         *
+         * A void-returning callable is supported. It used to not be: the body did
+         *
+         *     auto result = func();
+         *     ...
+         *     return result;
+         *
+         * which is a hard compile error for `std::invoke_result_t<Func> = void` --
+         * "deduced type 'void' for 'result' is incomplete" followed by
+         * "return-statement with a value, in function returning 'void'". Every case in
+         * tests/retry_test.cpp returns 42, so the natural fire-and-retry shape (an operation
+         * with no value to report) could not be compiled at all.
          */
         template <typename Func>
         std::invoke_result_t<Func> execute(Func&& func);
@@ -277,10 +290,21 @@ namespace nova::error {
 
             ++attempts_;
             try {
-                auto result = func();
-                circuit_breaker_.record_success();
-                success_ = true;
-                return result;
+                // The two shapes differ only in whether there is a value to return, so the branch
+                // is on the return type rather than duplicating the whole loop. `auto result =
+                // func()` is ill-formed when Func returns void, which is why the void case had to
+                // be spelled separately.
+                if constexpr (std::is_void_v<std::invoke_result_t<Func>>) {
+                    func();
+                    circuit_breaker_.record_success();
+                    success_ = true;
+                    return;
+                } else {
+                    auto result = func();
+                    circuit_breaker_.record_success();
+                    success_ = true;
+                    return result;
+                }
             } catch (...) {
                 circuit_breaker_.record_failure();
                 if (attempts_ < config_.max_attempts) {

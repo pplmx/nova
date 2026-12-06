@@ -170,3 +170,45 @@ TEST_F(RetryTest, RetryExecutorRetriesOnFailure) {
     EXPECT_EQ(executor.attempt_count(), 2);
     EXPECT_TRUE(executor.was_successful());
 }
+
+// execute() declared `std::invoke_result_t<Func>` but its body was
+//
+//     auto result = func();
+//     ...
+//     return result;
+//
+// which is ill-formed for a callable returning void. A void lambda -- an operation being retried
+// for its side effect, which is the ordinary shape for this helper -- did not compile:
+//
+//     error: deduced type 'void' for 'result' is incomplete
+//     error: return-statement with a value, in function returning 'void'
+//
+// Every case in this file returned 42, so nothing exercised it. The body now branches on
+// std::is_void_v so both shapes run through the same retry loop.
+TEST_F(RetryTest, ExecutesAVoidCallableAndStillRetries) {
+    retry_config config;
+    config.max_attempts = 3;
+    config.jitter_enabled = false;
+    config.base_delay = std::chrono::milliseconds {1};
+
+    retry_executor executor(config);
+
+    int attempts = 0;
+    EXPECT_NO_THROW(executor.execute([&]() {
+        ++attempts;
+        if (attempts < 2) {
+            throw std::runtime_error("transient");
+        }
+    }));
+
+    EXPECT_EQ(attempts, 2) << "a void operation must be retried the same way a value-returning one is";
+    EXPECT_TRUE(executor.was_successful());
+    EXPECT_EQ(executor.attempt_count(), 2);
+
+    // And a void callable that never succeeds still reports the exhausted-retries error rather
+    // than swallowing it.
+    retry_executor failing(config);
+    EXPECT_THROW(failing.execute([&]() { throw std::runtime_error("always"); }), std::runtime_error);
+    EXPECT_FALSE(failing.was_successful());
+    EXPECT_EQ(failing.attempt_count(), 3);
+}
