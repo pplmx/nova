@@ -130,6 +130,17 @@ jobs:
       - name: Check doc cmake blocks name real targets
         run: python3 scripts/check_doc_cmake.py
 
+      # check_doc_examples.py and check_tutorial_snippets.py both compile code, but
+      # only blocks that form a whole translation unit. Most blocks in docs/ are
+      # fragments -- a call, a declaration -- and are skipped, so an API error inside
+      # one is invisible. Four such errors shipped: Buffer::host_data and friends in
+      # the quick start, CheckpointManager::save/load, Buffer::device_data in the
+      # multi-GPU page, and mesh.enable_peer_access/peer_copy/disable_peer_access.
+      # This checks the member names a fragment calls against the class's declared
+      # members, which needs no compiler.
+      - name: Check doc fragments call members that exist
+        run: python3 scripts/check_doc_members.py
+
       # An option nothing reads is a promise the build does not keep.
       # NOVA_ENABLE_NVBLOX defaulted ON and described itself as enabling profiling
       # integration while no CMakeLists read it and nvblox_metrics.cpp compiled
