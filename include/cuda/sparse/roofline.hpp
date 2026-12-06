@@ -91,7 +91,11 @@ namespace nova {
             int cc = device_prop.major * 10 + device_prop.minor;
 
             size_t bandwidth_bps = static_cast<size_t>(2) * static_cast<size_t>(device_prop.memoryClockRate) * 1000 * static_cast<size_t>(device_prop.memoryBusWidth) / 8;
-            peaks.memory_bandwidth_gbps = static_cast<double>(bandwidth_bps) / (1024.0 * 1024.0 * 1024.0);
+
+            // Decimal GB/s, the unit every other bandwidth figure in the tree uses. Dividing by
+            // 1024^3 reported an A100-80GB at 1899 where bandwidth_tracker.cpp and
+            // roofline_model.cpp both report its published 2039.
+            peaks.memory_bandwidth_gbps = static_cast<double>(bandwidth_bps) / 1e9;
 
             double clock_ghz = static_cast<double>(device_prop.clockRate) / 1e6;
 
@@ -246,10 +250,10 @@ namespace nova {
 
                 // The three formulas below are unclamped and the ratio is unbounded, so confidence
                 // left this struct as a number the field's own name contradicts. On this host's
-                // A100 (1899 GB/s, 19492 GFLOPS fp32 as get_device_peaks() reports them) intensity
-                // 40 gives ratio 3.90 and confidence 194.9%, and intensity 200 gives 974.3%. The
+                // A100 (2039 GB/s, 19492 GFLOPS fp32 as get_device_peaks() reports them) intensity
+                // 40 gives ratio 4.18 and confidence 209.2%, and intensity 200 gives 1046.1%. The
                 // compute-bound branch passes 100 as soon as the ratio passes 2, which here is
-                // intensity 20.5 -- ordinary for a GEMM, not an edge case.
+                // intensity 19.1 -- ordinary for a GEMM, not an edge case.
                 //
                 // Clamping is the right repair rather than rescaling: past a ratio of 1 the bound
                 // is COMPUTE by an ever-wider margin, and "how much more compute-bound than the

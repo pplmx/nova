@@ -5,14 +5,14 @@
  * RooflineAnalyzer::classify_with_confidence() fills a field named confidence_percent, but
  * none of its three branch formulas is bounded:
  *
- *     ratio < 0.85          (1 - ratio) * 100
- *     ratio > 1.15          (ratio - 1) * 50 + 50
+ *     ratio < 0.9           (1 - ratio) * 100
+ *     ratio > 1.1           (ratio - 1) * 50 + 50
  *     otherwise             100 - |ratio - 1| * 200
  *
  * while ratio = ai * bandwidth / peak_gflops is unbounded above. On the A100 this suite runs
- * on (1899 GB/s, 19492 GFLOPS fp32 as get_device_peaks() reports them) the compute-bound
- * branch passes 100 as soon as the ratio passes 2, which is an arithmetic intensity of 20.5;
- * intensity 40 reported 194.9% and intensity 200 reported 974.3%. Arithmetic intensities in
+ * on (2039 GB/s, 19492 GFLOPS fp32 as get_device_peaks() reports them) the compute-bound
+ * branch passes 100 as soon as the ratio passes 2, which is an arithmetic intensity of 19.1;
+ * intensity 40 reported 209.2% and intensity 200 reported 1046.1%. Arithmetic intensities in
  * that range are ordinary for a GEMM, so this is the common path rather than an edge case.
  *
  * The intensities below are derived from the queried device's own peaks, so the cases land

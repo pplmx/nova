@@ -31,6 +31,27 @@ TEST_F(DeviceInfoTest, MemoryBandwidthIsPositive) {
     EXPECT_GT(bandwidth, 0);
 }
 
+// The field is *_gbps and every other bandwidth figure in the tree is decimal GB/s, but this
+// accessor divided bytes/second by 1024^3. On an A100-80GB (1593 MHz, 5120-bit bus) it
+// reported 1899 against the published 2039 -- 6.9% low -- while bandwidth_tracker.cpp and
+// roofline_model.cpp both reported 2039 for the same device.
+//
+// The expected value is computed from the attribute values rather than from a constant, so the
+// case makes the same claim on any part.
+TEST_F(DeviceInfoTest, MemoryBandwidthIsDecimalGigabytesPerSecond) {
+    cudaDeviceProp prop {};
+    ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+
+    const double expected = 2.0 * static_cast<double>(prop.memoryClockRate) * 1e3 * static_cast<double>(prop.memoryBusWidth) / 8.0 / 1e9;
+    ASSERT_GT(expected, 0.0) << "the device must expose a clock and a bus width";
+
+    const double reported = static_cast<double>(cuda::performance::get_memory_bandwidth_gbps(0));
+
+    // Within 1%: the integer division in the accessor truncates, and that is fine.
+    EXPECT_NEAR(reported, expected, expected * 0.01) << "reported " << reported << " GB/s against " << expected << " GB/s from the attributes of " << prop.name
+                                                     << "; a value about 7% low is a 1024^3 divisor";
+}
+
 TEST_F(DeviceInfoTest, GetCurrentDeviceReturnsValidDevice) {
     auto device = cuda::performance::get_current_device();
 

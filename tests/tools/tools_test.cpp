@@ -250,14 +250,36 @@ namespace cuda::tools::test {
         EXPECT_EQ(stats.size(), 2);
     }
 
-    TEST_F(ToolsTest, BandwidthAnalyzerUtilization) {
+    // `EXPECT_GE(utilization, 0.0f)` was true for every value a float can hold that is not
+    // negative, so the case named Utilization asserted nothing about utilization.
+    //
+    // The accessor divides an observed rate by get_memory_bandwidth_gbps(), and that denominator
+    // used to be bytes/second divided by 1024^3 while the field is named *_gbps and every other
+    // bandwidth figure in the tree is decimal. On an A100-80GB it reported 1899 against a
+    // published 2039, so a transfer running at the hardware's real peak reported 107.37%.
+    //
+    // The peak is read from the device attributes here rather than from the analyzer, so this
+    // case cannot pass by comparing the wrong denominator against itself.
+    TEST_F(ToolsTest, BandwidthAnalyzerUtilizationStaysWithinOneHundredPercentAtPeak) {
         BandwidthAnalyzer& analyzer = BandwidthAnalyzer::instance();
         analyzer.clear();
 
-        analyzer.record_operation("test", 1024, 1.0f);
+        cudaDeviceProp prop {};
+        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.memoryClockRate == 0 || prop.memoryBusWidth == 0) {
+            GTEST_SKIP() << "no CUDA device to read a peak from";
+        }
 
-        float utilization = analyzer.get_utilization_percentage(0);
-        EXPECT_GE(utilization, 0.0f);
+        // clock (GHz) * bytes per transfer * 2 transfers per clock, the hardware's published peak.
+        const double hardware_peak_gbs = (prop.memoryClockRate / 1e6) * (prop.memoryBusWidth / 8.0) * 2.0;
+        ASSERT_GT(hardware_peak_gbs, 0.0);
+
+        // One second of transfer at exactly the hardware's peak.
+        const size_t bytes = static_cast<size_t>(hardware_peak_gbs * 1e9);
+        analyzer.record_operation("at-peak", bytes, 1000.0f);
+
+        const float utilization = analyzer.get_utilization_percentage(0);
+        EXPECT_GT(utilization, 0.0f) << "a recorded operation must produce a non-zero utilization";
+        EXPECT_LE(utilization, 100.5f) << "a transfer at the hardware peak reported " << utilization << "%; a denominator below the real peak produces more than 100 here";
     }
 
     TEST_F(ToolsTest, BandwidthAnalyzerReport) {
