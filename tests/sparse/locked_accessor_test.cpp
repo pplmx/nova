@@ -148,7 +148,20 @@ namespace locked_accessor_test {
             GTEST_SKIP() << "no CUDA device";
         }
 
+        // Unit-test geometry, not the production shape, for the reason FragmentationTest and
+        // streaming_cache_test.cpp both record: the default 32 heads x head_dim 128 x 32 layers
+        // over 64 blocks backs 64 x 16 x 32 x 128 x 32 x 2 x 4B = exactly 1 GiB, and the allocator
+        // takes it up front. Under `ctest -j8` that is one gigabyte per concurrent process on a
+        // shared card, which is how this case failed intermittently -- it passed at -j2 and in
+        // isolation, so the failure looked like device contention rather than a test that asks for
+        // more memory than its subject needs.
+        //
+        // What the case checks is a free-list property: allocate() hands out blocks, so the count
+        // get_num_free_blocks() reads must go down. Block geometry does not enter into it.
         cuda::memory::KVCacheAllocatorConfig config;
+        config.num_heads = 4;
+        config.head_dim = 64;
+        config.num_layers = 1;
         config.num_blocks = 64;
         config.block_size_tokens = 16;
 
