@@ -27,6 +27,23 @@ namespace cuda::numeric {
     struct IntegrationResult {
         float value;
         float error_estimate;
+        /// The `n` the caller passed, NOT the number of subintervals evaluated.
+        ///
+        /// The two integrators below disagree on what `n` means, which is easy to miss
+        /// because both report it here under a name that reads like an interval count:
+        ///
+        ///     trapezoidal_integration(a, b, n)   h = (b - a) / n      -> n   subintervals
+        ///     simpson_integration(a, b, n)       h = (b - a) / (2n)   -> 2n  subintervals
+        ///
+        /// Simpson's `n` is the number of panels (pairs of subintervals), the usual way to
+        /// parameterise the composite rule. `simpson(1000)` therefore evaluates 2001 points
+        /// where `trapezoid(1000)` evaluates 1001 -- twice the work for the same argument.
+        /// That is why numeric_test.cpp pits simpson(100) against trapezoid(200) when it
+        /// wants "the same work".
+        ///
+        /// Kept as-is rather than redefined: the value is correct under this convention,
+        /// and changing what `n` means would silently double or halve the cost of every
+        /// existing call.
         size_t intervals;
         bool converged;
     };
