@@ -766,15 +766,32 @@ namespace cuda::memory {
             return report;
         }
 
-        int total_free = 0;
         report.largest_free_block_size = 0.0f;
 
-        // Every block in the free list is the same size, so only the count matters; the
-        // index the loop used to bind was never read.
-        for (size_t i = 0; i < free_list_.size(); ++i) {
-            total_free += config_.block_size_tokens;
-            report.largest_free_block_size = std::max(report.largest_free_block_size, static_cast<float>(config_.block_size_tokens));
+        // The largest RUN of consecutive free blocks, in tokens -- not the size of one block.
+        //
+        // This loop used to take max() of the block size on every iteration, which is the same
+        // number each time, so largest_free_block_size was always exactly
+        // config_.block_size_tokens (16 in the unit-test geometry) whether the pool held one
+        // contiguous run of 64 free blocks or 64 isolated single-block holes. Measured on three
+        // states that differ only in how the free blocks are arranged: all three reported 16.0.
+        //
+        // The field's whole purpose is that difference: a caller asking for the largest extent it
+        // can satisfy in one allocation reads this value, and a constant tells it every request
+        // fits. blocks_[i].in_use is the authority on which blocks are free (free_list_ holds the
+        // same indices, but as a list, not a contiguous run).
+        int current_run = 0;
+        for (int i = 0; i < config_.num_blocks; ++i) {
+            if (blocks_[i].in_use) {
+                current_run = 0;
+                continue;
+            }
+            ++current_run;
+            const float run_tokens = static_cast<float>(current_run * config_.block_size_tokens);
+            report.largest_free_block_size = std::max(report.largest_free_block_size, run_tokens);
         }
+
+        const int total_free = report.num_free_blocks * config_.block_size_tokens;
 
         report.avg_free_block_size = static_cast<float>(total_free) / report.num_free_blocks;
         report.ratio = stats_.total_blocks > 0 ? (100.0f * report.num_free_blocks / stats_.total_blocks) : 0.0f;

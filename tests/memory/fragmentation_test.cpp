@@ -42,9 +42,13 @@ namespace cuda::memory {
         EXPECT_EQ(report.num_free_blocks, 256) << "every block is free in a fresh allocator";
         EXPECT_FLOAT_EQ(report.ratio, 100.0f) << "all 256 blocks free is 100% fragmentation by this report's definition";
         // The report measures free space in block_size_tokens units, not bytes (see
-        // analyze_fragmentation: total_free accumulates config_.block_size_tokens per free block).
+        // analyze_fragmentation: total_free is config_.block_size_tokens per free block).
         EXPECT_FLOAT_EQ(report.avg_free_block_size, 16.0f) << "one free run of uniform blocks, measured in tokens";
-        EXPECT_FLOAT_EQ(report.largest_free_block_size, 16.0f);
+        // The largest free BLOCK is one block; the largest free RUN is the whole pool, and this
+        // field reports the run. It said 16.0 here before, which was the size of a single block --
+        // the same constant it returned in every arrangement, so this assertion was holding the
+        // defect in place. See LargestFreeBlockIsTheLongestRunNotOneBlock.
+        EXPECT_FLOAT_EQ(report.largest_free_block_size, 256.0f * 16.0f) << "every block is free, so the longest run is all 256 of them";
     }
 
     TEST_F(FragmentationTest, NeedsCompactionThreshold) {
@@ -90,6 +94,65 @@ namespace cuda::memory {
         auto report_after = allocator->analyze_fragmentation();
 
         EXPECT_LE(report_after.num_free_blocks, report_before.num_free_blocks);
+    }
+
+    // largest_free_block_size answered "how big is one block", not "how big is the largest run".
+    //
+    // The loop took max() of config_.block_size_tokens on every iteration, so the field was
+    // constant: measured 16.0 tokens for a pool with one contiguous run of 64 free blocks, for a
+    // pool with 32 contiguous free blocks in the middle, and for a pool with 32 isolated
+    // single-block holes. The value exists to tell those three apart -- a caller sizing a request
+    // reads it to learn the largest extent it can satisfy in one allocation, and a constant says
+    // every request fits.
+    //
+    // Each state below is set up in its own allocator. Sharing one allocator would let freed
+    // blocks from an earlier state sit next to the blocks the next state frees, so a case meant to
+    // produce isolated holes could end up with a long run instead.
+    TEST_F(FragmentationTest, LargestFreeBlockIsTheLongestRunNotOneBlock) {
+        const int block_tokens = allocator->get_block_size_tokens();
+        const KVCacheAllocatorConfig config {
+            .num_heads = 4,
+            .head_dim = 64,
+            .block_size_tokens = 16,
+            .num_blocks = 256,
+            .num_layers = 1,
+        };
+
+        // Fresh allocator: every block free, one contiguous run.
+        auto fresh = allocator->analyze_fragmentation();
+        EXPECT_FLOAT_EQ(fresh.largest_free_block_size, static_cast<float>(256 * block_tokens)) << "a fresh pool is one unbroken run of every block";
+
+        // Fill everything, then free a contiguous span in the middle: 32 free blocks, one run.
+        {
+            auto pooled = std::make_unique<KVCacheAllocator>(config);
+            for (int i = 0; i < 256; ++i) {
+                pooled->allocate(i, 16);
+            }
+            for (int i = 100; i < 132; ++i) {
+                pooled->free(i);
+            }
+
+            auto report = pooled->analyze_fragmentation();
+            ASSERT_EQ(report.num_free_blocks, 32);
+            EXPECT_FLOAT_EQ(report.largest_free_block_size, static_cast<float>(32 * block_tokens)) << "32 free blocks in a row are one run of 32";
+        }
+
+        // Fill everything, then free every other block: no two free blocks touch, so the longest
+        // run is one block even though 128 are free -- twice as many as the contiguous case.
+        {
+            auto pooled = std::make_unique<KVCacheAllocator>(config);
+            for (int i = 0; i < 256; ++i) {
+                pooled->allocate(i, 16);
+            }
+            for (int i = 0; i < 256; i += 2) {
+                pooled->free(i);
+            }
+
+            auto report = pooled->analyze_fragmentation();
+            ASSERT_EQ(report.num_free_blocks, 128);
+            EXPECT_FLOAT_EQ(report.largest_free_block_size, static_cast<float>(block_tokens))
+                << "with every other block in use the longest run is a single block, however many are free";
+        }
     }
 
 }  // namespace cuda::memory
