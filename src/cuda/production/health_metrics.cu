@@ -27,11 +27,10 @@ namespace cuda::production {
             metrics.memory_used_mb = static_cast<float>((total_mem - free_mem) / (1024 * 1024));
         }
 
-        cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, metrics.device_id) == cudaSuccess) {
-            metrics.utilization_percent = 0.0f;
-        }
-
+        // None of the three is measurable here without NVML (utilization, power) or a driver query
+        // this layer does not have (temperature). They stay at zero and are documented as such
+        // rather than dressed up as measurements.
+        metrics.utilization_percent = 0.0f;
         metrics.error_count_24h = error_count_24h_;
 
         metrics.temperature_celsius = 0.0f;
@@ -82,9 +81,9 @@ namespace cuda::production {
         // A header row, which the other three to_csv() implementations in this tree all emit:
         // RooflineModel, NVBloxMetricsCollector and DashboardExporter each start their output with
         // one. This function did not, so its nine bare numbers could not be mapped back to what
-        // they measure without reading this source -- and two of the nine (utilization_percent and
-        // temperature_celsius) are always zero, which a reader had no way to notice.
-        //
+        // they measure without reading this source -- and THREE of the nine
+        // (utilization_percent, temperature_celsius and power_usage_watts) are always zero,
+        // which a reader had no way to notice.
         // The trailing newline goes with it: without one, appending a second row produced
         // `...6.5` followed immediately by the next record's timestamp.
         oss << "timestamp_ns,device_id,utilization_percent,memory_used_mb,memory_total_mb,allocated_bytes,error_count_24h,temperature_celsius,power_usage_watts\n";
