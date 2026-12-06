@@ -80,9 +80,9 @@ nova:  logger.hpp
 `logger.hpp` is not in `nova::observability` at all, only filed under that directory. A reader
 looking for the logger's namespace by its path finds the wrong one.
 
-Everything else is consistent: 26 modules are `cuda::*`, 7 are `nova::*`, and no module mixes apart
+Everything else is consistent: 28 modules are `cuda::*`, 8 are `nova::*`, and no module mixes apart
 from this one. The split between the two roots is a naming disagreement, not a defect — `nova::` is
-used by the newer modules (checkpoint, quantize, sparse, preemption, error, comm, gnn).
+used by the newer modules (checkpoint, comm, error, gnn, memory_error, preemption, quantize, sparse).
 
 ### 3. Module coupling is concentrated in two places
 
