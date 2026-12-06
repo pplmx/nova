@@ -155,4 +155,43 @@ namespace cuda::memory {
         }
     }
 
+    // KVCacheStats carries four fragmentation fields that nothing ever writes. This pins the
+    // current contract so that filling them later is a deliberate change, and so a reader of the
+    // struct can see which figures are real.
+    //
+    // A genuinely fragmented pool is the case that would have exposed them: 32 of 64 blocks
+    // allocated, so a fragmentation figure computed from arrangement could not be the initialiser.
+    TEST_F(FragmentationTest, TheUnwrittenStatsFieldsStayAtTheirInitialisers) {
+        const KVCacheAllocatorConfig config {
+            .num_heads = 4,
+            .head_dim = 64,
+            .block_size_tokens = 16,
+            .num_blocks = 64,
+            .num_layers = 1,
+        };
+        auto pooled = std::make_unique<KVCacheAllocator>(config);
+
+        for (int i = 0; i < 32; ++i) {
+            pooled->allocate(i, 16);
+        }
+
+        const auto stats = pooled->get_stats();
+
+        // The fields get_stats() does maintain, for contrast: if these were zero too, the case
+        // would pass for the wrong reason.
+        EXPECT_EQ(stats.allocated_blocks, 32);
+        EXPECT_EQ(stats.free_blocks, 32);
+        EXPECT_FLOAT_EQ(stats.fragmentation_percent, 50.0f);
+
+        EXPECT_FLOAT_EQ(stats.fragmentation_ratio, 0.0f) << "no writer exists for this field";
+        EXPECT_FLOAT_EQ(stats.avg_free_block_size, 0.0f) << "no writer exists for this field";
+        EXPECT_EQ(stats.num_free_holes, 0) << "no writer exists for this field";
+        EXPECT_FLOAT_EQ(stats.largest_free_hole_tokens, 0.0f) << "no writer exists for this field";
+
+        // The computed report answers the same questions, which is where a caller should look.
+        const auto report = pooled->analyze_fragmentation();
+        EXPECT_FLOAT_EQ(report.avg_free_block_size, 16.0f) << "FragmentationReport does compute this";
+        EXPECT_FLOAT_EQ(report.largest_free_block_size, 16.0f * 32.0f) << "32 contiguous free blocks";
+    }
+
 }  // namespace cuda::memory
