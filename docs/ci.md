@@ -208,10 +208,15 @@ say nothing about the code. Measured on this host with the current suite:
 
 | Run                                        | Failures |
 | ------------------------------------------ | -------- |
-| `ctest -j1` (2810 registrations)           | 0        |
+| `ctest -j1`, the whole suite               | 0        |
 | `ctest -j4`, one GPU, another tenant on it | 6        |
 | `nova-tests` in one process, all cases     | 0        |
 | each of those 6, run alone                 | 0        |
+
+The row used to name the suite size -- "`ctest -j1` (2810 registrations)" -- and that number had
+grown to 2864 by the time anyone looked, which is the same decay the paragraph below describes. The
+count is gone from the row; what the row is evidence for is the failure count, and that does not
+depend on how many registrations there are.
 
 The six are spread across six unrelated suites (`DistributedMemoryPoolTest`,
 `FlashAttentionEdgeCaseTest`, `IntegrationTest`, `LinalgTest`,
