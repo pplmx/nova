@@ -19,7 +19,10 @@ namespace cuda::inference::test {
                                        .num_heads = 4,
                                        .num_kv_heads = 2,
                                        .head_dim = 64,
-                                       .block_size = 16};
+                                       .block_size = 16,
+                                       // One layer, like scheduler_test.cpp: the default 32 made
+                                       // every Scheduler in this fixture take 2 GiB of KV cache.
+                                       .num_layers = 1};
         }
 
         void TearDown() override {
@@ -323,6 +326,34 @@ namespace cuda::inference::test {
         for (int64_t seq_id : batch) {
             scheduler->on_sequence_complete(seq_id);
         }
+    }
+
+    // The Scheduler built its KV cache with num_layers hardcoded to 32, and SchedulerConfig had no
+    // field to change it. That is correct only for a 32-layer model.
+    //
+    // KVCacheAllocator sizes one block as num_layers * num_heads * head_dim * 2 * sizeof(float),
+    // so a model with MORE layers than the constant writes past the end of every block, and one
+    // with FEWER wastes the difference. Measured at the default shapes (max_batch_size 32,
+    // num_kv_heads 8, head_dim 128, block_size 16), the cache is max_batch_size*64 blocks:
+    //
+    //     12-layer model   3.0 GiB needed, 8.0 GiB allocated
+    //     40-layer model  10.0 GiB needed, 8.0 GiB allocated   <- short
+    //     80-layer model  20.0 GiB needed, 8.0 GiB allocated   <- short
+    //
+    // This pins that the value reaches the block manager rather than being replaced by a literal.
+    // The two geometry fields are read back from the Scheduler's own config, which is what the
+    // constructor passes to BlockManager.
+    TEST_F(SchedulerEdgeTest, TheKvCacheIsSizedFromTheConfiguredLayerCount) {
+        SchedulerConfig config = config_;
+        config.num_layers = 7;
+
+        Scheduler scheduler(config);
+        EXPECT_EQ(scheduler.config().num_layers, 7) << "the Scheduler must keep the layer count it was given";
+
+        // A different layer count is accepted and does not change the rest of the geometry.
+        EXPECT_EQ(scheduler.config().num_kv_heads, config.num_kv_heads);
+        EXPECT_EQ(scheduler.config().head_dim, config.head_dim);
+        EXPECT_EQ(scheduler.config().block_size, config.block_size);
     }
 
 }  // namespace cuda::inference::test

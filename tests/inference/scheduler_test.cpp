@@ -19,7 +19,13 @@ namespace cuda::inference::test {
                                        .num_heads = 4,
                                        .num_kv_heads = 2,
                                        .head_dim = 64,
-                                       .block_size = 16};
+                                       .block_size = 16,
+                                       // One layer, like the other unit-test geometry in this
+                                       // tree. The KV cache is max_batch_size*64 blocks of
+                                       // num_layers*num_kv_heads*head_dim floats for K and V, so
+                                       // the default 32 layers made this fixture take
+                                       // 1024*16*2*64*32*2*4B = 2 GiB per Scheduler.
+                                       .num_layers = 1};
         }
 
         void TearDown() override {

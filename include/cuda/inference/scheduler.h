@@ -24,6 +24,27 @@ namespace cuda::inference {
         int num_kv_heads = 8;
         int head_dim = 128;
         int block_size = 16;
+
+        /// Number of transformer layers in the model being served.
+        ///
+        /// The KV cache is sized from this: one block holds
+        /// `num_layers * num_kv_heads * head_dim` floats per token, K and V, so the whole cache is
+        /// `max_batch_size * 64` blocks of that. The Scheduler used to hardcode 32 here with no way
+        /// to change it, which is right only for a 32-layer model -- the shape nobody had to notice,
+        /// because that is what the default happens to be.
+        ///
+        /// Measured against the other model sizes at the other default shapes
+        /// (num_kv_heads 8, head_dim 128, block_size 16, max_batch_size 32):
+        ///
+        ///     12-layer model   3.0 GiB needed, 8.0 GiB allocated   (5 GiB wasted)
+        ///     32-layer model   8.0 GiB needed, 8.0 GiB allocated   (correct by coincidence)
+        ///     40-layer model  10.0 GiB needed, 8.0 GiB allocated   (2 GiB SHORT)
+        ///     80-layer model  20.0 GiB needed, 8.0 GiB allocated   (12 GiB SHORT)
+        ///
+        /// A short allocation is the dangerous direction: KVCacheAllocator sizes each block from
+        /// num_layers, so a model with more layers than the cache was built for writes past the end
+        /// of its block.
+        int num_layers = 32;
     };
 
     class SequenceManager {
@@ -213,7 +234,7 @@ namespace cuda::inference {
                                                                .head_dim = config.head_dim,
                                                                .block_size_tokens = config.block_size,
                                                                .num_blocks = config.max_batch_size * 64,
-                                                               .num_layers = 32},
+                                                               .num_layers = config.num_layers},
                                              .attention_config {.num_heads = config.num_heads,
                                                                 .num_kv_heads = config.num_kv_heads,
                                                                 .head_dim = config.head_dim,
