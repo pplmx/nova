@@ -148,7 +148,34 @@ namespace cuda::inference {
         if (history_.empty()) {
             return 0.0f;
         }
-        return compute_total_kl_divergence() / history_.size();
+        // Divide by the entries that actually contributed, not by history_.size().
+        //
+        // compute_total_kl_divergence() skips an entry when either probability underflows to
+        // zero, but this divisor was the whole history, so every skipped entry diluted the
+        // answer. Measured with nine entries whose draft log-prob is -1e30 (exp underflows to 0)
+        // and one real entry contributing 0.3466: the total was 0.3466 and the average came back
+        // 0.0347 instead of 0.3466.
+        //
+        // This is the shape quantize/benchmark.cpp was fixed for -- a numerator that counts only
+        // the measured elements over a denominator that counts them all. It matters here because
+        // a confident draft model produces exactly those underflowed entries, so the more
+        // confident the draft, the more the reported divergence was understated.
+        float total_kl = 0.0f;
+        size_t contributing = 0;
+        for (const auto& entry : history_) {
+            const float p = std::exp(entry.log_prob);
+            const float q = std::exp(entry.draft_log_prob);
+            if (p > 0.0f && q > 0.0f) {
+                total_kl += p * std::log(p / q);
+                ++contributing;
+            }
+        }
+
+        // 0 when nothing could be compared, which is what an empty history already answered.
+        if (contributing == 0) {
+            return 0.0f;
+        }
+        return total_kl / static_cast<float>(contributing);
     }
 
     int LogProbTracker::num_accepted() const {

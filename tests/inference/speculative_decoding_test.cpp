@@ -790,4 +790,43 @@ namespace cuda::inference {
         EXPECT_EQ(cfg.temperature, 1.2f);
     }
 
+    // compute_average_kl_divergence() divided by history_.size() while its numerator skipped every
+    // entry whose probability underflowed to zero, so each skipped entry diluted the answer.
+    //
+    // Measured: nine entries with draft log-prob -1e30 (exp underflows to 0) plus one real entry
+    // contributing 0.3466 gave a total of 0.3466 and an average of 0.0347 instead of 0.3466.
+    //
+    // A confident draft model produces exactly those underflowed entries, so the more confident
+    // the draft, the more the reported divergence was understated -- the opposite of what a quality
+    // signal is for.
+    TEST_F(SpeculativeDecodingTest, AverageKlDivergenceAveragesOnlyTheEntriesItCounted) {
+        LogProbTracker tracker;
+
+        // Nine entries the draft assigned no probability at all.
+        for (int i = 0; i < 9; ++i) {
+            tracker.record(i, 0.0f, -1e30f, false);
+        }
+        // One real entry: p = 0.5, q = 0.25, contributing 0.5 * ln(2) = 0.3466.
+        tracker.record(99, -0.6931f, -1.3863f, true);
+
+        const float total = tracker.compute_total_kl_divergence();
+        const float average = tracker.compute_average_kl_divergence();
+
+        EXPECT_NEAR(total, 0.3466f, 1e-3f) << "the single comparable entry is the whole sum";
+        EXPECT_NEAR(average, total, 1e-5f) << "one contributing entry must average to itself, got " << average << " against a total of " << total;
+        EXPECT_GT(average, 0.3f) << "dividing by all ten entries would report about 0.035";
+    }
+
+    // When nothing can be compared, the answer is 0 rather than a division by zero.
+    TEST_F(SpeculativeDecodingTest, AverageKlDivergenceIsZeroWhenNothingContributes) {
+        LogProbTracker tracker;
+        for (int i = 0; i < 5; ++i) {
+            tracker.record(i, 0.0f, -1e30f, false);
+        }
+
+        EXPECT_EQ(tracker.compute_total_kl_divergence(), 0.0f);
+        EXPECT_EQ(tracker.compute_average_kl_divergence(), 0.0f) << "no comparable entry must not divide by zero";
+        EXPECT_TRUE(std::isfinite(tracker.compute_average_kl_divergence()));
+    }
+
 }  // namespace cuda::inference
