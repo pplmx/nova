@@ -262,13 +262,27 @@ namespace nova::memory {
             impl_->reductions_triggered.fetch_add(1);
         }
 
+        // Copy the callback out, release the lock, then call it.
+        //
+        // The callback ran while callback_mutex was held, and register_error_callback() takes the
+        // same mutex -- so a callback that unregistered itself deadlocked the calling thread, and
+        // a standard non-recursive mutex cannot help. That is a plausible thing for a callback to
+        // do: it has just learned the device is failing, and its next move may be to stop being
+        // called. A callback that triggers another memory error has the same effect.
+        //
+        // The list holds at most one callback (register_error_callback replaces rather than
+        // appends), so copying it is one function object. Calling into user code outside the lock
+        // is the same rule timeout_manager.cpp states for its own callback.
+        std::function<void(const MemoryError&)> callback;
         {
             std::lock_guard lock(impl_->callback_mutex);
-            for (auto& callback : impl_->error_callbacks) {
-                if (callback) {
-                    callback(error);
-                }
+            if (!impl_->error_callbacks.empty()) {
+                callback = impl_->error_callbacks.front();
             }
+        }
+
+        if (callback) {
+            callback(error);
         }
 
         std::cerr << "[MemoryError] " << error.message << " (severity: " << static_cast<int>(error.severity) << ")" << " device: " << error.device_id

@@ -296,6 +296,54 @@ namespace nova::memory::test {
     //
     // The values below are the contract now: a partially filled MemoryError reads as "no CUDA
     // error, warning severity, unknown device, zero bytes" rather than as whatever the stack held.
+    // handle_error() ran the registered callback while holding callback_mutex, and
+    // register_error_callback() takes the same mutex. A callback that unregistered itself -- or
+    // that reported another error -- therefore deadlocked the calling thread on a non-recursive
+    // mutex. That is a plausible thing for the callback to do: it has just learned the device is
+    // failing, and its next move may be to stop being called.
+    //
+    // The callback now runs outside the lock, so this case completes. A regression hangs instead
+    // of failing, so the work runs on a thread this case can abandon after a deadline; otherwise
+    // the whole suite would hang behind it.
+    TEST(MemoryErrorHandlerTest, ACallbackMayUnregisterItselfFromInsideTheCallback) {
+        auto& handler = MemoryErrorHandler::instance();
+
+        std::atomic<bool> callback_ran {false};
+        std::atomic<bool> finished {false};
+
+        handler.register_error_callback([&](const MemoryError&) {
+            callback_ran = true;
+            // The re-entrant call that used to deadlock: same mutex, same thread.
+            handler.register_error_callback(nullptr);
+            finished = true;
+        });
+
+        std::thread worker([&] {
+            MemoryError error;
+            error.category = MemoryErrorCategory::AllocationFailure;
+            error.severity = MemoryErrorSeverity::Recoverable;
+            handler.handle_error(error);
+        });
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+        while (!finished.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {5});
+        }
+
+        if (finished.load()) {
+            worker.join();
+        } else {
+            // Deadlocked. Detach so the rest of the suite can run; the assertion below fails.
+            worker.detach();
+        }
+
+        EXPECT_TRUE(callback_ran.load()) << "the callback never started";
+        EXPECT_TRUE(finished.load()) << "the callback deadlocked: handle_error() holds callback_mutex while running it";
+
+        handler.register_error_callback(nullptr);
+        handler.reset_telemetry();
+    }
+
     TEST(MemoryErrorHandlerTest, APartiallyFilledErrorReadsAsItsDefaults) {
         MemoryError error;
         error.category = MemoryErrorCategory::AllocationFailure;
