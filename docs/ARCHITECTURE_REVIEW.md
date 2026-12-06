@@ -21,13 +21,21 @@ cheap to change, which is what makes the rest of this document actionable rather
 
 ## The three findings that are real
 
-### 1. Three circular module dependencies
+### 1. Two circular module dependencies
 
 ```text
-device     <-> memory
-device     <-> memory <-> stream
+device      <-> memory
 distributed <-> nccl
 ```
+
+This said three, and drew the middle one as `device <-> memory <-> stream`. That third line was
+wrong: `stream` is a leaf. `include/cuda/stream/*` includes `cuda/device/error.h`, and nothing
+under `include/cuda/device/` or `include/cuda/memory/` includes `cuda/stream/*` back, so `stream`
+sits in no cycle at all -- it only appears to, because `memory/streaming_cache_manager.h` and
+`memory/kv_cache_allocator.h` include `cuda/stream/stream.h` and `stream` includes `device`. That
+outgoing edge does not close a loop. The script below has always printed the two cycles shown
+here, which is what a reader running it would have seen; the piped diagram is the part that
+disagreed, and the three bullets that follow it list evidence for exactly these two.
 
 Reproduce with the script below. Each arrow is an `#include "cuda/<module>/..."` across a module
 boundary:
