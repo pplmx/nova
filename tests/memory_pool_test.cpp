@@ -5,6 +5,7 @@
 #include "cuda/memory/memory_pool.h"
 #include "cuda/memory/unique_ptr.h"
 #include <atomic>
+#include <chrono>
 #include <new>
 #include <numeric>
 #include <thread>
@@ -1221,6 +1222,17 @@ TEST(MemoryPoolReuseTest, ActiveStreamCountMatchesThePerStreamBreakdown) {
 //
 // This case cannot prove the absence of a race, but it does exercise the paths concurrently, which
 // is what a future change would have to keep working.
+//
+// What it must not do is assert that the scheduler gave the reader a turn. The worker finishes 2000
+// allocations in a few milliseconds, and a reader thread started a few lines earlier has no
+// guarantee of being scheduled at all in that window -- on a loaded machine it can be scheduled
+// zero times. The trailing `reads > 0` therefore tested the scheduler, not the pool: measured on
+// this host, 6 of 20 runs failed on the assertion while the pool was correct throughout.
+//
+// The wait below is the same shape tests/timeout_propagation_test.cpp uses for its watchdog
+// callback: block until the reader has completed a snapshot, so the assertion is about the pool's
+// accessors being callable at all, and the worker then runs against a reader that is definitely
+// live. Concurrency is still exercised -- the reader keeps looping for the whole worker run.
 TEST(MemoryPoolConcurrencyTest, MetricsAndAllocationCanRunAtTheSameTime) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -1241,6 +1253,12 @@ TEST(MemoryPoolConcurrencyTest, MetricsAndAllocationCanRunAtTheSameTime) {
         }
     });
 
+    const auto wait_until = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+    while (reads.load() == 0 && std::chrono::steady_clock::now() < wait_until) {
+        std::this_thread::yield();
+    }
+    EXPECT_GT(reads.load(), 0L) << "the reader must be able to complete a snapshot at all";
+
     std::thread worker([&] {
         for (int i = 0; i < 2000; ++i) {
             void* p = pool.allocate(64);
@@ -1253,7 +1271,6 @@ TEST(MemoryPoolConcurrencyTest, MetricsAndAllocationCanRunAtTheSameTime) {
     stop = true;
     reader.join();
 
-    EXPECT_GT(reads.load(), 0L) << "the reader must have observed at least one snapshot";
     EXPECT_EQ(pool.total_allocated(), 0u) << "everything was released";
 }
 
