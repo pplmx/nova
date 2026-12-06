@@ -149,14 +149,27 @@ namespace cuda::memory_opt {
     GradientAccumulator::~GradientAccumulator() {}
 
     void GradientAccumulator::add_gradient(int step, const float* gradient, size_t size) {
-        if (step != current_step_) {
-            reset();
-            current_step_ = step;
-            accumulated_gradients_.resize(size, 0.0f);
-        }
+        // Every microbatch's gradient is SUMMED. This used to also reset whenever `step` differed
+        // from current_step_:
+        //
+        //     if (step != current_step_) { reset(); current_step_ = step; resize(size, 0); }
+        //
+        // so in the ordinary pattern -- one call per microbatch with an increasing step -- each
+        // call threw away everything accumulated so far and kept only its own gradient. Measured
+        // with 4 microbatches of 1,2,3,4: get_accumulated_gradient() returned 4.0 where the sum is
+        // 10.0, while is_ready_to_apply() still returned true, so a trainer would have applied a
+        // gradient that was only the LAST microbatch. The existing case could not see it because it
+        // passes the same {1,2} vector at every step, which sums the same either way.
+        //
+        // `step` is recorded rather than acted on: is_ready_to_apply() reports readiness from it,
+        // and current_step() is readable. Re-using a step accumulates, which is what two
+        // microbatches of the same step mean.
+        current_step_ = step;
 
+        // A caller that changes the gradient width mid-accumulation cannot be summed into the
+        // existing buffer, so the buffer is replaced -- but only when the size really changed.
         if (accumulated_gradients_.size() != size) {
-            accumulated_gradients_.resize(size, 0.0f);
+            accumulated_gradients_.assign(size, 0.0f);
         }
 
         for (size_t i = 0; i < size; ++i) {

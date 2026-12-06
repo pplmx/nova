@@ -46,6 +46,46 @@ namespace cuda::memory_opt::test {
         EXPECT_THROW(GradientAccumulator(-3), std::invalid_argument);
     }
 
+    // add_gradient() resets whenever `step` differed from current_step_, so in the ordinary
+    // pattern -- one call per microbatch with an increasing step -- every call threw away what had
+    // accumulated so far and kept only its own gradient. Measured with 4 microbatches of
+    // 1,2,3,4: get_accumulated_gradient() returned 4.0 where the sum is 10.0, while
+    // is_ready_to_apply() still said true, so a trainer would have applied a gradient that was only
+    // the LAST microbatch and never noticed.
+    //
+    // The case below uses a DIFFERENT gradient at each step, which is what makes it able to see
+    // this. GradientAccumulatorBecomesReadyOnlyOnTheLastMicrobatch passes the same {1,2} every
+    // time and sums to {3,6} either way, so it never could.
+    TEST_F(MemoryOptimizerTest, GradientAccumulatorSumsEveryMicrobatchNotJustTheLast) {
+        GradientAccumulator accumulator(4);
+        std::vector<float> out(1, -1.0f);
+
+        for (int step = 0; step < 4; ++step) {
+            const float gradient = static_cast<float>(step + 1);  // 1, 2, 3, 4
+            accumulator.add_gradient(step, &gradient, 1);
+        }
+
+        accumulator.get_accumulated_gradient(out.data());
+        EXPECT_NEAR(out[0], 10.0f, 1e-6f) << "1+2+3+4; keeping only the last microbatch gives 4";
+        EXPECT_TRUE(accumulator.is_ready_to_apply());
+
+        // Two microbatches of the same step also accumulate.
+        GradientAccumulator same_step(2);
+        const float a = 1.5f, b = 2.5f;
+        std::vector<float> o2(1, -1.0f);
+        same_step.add_gradient(0, &a, 1);
+        same_step.add_gradient(0, &b, 1);
+        same_step.get_accumulated_gradient(o2.data());
+        EXPECT_NEAR(o2[0], 4.0f, 1e-6f) << "re-using a step accumulates rather than restarts";
+
+        // reset() still clears, and the next accumulation starts from zero.
+        accumulator.reset();
+        const float after = 7.0f;
+        accumulator.add_gradient(0, &after, 1);
+        accumulator.get_accumulated_gradient(out.data());
+        EXPECT_NEAR(out[0], 7.0f, 1e-6f) << "reset then one add must not carry the old sum";
+    }
+
     TEST_F(MemoryOptimizerTest, GradientAccumulatorBecomesReadyOnlyOnTheLastMicrobatch) {
         GradientAccumulator accumulator(4);
         const float gradient[2] = {1.0f, 2.0f};
