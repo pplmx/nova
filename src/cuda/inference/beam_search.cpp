@@ -99,14 +99,24 @@ namespace cuda::inference {
         std::iota(indices.begin(), indices.end(), 0);
         std::partial_sort(indices.begin(), indices.begin() + effective_k, indices.end(), [&probs](int a, int b) { return probs[a] > probs[b]; });
 
+        // Shuffle each run of tied probabilities. One pass of adjacent swaps is not a shuffle:
+        // with three tied entries it reaches only the permutations made by swapping (1,0) then
+        // (2,1), so the third entry never reaches the first position. A caller reading
+        // top_k.front() as the drawn token could not draw the last tied candidate at all.
         std::mt19937 rng(static_cast<uint64_t>(seed));
-        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-        for (int i = 0; i < effective_k; ++i) {
-            if (i > 0 && std::abs(probs[indices[i]] - probs[indices[i - 1]]) < 1e-6f) {
-                if (dist(rng) < 0.5f) {
-                    std::swap(indices[i], indices[i - 1]);
-                }
+        int run_start = 0;
+        for (int i = 1; i <= effective_k; ++i) {
+            const bool run_ends = (i == effective_k) || (std::abs(probs[indices[i]] - probs[indices[i - 1]]) >= 1e-6f);
+            if (!run_ends) {
+                continue;
             }
+            if (i - run_start > 1) {
+                std::shuffle(indices.begin() + run_start, indices.begin() + i, rng);
+            }
+            run_start = i;
+        }
+
+        for (int i = 0; i < effective_k; ++i) {
             top_k[i] = {indices[i], probs[indices[i]]};
         }
 
