@@ -2,6 +2,9 @@
 #include "cuda_alloc_injection.h"
 #include <type_traits>
 #include <utility>
+#include <algorithm>
+#include "cuda/memory/buffer.h"
+#include "cuda/memory/buffer-inl.h"
 #include <vector>
 #include <cmath>
 #include "cuda/neural/softmax.h"
@@ -54,46 +57,71 @@ TEST_F(SoftmaxTest, SoftmaxResultClearFreesMemory) {
     EXPECT_EQ(result.d_output, nullptr);
 }
 
+// Both cases that stood here computed a softmax from the input vector on the HOST and asserted
+// properties of their own arithmetic:
+//
+//     softmax_test.cpp, SoftmaxComputesProbabilityDistribution
+//     softmax_test.cpp, SoftmaxIsTranslationInvariant
+//
+// Neither called cuda::neural::softmax(), nor touched any cuda:: symbol at all -- the file's other
+// cases construct SoftmaxResult, so the class had coverage, but the function named by these two did
+// not. A regression in the kernel would have left both green. (The kernel is covered properly in
+// tests/sparse/softmax_kernel_test.cpp; these two are the ones that were not.)
+//
+// They are replaced by the same two properties, computed from the DEVICE result.
 TEST_F(SoftmaxTest, SoftmaxComputesProbabilityDistribution) {
-    std::vector<float> input = {1.0f, 2.0f, 3.0f};
-    std::vector<float> output(3);
+    const std::vector<float> input = {1.0f, 2.0f, 3.0f};
+    const int n = static_cast<int>(input.size());
 
-    float sum = 0.0f;
-    float max_val = *std::max_element(input.begin(), input.end());
-    for (size_t i = 0; i < input.size(); ++i) {
-        output[i] = std::exp(input[i] - max_val);
-        sum += output[i];
-    }
-    for (auto& v : output) {
-        v /= sum;
-    }
+    cuda::memory::Buffer<float> d_in(n), d_out(n);
+    d_in.copy_from(input.data(), n);
+    softmax(d_in.data(), d_out.data(), 1, n);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<float> output(n);
+    d_out.copy_to(output.data(), n);
 
     float prob_sum = 0.0f;
-    for (auto v : output) {
+    for (const float v : output) {
         EXPECT_GE(v, 0.0f);
         EXPECT_LE(v, 1.0f);
         prob_sum += v;
     }
-    EXPECT_NEAR(prob_sum, 1.0f, 0.001f);
+    EXPECT_NEAR(prob_sum, 1.0f, 1e-4f) << "a softmax row must sum to 1";
+
+    // And the values must be the exponentials normalised, not merely a distribution.
+    const float max_val = *std::max_element(input.begin(), input.end());
+    float denom = 0.0f;
+    for (const float v : input) {
+        denom += std::exp(v - max_val);
+    }
+    for (int i = 0; i < n; ++i) {
+        EXPECT_NEAR(output[i], std::exp(input[i] - max_val) / denom, 1e-5f) << "element " << i;
+    }
 }
 
 TEST_F(SoftmaxTest, SoftmaxIsTranslationInvariant) {
-    std::vector<float> input1 = {1.0f, 2.0f, 3.0f};
-    std::vector<float> input2 = {101.0f, 102.0f, 103.0f};
-
-    float max1 = *std::max_element(input1.begin(), input1.end());
-    float max2 = *std::max_element(input2.begin(), input2.end());
-
-    float sum1 = 0.0f, sum2 = 0.0f;
-    for (size_t i = 0; i < input1.size(); ++i) {
-        sum1 += std::exp(input1[i] - max1);
-        sum2 += std::exp(input2[i] - max2);
+    const std::vector<float> a = {1.0f, 2.0f, 3.0f};
+    std::vector<float> b = a;
+    for (float& v : b) {
+        v += 100.0f;  // shifting the input by a constant must not change the distribution
     }
+    const int n = static_cast<int>(a.size());
 
-    for (size_t i = 0; i < input1.size(); ++i) {
-        float expected1 = std::exp(input1[i] - max1) / sum1;
-        float expected2 = std::exp(input2[i] - max2) / sum2;
-        EXPECT_NEAR(expected1, expected2, 0.001f);
+    auto run = [n](const std::vector<float>& in) {
+        cuda::memory::Buffer<float> d_in(n), d_out(n);
+        d_in.copy_from(in.data(), n);
+        softmax(d_in.data(), d_out.data(), 1, n);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> out(n);
+        d_out.copy_to(out.data(), n);
+        return out;
+    };
+
+    const std::vector<float> out_a = run(a);
+    const std::vector<float> out_b = run(b);
+    for (int i = 0; i < n; ++i) {
+        EXPECT_NEAR(out_a[i], out_b[i], 1e-4f) << "shifting every input by 100 changed element " << i << ", which overflow-heavy exp() would do";
     }
 }
 
