@@ -353,6 +353,50 @@ namespace cuda::inference::test {
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
     }
 
+    // Regression: the GPU block table is laid out as num_cpu_blocks slots of
+    // max_blocks_per_sequence_ ints each, and max_blocks_per_sequence_ comes from max_model_len.
+    // create_sequence() sizes a sequence's own table from max_tokens and never compares the two.
+    // The index guard in update_block_table_gpu() checks where the copy STARTS, not how far it
+    // runs, so a sequence with more blocks than a slot holds copied its table over the next
+    // sequence's row.
+    //
+    // Why nothing caught it: measured against a 4-slot buffer of 512-int slots, a 1024-int table
+    // copied at index 0 runs from int 0 to int 1023 -- entirely inside the allocation, so the
+    // driver reports no error and the next row is simply gone. Only the last index runs past the
+    // end, and only there does cudaMemcpyAsync return cudaErrorInvalidValue. The silent case is
+    // the common one.
+    //
+    // The guard lives at the copy rather than in create_sequence() because a long block table is
+    // a legitimate intermediate state: the chunked-prefill cases build 16384-token tables under
+    // max_model_len 8192 and only ever append to them, never forward. What must not happen is
+    // publishing such a table to the GPU.
+    TEST_F(BlockManagerEdgeTest, ForwardBatchRefusesATableLongerThanItsSlot) {
+        auto manager = std::make_unique<BlockManager>(config_);
+
+        // This fixture: max_model_len 512 at block_size 16 is a 32-int slot, so 1024 tokens is
+        // a 64-block table -- twice what the slot holds.
+        ASSERT_EQ(config_.max_model_len / config_.block_size, 32);
+        auto* seq = manager->create_sequence(1, config_.max_model_len * 2);
+        ASSERT_NE(seq, nullptr) << "creating a long table is not itself an error";
+        EXPECT_EQ(seq->block_table.size(), 64);
+
+        const size_t attn_elements = required_attention_elements(config_);
+        memory::Buffer<float> query(attn_elements);
+        memory::Buffer<float> output(attn_elements);
+
+        // Index 0 is the silent-corruption case: without the guard this copy succeeds and
+        // overwrites the next sequence's row.
+        EXPECT_THROW(manager->forward_batch({1}, query, output, *stream_), std::out_of_range) << "a 64-block table does not fit a 32-int slot and must not be copied into it";
+
+        // The slot-sized boundary still publishes, so the guard is not simply refusing every
+        // forward.
+        auto* fitting = manager->create_sequence(2, config_.max_model_len);
+        ASSERT_NE(fitting, nullptr);
+        EXPECT_EQ(fitting->block_table.size(), 32);
+        EXPECT_NO_THROW(manager->forward_batch({2}, query, output, *stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
+    }
+
     TEST_F(BlockManagerEdgeTest, ForwardBatchWithMissingSequence) {
         auto manager = std::make_unique<BlockManager>(config_);
 

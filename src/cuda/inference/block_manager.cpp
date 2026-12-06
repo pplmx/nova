@@ -258,6 +258,27 @@ namespace cuda::inference {
         const int* h_table = seq->block_table.data();
         const int num_blocks = static_cast<int>(seq->block_table.size());
 
+        // The check above bounds where this copy STARTS, not how far it RUNS. Each sequence owns
+        // max_blocks_per_sequence_ ints at seq_index*max_blocks_per_sequence_, and a sequence's
+        // table is sized from max_tokens, which nothing compares against max_model_len. So a table
+        // longer than its slot ran off the end of it.
+        //
+        // Measured against a 4-slot buffer of 512-int slots: a 1024-int table copied at index 0
+        // lands between int 0 and int 1023, inside the allocation, and cudaMemcpyAsync reports
+        // success while the NEXT sequence's row is overwritten. Only at index 3 does the same copy
+        // leave the allocation and return cudaErrorInvalidValue. The silent case is the common one,
+        // which is why this went unnoticed.
+        //
+        // Rejected here rather than in create_sequence(): a table longer than max_model_len is a
+        // legitimate intermediate state. tests/inference/block_manager_edge_test.cpp builds
+        // 16384-token tables under max_model_len 8192 and only appends to them. What must not
+        // happen is publishing such a table to the GPU.
+        if (num_blocks > max_blocks_per_sequence_) {
+            throw std::out_of_range("Sequence " + std::to_string(seq->id) + " has " + std::to_string(num_blocks) + " blocks but its block-table slot holds only "
+                                    + std::to_string(max_blocks_per_sequence_) + " (max_model_len " + std::to_string(config_.max_model_len) + ", block_size "
+                                    + std::to_string(config_.block_size) + ")");
+        }
+
         CUDA_CHECK(cudaMemcpyAsync(block_table_gpu_.data() + seq_offset, h_table, num_blocks * sizeof(int), cudaMemcpyHostToDevice, stream.get()));
 
         CUDA_CHECK(cudaEventRecord(last_update_event_, stream.get()));
