@@ -29,6 +29,39 @@ namespace cuda::algo::spmv::test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "a no-op must not leave a pending launch error";
     }
 
+    // The zero-extent case above is legal and stays a no-op. A NEGATIVE extent is a different
+    // thing, and none of the three entries rejected one. They take their sizes as ints and use them
+    // where a size_t is expected, so the negative value became a larger request rather than an
+    // error:
+    //
+    //     multiply_csc: cudaMemsetAsync(y, 0, static_cast<size_t>(num_rows) * sizeof(float))
+    //                   with num_rows = -1 asks to zero 18.4 EiB. Measured: cudaMemsetAsync
+    //                   returns cudaSuccess for it, so nothing reports the mistake until an
+    //                   unrelated call later faults.
+    //     multiply_csr: num_blocks is clamped with std::max(1, ...), so one block is launched and
+    //                   its only thread fails `row < num_rows` immediately -- y is left untouched
+    //                   and the call looks like a success.
+    TEST(SpmvNegativeExtentTest, ANegativeCountIsRefusedRatherThanWidened) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "no CUDA device";
+        }
+        (void)cudaGetLastError();
+
+        // The guard runs before any pointer is touched, so null operands are the honest thing to
+        // pass: a dereference here would crash the case instead of failing an assertion.
+        EXPECT_THROW((cuda::algo::spmv::multiply_csr<float>(nullptr, nullptr, nullptr, nullptr, nullptr, -1)), std::invalid_argument)
+            << "a negative row count must not become a one-block no-op";
+        EXPECT_THROW((cuda::algo::spmv::multiply_csc<float>(nullptr, nullptr, nullptr, nullptr, nullptr, -1, 4)), std::invalid_argument);
+        EXPECT_THROW((cuda::algo::spmv::multiply_csc<float>(nullptr, nullptr, nullptr, nullptr, nullptr, 4, -1)), std::invalid_argument)
+            << "the column count sizes the grid and a negative one must not be clamped into a launch";
+        EXPECT_THROW((cuda::algo::spmv::multiply<float>(nullptr, nullptr, nullptr, nullptr, nullptr, -1, cuda::algo::spmv::Format::CSR)), std::invalid_argument);
+        EXPECT_THROW((cuda::algo::spmv::multiply<float>(nullptr, nullptr, nullptr, nullptr, nullptr, -1, cuda::algo::spmv::Format::CSC)), std::invalid_argument);
+
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "a refused call must not leave a pending launch error";
+    }
+
     TEST_F(SpMVTest, MultiplyCSRSimple) {
         std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f};
         std::vector<int> row_offsets = {0, 2, 3, 4};

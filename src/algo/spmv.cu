@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cuda_runtime.h>
+#include <stdexcept>
+#include <string>
 
 #include "cuda/device/error.h"
 
@@ -12,6 +14,32 @@ namespace cuda::algo::spmv {
     void set_config(const SpMVConfig& config) {
         g_config = config;
     }
+
+    namespace {
+
+        /// Rejects a non-positive extent before it is used as a length.
+        ///
+        /// All three SpMV entries take their sizes as ints and then use them where a size_t is
+        /// expected. A negative value does not become a smaller request:
+        ///
+        ///     multiply_csc: cudaMemsetAsync(y, 0, static_cast<size_t>(num_rows) * sizeof(T))
+        //                   with num_rows = -1 asks to zero 18.4 EiB, and cudaMemsetAsync
+        ///                   returns cudaSuccess -- measured -- so nothing reports it until an
+        ///                   unrelated later call faults
+        ///     multiply_csr: num_blocks is clamped with std::max(1, ...), so a negative count
+        ///                   launches one block whose single thread fails `row < num_rows` and
+        ///                   returns: a silent no-op that leaves y untouched
+        ///
+        /// SparseMatrix::FromHostData already refuses a negative shape (matrix.hpp), but these
+        /// entries are public and took the raw counts. Zero stays legal: it is an empty matrix,
+        /// which multiply_csr's own comment describes as "a request that should do nothing".
+        inline void require_non_negative(const char* entry_point, const char* name, int value) {
+            if (value < 0) {
+                throw ::std::invalid_argument(::std::string(entry_point) + ": " + name + " must not be negative, got " + ::std::to_string(value));
+            }
+        }
+
+    }  // namespace
 
     SpMVConfig get_config() {
         return g_config;
@@ -59,6 +87,7 @@ namespace cuda::algo::spmv {
 
     template <typename T>
     void multiply_csr(const T* values, const int* row_offsets, const int* col_indices, const T* x, T* y, int num_rows, cudaStream_t stream) {
+        require_non_negative("spmv::multiply_csr", "num_rows", num_rows);
         const int block_size = 256;
         // The grid was ceil(num_rows / block_size), which is zero for an empty matrix -- and CUDA
         // rejects a zero-block launch, so the CUDA_CHECK below raised "invalid configuration
@@ -72,6 +101,8 @@ namespace cuda::algo::spmv {
 
     template <typename T>
     void multiply_csc(const T* values, const int* col_offsets, const int* row_indices, const T* x, T* y, int num_rows, int num_cols, cudaStream_t stream) {
+        require_non_negative("spmv::multiply_csc", "num_rows", num_rows);
+        require_non_negative("spmv::multiply_csc", "num_cols", num_cols);
         const int block_size = 256;
         const int num_blocks = std::max(1, (num_cols + block_size - 1) / block_size);
 
@@ -88,6 +119,7 @@ namespace cuda::algo::spmv {
 
     template <typename T>
     void multiply(const T* values, const int* offsets, const int* indices, const T* x, T* y, int num_rows_or_cols, Format format, cudaStream_t stream) {
+        require_non_negative("spmv::multiply", "num_rows_or_cols", num_rows_or_cols);
         if (format == Format::CSR) {
             multiply_csr(values, offsets, indices, x, y, num_rows_or_cols, stream);
         } else {
