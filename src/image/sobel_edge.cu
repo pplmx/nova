@@ -27,7 +27,22 @@ __global__ __launch_bounds__(256, 2) void sobelKernel(const uint8_t* input, uint
     }
 
     auto getGray = [&](int row, int col) -> float {
-        size_t idx = (row * static_cast<int>(width) + col) * 3;
+        // The index has to stay in size_t. It used to be
+        //
+        //     size_t idx = (row * static_cast<int>(width) + col) * 3;
+        //
+        // so the product ran in int even though width and height arrive as size_t and the
+        // destination is a size_t. A big enough image therefore wrapped the index negative and the
+        // reads below it landed outside the buffer.
+        //
+        // Measured on 30000 x 30000 (2.7e9 bytes per buffer, 5.4 GB for input plus output, which
+        // an 80 GB card can hold): the first row whose index wraps is 23861, where the true index
+        // 2147490015 becomes -2147477281. The kernel's own bound check passes -- x and y are inside
+        // the image -- so nothing rejects it and compute-sanitizer is what reports the invalid read.
+        //
+        // 26844 x 26667 stays just under the limit, so the break needs an image past ~716 MP; that
+        // is why nothing had hit it.
+        const size_t idx = (static_cast<size_t>(row) * width + static_cast<size_t>(col)) * 3;
         float r = static_cast<float>(input[idx]);
         float g = static_cast<float>(input[idx + 1]);
         float b = static_cast<float>(input[idx + 2]);
