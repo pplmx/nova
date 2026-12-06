@@ -57,6 +57,20 @@ namespace cuda::inference {
         const Sequence* get_sequence(int64_t sequence_id) const;
         void free_sequence(int64_t sequence_id);
 
+        /// Publish the listed sequences' block tables to the GPU and run them.
+        ///
+        /// The GPU block table holds num_cpu_blocks slots of ceil(max_model_len / block_size)
+        /// ints each, and each sequence is copied into its own slot at
+        /// seq_index * max_blocks_per_sequence_. create_sequence() sizes a sequence's table from
+        /// max_tokens without comparing it against max_model_len, so a sequence may hold more
+        /// blocks than a slot. Running one is what would write over the next sequence's row, so
+        /// this rejects it with std::out_of_range instead.
+        ///
+        /// Building a longer table is deliberately not an error: the chunked-prefill path grows
+        /// tables past max_model_len and only appends to them. The limit applies when publishing.
+        ///
+        /// @throws std::out_of_range if a listed sequence's block table is longer than its slot,
+        ///         or if its slot index is past num_cpu_blocks
         void forward_batch(const std::vector<int64_t>& sequence_ids, const memory::Buffer<float>& query, memory::Buffer<float>& output, const stream::Stream& stream);
 
         void sync_block_tables(const stream::Stream& stream);
