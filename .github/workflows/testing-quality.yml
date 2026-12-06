@@ -107,8 +107,14 @@ jobs:
       # Nine rounds of checking these blocks by hand found nine defects, none of them visible by
       # reading: a nonexistent cg() function, a nine-argument call to a six-argument forward(),
       # a private CheckpointManager constructor used as if public. This runs the same check.
+      #
+      # --strict also fails on a missing STANDARD header, which the default mode treats as a
+      # fragment it cannot judge. That leniency let docs/SPARSE.md's ConjugateGradient block use
+      # std::cout while including only cuda/sparse/krylov.hpp: a reader copying it got
+      # "'cout' is not a member of 'std'". The tree is now at 0 missing standard headers, so the
+      # stricter reading can be enforced rather than described.
       - name: Check doc examples compile
-        run: python3 scripts/check_doc_examples.py --skip docs/superpowers/ --skip docs/CHANGELOG
+        run: python3 scripts/check_doc_examples.py --strict --skip docs/superpowers/ --skip docs/CHANGELOG
 
       # The other two gates look inside a page -- one resolves #include directives, the other
       # compiles code blocks. Neither looks at links BETWEEN pages, so an anchor can point at a
