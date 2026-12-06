@@ -2,7 +2,9 @@
 
 #include "cuda/production/async_error_tracker.h"
 #include "cuda/production/health_metrics.h"
+#include <algorithm>
 #include <fstream>
+#include <string>
 
 namespace {
 
@@ -212,12 +214,31 @@ TEST_F(HealthMonitorTest, ToJSON) {
     EXPECT_TRUE(json.find("timestamp_ns") != std::string::npos);
 }
 
-TEST_F(HealthMonitorTest, ToCSV) {
+// `EXPECT_TRUE(csv.find(",") != npos)` was the whole case: a single comma anywhere in the output
+// satisfied it, which the separator between any two of the nine fields produces. It could not see
+// that the row had no header -- the other three to_csv() implementations in this tree
+// (RooflineModel, NVBloxMetricsCollector, DashboardExporter) all start with one -- or that the
+// row ended without a newline, which made appending a second record run them together.
+TEST_F(HealthMonitorTest, ToCSVNamesItsColumnsAndEndsItsRow) {
     cuda::production::HealthMonitor monitor;
 
-    auto csv = monitor.to_csv();
+    const auto csv = monitor.to_csv();
 
-    EXPECT_TRUE(csv.find(",") != std::string::npos);
+    const std::string header = "timestamp_ns,device_id,utilization_percent,memory_used_mb,memory_total_mb,allocated_bytes,error_count_24h,temperature_celsius,power_usage_watts";
+    ASSERT_GE(csv.size(), header.size() + 1) << "header plus one data row, minimum:\n" << csv;
+    EXPECT_EQ(csv.compare(0, header.size(), header), 0) << "the first line must name the columns:\n" << csv;
+    EXPECT_EQ(csv[header.size()], '\n') << "the header is its own line";
+
+    EXPECT_EQ(csv.back(), '\n') << "a record must end with a newline, or the next one is concatenated";
+
+    // Two lines, and the same number of fields in each.
+    const size_t newlines = static_cast<size_t>(std::count(csv.begin(), csv.end(), '\n'));
+    EXPECT_EQ(newlines, 2u) << "one header line and one data line:\n" << csv;
+
+    const auto fields = [](const std::string& line) { return static_cast<size_t>(std::count(line.begin(), line.end(), ',')) + 1; };
+    const std::string body = csv.substr(header.size() + 1);
+    EXPECT_EQ(fields(header), 9u);
+    EXPECT_EQ(fields(body), fields(header)) << "the row must line up with the header:\n" << body;
 }
 
 TEST_F(HealthMonitorTest, RecordError) {

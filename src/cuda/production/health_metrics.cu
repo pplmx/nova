@@ -78,8 +78,18 @@ namespace cuda::production {
         auto mem = const_cast<HealthMonitor*>(this)->get_memory_snapshot();
 
         std::ostringstream oss;
+
+        // A header row, which the other three to_csv() implementations in this tree all emit:
+        // RooflineModel, NVBloxMetricsCollector and DashboardExporter each start their output with
+        // one. This function did not, so its nine bare numbers could not be mapped back to what
+        // they measure without reading this source -- and two of the nine (utilization_percent and
+        // temperature_celsius) are always zero, which a reader had no way to notice.
+        //
+        // The trailing newline goes with it: without one, appending a second row produced
+        // `...6.5` followed immediately by the next record's timestamp.
+        oss << "timestamp_ns,device_id,utilization_percent,memory_used_mb,memory_total_mb,allocated_bytes,error_count_24h,temperature_celsius,power_usage_watts\n";
         oss << metrics.timestamp_ns << "," << metrics.device_id << "," << metrics.utilization_percent << "," << metrics.memory_used_mb << "," << metrics.memory_total_mb << ","
-            << mem.allocated_bytes << "," << metrics.error_count_24h << "," << metrics.temperature_celsius << "," << metrics.power_usage_watts;
+            << mem.allocated_bytes << "," << metrics.error_count_24h << "," << metrics.temperature_celsius << "," << metrics.power_usage_watts << "\n";
 
         return oss.str();
     }
