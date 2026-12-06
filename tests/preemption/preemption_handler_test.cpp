@@ -447,4 +447,33 @@ namespace nova::preemption::test {
         coordinator.shutdown();
     }
 
+    // extend_timeout() added whatever it was given and returned true unconditionally, so the
+    // bool carried no information and a NEGATIVE argument shrank the shutdown budget. That is
+    // backwards for the call it exists to serve: a stage that wants "make sure at least N
+    // seconds remain" naturally writes extend_timeout(needed - get_remaining_timeout()), and
+    // that goes negative exactly when there is already enough time -- so a caller trying to
+    // guarantee time shortened the budget and could be killed mid-checkpoint.
+    TEST(PreemptionHandlerTest, ExtendTimeoutOnlyGrowsTheBudget) {
+        ShutdownCoordinator& c = ShutdownCoordinator::instance();
+        ShutdownConfig cfg;
+        cfg.checkpoint_on_shutdown = false;
+        cfg.shutdown_timeout = std::chrono::seconds(5);
+        c.initialize(cfg);
+
+        // extend_timeout() only has an effect DURING a shutdown: request_shutdown() resets the
+        // budget to the configured value, so a call made while idle is discarded. Measured:
+        // extend(10s) then request_shutdown() left the budget at the configured 5s.
+        c.request_shutdown(SIGTERM);
+        EXPECT_TRUE(c.extend_timeout(std::chrono::seconds(10)));
+        EXPECT_GT(c.get_remaining_timeout().count(), 5) << "10s were added to a 5s budget mid-shutdown";
+
+        const auto remaining = c.get_remaining_timeout();
+        EXPECT_FALSE(c.extend_timeout(std::chrono::seconds(1) - remaining)) << "a negative extension must be refused, not applied";
+        EXPECT_GE(c.get_remaining_timeout().count(), remaining.count() - 1) << "a refused extension must not shrink the budget";
+        EXPECT_FALSE(c.extend_timeout(std::chrono::seconds(0)));
+
+        wait_complete(c);
+        c.shutdown();
+    }
+
 }  // namespace nova::preemption::test

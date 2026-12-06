@@ -529,6 +529,24 @@ namespace nova::preemption {
     }
 
     bool ShutdownCoordinator::extend_timeout(std::chrono::seconds additional_time) {
+        // Only a positive extension is applied, and the return value says which happened.
+        //
+        // This used to add whatever it was given and return true unconditionally, which made
+        // the bool carry no information and let a negative argument SHRINK the budget. That is
+        // the wrong way round for the call this exists to serve: a stage that wants "make sure
+        // there is at least N seconds left" naturally writes
+        //
+        //     coordinator.extend_timeout(needed - coordinator.get_remaining_timeout());
+        //
+        // and that expression goes negative whenever there is already more than `needed`. The
+        // old code then cut the shutdown budget by that amount, so a caller trying to guarantee
+        // time could shorten it and get the process killed mid-checkpoint. Refusing instead of
+        // applying leaves the budget alone, and returning false tells the caller nothing changed
+        // -- the same "never a silent lie" rule checkpoint_coordinated() states below its own
+        // return type.
+        if (additional_time.count() <= 0) {
+            return false;
+        }
         impl_->timeout_remaining.store(impl_->timeout_remaining.load() + additional_time.count());
         return true;
     }

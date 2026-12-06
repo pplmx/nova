@@ -101,6 +101,14 @@ namespace nova::preemption {
         std::chrono::milliseconds get_elapsed_time() const;
         std::chrono::seconds get_remaining_timeout() const;
 
+        // Give the shutdown budget more time. Returns true when the budget grew, false when
+        // additional_time was zero or negative and nothing changed.
+        //
+        // A non-positive argument is refused rather than applied, because subtracting from a
+        // shutdown budget is never what a caller means: extend_timeout(needed - remaining)
+        // goes negative exactly when there is already enough time, and folding that into the
+        // budget shortened it. Use get_remaining_timeout() to observe the budget, which counts
+        // down from it as the shutdown proceeds.
         bool extend_timeout(std::chrono::seconds additional_time);
 
     private:
