@@ -58,6 +58,29 @@ namespace cuda::performance::bandwidth {
         [[nodiscard]] std::string to_json() const;
         [[nodiscard]] std::string to_csv() const;
 
+        /// Which side of the ridge a single arithmetic intensity falls on.
+        ///
+        /// This is NOT the same partition the two get_*_bound_points() accessors above use, and the
+        /// difference is deliberate in one direction and surprising in the other:
+        ///
+        ///   get_memory_bound_points()   ai <  ridge            (mem)
+        ///   get_compute_bound_points()  ai >= ridge            (compute)
+        ///
+        ///   classify_point()            ai <  0.9 * ridge     -> Memory
+        ///                               ai >  1.1 * ridge     -> Compute
+        ///                               otherwise             -> Unknown
+        ///
+        /// So every point is in exactly one of the two lists, while classify_point() answers
+        /// Unknown for the whole band between 0.9 and 1.1 times the ridge. Measured on a model with
+        /// a ridge of 10 and points at intensities 9.5, 10.0 and 10.5: all three are in exactly one
+        /// list, and all three classify as Unknown.
+        ///
+        /// The Unknown band is defensible -- a point within 10% of the ridge genuinely sits on the
+        /// boundary, and the sibling RooflineAnalyzer::classify() in cuda/sparse/roofline.hpp uses
+        /// the same 0.9/1.1 band for its BALANCED answer. What is not defensible is a caller
+        /// reading one accessor and the other and getting two answers for one kernel with nothing
+        /// in the interface saying why. Use the lists for a partition and classify_point() for a
+        /// confidence-weighted single answer, and do not compare them across the band.
         enum class BoundType { Memory, Compute, Unknown };
         [[nodiscard]] BoundType classify_point(double arithmetic_intensity) const;
 

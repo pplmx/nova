@@ -367,6 +367,61 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_LT(model.ridge_point(), 1e6) << "ridge point is orders of magnitude too large";
     }
 
+    // The two get_*_bound_points() accessors partition the points; classify_point() does not.
+    //
+    //   lists            ai < ridge is memory, ai >= ridge is compute -- a total, disjoint split
+    //   classify_point   ai < 0.9*ridge Memory, ai > 1.1*ridge Compute, otherwise Unknown
+    //
+    // Measured on a model with ridge 10 and points at 9.5, 10.0 and 10.5: each is in exactly one
+    // list and all three classify as Unknown. Nothing asserted either half of that before, so a
+    // caller reading one accessor next to the other got two answers for one kernel with nothing in
+    // the interface explaining it. The 0.9/1.1 band itself is defensible and matches
+    // RooflineAnalyzer::classify() in cuda/sparse/roofline.hpp; what this pins is which accessor
+    // gives which answer, so changing either is a deliberate act.
+    TEST(BandwidthAnalysisTest, TheListsPartitionAndClassifyPointHasAnUnknownBand) {
+        DevicePeaks peaks {};
+        peaks.fp64_gflops = 1000.0;
+        peaks.fp32_gflops = 2000.0;
+        peaks.hbm_bandwidth_gbs = 100.0;  // ridge is 10 FLOP/Byte
+
+        RooflineModel model;
+        model.set_peaks(peaks);
+
+        // Left of the ridge, exactly on it, and just right of it. The points go in before the
+        // ridge is read: ridge_point() returns 0 for a model with no points, which is a separate
+        // early return and would make every assertion below read a ridge of zero.
+        model.add_point("below", 950, 100, 1000);   // ai 9.5
+        model.add_point("at", 1000, 100, 1000);     // ai 10.0
+        model.add_point("above", 1050, 100, 1000);  // ai 10.5
+
+        ASSERT_DOUBLE_EQ(model.ridge_point(), 10.0) << "1000 GFLOPS over 100 GB/s";
+
+        const auto memory = model.get_memory_bound_points();
+        const auto compute = model.get_compute_bound_points();
+
+        // A total, disjoint split: every point in exactly one list.
+        EXPECT_EQ(memory.size() + compute.size(), model.point_count()) << "the two lists must cover every point";
+        EXPECT_EQ(memory.size(), 1u) << "only ai 9.5 is below the ridge";
+        EXPECT_EQ(compute.size(), 2u) << "ai 10.0 is on the ridge and ai 10.5 is above it";
+        ASSERT_EQ(memory.size(), 1u);
+        EXPECT_EQ(memory.front().kernel_name, "below");
+
+        // And classify_point() declines to answer for all three, because all three are inside its
+        // 0.9-to-1.1 band.
+        for (double ai : {9.5, 10.0, 10.5}) {
+            EXPECT_EQ(model.classify_point(ai), RooflineModel::BoundType::Unknown)
+                << "ai " << ai << " is within 10% of ridge 10, which is the band classify_point() leaves Unknown";
+        }
+
+        // Outside the band the two schemes agree, which is the part a caller can rely on.
+        EXPECT_EQ(model.classify_point(2.0), RooflineModel::BoundType::Memory);
+        EXPECT_EQ(model.classify_point(50.0), RooflineModel::BoundType::Compute);
+
+        // A point the lists call memory-bound can still be Unknown to classify_point(), and this is
+        // the case that made the difference visible rather than theoretical.
+        EXPECT_EQ(model.classify_point(9.5), RooflineModel::BoundType::Unknown) << "9.5 is in get_memory_bound_points() but not Memory here";
+    }
+
     // Regression: DevicePeaks::query() derived the HBM peak without the double-data-rate
     // factor of two, so every bandwidth figure it reported was exactly half the real one.
     //
