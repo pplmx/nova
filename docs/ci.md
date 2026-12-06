@@ -153,6 +153,31 @@ communicator fails the run on a leak this project cannot release. The suppressio
 file states the reason; keep it to third-party libraries only, or the run stops
 meaning "something nova did".
 
+### Reading a UBSan line
+
+A `runtime error:` line from UBSan is worth chasing even when nothing observable
+is wrong, and three that read as harmless were not:
+
+- `checkpoint_manager.cpp` passed an empty vector's `data()` — possibly null — to
+  `memcpy`, whose second argument is declared nonnull even for a zero count. Every
+  save with an empty model or optimizer manifest did it. The bytes written were
+  correct; the call was still undefined.
+- `memory_error_handler.h` read an uninitialised `cudaError_t`. A `MemoryError`
+  with only some fields set produced `cuda_error = 142934249`, `device_id = 21916`
+  and the message `"unrecognized error code"` — measured — because `handle_error()`
+  reads every field and ends by printing the CUDA error string.
+
+The pattern in all of them: the report is the only symptom, so a suite that only
+asserts return values and pointer non-nullness passes. Run the sanitizer build
+when touching serialisation, structs with plain fields, or anything that hands a
+container's `data()` to a C API.
+
+A clean full run is `0` occurrences of `runtime error:` and no
+`ERROR: AddressSanitizer` / `ERROR: LeakSanitizer` line. The run takes long enough
+that `timeout` around it will SIGTERM the process part-way, which prints
+`[Preemption] Received signal 15` and leaves a non-zero exit code; read the
+UBSan count and the pass/fail summary rather than the exit status alone.
+
 One thing to know before adding a replacement for `operator new` to a test
 helper. C++ has several forms of it, and the `operator delete` that runs is
 chosen by the form used to allocate. Replacing only `operator new(std::size_t)`
