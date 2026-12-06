@@ -111,16 +111,33 @@ Six modules have headers and no `.cpp`: `async`, `benchmark`, `gnn`, `observabil
 
 | Module        | Including files |
 | ------------- | --------------- |
+| stream        | 32              |
 | observability | 20              |
-| stream        | 21              |
 | testing       | 18              |
 | async         | 5               |
-| benchmark     | 5               |
+| benchmark     | 4               |
 | gnn           | 1               |
 
+Counted as files that `#include` something under `cuda/<module>/`, excluding the module's own
+directory, the implementing `.cpp`/`.cu` if the module has one, and
+`tests/sparse/header_self_containment_test.cpp` (a gate that includes every header by construction,
+so it says nothing about real use):
+
+```sh
+for m in stream observability testing async benchmark gnn; do
+  printf '%-14s %s\n' "$m" "$(rg -l "#include [<\"]cuda/$m/" src tests examples include \
+    | grep -v "^include/cuda/$m/" | grep -v header_self_containment | grep -v "^src/cuda/$m/" | wc -l)"
+done
+```
+
+Two rows here were wrong: `stream` said 21 and `benchmark` said 5. The 21 contradicted this page's
+own "32 files include it" three lines below, and line 143 of the same document cites 32 includers as
+the reason the module cannot be deleted. The table now agrees with both.
+
 `stream/stream.h` in particular is the base type most of the tree is written against — 32 files
-include it and `stream::Stream` appears in 199 places, including the public signatures of
-`flash_attention`, `beam_search` and `block_manager`.
+include it and `stream::Stream` appears in 212 places (`rg -o 'stream::Stream' src tests include
+examples | wc -l`), including the public signatures of `flash_attention`, `beam_search` and
+`block_manager`.
 
 ### Three stream wrappers is not four copies of one thing
 
@@ -140,7 +157,7 @@ Kept because the pattern is more useful than the tidiness:
 
 | Claimed                                           | Actual                                                                                            |
 | ------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| "`stream/` is a dead module, delete 183 lines"    | 32 includers, 199 uses in signatures. Deleting it breaks the public API.                          |
+| "`stream/` is a dead module, delete 183 lines"    | 32 includers, 212 uses in signatures. Deleting it breaks the public API.                          |
 | "`.gitignore` has no `core.*` rule"               | The rule is at `.gitignore:166` and works.                                                        |
 | "`quantize`, `sparse`, `gnn` are bare namespaces" | All three are `nova::` — `quantize` and `gnn` use nested `namespace nova { namespace quantize {`. |
 | "No circular dependencies"                        | Three, listed above.                                                                              |
