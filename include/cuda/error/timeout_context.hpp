@@ -83,8 +83,24 @@ namespace nova::error {
         [[nodiscard]] std::chrono::milliseconds remaining() const;
 
         /**
-         * @brief Set callback for deadline expiration
-         * @param cb Callback invoked when deadline is reached
+         * @brief Register a callback for deadline expiration, process-wide
+         * @param cb Callback invoked when any tracked operation's deadline is reached
+         *
+         * NOT scoped to this context, despite where it is declared. It forwards to
+         * timeout_manager::set_callback(), and the manager holds ONE callback for the whole
+         * process, so a second context calling this replaces the first one's callback and the
+         * first never runs again.
+         *
+         * Measured: two contexts with 30 ms deadlines in the same process, each registering its
+         * own counter, produced a_calls == 0 and b_calls == 1 after both deadlines passed. The
+         * manager then invoked that one callback once per expired operation, so the surviving
+         * callback also received the OTHER context's id -- the guard it does on
+         * `op_id == id` in the lambda it installs is what keeps that from firing.
+         *
+         * So: at most one deadline callback can be live per process, and it must decide for
+         * itself which operations it cares about. A per-context user callback would need the
+         * manager to store one per operation id; that is a change to what the manager owns, not
+         * to this forwarder.
          */
         void set_deadline_callback(timeout_callback cb);
 

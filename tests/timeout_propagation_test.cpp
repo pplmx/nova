@@ -191,6 +191,54 @@ TEST_F(TimeoutPropagationTest, ContextIdIsValid) {
     scoped_timeout guard("test", std::chrono::milliseconds {100});
     EXPECT_GT(guard.context().id(), 0u);
 
+    // `EXPECT_TRUE(!manager.is_expired(id) || manager.is_expired(id))` stood here. It is a
+    // tautology -- either the call returns true or it returns false -- so it asserted nothing
+    // about the manager at all. What the case can say is what it actually set up: the operation
+    // is registered, and it has not expired yet with a 100 ms deadline and no time elapsed.
     auto& manager = timeout_manager::instance();
-    EXPECT_TRUE(!manager.is_expired(guard.context().id()) || manager.is_expired(guard.context().id()));
+    EXPECT_TRUE(manager.is_tracked(guard.context().id())) << "start_operation() should have registered this operation";
+    EXPECT_FALSE(manager.is_expired(guard.context().id())) << "a 100 ms deadline cannot have passed yet";
+    EXPECT_GT(manager.get_remaining(guard.context().id()).count(), 0) << "time is left on the deadline";
+}
+
+// The deadline callback is a single process-wide slot, not one per context.
+//
+// timeout_context::set_deadline_callback() reads as a per-context registration and forwards
+// straight to timeout_manager::set_callback(), which assigns one member. So a second context's
+// registration disables the first one's callback entirely.
+//
+// Measured before this case existed: two contexts with 30 ms deadlines in one process, each
+// registering its own counter, gave a_calls == 0 and b_calls == 1. The surviving callback was also
+// invoked for the other context's operation, which is why the lambda installed by
+// set_deadline_callback filters on `op_id == id` -- that guard is what stops one context's
+// callback from running for another's operation.
+//
+// This pins the limitation rather than fixing it: making the callback per-context means the
+// manager stores one per operation id, which changes what the manager owns.
+TEST_F(TimeoutPropagationTest, OnlyOneDeadlineCallbackCanBeLiveAtATime) {
+    auto& manager = timeout_manager::instance();
+    auto config = timeout_config {};
+    config.watchdog_interval = std::chrono::milliseconds {5};
+    config.watchdog_enabled = true;
+    manager.set_config(config);
+
+    std::atomic<int> first_calls {0};
+    std::atomic<int> second_calls {0};
+
+    {
+        scoped_timeout first("first", std::chrono::milliseconds {20});
+        first.context().set_deadline_callback([&](operation_id, std::error_code) { ++first_calls; });
+
+        scoped_timeout second("second", std::chrono::milliseconds {20});
+        second.context().set_deadline_callback([&](operation_id, std::error_code) { ++second_calls; });
+
+        // Both deadlines pass while both operations are still registered.
+        const auto wait_until = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+        while (second_calls.load() == 0 && std::chrono::steady_clock::now() < wait_until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {5});
+        }
+    }
+
+    EXPECT_GT(second_calls.load(), 0) << "the callback registered last is the one the manager holds";
+    EXPECT_EQ(first_calls.load(), 0) << "the first context's callback was replaced, so it never runs";
 }

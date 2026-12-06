@@ -302,6 +302,13 @@ namespace nova::error {
         [[nodiscard]] bool is_tracked(operation_id id) const;
 
         /** @brief Set callback for timeout notifications */
+        /// Replaces whatever callback was previously installed -- there is exactly one slot for the
+        /// whole process, not one per operation.
+        ///
+        /// timeout_context::set_deadline_callback() forwards here, so its name reads as a
+        /// per-context registration while the storage is manager-wide: a second registration
+        /// silently disables the first. Measured with two contexts holding 30 ms deadlines, each
+        /// registering its own counter, the first counter stayed at 0 while the second reached 1.
         void set_callback(timeout_callback cb);
 
         /** @brief Update manager configuration */
