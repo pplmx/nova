@@ -77,7 +77,23 @@ namespace cuda::performance::dashboard {
             data.roofline.peak_fp64_gflops = std::max(data.roofline.peak_fp64_gflops, peaks.fp64_gflops);
             data.roofline.peak_fp32_gflops = std::max(data.roofline.peak_fp32_gflops, peaks.fp32_gflops);
             data.roofline.peak_bandwidth_gbs = std::max(data.roofline.peak_bandwidth_gbs, peaks.hbm_bandwidth_gbs);
-            data.roofline.ridge_point = model.ridge_point();
+
+            // max(), like the three peaks above it -- not assignment.
+            //
+            // This line used to be `data.roofline.ridge_point = model.ridge_point();`, so the
+            // report carried whichever registered model happened to be added last. Measured with a
+            // model at 9000 GFLOPS over 300 GB/s added first and one at 1000 GFLOPS over 200 GB/s
+            // added second: the peaks came out as the maxima (9000 GFLOPS) while the ridge came out
+            // as the second model's 5.00 and the first model's 30.00 was discarded. The ridge is
+            // derived from the peaks printed beside it, so a report whose peak and ridge come from
+            // different devices describes neither.
+            //
+            // max() rather than a mean because the other five fields in this loop are already
+            // maxima or sums: they describe the widest capability seen. A single ridge point
+            // cannot be derived from aggregated peaks either (that would need a mean), so the
+            // widest one is the figure consistent with the rest of the block.
+            data.roofline.ridge_point = std::max(data.roofline.ridge_point, model.ridge_point());
+
             data.roofline.point_count += model.point_count();
             data.roofline.memory_bound_count += model.get_memory_bound_points().size();
             data.roofline.compute_bound_count += model.get_compute_bound_points().size();

@@ -295,7 +295,7 @@ The v2.x release adds production features for inference and scientific computing
 
 ## Testing
 
-**2832 registered tests across multiple test suites:**
+**2833 registered tests across multiple test suites:**
 
 ```sh
 # Full test suite

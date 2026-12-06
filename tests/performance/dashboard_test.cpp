@@ -348,4 +348,42 @@ namespace cuda::performance::dashboard::test {
         EXPECT_NE(json.find("2468.0"), std::string::npos) << "the fp32 peak value must appear in the report, got: " << json;
     }
 
+    // populate_roofline() takes max() of the three peaks over every registered model and used to
+    // ASSIGN the ridge point, so the report carried whichever model was added last. Nothing covered
+    // a second model, so the difference was invisible.
+    //
+    // The high-peak model is added first and the low-peak one second, which is the order that tells
+    // assignment from max(): assignment reports the low model's ridge, max() reports the high one's.
+    // Both models carry a point, because ridge_point() returns 0 for a model with no points and a
+    // zero would make both readings agree.
+    TEST_F(DashboardExporterTest, TheRidgePointIsTheMaxOverRegisteredModels) {
+        DashboardExporter exporter;
+
+        bandwidth::DevicePeaks high {};
+        high.fp64_gflops = 9000.0;
+        high.fp32_gflops = 18000.0;
+        high.hbm_bandwidth_gbs = 300.0;
+        bandwidth::RooflineModel high_model;
+        high_model.set_peaks(high);
+        high_model.add_point("kb", 1000, 1000, 1000);
+        exporter.add_roofline_data(high_model);
+
+        bandwidth::DevicePeaks low {};
+        low.fp64_gflops = 1000.0;
+        low.fp32_gflops = 2000.0;
+        low.hbm_bandwidth_gbs = 200.0;
+        bandwidth::RooflineModel low_model;
+        low_model.set_peaks(low);
+        low_model.add_point("ka", 1000, 1000, 1000);
+        exporter.add_roofline_data(low_model);
+
+        ASSERT_DOUBLE_EQ(high_model.ridge_point(), 30.0) << "9000 GFLOPS over 300 GB/s";
+        ASSERT_DOUBLE_EQ(low_model.ridge_point(), 5.0) << "1000 GFLOPS over 200 GB/s";
+
+        const auto data = exporter.get_data();
+        EXPECT_DOUBLE_EQ(data.roofline.ridge_point, 30.0) << "reported " << data.roofline.ridge_point
+                                                          << "; 5.0 is the last-added model's ridge and means the field is assigned rather than aggregated";
+        EXPECT_DOUBLE_EQ(data.roofline.peak_fp64_gflops, 9000.0) << "the peaks beside it are maxima, so the ridge has to be read the same way";
+    }
+
 }  // namespace cuda::performance::dashboard::test
