@@ -43,7 +43,26 @@ namespace nova {
         /**
          * @brief Get current log level
          * @return Active log level
-         * @note Can be overridden at compile time via NOVA_LOG_LEVEL
+         *
+         * Set at compile time by defining ONE of the level macros below, with the level as a
+         * SUFFIX and no value:
+         *
+         *     -DNOVA_LOG_LEVEL_TRACE
+         *     -DNOVA_LOG_LEVEL_DEBUG
+         *     -DNOVA_LOG_LEVEL_INFO
+         *     -DNOVA_LOG_LEVEL_WARN
+         *     -DNOVA_LOG_LEVEL_ERROR
+         *
+         * With none defined the level is INFO.
+         *
+         * This note used to say "overridden at compile time via NOVA_LOG_LEVEL", which does not
+         * work: nothing in the tree defines or reads a bare NOVA_LOG_LEVEL. Measured with
+         * `-DNOVA_LOG_LEVEL=TRACE`, get_log_level() still returned INFO and should_log(TRACE) was
+         * still false -- silently, because a macro nothing reads is simply ignored. The spelling
+         * with the level in the name is the one that takes effect.
+         *
+         * Levels are ordered ERROR < WARN < INFO < DEBUG < TRACE, and should_log() accepts a level
+         * at or above the configured one, so a more verbose setting admits everything above it.
          */
         inline LogLevel get_log_level() {
 #if defined(NOVA_LOG_LEVEL_TRACE)

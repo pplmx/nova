@@ -200,4 +200,41 @@ namespace nova::logging::test {
         EXPECT_NE(output.find("[]"), std::string::npos) << output;
     }
 
+    // get_log_level() was documented as "overridden at compile time via NOVA_LOG_LEVEL", and
+    // nothing in the tree defines or reads a bare NOVA_LOG_LEVEL. Measured with
+    // `-DNOVA_LOG_LEVEL=TRACE`: get_log_level() still returned INFO, should_log(TRACE) was still
+    // false, and there was no diagnostic -- a macro nothing reads is simply ignored. The spelling
+    // that works puts the level in the NAME, as a suffix with no value: NOVA_LOG_LEVEL_TRACE.
+    //
+    // This case pins the default, which is what any build without those macros sees, and the
+    // ordering should_log() relies on. The suffix spelling itself cannot be exercised here without
+    // compiling this file twice under different flags; the declaration's note carries it.
+    TEST(LoggerTest, TheDefaultLevelIsInfoAndLevelsAreOrdered) {
+        EXPECT_EQ(get_log_level(), LogLevel::INFO) << "no level macro in this build";
+
+        // Levels are ordered ERROR < WARN < INFO < DEBUG < TRACE.
+        EXPECT_LT(static_cast<int>(LogLevel::ERROR), static_cast<int>(LogLevel::WARN));
+        EXPECT_LT(static_cast<int>(LogLevel::WARN), static_cast<int>(LogLevel::INFO));
+        EXPECT_LT(static_cast<int>(LogLevel::INFO), static_cast<int>(LogLevel::DEBUG));
+        EXPECT_LT(static_cast<int>(LogLevel::DEBUG), static_cast<int>(LogLevel::TRACE));
+
+        // At INFO, everything at or above it is admitted and nothing below.
+        EXPECT_TRUE(should_log(LogLevel::ERROR));
+        EXPECT_TRUE(should_log(LogLevel::WARN));
+        EXPECT_TRUE(should_log(LogLevel::INFO));
+        EXPECT_FALSE(should_log(LogLevel::DEBUG)) << "DEBUG is more verbose than INFO";
+        EXPECT_FALSE(should_log(LogLevel::TRACE));
+    }
+
+    // level_name() is what actually reaches the log line, so each level has to have its own name --
+    // a switch that returned "INFO" for two cases would still compile with -Wswitch if the enum
+    // grew a member and the default swallowed it.
+    TEST(LoggerTest, EveryLevelHasItsOwnName) {
+        EXPECT_STREQ(level_name(LogLevel::ERROR), "ERROR");
+        EXPECT_STREQ(level_name(LogLevel::WARN), "WARN");
+        EXPECT_STREQ(level_name(LogLevel::INFO), "INFO");
+        EXPECT_STREQ(level_name(LogLevel::DEBUG), "DEBUG");
+        EXPECT_STREQ(level_name(LogLevel::TRACE), "TRACE");
+    }
+
 }  // namespace nova::logging::test
