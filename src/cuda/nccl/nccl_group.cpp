@@ -19,9 +19,18 @@ namespace cuda::nccl {
 #ifndef NOVA_NCCL_ENABLED
         return;
 #else
-        if (ctx.has_nccl()) {
-            ncclGroupStart();
-        }
+        // ncclGroupStart() deliberately does NOT happen here.
+        //
+        // It used to, which paired it with the ncclGroupEnd() in execute_internal() across the
+        // whole lifetime of the object. Every path out of execute_internal() that returns before
+        // that line then left the group open for the rest of the process: `executed_` already
+        // true, or `!ctx_.has_nccl()`. NCCL tracks the group nesting depth globally, so the
+        // process stayed one level deep into a group that nothing would ever close, and every
+        // later collective from any other handle was silently absorbed into it.
+        //
+        // Opening the group at the point the operations are issued -- execute_internal(), which
+        // now calls ncclGroupStart() and ncclGroupEnd() around the same loop -- is what NCCL
+        // documents: start, enqueue everything, end, with no path that can skip the end.
 #endif
     }
 
@@ -141,6 +150,12 @@ namespace cuda::nccl {
         // calling ncclGroupEnd() first ended an empty group and then launched the collectives
         // one at a time -- batching, the whole point of this class, did nothing. The order below
         // is the one NCCL documents: start, enqueue everything, end.
+        //
+        // Both calls live here rather than in the constructor, so no path can open a group and
+        // fail to close it. The two early returns above are the paths that used to do exactly
+        // that.
+        ncclGroupStart();
+
         NcclResult result {.code = ncclSuccess, .error_message = ""};
         for (auto& op : operations_) {
             auto op_result = op();
@@ -149,8 +164,15 @@ namespace cuda::nccl {
             }
         }
 
-        ncclGroupEnd();
+        const ncclResult_t group_result = ncclGroupEnd();
         executed_ = true;
+
+        // ncclGroupEnd() is where a group-level failure surfaces -- a rank that issued a
+        // different number of collectives, or a broken communicator. It was discarded.
+        if (group_result != ncclSuccess && result.ok()) {
+            result.code = group_result;
+            result.error_message = "ncclGroupEnd failed";
+        }
 
         if (result.ok()) {
             cudaError_t sync_err = cudaStreamSynchronize(stream_);

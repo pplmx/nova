@@ -546,6 +546,57 @@ namespace cuda::nccl {
         });
     }
 
+    // ncclGroupStart() ran in the CONSTRUCTOR and ncclGroupEnd() in execute_internal(), so a
+    // handle that never reached the end call left NCCL's group nesting depth one level too deep
+    // for the rest of the process. Two paths did that: a second execute() (the `executed_` early
+    // return) and a context without NCCL (the `!ctx_.has_nccl()` early return).
+    //
+    // This case takes the first path: construct, execute once, execute again. With the group
+    // opened in the constructor, the second call returned before closing it and every later
+    // collective in the process -- here the one issued by the next handle -- was absorbed into an
+    // unclosed group. NCCL reports that as a hang or a group-level failure rather than a wrong
+    // value, so the case also runs a fresh handle afterwards and requires it to succeed.
+    //
+    // Both calls are now made inside execute_internal() around the same loop, so no path can open
+    // a group without closing it.
+    TEST_F(NcclCollectivesTest, ARepeatedExecuteDoesNotLeakAnOpenGroup) {
+        const int ndev = context_->device_count();
+
+        run_per_rank(ndev, [&](int d) {
+            cudaStream_t stream;
+            CUDA_CHECK(cudaStreamCreate(&stream));
+
+            cuda::memory::Buffer<float> send(kCount);
+            cuda::memory::Buffer<float> recv(kCount);
+            std::vector<float> h_send(kCount, 1.0f);
+            send.copy_from(h_send.data(), kCount);
+
+            {
+                NcclGroupHandle group(*context_, stream);
+                group.add_all_reduce(send.data(), recv.data(), kCount, ncclFloat32, ncclSum);
+
+                const auto first = group.execute();
+                EXPECT_TRUE(first.ok()) << first.error_message;
+
+                const auto second = group.execute();
+                EXPECT_FALSE(second.ok()) << "a handle executes once";
+                EXPECT_NE(second.error_message.find("Already executed"), std::string::npos) << second.error_message;
+            }
+
+            // A second handle in the same process still has to work. If the first left a group
+            // open, this is where NCCL notices.
+            {
+                NcclGroupHandle group(*context_, stream);
+                group.add_all_reduce(send.data(), recv.data(), kCount, ncclFloat32, ncclSum);
+                const auto result = group.execute();
+                EXPECT_TRUE(result.ok()) << "a handle after a repeated execute() failed: " << result.error_message;
+            }
+
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaStreamDestroy(stream));
+        });
+    }
+
     TEST_F(NcclCollectivesTest, GroupHandleExplicitExecute) {
         const int ndev = context_->device_count();
 
