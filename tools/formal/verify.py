@@ -33,6 +33,7 @@ from formal import (
     memory_error,
     memory_pool,
     mesh_timeline,
+    nccl_importance,
     nccl_topology,
     observability,
     optimizer,
@@ -54,6 +55,7 @@ MODULES = (
     retry,
     timeout_ctx,
     memory_pool,
+    nccl_importance,
     kv_cache,
     inference_scheduler,
     inference_block,
@@ -114,6 +116,8 @@ SHORT_COMPONENT = {
     "quantize/fp8-activation": "quantize/activation",
     "mesh/DeviceMesh+peer": "mesh/device",
     "tools/TimelineVisualizer": "tools/timeline",
+    "streaming/importance-eviction": "streaming/evict",
+    "nccl/context-lifecycle": "nccl/context",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")

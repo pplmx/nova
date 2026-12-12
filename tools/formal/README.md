@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-229/229 bounded proofs passed
+237/237 bounded proofs passed
 77/77 known counterexamples reproduced
 66/66 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-404/404 total checks, Result: PASS, exit 0
+412/412 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -919,6 +919,14 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [timeline_visualizer.h](/workspace/nova/include/cuda/tools/timeline_visualizer.h). Proved active/event counts never negative, end cannot underflow, clear resets both, and nested begin/begin/end/end yields active=0, events=2. Limits: flags/counts, not NVTX/CUDA events or export ordering.
 
+### 33. streaming-cache importance eviction ordering
+
+[streaming_cache_manager.cpp](/workspace/nova/src/cuda/memory/streaming_cache_manager.cpp). Proved lowest importance then lowest sequence id is selected first, equal weights use deterministic id order, an unweighted candidate defaults to 1.0, and eviction stops only after freeing the requested blocks (or allocator fallback). Limits: ordering arithmetic, not allocator free/eviction side effects.
+
+### 34. NcclContext lifecycle
+
+[nccl_context.h](/workspace/nova/include/cuda/nccl/nccl_context.h), [nccl_context.cpp](/workspace/nova/src/cuda/nccl/nccl_context.cpp). Proved successful initialize sets initialized, failed initialize stays uninitialized, shutdown clears initialized/rank, and rank is -1 or in [0,8). Limits: flags/rank arithmetic, not NCCL communicator creation or failure cleanup.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -1471,6 +1479,14 @@ Full result table (the same rows printed by `verify.py`):
 | tools/timeline         | end event cannot drive counts negative                                                           | proof          | unsat    | unsat  | PASS   |
 | tools/timeline         | clear resets active and event counts                                                             | proof          | unsat    | unsat  | PASS   |
 | tools/timeline         | nested events pair down to one recorded event each                                               | witness        | sat      | sat    | PASS   |
+| streaming/evict        | lowest importance, then lowest sequence id, is chosen first                                      | proof          | unsat    | unsat  | PASS   |
+| streaming/evict        | eviction stops only after freeing the requested blocks                                           | proof          | unsat    | unsat  | PASS   |
+| streaming/evict        | equal weights keep a deterministic sequence-id order                                             | proof          | unsat    | unsat  | PASS   |
+| streaming/evict        | an unweighted candidate uses the default importance                                              | proof          | unsat    | unsat  | PASS   |
+| nccl/context           | successful initialize leaves the context initialized                                             | proof          | unsat    | unsat  | PASS   |
+| nccl/context           | failed initialize leaves it uninitialized                                                        | proof          | unsat    | unsat  | PASS   |
+| nccl/context           | shutdown clears initialized and rank                                                             | proof          | unsat    | unsat  | PASS   |
+| nccl/context           | rank is either -1 or in [0,8)                                                                    | proof          | unsat    | unsat  | PASS   |
 
 ## Limitations
 
