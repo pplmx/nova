@@ -86,12 +86,11 @@ proof about the compiled binary.
 
 ## Verification state
 
-Full Debug suite (`ctest -j1`): **zero failures** on the 2,866-entry list that
-existed before the duplicate property targets were removed. The current list is
-2,863 entries: the same tests minus three duplicate registrations of the generic
-property suites, and a fresh serial run is in progress. That serial run is the
-authoritative result; it covers the cooperative sort, the defragment fix, the
-FP8 fix and the property suites. A parallel `-j4` run had four failures, all
+Full Debug suite (`ctest -j1`, 2,863 entries): **zero failures**. The same was
+true of the earlier 2,866-entry list before three duplicate property
+registrations were removed. The serial run is the authoritative result; it
+covers the cooperative sort, the defragment fix, the FP8 fix and the property
+suites. A parallel `-j4` run had four failures, all
 device-memory observation on a shared machine (three out-of-memory in setup,
 one cuSOLVER invalid-argument), and all four passed when rerun alone. That
 concurrency class is the remaining test reliability gap; it is environmental,
