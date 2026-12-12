@@ -8,9 +8,13 @@
 // These are properties rather than one-case regression tests: the generator varies the
 // inputs, so a future change that only handles the recorded example still fails.
 
+#include "cuda_alloc_injection.h"
 #include "property_test.hpp"
 
 #include <cuda/algo/kernel_launcher.h>
+#include <cuda/algo/sample_sort.h>
+#include <cuda/algo/segmented_sort.h>
+#include <cuda/algo/sort.h>
 #include <cuda/checkpoint/checkpoint_manager.h>
 #include <cuda/error/cublas_error.hpp>
 #include <cuda/error/cuda_error.hpp>
@@ -18,7 +22,9 @@
 #include <cuda/error/timeout.hpp>
 #include <cuda/error/timeout_context.hpp>
 #include <cuda/fft/fft_types.h>
+#include <cuda/graph/bfs.h>
 #include <cuda/graph/csr_graph.h>
+#include <cuda/graph/pagerank.h>
 #include <cuda/inference/beam_search.h>
 #include <cuda/inference/speculative_decoding.h>
 #include <cuda/memory/buffer-inl.h>
@@ -29,8 +35,13 @@
 #include <cuda/memory_error/memory_error_handler.h>
 #include <cuda/memory_opt/memory_optimizer.h>
 #include <cuda/multinode/multi_node_context.h>
+#include <cuda/nccl/nccl_context.h>
 #include <cuda/nccl/nccl_types.h>
+#include <cuda/nccl/nccl_validation.h>
+#include <cuda/neural/sync_batch_norm.h>
+#include <cuda/neural/transformer/attention.h>
 #include <cuda/numeric/numeric.h>
+#include <cuda/observability/bandwidth_tracker.h>
 #include <cuda/observability/kernel_stats.h>
 #include <cuda/observability/timeline.h>
 #include <cuda/performance/bandwidth/cache_analyzer.h>
@@ -38,10 +49,14 @@
 #include <cuda/performance/fusion/fusion_profitability.h>
 #include <cuda/performance/nvblox_metrics.h>
 #include <cuda/performance/profiler.h>
+#include <cuda/pipeline/activation_buffer.h>
+#include <cuda/pipeline/pipeline_scheduler.h>
 #include <cuda/pipeline/stage_balance.h>
 #include <cuda/preemption/preemption_handler.h>
 #include <cuda/quantize/benchmark.hpp>
+#include <cuda/quantize/calibrator.hpp>
 #include <cuda/quantize/fp8_types.hpp>
+#include <cuda/quantize/int8_kernels.hpp>
 #include <cuda/raytrace/bvh.h>
 #include <cuda/signal/signal_processing.h>
 #include <cuda/sparse/matrix.hpp>
@@ -49,6 +64,7 @@
 #include <cuda/sparse/reordering.hpp>
 #include <cuda/tools/bank_conflict_analyzer.h>
 #include <cuda/tools/timeline_visualizer.h>
+#include <cuda/topology/topology_map.h>
 #include <parallel/sort.h>
 
 #include <algorithm>
@@ -2473,6 +2489,524 @@ namespace {
         return true;
     }
 
+    // Failure injection helpers for the properties below. Each arm is disarmed by its
+    // destructor, so a returning or throwing case cannot leave an arm set for the next
+    // property; the earlier failures would otherwise be blamed on an unrelated case.
+    template <void (*Arm)(int), void (*Disarm)()>
+    class InjectionArm {
+    public:
+        explicit InjectionArm(int trigger) { Arm(trigger); }
+        ~InjectionArm() { Disarm(); }
+
+        InjectionArm(const InjectionArm&) = delete;
+        InjectionArm& operator=(const InjectionArm&) = delete;
+    };
+
+    using FailAllocations = InjectionArm<cuda_test::fail_allocation_after, cuda_test::stop_failing_allocations>;
+    using FailEvents = InjectionArm<cuda_test::fail_event_after, cuda_test::stop_failing_events>;
+    using FailAsyncCopies = InjectionArm<cuda_test::fail_memcpy_after, cuda_test::stop_failing_memcpys>;
+    using FailAsyncFills = InjectionArm<cuda_test::fail_memset_after, cuda_test::stop_failing_memsets>;
+    using FailHostAllocations = InjectionArm<cuda_test::fail_host_allocation_after, cuda_test::stop_failing_host_allocations>;
+
+    std::unique_ptr<cuda::graph::CSRGraph> MakeRandomCsrGraph(RandomGenerator& gen, int* vertices) {
+        const int num_vertices = gen.Uniform<int>(2, 12);
+        std::vector<std::vector<int>> adjacency(static_cast<size_t>(num_vertices));
+        for (int v = 0; v < num_vertices; ++v) {
+            const int degree = gen.Uniform<int>(1, 2);
+            for (int k = 0; k < degree; ++k) {
+                adjacency[static_cast<size_t>(v)].push_back(gen.Uniform<int>(0, num_vertices - 1));
+            }
+        }
+        *vertices = num_vertices;
+        return cuda::graph::create_csr_from_adjacency(adjacency);
+    }
+
+    // 312d0c23d6: BFSResult's constructor acquired two host arrays and two device buffers before
+    // any of them had an owner, and a throwing constructor does not run its destructor, so a
+    // failure on the second allocation lost everything taken before it. The body now calls
+    // clear() and rethrows. The trigger is the second device allocation (the first is already
+    // live) or the second host allocation. The device arm sees the call because the constructor
+    // is compiled into src/cuda/graph/bfs.cu, not into this translation unit.
+    bool BfsResultCtorReleasesWhenALaterAllocationFails(RandomGenerator& gen) {
+        const int num_vertices = gen.Uniform<int>(1, 64);
+        const bool fail_host = gen.Uniform<int>(0, 1) != 0;
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        cuda_test::reset_live_host_allocation_count();
+        {
+            if (fail_host) {
+                FailHostAllocations arm(1);
+                try {
+                    cuda::graph::BFSResult result(num_vertices);
+                    (void)result;
+                } catch (...) {
+                    threw = true;
+                }
+            } else {
+                FailAllocations arm(1);
+                try {
+                    cuda::graph::BFSResult result(num_vertices);
+                    (void)result;
+                } catch (...) {
+                    threw = true;
+                }
+            }
+        }
+        const int live_device = cuda_test::live_allocation_count();
+        const int live_host = cuda_test::live_host_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live_device == 0 && live_host == 0;
+    }
+
+    // 5922223d78: bfs() took five working buffers with raw cudaMalloc and released them after the
+    // whole traversal loop, past a dozen CUDA_CHECKs, so a failure left every buffer already taken
+    // with no owner. unique_ptr owns them now. The first two allocations are BFSResult's
+    // d_distances and d_visited; failing an allocation after at least one working buffer was taken
+    // leaks that buffer in the old body, while the current body releases all of them on unwind.
+    bool BfsWorkingBuffersAreReleasedWhenALaterAllocationFails(RandomGenerator& gen) {
+        int num_vertices = 0;
+        std::unique_ptr<cuda::graph::CSRGraph> graph = MakeRandomCsrGraph(gen, &num_vertices);
+        graph->upload();
+        const int working_failure = gen.Uniform<int>(1, 4);  // 0 would fail before any working buffer
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAllocations arm(2 + working_failure);
+            try {
+                (void)cuda::graph::bfs(*graph, 0);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live == 0;
+    }
+
+    // d4382b21c2: pagerank() freed d_prev/d_next only after the iteration loop,
+    // pagerank_iteration() freed d_out_degrees after its kernel sequence, and PageRankResult's
+    // constructor allocated its host array before the checked cudaMalloc. The first three
+    // allocations of pagerank() are PageRankResult::d_ranks, d_prev and d_next; failing the
+    // second or third leaks the buffers already taken in the old body. The fourth probe fails the
+    // first cudaMemsetAsync inside pagerank_iteration(), which leaves its d_out_degrees behind in
+    // the old body. All three are unique_ptr now.
+    bool PagerankThrowingPathsReleaseTheirBuffers(RandomGenerator& gen) {
+        int num_vertices = 0;
+        std::unique_ptr<cuda::graph::CSRGraph> graph = MakeRandomCsrGraph(gen, &num_vertices);
+        graph->upload();
+
+        cuda::graph::PageRankOptions options;
+        options.damping = 0.5f;
+        options.tolerance = 1e-9f;
+        options.max_iterations = gen.Uniform<int>(2, 5);
+
+        const int allocation_failure = gen.Uniform<int>(2, 3);
+        bool pagerank_threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAllocations arm(allocation_failure);
+            try {
+                (void)cuda::graph::pagerank(*graph, options);
+            } catch (...) {
+                pagerank_threw = true;
+            }
+        }
+        const int live_after_pagerank = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+
+        cuda::memory::Buffer<float> previous(static_cast<size_t>(num_vertices));
+        cuda::memory::Buffer<float> next(static_cast<size_t>(num_vertices));
+        previous.fill(0.5f);
+        next.fill(0.0f);
+        // Both buffers live in this translation unit, so their cudaMalloc calls are wrapped too;
+        // reset after them to measure only what pagerank_iteration() takes.
+        cuda_test::reset_allocation_count();
+        bool iteration_threw = false;
+        {
+            FailAsyncFills arm(0);
+            try {
+                cuda::graph::pagerank_iteration(*graph, previous.data(), next.data(), 0.5f, 0.0f);
+            } catch (...) {
+                iteration_threw = true;
+            }
+        }
+        const int live_after_iteration = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return pagerank_threw && live_after_pagerank == 0 && iteration_threw && live_after_iteration == 0;
+    }
+
+    // 976fd6765b: binary_search() took two scratch buffers and freed them after the kernel and both
+    // cudaMemcpyAsync calls, all of which can throw, so a failing copy leaked both buffers. Both
+    // are unique_ptr now. Failing either host copy happens after both allocations, so the old body
+    // leaves two allocations behind and the current body releases them.
+    bool BinarySearchCopyFailureReleasesItsScratch(RandomGenerator& gen) {
+        const size_t count = gen.Uniform<size_t>(1, 64);
+        std::vector<float> host(count);
+        for (size_t i = 0; i < count; ++i) {
+            host[i] = static_cast<float>(gen.Uniform<int>(-1000, 1000));
+        }
+        std::sort(host.begin(), host.end());
+        cuda::memory::Buffer<float> device(count);
+        device.copy_from(host.data(), count);
+
+        const int failing_copy = gen.Uniform<int>(0, 1);
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAsyncCopies arm(failing_copy);
+            try {
+                (void)cuda::sort::binary_search(device.data(), count, host[gen.Uniform<size_t>(0, count - 1)]);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live == 0;
+    }
+
+    // 7a3989a0ad: sample_sort::sort() and segmented::sort_by_key() allocated scratch with raw
+    // cudaMalloc and did not check their cudaMemcpyAsync calls, then freed the scratch at the end.
+    // A failing upload was silent and left the buffer allocated in the old bodies. Both functions
+    // now own every buffer with unique_ptr and check their copies. The segmented probe varies the
+    // failing copy: its four buffers are taken before the first copy, so the old body leaks the
+    // number of buffers already allocated and the current body releases all four.
+    bool SortScratchIsReleasedWhenAnAsyncCopyFails(RandomGenerator& gen) {
+        const size_t count = gen.Uniform<size_t>(2, 32);
+        std::vector<float> host(count);
+        for (size_t i = 0; i < count; ++i) {
+            host[i] = static_cast<float>(gen.Uniform<int>(-1000, 1000));
+        }
+
+        bool sample_threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAsyncCopies arm(0);
+            try {
+                (void)cuda::algo::sample_sort::sort(host.data(), count);
+            } catch (...) {
+                sample_threw = true;
+            }
+        }
+        const int sample_live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+
+        std::vector<int> segment_ids(count, 0);
+        cuda::memory::Buffer<float> out_keys(count);
+        cuda::memory::Buffer<int> out_segments(count);
+        // The two output buffers are allocated from this translation unit and are counted too;
+        // reset after them so the measured count is the sort's own scratch.
+        cuda_test::reset_allocation_count();
+        bool segmented_threw = false;
+        {
+            FailAsyncCopies arm(gen.Uniform<int>(0, 3));
+            try {
+                cuda::algo::segmented::sort_by_key(host.data(), segment_ids.data(), out_keys.data(), out_segments.data(), count, 1);
+            } catch (...) {
+                segmented_threw = true;
+            }
+        }
+        const int segmented_live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return sample_threw && sample_live == 0 && segmented_threw && segmented_live == 0;
+    }
+
+    // f08a0f0cbe89: MemoryPool::allocate_block() recorded the block with push_back after taking
+    // the cudaMalloc. push_back can only fail by throwing bad_alloc when the vector grows, and in
+    // that case the device block had no owner and was never freed. The current code frees it and
+    // rethrows. The host arm fails the vector's growth allocation, which is the first host
+    // allocation in the call, after the cudaMalloc has succeeded; the device count therefore shows
+    // whether the block was released.
+    bool MemoryPoolBlockIsReleasedWhenRecordingItThrows(RandomGenerator& gen) {
+        cuda::memory::MemoryPool::Config config;
+        config.block_size = gen.Uniform<size_t>(1024, 8192);
+        config.max_blocks = gen.Uniform<int>(1, 4);
+        config.preallocate = false;
+        cuda::memory::MemoryPool pool(config);
+        const size_t bytes = gen.Uniform<size_t>(1, config.block_size);
+
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailHostAllocations arm(0);
+            try {
+                (void)pool.allocate(bytes);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live == 0 && pool.num_blocks() == 0 && pool.total_available() == 0;
+    }
+
+    // 15811504ac6: HistogramCalibrator::calibrate() allocated d_hist with cudaMalloc and freed it
+    // after cudaMemset, build_histogram and the host copy, each of which can throw; build_histogram
+    // itself copied host samples into a device buffer whose allocation could fail. The histogram is
+    // the fourth allocation of a host-input calibration and build_histogram's copy is the fifth.
+    // Walking every trigger instead of pinning that arithmetic keeps the property independent of
+    // the callee's allocation count: any failure must leave no device allocation behind, and a
+    // trigger past the last allocation simply lets the call succeed.
+    bool CalibratorReleasesItsHistogramWhenALaterAllocationFails(RandomGenerator& gen) {
+        const int num_bins = gen.Uniform<int>(8, 64);
+        const size_t count = gen.Uniform<size_t>(4, 64);
+        std::vector<float> data(count);
+        for (size_t i = 0; i < count; ++i) {
+            data[i] = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+
+        for (int trigger = 0; trigger <= 6; ++trigger) {
+            nova::quantize::HistogramCalibrator calibrator(num_bins, 99.0f, gen.Uniform<int>(0, 1) != 0);
+            cuda_test::reset_allocation_count();
+            {
+                FailAllocations arm(trigger);
+                try {
+                    (void)calibrator.calibrate(data.data(), data.size());
+                } catch (...) {}
+            }
+            const int live = cuda_test::live_allocation_count();
+            cuda_test::reset_allocation_count();
+            if (live != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 58ec3b400b: SyncBatchNorm's constructor allocated nine device buffers with raw cudaMalloc and
+    // uploaded the initialisers with raw cudaMemcpy, so a failure left a member null and the next
+    // copy or launch crashed somewhere in the driver. Every call is checked now, and the one guard
+    // releases the buffers taken before the throw. A failure on any of the nine allocations must
+    // surface as an exception and leave no allocation behind; the old body returned a constructed
+    // object with null members.
+    bool SyncBatchNormReportsAllocationFailure(RandomGenerator& gen) {
+        const int num_features = gen.Uniform<int>(1, 16);
+        const int trigger = gen.Uniform<int>(0, 8);
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAllocations arm(trigger);
+            try {
+                cuda::neural::SyncBatchNorm batch_norm(num_features);
+                (void)batch_norm;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live == 0;
+    }
+
+    // 6549e629cd: ActivationBuffer's constructor called cudaSetDevice and two cudaMalloc without
+    // checking them, so a failed allocation returned a "working" buffer whose active_buffer() was
+    // null and whose first copy failed later. The current constructor reports the failure. The
+    // second allocation must also release the first, which the later guard in the constructor
+    // does; both arms leave the device count at zero.
+    bool ActivationBufferReportsAllocationFailure(RandomGenerator& gen) {
+        const size_t capacity = gen.Uniform<size_t>(64, 4096);
+        const int trigger = gen.Uniform<int>(0, 1);
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAllocations arm(trigger);
+            try {
+                cuda::pipeline::ActivationBuffer buffer(0, capacity);
+                (void)buffer;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live == 0;
+    }
+
+    // 60144bfd45: PipelineScheduler's constructor created its completion event with an unchecked
+    // cudaEventCreate, so a failure produced a scheduler whose every run()/wait() used an invalid
+    // handle and reported nothing. The create is checked now. The wrapper sets the handle to null
+    // on failure, so the old body completed construction with a null event and the property's
+    // "must throw" assertion is what distinguishes it.
+    bool PipelineSchedulerReportsEventCreationFailure(RandomGenerator& gen) {
+        const int num_stages = gen.Uniform<int>(1, 4);
+        const int num_microbatches = gen.Uniform<int>(1, 8);
+        const int microbatch_size = gen.Uniform<int>(1, 4);
+        bool threw = false;
+        {
+            FailEvents arm(0);
+            try {
+                cuda::pipeline::PipelineScheduler scheduler(cuda::nccl::NcclContext::instance(), num_stages, num_microbatches, microbatch_size);
+                (void)scheduler;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        return threw;
+    }
+
+    // 266bcf1a72: measure_transfer() created its two timing events with unchecked
+    // cudaEventCreate calls (and left the copies and synchronisations unchecked as well), so an
+    // event failure produced a bandwidth number from an invalid event. Both creates are checked
+    // now, and the resource guard added with them releases the buffers and the first event on the
+    // way out. Failing either create must throw and leave no device allocation or event behind.
+    bool BandwidthTrackerReportsEventCreationFailure(RandomGenerator& gen) {
+        const uint64_t bytes = gen.Uniform<uint64_t>(256, 65536);
+        const int trigger = gen.Uniform<int>(0, 1);
+        cuda::observability::BandwidthTracker tracker;
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        cuda_test::reset_event_count();
+        {
+            FailEvents arm(trigger);
+            try {
+                (void)tracker.measure_transfer(cuda::observability::MemoryTransferType::HostToDevice, bytes, nullptr);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_allocations = cuda_test::live_allocation_count();
+        const int live_events = cuda_test::live_event_count();
+        cuda_test::reset_allocation_count();
+        cuda_test::reset_event_count();
+        return threw && live_allocations == 0 && live_events == 0;
+    }
+
+    // 26b849bf07: TimelineVisualizer::begin_event() created and recorded two events with unchecked
+    // calls, so a failure recorded an event that end_event() could never close. The calls are
+    // checked now, and the guard added for them destroys whichever event was taken before a later
+    // call failed. Failing either create must throw and leave no event alive.
+    bool TimelineVisualizerReportsEventCreationFailure(RandomGenerator& gen) {
+        cuda::tools::TimelineVisualizer& timeline = cuda::tools::TimelineVisualizer::instance();
+        timeline.clear();
+        timeline.enable();
+        const std::string name = "property_event_" + std::to_string(gen.Uniform<int>(0, 1000000));
+        const int trigger = gen.Uniform<int>(0, 1);
+        bool threw = false;
+        cuda_test::reset_event_count();
+        {
+            FailEvents arm(trigger);
+            try {
+                timeline.begin_event(name);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_events = cuda_test::live_event_count();
+        cuda_test::reset_event_count();
+        timeline.clear();
+        return threw && live_events == 0;
+    }
+
+    // 888c37fb1f: CollectiveProfiler::profile_allreduce() created its two timing events with
+    // unchecked calls and destroyed them after the timed collective, so a failure produced a
+    // benchmark result from an invalid event. The calls are checked now and the guard releases the
+    // first event when the second create fails. Failing either create must throw and leave no event
+    // alive; the NCCL collective itself is compiled out in this build.
+    bool CollectiveProfilerReportsEventCreationFailure(RandomGenerator& gen) {
+        const int trigger = gen.Uniform<int>(0, 1);
+        cuda::memory::Buffer<float> send(4);
+        cuda::memory::Buffer<float> receive(4);
+        cuda::topology::CollectiveProfiler profiler;
+        bool threw = false;
+        cuda_test::reset_event_count();
+        {
+            FailEvents arm(trigger);
+            try {
+                (void)profiler.profile_allreduce(send.data(), receive.data(), 4, nullptr);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_events = cuda_test::live_event_count();
+        cuda_test::reset_event_count();
+        return threw && live_events == 0;
+    }
+
+    // ba7f878c0b: PositionalEncoding::forward() and get_encoding() issued their cudaMemcpyAsync
+    // calls unchecked, so a failed copy returned success with the caller's output untouched.
+    // Both are checked now. get_encoding() copies into the caller's buffer and is the probe: a
+    // failing copy must throw, and it takes no allocation that could leak.
+    bool PositionalEncodingReportsAsyncCopyFailure(RandomGenerator& gen) {
+        cuda::neural::transformer::PositionalEncodingConfig config;
+        config.max_seq_len = gen.Uniform<int>(2, 8);
+        config.embed_dim = gen.Uniform<int>(2, 8);
+        const int seq_len = gen.Uniform<int>(1, config.max_seq_len);
+        cuda::neural::transformer::PositionalEncoding encoding(config);
+        cuda::memory::Buffer<float> output(static_cast<size_t>(seq_len) * static_cast<size_t>(config.embed_dim));
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAsyncCopies arm(0);
+            try {
+                encoding.get_encoding(output.data(), seq_len);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live == 0;
+    }
+
+    // d3ec1ee414: build_histogram() sized its dynamic shared memory as num_bins * 4 bytes without
+    // checking it against the 48 KiB per-block limit. Past that limit the launch was rejected, the
+    // error was only printed to stderr, and the function returned success with the destination
+    // histogram unwritten -- a silent no-op. An oversized bin count must now be refused with
+    // invalid_argument, while exactly 48 KiB still works and accounts for every sample.
+    bool HistogramRefusesMoreBinsThanSharedMemoryHolds(RandomGenerator& gen) {
+        const size_t count = gen.Uniform<size_t>(32, 256);
+        const size_t max_bins = 48u * 1024u / sizeof(uint32_t);
+        std::vector<float> samples(count);
+        for (size_t i = 0; i < count; ++i) {
+            samples[i] = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+
+        // build_histogram() zeroes the destination before it validates the bin count, so the
+        // buffer covers the largest oversized request the probe makes as well.
+        cuda::memory::Buffer<uint32_t> histogram(max_bins + 4096);
+        nova::quantize::cuda::build_histogram(samples.data(), histogram.data(), count, -1.0f, 1.0f, static_cast<int>(max_bins));
+        std::vector<uint32_t> host_histogram(max_bins);
+        histogram.copy_to(host_histogram.data(), host_histogram.size());
+        const uint64_t total = std::accumulate(host_histogram.begin(), host_histogram.end(), uint64_t {0});
+        if (total != count) {
+            return false;
+        }
+
+        const int oversized_bins = gen.Uniform<int>(static_cast<int>(max_bins) + 1, static_cast<int>(max_bins) + 4096);
+        bool refused = false;
+        try {
+            nova::quantize::cuda::build_histogram(samples.data(), histogram.data(), count, -1.0f, 1.0f, oversized_bins);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        return refused;
+    }
+
+    // e302deda96: validate_prerequisites() returned the version failure before running the shared
+    // memory check, so a caller was not told about the second, actionable problem -- the /dev/shm
+    // hints for a container were dropped exactly when they were needed. Both checks must always
+    // run and both sets of warnings must survive; the message still names the first failure. On
+    // this host /dev/shm is 64 MiB (below the 512 MiB minimum) and NCCL is compiled out, so the
+    // two checks disagree with each other and the old early return loses the two warnings.
+    bool NcclPrerequisitesKeepBothChecksWarnings(RandomGenerator& gen) {
+        const cuda::nccl::ValidationResult version = cuda::nccl::validate_version();
+        const cuda::nccl::ValidationResult shared_memory = cuda::nccl::validate_shared_memory();
+        const cuda::nccl::ValidationResult combined = cuda::nccl::validate_prerequisites();
+        (void)gen;
+
+        if (static_cast<bool>(combined) != (static_cast<bool>(version) && static_cast<bool>(shared_memory))) {
+            return false;
+        }
+        std::vector<std::string> expected_warnings = version.warnings;
+        expected_warnings.insert(expected_warnings.end(), shared_memory.warnings.begin(), shared_memory.warnings.end());
+        if (combined.warnings != expected_warnings) {
+            return false;
+        }
+        const std::string expected_message =
+            !static_cast<bool>(version) ? version.message : (static_cast<bool>(shared_memory) ? "All NCCL prerequisites validated" : shared_memory.message);
+        return combined.message == expected_message;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -2533,6 +3067,30 @@ namespace {
         {"PROP-CKPT-FILE-BACKEND-PERSIST", "checkpoint save/load works through its backend", CheckpointManagerPersistsThroughItsBackend, "8f9d6b3ad6", 20},
         {"PROP-PREEMPTION-CHECKPOINT-TRUTH", "shutdown checkpointing never claims an unsaved save", ShutdownCheckpointingNeverPretendsToSave, "52878cb316", 30},
         {"PROP-SIGNAL-CONV-EMPTY-AND-MODE", "convolution refuses empty inputs and unimplemented modes", ConvolutionRefusesEmptyInputsAndUnimplementedModes, "0f23210117", 60},
+        {"PROP-BFS-RESULT-CTOR-LEAK", "a failed BFSResult allocation releases what the constructor took", BfsResultCtorReleasesWhenALaterAllocationFails, "312d0c23d6", 60},
+        {"PROP-BFS-WORKING-BUFFERS-LEAK",
+         "bfs releases its working buffers when a later allocation fails",
+         BfsWorkingBuffersAreReleasedWhenALaterAllocationFails,
+         "5922223d78",
+         30},
+        {"PROP-PAGERANK-THROW-LEAK", "pagerank releases d_prev/d_next/d_out_degrees on a failed call", PagerankThrowingPathsReleaseTheirBuffers, "d4382b21c2", 20},
+        {"PROP-BINARY-SEARCH-COPY-LEAK", "binary_search releases both scratch buffers when a copy fails", BinarySearchCopyFailureReleasesItsScratch, "976fd6765b", 60},
+        {"PROP-SAMPLE-SEGMENTED-SORT-LEAK", "sample and segmented sort report a failed copy and release scratch", SortScratchIsReleasedWhenAnAsyncCopyFails, "7a3989a0ad", 20},
+        {"PROP-MEMORY-POOL-RECORD-LEAK", "a failed block record frees the cudaMalloc it had taken", MemoryPoolBlockIsReleasedWhenRecordingItThrows, "f08a0f0cbe89", 30},
+        {"PROP-CALIBRATOR-HISTOGRAM-LEAK",
+         "calibrate releases its histogram when a later allocation fails",
+         CalibratorReleasesItsHistogramWhenALaterAllocationFails,
+         "15811504ac6",
+         3},
+        {"PROP-SYNCBN-ALLOC-FAILURE-REPORT", "SyncBatchNorm reports and unwinds a failed allocation", SyncBatchNormReportsAllocationFailure, "58ec3b400b", 20},
+        {"PROP-ACTIVATION-BUFFER-FAILURE-REPORT", "ActivationBuffer reports and unwinds a failed allocation", ActivationBufferReportsAllocationFailure, "6549e629cd", 30},
+        {"PROP-PIPELINE-EVENT-FAILURE-REPORT", "PipelineScheduler reports a failed completion-event create", PipelineSchedulerReportsEventCreationFailure, "60144bfd45", 30},
+        {"PROP-BANDWIDTH-EVENT-FAILURE-REPORT", "measure_transfer reports a failed event and releases its buffers", BandwidthTrackerReportsEventCreationFailure, "266bcf1a72", 20},
+        {"PROP-TIMELINE-EVENT-FAILURE-REPORT", "begin_event reports a failed event create and leaks no event", TimelineVisualizerReportsEventCreationFailure, "26b849bf07", 30},
+        {"PROP-PROFILER-EVENT-FAILURE-REPORT", "profile_allreduce reports a failed event create and leaks none", CollectiveProfilerReportsEventCreationFailure, "888c37fb1f", 30},
+        {"PROP-POSITIONAL-COPY-FAILURE-REPORT", "get_encoding reports a failed async copy", PositionalEncodingReportsAsyncCopyFailure, "ba7f878c0b", 30},
+        {"PROP-HISTOGRAM-SHARED-LIMIT", "build_histogram refuses a request above the shared-memory limit", HistogramRefusesMoreBinsThanSharedMemoryHolds, "d3ec1ee414", 8},
+        {"PROP-NCCL-PREREQ-WARNINGS", "validate_prerequisites keeps both checks' warnings", NcclPrerequisitesKeepBothChecksWarnings, "e302deda96", 20},
     };
 
     struct ManifestRow {
