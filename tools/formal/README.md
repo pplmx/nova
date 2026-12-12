@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-207/207 bounded proofs passed
-70/70 known counterexamples reproduced
-63/63 reachability/witness checks passed
+213/213 bounded proofs passed
+73/73 known counterexamples reproduced
+65/65 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-372/372 total checks, Result: PASS, exit 0
+383/383 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -886,6 +886,23 @@ and zero running_l produced NaN before `9f3506e`; fixed skips both. Limits:
 shard sizes and step counts are arithmetic, not device kernels; online-softmax
 numerics are not re-simulated.
 
+### 27. production error injection / health / memory pressure
+
+Sources: [error_injection.cu](/workspace/nova/src/cuda/production/error_injection.cu#L10-L190),
+[health_metrics.cu](/workspace/nova/src/cuda/production/health_metrics.cu#L9-L109).
+
+Proved disabled injector never fires, reset clears/re-enables, health
+used = total-free, error count increment/reset, and the pressure CAS never
+exceeds its limit. Model-level findings: `inject_once` sets probability 1.0
+with no one-shot flag, so every subsequent call fires; `inject_random` accepts
+probabilities outside [0,1] (2.0 behaves as always). Historical:
+`memory_used_mb` reported free memory (78680 vs used 2472 MiB) before
+`1a01e81`. Limits: flags/arithmetic, not atomics/RNG/CUDA snapshots.
+
+### 28. async pinned-memory lifecycle
+
+[pinned_memory.h](/workspace/nova/include/cuda/async/pinned_memory.h#L28-L150). Proved a live object has size>0 and an empty one size 0; failed reset leaves it empty (no stale handle); release empties the wrapper; destructor frees only a live buffer. Witnesses: reset failure and reset(8)+release both end empty. Limits: allocation success/failure is a transition choice, not cudaMallocHost; move assignment/copy deletion modeled only through the live/size invariant.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -947,11 +964,11 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 207/207 | all unsat         |
-| known counterexamples (SAT expected)   | 70/70   | all sat           |
-| reachability / witness checks          | 63/63   | expected verdicts |
+| bounded safety proofs (UNSAT expected) | 213/213 | all unsat         |
+| known counterexamples (SAT expected)   | 73/73   | all sat           |
+| reachability / witness checks          | 65/65   | expected verdicts |
 | sanity mutants (SAT expected)          | 32/32   | all sat           |
-| total                                  | 372/372 | exit 0            |
+| total                                  | 383/383 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
@@ -1403,6 +1420,17 @@ Full result table (the same rows printed by `verify.py`):
 | distributed/ring       | ring witness: 3 blocks, 2 sends, 1 finalize                                                      | witness        | sat      | sat    | PASS   |
 | distributed/ring       | finalize does not divide by a zero normalizer                                                    | proof          | unsat    | unsat  | PASS   |
 | distributed/ring       | historical 9f3506e: zero normalizer produced NaN                                                 | counterexample | sat      | sat    | PASS   |
+| production/health      | model-level: inject_once arms every subsequent call, not one                                     | counterexample | sat      | sat    | PASS   |
+| production/health      | model-level: random probability outside [0,1] is unvalidated                                     | counterexample | sat      | sat    | PASS   |
+| production/health      | disabled injector never fires                                                                    | proof          | unsat    | unsat  | PASS   |
+| production/health      | reset clears counts and re-enables injection                                                     | proof          | unsat    | unsat  | PASS   |
+| production/health      | health snapshot used = total - free                                                              | proof          | unsat    | unsat  | PASS   |
+| production/health      | historical 1a01e81: used reported free memory                                                    | counterexample | sat      | sat    | PASS   |
+| production/health      | error count increments and reset returns to zero                                                 | proof          | unsat    | unsat  | PASS   |
+| production/health      | memory-pressure CAS never exceeds its limit                                                      | proof          | unsat    | unsat  | PASS   |
+| async/pinned           | pinned object is either live with size>0 or empty with size 0                                    | proof          | unsat    | unsat  | PASS   |
+| async/pinned           | failed reset leaves the object empty (no stale handle)                                           | witness        | sat      | sat    | PASS   |
+| async/pinned           | release transfers ownership and empties the wrapper                                              | witness        | sat      | sat    | PASS   |
 
 ## Limitations
 

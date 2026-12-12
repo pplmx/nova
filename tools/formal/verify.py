@@ -38,6 +38,7 @@ from formal import (
     pipeline,
     pool_lifecycle,
     preemption,
+    production_async,
     retry,
     ring_attention,
     streaming_cache,
@@ -72,6 +73,7 @@ MODULES = (
     optimizer,
     observability,
     ring_attention,
+    production_async,
 )
 
 SHORT_COMPONENT = {
@@ -102,6 +104,8 @@ SHORT_COMPONENT = {
     "neural/AdamW+moments": "optimizer",
     "observability/bandwidth+kernel_stats": "observability/stats",
     "distributed/ring-attention": "distributed/ring",
+    "production/error_injection+health": "production/health",
+    "async/PinnedMemory": "async/pinned",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
