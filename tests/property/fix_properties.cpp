@@ -10,21 +10,35 @@
 
 #include "property_test.hpp"
 
+#include <cuda/checkpoint/checkpoint_manager.h>
+#include <cuda/error/degrade.hpp>
 #include <cuda/graph/csr_graph.h>
 #include <cuda/inference/speculative_decoding.h>
 #include <cuda/memory/buffer-inl.h>
 #include <cuda/memory/buffer.h>
 #include <cuda/memory/kv_cache_allocator.h>
+#include <cuda/memory_error/memory_error_handler.h>
+#include <cuda/multinode/multi_node_context.h>
+#include <cuda/nccl/nccl_types.h>
+#include <cuda/observability/kernel_stats.h>
 #include <cuda/performance/bandwidth/roofline_model.h>
+#include <cuda/performance/fusion/fusion_profitability.h>
+#include <cuda/performance/nvblox_metrics.h>
 #include <cuda/performance/profiler.h>
+#include <cuda/quantize/benchmark.hpp>
 #include <cuda/tools/bank_conflict_analyzer.h>
+#include <cuda/tools/timeline_visualizer.h>
 #include <parallel/sort.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -293,6 +307,9 @@ namespace {
     //     the counters (allocated=-2, free=6 on a 4-block pool).
     //   - a forked block was freed while the source still listed it, so freeing the
     //     source double-freed it.
+    //   - merge_prefix_blocks() cleared shared_by when a used reference reached 1,
+    //     losing the last fork's ownership of a block after the source had been freed.
+    //     The seed sweep below found it; the first two were found by the Z3 model.
     //
     // The property drives random allocate/free/fork/merge/evict sequences and checks
     // the accounting identities after every operation: allocated + free == total,
@@ -355,7 +372,11 @@ namespace {
                 allocator.fork_prefix_blocks(gen.Uniform<int64_t>(1, 4), 100 + step, gen.Uniform<int>(0, 2));
             } else if (op == 8) {
                 if (step > 0) {
-                    allocator.merge_prefix_blocks(100 + gen.Uniform<int>(0, step));
+                    // Merge a fork from an earlier step, or a live source: both are
+                    // valid uses of the entry point and both must leave the block
+                    // counters consistent.
+                    const int64_t target = (gen.Uniform<int>(0, 1) == 0) ? 100 + gen.Uniform<int>(0, step) : gen.Uniform<int64_t>(1, 4);
+                    allocator.merge_prefix_blocks(target);
                 }
             } else {
                 allocator.evict(1);
@@ -370,6 +391,474 @@ namespace {
             allocator.free(sequence);
         }
         return invariants_hold() && allocator.get_stats().allocated_blocks == 0;
+    }
+
+    // A caller-supplied name with one of the seven named JSON hazards, plus the text a correct
+    // JSON writer must produce for it. Keeping the expected escape beside the raw byte means the
+    // assertion below reads the contract rather than re-implementing the escaper.
+    struct JsonHazardName {
+        std::string raw;
+        std::string escaped;
+    };
+
+    JsonHazardName MakeJsonHazardName(RandomGenerator& gen) {
+        static const char* const raw_hazards[] = {"\"", "\\", "\n", "\r", "\t", "\b", "\f"};
+        static const char* const escaped_hazards[] = {"\\\"", "\\\\", "\\n", "\\r", "\\t", "\\b", "\\f"};
+        const int pick = gen.Uniform<int>(0, 6);
+        const std::string prefix = "kernel_" + std::to_string(gen.Uniform<int>(0, 9999));
+        const std::string suffix = "_tail";
+        return {prefix + raw_hazards[pick] + suffix, prefix + escaped_hazards[pick] + suffix};
+    }
+
+    std::string TempPath(const char* name) {
+        const char* dir = std::getenv("TMPDIR");
+        return std::string(dir != nullptr ? dir : "/tmp") + "/" + name;
+    }
+
+    bool ReadTextFile(const std::string& path, std::string* content) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) {
+            return false;
+        }
+        std::ostringstream buffer;
+        buffer << input.rdbuf();
+        *content = buffer.str();
+        return true;
+    }
+
+    size_t CountSubstring(const std::string& text, const std::string& needle) {
+        size_t count = 0;
+        for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + 1)) {
+            ++count;
+        }
+        return count;
+    }
+
+    bool ContainsQuotedJsonValue(const std::string& document, const std::string& key, const std::string& escaped_value) {
+        return document.find("\"" + key + "\": \"" + escaped_value + "\"") != std::string::npos;
+    }
+
+    // Whether every string value in @p document is parseable JSON. This walks the text instead of
+    // re-implementing the writer's table: an unescaped quote changes the string state, a raw C0
+    // control character is invalid inside a string, and a backslash must begin one of JSON's
+    // escapes. A writer that emitted both the raw and the escaped form would still fail here.
+    bool JsonStringContentsAreWellFormed(const std::string& document) {
+        bool in_string = false;
+        for (size_t i = 0; i < document.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(document[i]);
+            if (!in_string) {
+                if (c == '"') {
+                    in_string = true;
+                }
+                continue;
+            }
+            if (c == '"') {
+                in_string = false;
+                continue;
+            }
+            if (c == '\\') {
+                if (++i >= document.size()) {
+                    return false;
+                }
+                const char escape = document[i];
+                if (escape == 'u') {
+                    if (i + 4 >= document.size()) {
+                        return false;
+                    }
+                    for (size_t digit = 1; digit <= 4; ++digit) {
+                        if (!std::isxdigit(static_cast<unsigned char>(document[i + digit]))) {
+                            return false;
+                        }
+                    }
+                    i += 4;
+                } else if (std::string("\"\\/bfnrt").find(escape) == std::string::npos) {
+                    return false;
+                }
+                continue;
+            }
+            if (c < 0x20) {
+                return false;
+            }
+        }
+        return !in_string;
+    }
+
+    // 5669671a6b: three JSON writers emitted caller-supplied names unescaped. Two are reachable
+    // from a host-only build: Profiler::export_json() (kernel name, collective name and op_type)
+    // and BenchmarkResult::save_json() (benchmark name). The third, sparse/roofline.hpp, queries
+    // the device in its constructor and is not exercised here.
+    bool ProfilerAndBenchmarkJsonEscapeCallerNames(RandomGenerator& gen) {
+        const JsonHazardName hazard = MakeJsonHazardName(gen);
+        const JsonHazardName op_hazard = MakeJsonHazardName(gen);
+
+        cuda::performance::Profiler& profiler = cuda::performance::Profiler::instance();
+        profiler.reset();
+        profiler.record_kernel(hazard.raw.c_str(), static_cast<float>(gen.UniformFloat<double>(0.001, 10.0)));
+        profiler.record_collective(hazard.raw.c_str(), op_hazard.raw.c_str(), static_cast<float>(gen.UniformFloat<double>(0.001, 10.0)), gen.Uniform<int>(1, 8));
+
+        const std::string profiler_path = TempPath("nova_property_profiler.json");
+        profiler.export_json(profiler_path);
+        std::string profiler_document;
+        const bool profiler_read = ReadTextFile(profiler_path, &profiler_document);
+        profiler.reset();
+        if (!profiler_read) {
+            return false;
+        }
+        // Both a kernel record and a collective record carry a "name"; both must be escaped, so the
+        // escaped spelling has to appear twice, not merely once.
+        if (CountSubstring(profiler_document, "\"name\": \"" + hazard.escaped + "\"") < 2) {
+            return false;
+        }
+        if (!ContainsQuotedJsonValue(profiler_document, "op_type", op_hazard.escaped)) {
+            return false;
+        }
+        if (!JsonStringContentsAreWellFormed(profiler_document)) {
+            return false;
+        }
+
+        nova::quantize::benchmark::BenchmarkResult result;
+        result.name = hazard.raw;
+        result.throughput_gbps = static_cast<float>(gen.UniformFloat<double>(0.0, 100.0));
+        result.latency_us = static_cast<float>(gen.UniformFloat<double>(0.0, 100.0));
+        std::ostringstream benchmark_json;
+        result.save_json(benchmark_json);
+        const std::string benchmark_document = benchmark_json.str();
+        return ContainsQuotedJsonValue(benchmark_document, "name", hazard.escaped) && JsonStringContentsAreWellFormed(benchmark_document);
+    }
+
+    // 86bcd72d75: NVBloxMetricsCollector::to_json() streamed the kernel name between quotes
+    // unescaped, so a name with a quote produced a document no JSON reader can parse.
+    bool NvBloxJsonEscapesKernelName(RandomGenerator& gen) {
+        const JsonHazardName hazard = MakeJsonHazardName(gen);
+        cuda::performance::KernelMetrics metrics;
+        metrics.name = hazard.raw;
+        metrics.latency_ns = gen.Uniform<uint64_t>(0, 1000000);
+        metrics.throughput_gflops = gen.UniformFloat<double>(0.0, 1000.0);
+        metrics.sm_occupancy = gen.UniformFloat<float>(0.0f, 1.0f);
+
+        cuda::performance::NVBloxMetricsCollector collector;
+        collector.record_kernel(metrics);
+        const std::string document = collector.to_json();
+        return ContainsQuotedJsonValue(document, "name", hazard.escaped) && JsonStringContentsAreWellFormed(document);
+    }
+
+    // 8e0d035f8d: the same collector's CSV writer wrapped the kernel name in quotes but did not
+    // double a literal quote inside it (RFC 4180), which closed the field early and shifted every
+    // later column by one. The name is the first CSV field, so it must be wrapped, with any quote
+    // doubled, and followed by the column separator.
+    bool NvBloxCsvQuotesKernelName(RandomGenerator& gen) {
+        static const char* const raw_hazards[] = {"\"", ",", "\n"};
+        const int pick = gen.Uniform<int>(0, 2);
+        const std::string name = "kernel_" + std::to_string(gen.Uniform<int>(0, 9999)) + raw_hazards[pick] + "_tail";
+
+        std::string expected_field = "\"";
+        for (const char c : name) {
+            if (c == '"') {
+                expected_field += '"';
+            }
+            expected_field += c;
+        }
+        expected_field += '"';
+
+        cuda::performance::KernelMetrics metrics;
+        metrics.name = name;
+        metrics.latency_ns = gen.Uniform<uint64_t>(0, 1000000);
+        cuda::performance::NVBloxMetricsCollector collector;
+        collector.record_kernel(metrics);
+        const std::string csv = collector.to_csv();
+        return csv.find(expected_field + ",") != std::string::npos;
+    }
+
+    // b22c35cfc0: FusionRecommendation::to_json() streamed the caller-supplied pattern name,
+    // description and suggestion between quotes unescaped.
+    bool FusionJsonEscapesCallerStrings(RandomGenerator& gen) {
+        const JsonHazardName pattern_hazard = MakeJsonHazardName(gen);
+        const JsonHazardName description_hazard = MakeJsonHazardName(gen);
+        const JsonHazardName suggestion_hazard = MakeJsonHazardName(gen);
+
+        cuda::performance::fusion::Operation first {};
+        first.name = "first_" + std::to_string(gen.Uniform<int>(0, 9999));
+        first.type = cuda::performance::fusion::OpType::Matmul;
+        first.latency_ns = gen.Uniform<uint64_t>(1, 10000);
+        first.flops = gen.Uniform<size_t>(1, 100000);
+        first.bytes_accessed = gen.Uniform<size_t>(1, 100000);
+        first.occupancy = gen.UniformFloat<float>(0.0f, 1.0f);
+
+        cuda::performance::fusion::Operation second {};
+        second.name = "second_" + std::to_string(gen.Uniform<int>(0, 9999));
+        second.type = cuda::performance::fusion::OpType::Activation;
+        second.latency_ns = gen.Uniform<uint64_t>(1, 10000);
+        second.flops = gen.Uniform<size_t>(1, 100000);
+        second.bytes_accessed = gen.Uniform<size_t>(1, 100000);
+        second.occupancy = gen.UniformFloat<float>(0.0f, 1.0f);
+
+        cuda::performance::fusion::FusionPattern pattern;
+        pattern.name = pattern_hazard.raw;
+        pattern.description = description_hazard.raw;
+        pattern.ops = {first.type, second.type};
+        pattern.estimated_speedup = gen.UniformFloat<double>(1.1, 4.0);
+
+        const cuda::performance::fusion::FusionOpportunity opportunity(first, second, pattern, gen.Uniform<size_t>(0, 16));
+        cuda::performance::fusion::FusionRecommendation recommendation(opportunity, cuda::performance::fusion::ConfidenceLevel::HIGH);
+        recommendation.set_suggestion(suggestion_hazard.raw);
+
+        const std::string document = recommendation.to_json();
+        return ContainsQuotedJsonValue(document, "pattern", pattern_hazard.escaped) && ContainsQuotedJsonValue(document, "description", description_hazard.escaped)
+               && ContainsQuotedJsonValue(document, "suggestion", suggestion_hazard.escaped) && JsonStringContentsAreWellFormed(document);
+    }
+
+    // 4db72c856c: TimelineVisualizer's chrome-trace and JSON exporters wrote event names
+    // unescaped. The event name is caller-supplied, so a quote, backslash or newline in it made
+    // the emitted document unparseable. Both exporters duplicated the mistake.
+    bool TimelineExportersEscapeEventNames(RandomGenerator& gen) {
+        const JsonHazardName hazard = MakeJsonHazardName(gen);
+        cuda::tools::TimelineVisualizer& timeline = cuda::tools::TimelineVisualizer::instance();
+        timeline.clear();
+        timeline.enable();
+        timeline.record_kernel(hazard.raw, static_cast<float>(gen.UniformFloat<double>(0.001, 5.0)));
+
+        const std::string chrome_path = TempPath("nova_property_chrome_trace.json");
+        const std::string summary_path = TempPath("nova_property_timeline.json");
+        timeline.export_chrome_trace(chrome_path);
+        timeline.export_json(summary_path);
+        std::string chrome_document;
+        std::string summary_document;
+        const bool files_read = ReadTextFile(chrome_path, &chrome_document) && ReadTextFile(summary_path, &summary_document);
+        timeline.clear();
+        if (!files_read) {
+            return false;
+        }
+        return ContainsQuotedJsonValue(chrome_document, "name", hazard.escaped) && JsonStringContentsAreWellFormed(chrome_document)
+               && ContainsQuotedJsonValue(summary_document, "name", hazard.escaped) && JsonStringContentsAreWellFormed(summary_document);
+    }
+
+    // 10dc8c9be4: parse_op_type() tested Pooling's "max" keyword before Reduction's, so every name
+    // holding both a reduction keyword and "max" classified as Pooling, and "softmax" was only
+    // classified correctly because its test happened to run first. The distinguishing keyword must
+    // decide, and softmax must be recognised as its own family.
+    bool ParseOpTypeUsesDistinguishingKeywords(RandomGenerator& gen) {
+        using cuda::performance::fusion::OpType;
+        struct OpNameCase {
+            const char* name;
+            OpType expected;
+        };
+        static const OpNameCase cases[] = {
+            {"reduce_max", OpType::Reduction},
+            {"max_reduce", OpType::Reduction},
+            {"sum_max", OpType::Reduction},
+            {"max_sum", OpType::Reduction},
+            {"reduce", OpType::Reduction},
+            {"sum", OpType::Reduction},
+            {"max_pool", OpType::Pooling},
+            {"pool_max", OpType::Pooling},
+            {"avg_max", OpType::Pooling},
+            {"max", OpType::Pooling},
+            {"pool", OpType::Pooling},
+            {"avg", OpType::Pooling},
+            {"softmax", OpType::Softmax},
+        };
+        const OpNameCase& chosen = cases[gen.Uniform<int>(0, static_cast<int>(sizeof(cases) / sizeof(cases[0])) - 1)];
+        std::string name = std::string(chosen.name) + "_" + std::to_string(gen.Uniform<int>(0, 9999));
+        if (gen.Uniform<int>(0, 1) == 0) {
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        }
+        return cuda::performance::fusion::parse_op_type(name) == chosen.expected;
+    }
+
+    // 90624e7cd6: precision_level_name() answered "unknown" both for the enum's own sentinel and
+    // for a value outside the enum, so a diagnostic could not tell a loop bound bug from corrupt
+    // input. The sentinel must name itself, the three real levels must keep their names, and a
+    // genuinely out-of-range value must stay unknown.
+    bool PrecisionSentinelIsNamedDistinctly(RandomGenerator& gen) {
+        const std::string high = nova::error::precision_level_name(nova::error::precision_level::high);
+        const std::string medium = nova::error::precision_level_name(nova::error::precision_level::medium);
+        const std::string low = nova::error::precision_level_name(nova::error::precision_level::low);
+        const std::string sentinel = nova::error::precision_level_name(nova::error::precision_level::count);
+        const std::string out_of_range = nova::error::precision_level_name(static_cast<nova::error::precision_level>(gen.Uniform<int>(4, 1000)));
+        if (high != "FP64" || medium != "FP32" || low != "FP16") {
+            return false;
+        }
+        if (sentinel != "count") {
+            return false;
+        }
+        if (out_of_range != "unknown") {
+            return false;
+        }
+        return sentinel != out_of_range && sentinel != high && sentinel != medium && sentinel != low;
+    }
+
+    // 7366e40651: nccl_type_size() labelled the nine dtypes with names that did not match their
+    // numeric values, so five widths were wrong; the null-comms fallback then copied too few or
+    // too many bytes. A dtype this function does not know must be refused, not guessed.
+    bool NcclTypeSizeCopiesEachWidth(RandomGenerator& gen) {
+        struct WidthCase {
+            int dtype;
+            size_t width;
+        };
+        static const WidthCase widths[] = {
+            {ncclInt8, 1},
+            {ncclUint8, 1},
+            {ncclInt32, 4},
+            {ncclUint32, 4},
+            {ncclInt64, 8},
+            {ncclUint64, 8},
+            {ncclFloat16, 2},
+            {ncclFloat32, 4},
+            {ncclFloat64, 8},
+            {ncclBfloat16, 2},
+        };
+        const WidthCase& chosen = widths[gen.Uniform<int>(0, static_cast<int>(sizeof(widths) / sizeof(widths[0])) - 1)];
+        const size_t count = gen.Uniform<size_t>(1, 64);
+        const size_t capacity = count * 8;
+        std::vector<unsigned char> send(capacity);
+        for (unsigned char& byte : send) {
+            byte = static_cast<unsigned char>(gen.Uniform<int>(0, 255));
+        }
+        std::vector<unsigned char> recv(capacity, 0xa5);
+
+        cuda::multinode::HierarchicalAllReduce reduce(nullptr, nullptr, nullptr, nullptr);
+        reduce.all_reduce(send.data(), recv.data(), count, chosen.dtype, 0);
+
+        const size_t written = count * chosen.width;
+        if (!std::equal(send.begin(), send.begin() + static_cast<std::ptrdiff_t>(written), recv.begin())) {
+            return false;
+        }
+        for (size_t i = written; i < capacity; ++i) {
+            if (recv[i] != 0xa5) {
+                return false;
+            }
+        }
+
+        try {
+            reduce.all_reduce(send.data(), recv.data(), 1, 1000, 0);
+        } catch (const std::invalid_argument&) {
+            return true;
+        } catch (...) {
+            return false;
+        }
+        return false;
+    }
+
+    // 729129b029: get_stats() returned a default-constructed KernelStats for a name the collector
+    // never saw, leaking the min_time_us = DBL_MAX sentinel beside max_time_us = 0 and invocations
+    // = 0. Nothing was measured for that name, so nothing is minimal either.
+    bool KernelStatsSentinelNeverReachesCallers(RandomGenerator& gen) {
+        cuda::observability::KernelStatsCollector collector;
+        const std::string measured = "kernel_" + std::to_string(gen.Uniform<int>(0, 9999));
+        const int launches = gen.Uniform<int>(1, 5);
+        size_t total_blocks = 0;
+        size_t last_threads = 0;
+        for (int i = 0; i < launches; ++i) {
+            const size_t blocks = gen.Uniform<size_t>(1, 256);
+            last_threads = gen.Uniform<size_t>(32, 1024);
+            total_blocks += blocks;
+            collector.record_launch(measured.c_str(), blocks, last_threads);
+        }
+
+        const cuda::observability::KernelStats known = collector.get_stats(measured.c_str());
+        // record_launch() only records geometry: it is not a timing, so nothing is minimal or
+        // maximal and invocations stays zero until record_kernel() sees the name.
+        if (known.invocations != 0 || known.blocks_launched != total_blocks || known.threads_per_block != last_threads) {
+            return false;
+        }
+        if (known.min_time_us != 0.0 || known.max_time_us != 0.0 || known.total_time_us != 0.0 || known.avg_time_us != 0.0) {
+            return false;
+        }
+
+        const std::string unknown = "never_launched_" + std::to_string(gen.Uniform<int>(0, 9999));
+        const cuda::observability::KernelStats missing = collector.get_stats(unknown.c_str());
+        return missing.invocations == 0 && missing.total_time_us == 0.0 && missing.min_time_us == 0.0 && missing.max_time_us == 0.0 && missing.avg_time_us == 0.0
+               && missing.min_time_us <= missing.max_time_us;
+    }
+
+    // aafb284791: three checkpoint schedule setters accepted values that silently destroyed the
+    // history. A retention count of zero or below deletes every checkpoint; a checkpoint interval
+    // of zero or below makes every training step a checkpoint, the opposite of an interval. All
+    // three must refuse a non-positive value instead of storing it.
+    bool CheckpointSettersRejectNonPositiveValues(RandomGenerator& gen) {
+        nova::checkpoint::CheckpointManager& manager = nova::checkpoint::CheckpointManager::instance();
+        const auto rejects = [](const auto& action) {
+            try {
+                action();
+            } catch (const std::invalid_argument&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+            return false;
+        };
+
+        const int non_positive = -gen.Uniform<int>(0, 1000);
+        if (!rejects([&] { manager.set_checkpoint_interval(non_positive); })) {
+            return false;
+        }
+        if (!rejects([&] { manager.set_max_checkpoints_to_keep(non_positive); })) {
+            return false;
+        }
+        if (!rejects([&] { manager.set_full_checkpoint_interval(non_positive); })) {
+            return false;
+        }
+
+        const int positive = gen.Uniform<int>(1, 1000);
+        try {
+            manager.set_checkpoint_interval(positive);
+            manager.set_max_checkpoints_to_keep(positive);
+            manager.set_full_checkpoint_interval(positive);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    // f41524dde5: the health monitor's thresholds, its check interval and the tensor-parallel
+    // degree each accepted a value that disabled or inverted the feature they configure. The
+    // threshold pair must keep warning strictly below critical and both inside [0, 1]; the
+    // interval and the degree must be positive.
+    bool MemorySettingsRejectFeatureDisablingValues(RandomGenerator& gen) {
+        nova::memory::DeviceHealthMonitor& monitor = nova::memory::DeviceHealthMonitor::instance();
+        const auto rejects = [](const auto& action) {
+            try {
+                action();
+            } catch (const std::invalid_argument&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+            return false;
+        };
+
+        const float warning = gen.UniformFloat<float>(-0.5f, 1.2f);
+        const float critical = gen.UniformFloat<float>(-0.5f, 1.2f);
+        const bool thresholds_valid = warning >= 0.0f && critical <= 1.0f && warning < critical;
+        const auto set_thresholds = [&] { monitor.set_memory_threshold(warning, critical); };
+        if (thresholds_valid) {
+            if (rejects(set_thresholds)) {
+                return false;
+            }
+        } else if (!rejects(set_thresholds)) {
+            return false;
+        }
+
+        if (!rejects([&] { monitor.set_check_interval(std::chrono::milliseconds(-gen.Uniform<int>(0, 5000))); })) {
+            return false;
+        }
+        try {
+            monitor.set_check_interval(std::chrono::milliseconds(gen.Uniform<int>(1, 5000)));
+        } catch (...) {
+            return false;
+        }
+
+        nova::memory::MemoryErrorHandler& handler = nova::memory::MemoryErrorHandler::instance();
+        if (!rejects([&] { handler.set_current_tp_degree(-gen.Uniform<int>(0, 1000)); })) {
+            return false;
+        }
+        const int positive_degree = gen.Uniform<int>(1, 64);
+        try {
+            handler.set_current_tp_degree(positive_degree);
+        } catch (...) {
+            return false;
+        }
+        return handler.get_recommended_tp_degree() >= 1;
     }
 
     struct PropertyCase {
@@ -390,6 +879,17 @@ namespace {
         {"PROP-ODDEVEN-SORT-GRID", "odd-even sort matches std::sort above one block", OddEvenSortMatchesStdSort, "4d71c81dfd", 8},
         {"PROP-BITONIC-FLOAT-PADDING", "floating-point padding sorts after the input", BitonicFloatPaddingSortsAfterInput, "found-2026-12-12", 8},
         {"PROP-KV-CACHE-ACCOUNTING", "KV cache block counters survive random lifecycles", KvCacheAccountingInvariantsHold, "found-2026-12-12-formal", 15},
+        {"PROP-PROFILER-BENCHMARK-JSON-ESCAPE", "profiler and benchmark JSON escape caller names", ProfilerAndBenchmarkJsonEscapeCallerNames, "5669671a6b", 100},
+        {"PROP-NVBLOX-JSON-ESCAPE", "nvblox JSON escapes the kernel name", NvBloxJsonEscapesKernelName, "86bcd72d75", 100},
+        {"PROP-NVBLOX-CSV-QUOTE", "nvblox CSV doubles quotes in the kernel name", NvBloxCsvQuotesKernelName, "8e0d035f8d", 100},
+        {"PROP-FUSION-JSON-ESCAPE", "fusion JSON escapes caller-supplied strings", FusionJsonEscapesCallerStrings, "b22c35cfc0", 100},
+        {"PROP-TIMELINE-JSON-ESCAPE", "timeline exporters escape event names", TimelineExportersEscapeEventNames, "4db72c856c", 100},
+        {"PROP-PARSE-OP-TYPE", "overlapping op-name keywords classify by meaning", ParseOpTypeUsesDistinguishingKeywords, "10dc8c9be4", 200},
+        {"PROP-PRECISION-LEVEL-NAME", "the precision sentinel is named distinctly", PrecisionSentinelIsNamedDistinctly, "90624e7cd6", 100},
+        {"PROP-NCCL-TYPE-SIZE", "all_reduce fallback copies each dtype's real width", NcclTypeSizeCopiesEachWidth, "7366e40651", 200},
+        {"PROP-KERNEL-STATS-SENTINEL", "unknown kernel stats carry no DBL_MAX sentinel", KernelStatsSentinelNeverReachesCallers, "729129b029", 100},
+        {"PROP-CHECKPOINT-SETTERS", "checkpoint setters refuse non-positive values", CheckpointSettersRejectNonPositiveValues, "aafb284791", 200},
+        {"PROP-MEMORY-SETTINGS-GUARDS", "memory settings refuse feature-disabling values", MemorySettingsRejectFeatureDisablingValues, "f41524dde5", 200},
     };
 
     struct ManifestRow {
