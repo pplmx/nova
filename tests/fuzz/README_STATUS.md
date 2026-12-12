@@ -66,5 +66,6 @@ counting this table's two entries together with two of the fixed sources; that c
 stopped matching the tree some time ago.
 
 Of the sources listed under "Fixed" above, the fuzz targets and the three property tests
-are registered in CMake (`tests/CMakeFuzz.txt` and the `property-${prop_test}-tests` loop
-in `tests/CMakeLists.txt`).
+are registered in CMake (`tests/CMakeFuzz.txt` and `tests/CMakeProperty.txt`). The
+additional `property-${prop_test}-tests` loop that used to duplicate the three suites was
+removed; the generic properties now have one target and one ctest entry each.
