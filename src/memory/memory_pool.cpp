@@ -104,6 +104,7 @@ namespace cuda::memory {
         block.ptr = ptr;
         block.size = config_.block_size;
         block.offset = 0;
+        block.high_water = 0;
 
         // push_back throws bad_alloc when the vector grows. Block is plain data, so that is
         // the only way it fails, but if it does the block just allocated has no owner yet and
@@ -126,6 +127,7 @@ namespace cuda::memory {
             block.ptr = nullptr;
             block.size = 0;
             block.offset = 0;
+            block.high_water = 0;
         }
     }
 
@@ -172,6 +174,7 @@ namespace cuda::memory {
         void* result = static_cast<char*>(block->ptr) + block->offset;
         allocation_map_[result] = {static_cast<size_t>(block - blocks_.data()), stream_id, bytes};
         block->offset += bytes;
+        block->high_water = std::max(block->high_water, block->offset);
         block->stream_id = stream_id;
         total_allocated_ += bytes;
         total_available_ -= bytes;
@@ -363,16 +366,29 @@ namespace cuda::memory {
             return;
         }
 
+        // offset is zero here for every block: deallocate() rewinds it once the block empties,
+        // and the guard above requires every allocation to be gone. The old loop tested
+        // `block.offset > 0`, so it never ran -- defragment() was a no-op on every reachable
+        // state. The model in tools/formal/formal/pool_lifecycle.py found that. high_water
+        // records how much of the block was ever used, which is what the operation needs.
         for (auto& block : blocks_) {
-            if (block.ptr && block.offset > 0) {
-                size_t used_size = block.offset;
+            if (!block.ptr || block.high_water == 0) {
+                continue;
+            }
+            if (block.high_water < block.size) {
+                const size_t used_size = block.high_water;
                 void* new_ptr = nullptr;
                 CUDA_CHECK(cudaMalloc(&new_ptr, used_size));
                 CUDA_CHECK(cudaMemcpy(new_ptr, block.ptr, used_size, cudaMemcpyDeviceToDevice));
                 CUDA_CHECK(cudaFree(block.ptr));
                 block.ptr = new_ptr;
-                block.offset = 0;
+                // The old body shrank the allocation but kept Block::size at the old capacity,
+                // so total_available() advertised bytes that no longer existed. The recorded
+                // size must follow the allocation.
+                block.size = used_size;
             }
+            block.offset = 0;
+            block.high_water = 0;
         }
 
         total_available_ = 0;

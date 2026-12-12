@@ -133,6 +133,10 @@ namespace cuda::memory {
             void* ptr = nullptr;
             size_t size = 0;
             size_t offset = 0;
+            /// Largest offset this block has reached since the last defragment(). deallocate()
+            /// rewinds offset to zero when the block empties, so offset alone cannot tell
+            /// defragment() how much of the block was ever used.
+            size_t high_water = 0;
             int stream_id = -1;
         };
 

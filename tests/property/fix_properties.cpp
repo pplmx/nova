@@ -24,6 +24,7 @@
 #include <cuda/memory/buffer-inl.h>
 #include <cuda/memory/buffer.h>
 #include <cuda/memory/kv_cache_allocator.h>
+#include <cuda/memory/memory_pool.h>
 #include <cuda/memory_error/memory_error_handler.h>
 #include <cuda/memory_opt/memory_optimizer.h>
 #include <cuda/multinode/multi_node_context.h>
@@ -419,6 +420,76 @@ namespace {
             allocator.free(sequence);
         }
         return invariants_hold() && allocator.get_stats().allocated_blocks == 0;
+    }
+
+    // Not from a fix commit: found by tools/formal/formal/pool_lifecycle.py on
+    // 2026-12-12. MemoryPool::defragment() tested `block.offset > 0`, but
+    // deallocate() rewinds offset to zero when the block empties and defragment()
+    // refuses while any allocation is live. Every reachable state therefore had
+    // offset == 0 and the loop body never ran: a documented memory-reclaiming
+    // operation was a no-op. Block::high_water records the largest offset reached,
+    // which is what the operation needs.
+    bool MemoryPoolDefragmentReclaimsTail(RandomGenerator& gen) {
+        cuda::memory::MemoryPool::Config config;
+        config.block_size = 4096;
+        config.max_blocks = 8;
+        config.preallocate = false;
+        cuda::memory::MemoryPool pool(config);
+
+        const int count = gen.Uniform<int>(3, 12);
+        std::vector<size_t> sizes;
+        std::vector<void*> pointers;
+        size_t requested = 0;
+        for (int i = 0; i < count; ++i) {
+            const size_t size = gen.Uniform<size_t>(1, 2000);
+            void* pointer = pool.allocate(size);
+            if (pointer == nullptr) {
+                return false;
+            }
+            sizes.push_back(size);
+            pointers.push_back(pointer);
+            requested += size;
+        }
+
+        // With live allocations defragment() must not move anything: the pool hands
+        // out raw pointers and has no way to tell callers they changed.
+        const size_t available_with_live = pool.total_available();
+        pool.defragment();
+        if (pool.total_available() != available_with_live) {
+            return false;
+        }
+
+        for (void* pointer : pointers) {
+            pool.deallocate(pointer, 0);
+        }
+        const size_t available_after_free = pool.total_available();
+        pool.defragment();
+        const size_t available_after_defrag = pool.total_available();
+
+        // high_water is the sum of the bytes ever placed in each block, and the
+        // allocations are packed, so the reclaimed pool cannot be smaller than what
+        // was requested. Unless every block was filled to capacity there is a tail
+        // to reclaim, and the no-op implementation fails this strict inequality.
+        if (available_after_defrag < requested) {
+            return false;
+        }
+        if (requested < available_after_free && available_after_defrag >= available_after_free) {
+            return false;
+        }
+
+        // The same allocation sequence must still fit in the shrunken pool.
+        std::vector<void*> again;
+        for (const size_t size : sizes) {
+            void* pointer = pool.allocate(size);
+            if (pointer == nullptr) {
+                return false;
+            }
+            again.push_back(pointer);
+        }
+        for (void* pointer : again) {
+            pool.deallocate(pointer, 0);
+        }
+        return true;
     }
 
     // A caller-supplied name with one of the seven named JSON hazards, plus the text a correct
@@ -2375,6 +2446,7 @@ namespace {
         {"PROP-ODDEVEN-SORT-GRID", "odd-even sort matches std::sort above one block", OddEvenSortMatchesStdSort, "4d71c81dfd", 8},
         {"PROP-BITONIC-FLOAT-PADDING", "floating-point padding sorts after the input", BitonicFloatPaddingSortsAfterInput, "found-2026-12-12", 8},
         {"PROP-KV-CACHE-ACCOUNTING", "KV cache block counters survive random lifecycles", KvCacheAccountingInvariantsHold, "found-2026-12-12-formal", 15},
+        {"PROP-MEMORY-POOL-DEFRAG", "defragment reclaims the unused tail", MemoryPoolDefragmentReclaimsTail, "found-2026-12-12-formal", 20},
         {"PROP-PROFILER-BENCHMARK-JSON-ESCAPE", "profiler and benchmark JSON escape caller names", ProfilerAndBenchmarkJsonEscapeCallerNames, "5669671a6b", 100},
         {"PROP-NVBLOX-JSON-ESCAPE", "nvblox JSON escapes the kernel name", NvBloxJsonEscapesKernelName, "86bcd72d75", 100},
         {"PROP-NVBLOX-CSV-QUOTE", "nvblox CSV doubles quotes in the kernel name", NvBloxCsvQuotesKernelName, "8e0d035f8d", 100},
