@@ -17,10 +17,28 @@ from collections.abc import Sequence
 
 import z3
 
-from formal import kv_cache, memory_pool, preemption, retry, timeout_ctx
+from formal import (
+    inference_block,
+    inference_scheduler,
+    kv_cache,
+    memory_pool,
+    preemption,
+    retry,
+    streaming_cache,
+    timeout_ctx,
+)
 from formal.bmc import Check
 
-MODULES = (preemption, retry, timeout_ctx, memory_pool, kv_cache)
+MODULES = (
+    preemption,
+    retry,
+    timeout_ctx,
+    memory_pool,
+    kv_cache,
+    inference_scheduler,
+    inference_block,
+    streaming_cache,
+)
 
 SHORT_COMPONENT = {
     "ShutdownCoordinator::extend_timeout": "preemption",
@@ -28,6 +46,9 @@ SHORT_COMPONENT = {
     "timeout_context/timeout_manager": "error/timeout",
     "memory/MemoryPool": "memory/pool",
     "memory/KVCacheAllocator": "memory/kvcache",
+    "inference/Scheduler": "inference/sched",
+    "inference/BlockManager": "inference/block",
+    "memory/StreamingCacheManager": "memory/stream",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")

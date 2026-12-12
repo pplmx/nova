@@ -33,16 +33,16 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-64/64 bounded proofs passed
-12/12 known counterexamples reproduced
-17/17 reachability/witness checks passed
-10/10 sanity mutants reported SAT
-103/103 total checks, Result: PASS, exit 0
+93/93 bounded proofs passed
+17/17 known counterexamples reproduced
+26/26 reachability/witness checks passed
+15/15 sanity mutants reported SAT
+151/151 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
 
-All five components are real, in-tree code. Line numbers refer to the checkout
+All eight component families are real, in-tree code. Line numbers refer to the checkout
 used for this prototype; re-check them if the sources move.
 
 ### 1. `nova::preemption::ShutdownCoordinator::extend_timeout`
@@ -283,6 +283,90 @@ executed because the GPUs are busy):
   twice. Current tests call `merge_prefix_blocks()` directly but never
   `free()` a forked sequence.
 
+### 6. `cuda::inference::Scheduler` sequence/batch state machine
+
+| Source                                       | What it says                                                                                                                                                                       |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `include/cuda/inference/scheduler.h:15`      | `SequenceState {Waiting, Running, Finished, Evicted}`.                                                                                                                             |
+| `include/cuda/inference/scheduler.h:50-79`   | `SequenceManager`: `states_`, `sequence_lengths_`, `num_active_`, `num_finished_`.                                                                                                 |
+| `include/cuda/inference/scheduler.h:122-169` | add (Running, active++), update length, complete only Running -> Finished, remove decrements the matching counter and erases.                                                      |
+| `include/cuda/inference/scheduler.h:246-261` | `add_request` creates the BlockManager entry and queues the id in `pending_requests_`.                                                                                             |
+| `include/cuda/inference/scheduler.h:262-300` | `on_token_generated` appends one token, syncs the reported length from the BlockManager count, and completes at `max_tokens`; commit `30dac2e` documents the old stale-count body. |
+| `include/cuda/inference/scheduler.h:302-313` | completion marks Finished, removes the id from `active_batch_`, and recomposes (continuous mode).                                                                                  |
+| `include/cuda/inference/scheduler.h:331-386` | prune and compose: continuous fills every free slot; static only composes when the batch is empty; commit `7f300e6` documents the old static no-op.                                |
+| `include/cuda/inference/scheduler.h:388-390` | `should_preempt` is `active_batch_.size() >= max_batch_size`.                                                                                                                      |
+
+Abstraction: 3 sequence ids, max batch 2; `Waiting` is never stored by
+`states_`, and `Evicted` is only the answer for an unseen id, so the model keeps
+`None/Running/Finished`. The pending queue is a set (not FIFO), and compose may
+take any admissible Running ids as long as it fills the available slots unless
+the pending set is exhausted. Proven for both continuous and static modes:
+sequence counters equal the state sets and stay non-negative; no state skips
+(Running can only go to Finished, a freed id has no batch/pending references);
+batch/pending are disjoint, only contain Running ids, and the batch never
+exceeds `max_batch_size`; completion removes the id; free removes every
+reference; static compose never grows a non-empty cohort. Witnesses: static
+batching admits its first cohort (batch 2, pending 0); continuous refilling
+reaches active 2, finished 1, batch 2. Historical counterexamples: the old
+static branch leaves `batch=0, pending=2` (commit `7f300e6`); the old token path
+after three calls on a 3-token sequence has `actual=0, reported=1, status=Running`
+(commit `30dac2e`), while the fixed path reaches `actual=3, reported=3,
+Finished`.
+
+### 7. `cuda::inference::BlockManager` block-table slots and blocks
+
+| Source                                         | What it says                                                                                                                                                   |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `include/cuda/inference/block_manager.h:16-28` | `Sequence` carries `num_tokens`, `max_tokens`, `block_table`.                                                                                                  |
+| `include/cuda/inference/block_manager.h:60-74` | GPU table is `num_cpu_blocks` slots of `ceil(max_model_len / block_size)` ints; a longer table overwrites the next row when published.                         |
+| `src/cuda/inference/block_manager.cpp:60-97`   | `create_sequence`: table and KV blocks sized from `max_tokens`; allocate before publishing; reuse `free_indices_` first, otherwise `num_allocated_sequences_`. |
+| `src/cuda/inference/block_manager.cpp:99-124`  | `append_tokens`: rejects past `max_tokens`; growing the table is the only allocation path.                                                                     |
+| `src/cuda/inference/block_manager.cpp:144-163` | `free_sequence`: return the slot to `free_indices_`, free the KV blocks, erase both maps; commit `db6f447` documents the old double-booking counter.           |
+| `src/cuda/inference/block_manager.cpp:246-285` | `update_block_table_gpu` rejects a table longer than its slot; commit `bdacdeb` documents the silent overwrite.                                                |
+
+Abstraction: 2 slots, 3 sequence ids, 4 KV blocks, 16 tokens/block (a slot holds
+2 blocks). Create allocates `ceil(max_tokens/16)` table/KV blocks; append only
+increases `num_tokens` because the table was already sized from `max_tokens`.
+Proven: live sequences have unique slots and no free slot has an owner; KV blocks
+are conserved (`kv_free + sum live == 4`); table length is between the blocks
+needed for `num_tokens` and for `max_tokens`; a published table fits its slot;
+create/free/append step effects are exact; freeing every sequence restores
+`kv_free = 4` and the slot pool. Historical counterexamples: the old slot
+counter reuses a live slot (`create 0@slot0, create 1@slot1, free 0,
+create 2@slot1` -> seq1 and seq2 both slot 1, commit `db6f447`); the old
+publication copies a 3-block table into a 2-block slot (`create(max_tokens=48)`,
+then `forward`, commit `bdacdeb`). Fixed witnesses: the freed index is reused
+(seq2 slot 0), a 2-block table is published, and freeing all sequences yields
+`kv_free=4`, live 0, both slots free.
+
+### 8. `cuda::memory::StreamingCacheManager` prefetch/eviction counters
+
+| Source                                                      | What it says                                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `include/cuda/memory/streaming_cache_manager.h:14-20,48-78` | streaming config, prefetch queue, importance map and eviction entry points.                                                                                                                                                                                  |
+| `src/cuda/memory/streaming_cache_manager.cpp:55-71`         | `prefetch_async`: disabled -> no-op; otherwise one queued request with a capped block count.                                                                                                                                                                 |
+| `src/cuda/memory/streaming_cache_manager.cpp:76-140`        | `evict_importance_weighted`: validates the count, ranks sequences that hold blocks, frees whole sequences until the request is met, then allocator LRU evicts the rest; commit `c37dbdd` documents the old path that only saw explicitly weighted sequences. |
+| `src/cuda/memory/streaming_cache_manager.cpp:145-156`       | `should_evict_async` is `enable_async_eviction && free/total < 0.1`.                                                                                                                                                                                         |
+| `src/cuda/memory/streaming_cache_manager.cpp:180-200`       | `sync_prefetch` runs each queued request once and clears the queue.                                                                                                                                                                                          |
+
+Abstraction: the queue is a count (pending/completed/requests); the eviction
+model tracks free/allocated blocks, not sequence identities (whole-sequence
+eviction lets a request overshoot, represented by any increase between the
+requested count and the total). Proven: `requests == pending + completed`;
+`sync_prefetch` drains the queue and moves its size into completed; disabled
+prefetch is a no-op; the fixed eviction frees at least the requested blocks and
+keeps `free` in `[0,total]`; `should_evict_async` matches
+`enabled && 10*free < total`, the intended 10% policy expressed in integer
+block counts; the exact `float` rounding at the boundary is not modelled.
+
+All inference/streaming counterexamples in this batch correspond to the cited
+historical commits; no new model-level defect was found in these three state
+machines. The streaming eviction model is a count abstraction: it does not claim
+a sequence-level ordering guarantee. Historical counterexample: with `free=0, total=4` and no
+sequence weighted, the old path's `evict(1)` frees 0 (commit `c37dbdd`).
+Witnesses: two prefetches then sync gives `completed=2, pending=0`; whole-sequence
+eviction frees 3 for a 1-block request; `free=0, total=8` reports async eviction.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -302,17 +386,20 @@ a stuck state can be padded to the end), and builds the transition relation.
   guard, and pins the final state. It produces the counterexample and witness
   traces above.
 - A **sanity** check runs the *same proof query* against a deliberately broken
-  model and requires SAT. There are ten: pre-fix preemption, off-by-one
+  model and requires SAT. There are fifteen: pre-fix preemption, off-by-one
   preemption, off-by-one retry bound, refusal-incrementing accounting, pre-fix
   parent propagation, prefix-off double free, prefix reference-count ordering,
   old constant-value fragmentation, MemoryPool rewind and MemoryPool
-  caller-size. If any of these came back UNSAT, `verify.py` would report a
-  harness failure rather than a proof.
+  caller-size, Scheduler static batching, Scheduler token progression,
+  BlockManager slot bookkeeping, BlockManager block-table publication and the
+  old StreamingCache eviction path. If any of these came back UNSAT,
+  `verify.py` would report a harness failure rather than a proof.
 
 Bounds: preemption 8 steps; retry bound/delay and timeout 10 steps; MemoryPool
 5 steps; KVCache block counts 6 steps, prefix refcounting 5 steps, fragmentation
-scan exactly 4 steps for a 4-block layout. The integer domains themselves are
-unbounded; only the number of steps is bounded.
+scan exactly 4 steps for a 4-block layout; Scheduler batch/token and
+BlockManager 6/4 steps; StreamingCache 5 steps. The integer domains themselves
+are unbounded; only the number of steps is bounded.
 
 ## Results
 
@@ -320,136 +407,189 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 64/64   | all unsat         |
-| known counterexamples (SAT expected)   | 12/12   | all sat           |
-| reachability / witness checks          | 17/17   | expected verdicts |
-| sanity mutants (SAT expected)          | 10/10   | all sat           |
-| total                                  | 103/103 | exit 0            |
+| bounded safety proofs (UNSAT expected) | 93/93   | all unsat         |
+| known counterexamples (SAT expected)   | 17/17   | all sat           |
+| reachability / witness checks          | 26/26   | expected verdicts |
+| sanity mutants (SAT expected)          | 15/15   | all sat           |
+| total                                  | 151/151 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
-| component      | counterexample                    | actual output                                                                                            |
-| -------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| preemption     | pre-fix negative extension        | stored budget 15 s -> 2 s, remaining 14 s -> 1 s, `extend(-13s)` returned true                           |
-| preemption     | pre-fix direct stored-budget case | stored budget 14 s -> 1 s, remaining 14 s -> 1 s, `extend(-13s)` returned true                           |
-| preemption     | fixed replay of the same call     | stored budget 15 s -> 15 s, remaining 14 s -> 14 s, returned false                                       |
-| retry          | jittered sleeps are not monotone  | consecutive computed delays 2 ms, sleeps 1 ms then 0 ms (intended full jitter)                           |
-| retry          | historical `calculate_backoff(0)` | attempt 0, base 100 ms, multiplier 2 -> 50 ms, below the base delay                                      |
-| timeout        | pre-fix parent/child propagation  | t=1 ms: child 4999 ms vs parent 49 ms; t=51 ms: child 4949 ms vs parent 0 ms                             |
-| timeout        | fixed replay                      | child deadline capped at 50 ms; t=1 ms both 49 ms; t=51 ms both 0 ms                                     |
-| memory/pool    | historical rewind bug             | after alloc(16)x3, free(first), alloc(16): two live slots both have offset 32 (commit `1c82384`)         |
-| memory/pool    | historical caller-size bug        | recorded 32 bytes, reported 40 -> `total_allocated = -8` (commit `095b7a4`)                              |
-| memory/kvcache | prefix-off double free            | `allocated_blocks = -2`, `free_blocks = 6 > total_blocks = 4`, held = 2                                  |
-| memory/kvcache | free of a forked sequence         | after `free_fork`: `in_use_b = false` while source still holds B; final `allocated = -1`, B pushed twice |
-| memory/kvcache | old fragmentation scan            | layout used/free/free/used: correct largest free run 32 tokens, old reported 16 tokens                   |
+| component       | counterexample                    | actual output                                                                                            |
+| --------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| preemption      | pre-fix negative extension        | stored budget 15 s -> 2 s, remaining 14 s -> 1 s, `extend(-13s)` returned true                           |
+| preemption      | pre-fix direct stored-budget case | stored budget 14 s -> 1 s, remaining 14 s -> 1 s, `extend(-13s)` returned true                           |
+| preemption      | fixed replay of the same call     | stored budget 15 s -> 15 s, remaining 14 s -> 14 s, returned false                                       |
+| retry           | jittered sleeps are not monotone  | consecutive computed delays 2 ms, sleeps 1 ms then 0 ms (intended full jitter)                           |
+| retry           | historical `calculate_backoff(0)` | attempt 0, base 100 ms, multiplier 2 -> 50 ms, below the base delay                                      |
+| timeout         | pre-fix parent/child propagation  | t=1 ms: child 4999 ms vs parent 49 ms; t=51 ms: child 4949 ms vs parent 0 ms                             |
+| timeout         | fixed replay                      | child deadline capped at 50 ms; t=1 ms both 49 ms; t=51 ms both 0 ms                                     |
+| memory/pool     | historical rewind bug             | after alloc(16)x3, free(first), alloc(16): two live slots both have offset 32 (commit `1c82384`)         |
+| memory/pool     | historical caller-size bug        | recorded 32 bytes, reported 40 -> `total_allocated = -8` (commit `095b7a4`)                              |
+| memory/kvcache  | prefix-off double free            | `allocated_blocks = -2`, `free_blocks = 6 > total_blocks = 4`, held = 2                                  |
+| memory/kvcache  | free of a forked sequence         | after `free_fork`: `in_use_b = false` while source still holds B; final `allocated = -1`, B pushed twice |
+| memory/kvcache  | old fragmentation scan            | layout used/free/free/used: correct largest free run 32 tokens, old reported 16 tokens                   |
+| inference/sched | old static batching               | add two requests then compose: batch = 0, pending = 2 (commit `7f300e6`)                                 |
+| inference/sched | old token progression             | 3-token sequence after three calls: actual = 0, reported = 1, status Running (commit `30dac2e`)          |
+| inference/block | old slot double-booking           | create slots 0/1, free slot 0, create again -> seq1 and seq2 both slot 1 (commit `db6f447`)              |
+| inference/block | old block-table overrun           | 3-block table published into a 2-block slot (commit `bdacdeb`)                                           |
+| memory/stream   | old importance eviction           | free = 0, total = 4, no weights, `evict(1)` frees 0 (commit `c37dbdd`)                                   |
 
 Full result table (the same rows printed by `verify.py`):
 
-| component      | check                                                                | kind           | expected | actual | result |
-| -------------- | -------------------------------------------------------------------- | -------------- | -------- | ------ | ------ |
-| preemption     | non-positive extension is refused and changes nothing                | proof          | unsat    | unsat  | PASS   |
-| preemption     | positive extension while active adds exactly dt                      | proof          | unsat    | unsat  | PASS   |
-| preemption     | only a reset or extend_timeout changes the budget                    | proof          | unsat    | unsat  | PASS   |
-| preemption     | budget and remaining time are non-negative                           | proof          | unsat    | unsat  | PASS   |
-| preemption     | elapsed time only decreases remaining time                           | proof          | unsat    | unsat  | PASS   |
-| preemption     | effective request_shutdown resets budget to config                   | proof          | unsat    | unsat  | PASS   |
-| preemption     | request_shutdown during a round is ignored                           | proof          | unsat    | unsat  | PASS   |
-| preemption     | shutdown() during a live round does not reset state                  | proof          | unsat    | unsat  | PASS   |
-| preemption     | phase stays in the declared ShutdownPhase range                      | proof          | unsat    | unsat  | PASS   |
-| preemption     | no active round is stuck before Complete                             | reachability   | unsat    | unsat  | PASS   |
-| preemption     | a requested shutdown reaches Complete                                | witness        | sat      | sat    | PASS   |
-| preemption     | pre-fix: extend_timeout(1s - 14s) shrinks 14s to 1s                  | counterexample | sat      | sat    | PASS   |
-| preemption     | fixed replay: the same call is refused and leaves 14s                | counterexample | sat      | sat    | PASS   |
-| preemption     | pre-fix: stored budget 14s shrinks to 1s                             | counterexample | sat      | sat    | PASS   |
-| preemption     | sanity: pre-fix model violates the refusal property                  | sanity         | sat      | sat    | PASS   |
-| preemption     | sanity: off-by-one model violates exact extension                    | sanity         | sat      | sat    | PASS   |
-| retry          | attempts never exceed max_attempts                                   | proof          | unsat    | unsat  | PASS   |
-| retry          | the loop cannot still be running at the cap                          | proof          | unsat    | unsat  | PASS   |
-| retry          | each executed attempt increments the count by one                    | proof          | unsat    | unsat  | PASS   |
-| retry          | an open circuit does not count as an attempt                         | proof          | unsat    | unsat  | PASS   |
-| retry          | execute() resets the attempt count (zero cap exits at once)          | proof          | unsat    | unsat  | PASS   |
-| retry          | a retry loop positive distance to the cap shrinks                    | proof          | unsat    | unsat  | PASS   |
-| retry          | no reachable running state has no enabled loop step                  | reachability   | unsat    | unsat  | PASS   |
-| retry          | all-failure run stops after max_attempts                             | witness        | sat      | sat    | PASS   |
-| retry          | max_attempts == 0 throws without an attempt                          | witness        | sat      | sat    | PASS   |
-| retry          | computed backoff is non-decreasing between failures                  | proof          | unsat    | unsat  | PASS   |
-| retry          | computed backoff respects max_delay                                  | proof          | unsat    | unsat  | PASS   |
-| retry          | sleep stays within the jittered delay                                | proof          | unsat    | unsat  | PASS   |
-| retry          | sleep never exceeds max_delay                                        | proof          | unsat    | unsat  | PASS   |
-| retry          | default config sleeps 100/200/400/800 ms                             | witness        | sat      | sat    | PASS   |
-| retry          | known limitation: jittered sleeps are not monotone                   | counterexample | sat      | sat    | PASS   |
-| retry          | known historical bug: calculate_backoff(0) returned 50 ms            | counterexample | sat      | sat    | PASS   |
-| retry          | fixed calculate_backoff rejects attempt < 1                          | proof          | unsat    | unsat  | PASS   |
-| retry          | sanity: off-by-one loop exceeds max_attempts                         | sanity         | sat      | sat    | PASS   |
-| timeout        | remaining time never increases as the clock advances                 | proof          | unsat    | unsat  | PASS   |
-| timeout        | expired is monotone while the operation stays tracked                | proof          | unsat    | unsat  | PASS   |
-| timeout        | an expired operation reports zero remaining                          | proof          | unsat    | unsat  | PASS   |
-| timeout        | start sets deadline and reports the requested timeout                | proof          | unsat    | unsat  | PASS   |
-| timeout        | the watchdog reports an operation at most once                       | proof          | unsat    | unsat  | PASS   |
-| timeout        | the watchdog reports only expired operations                         | proof          | unsat    | unsat  | PASS   |
-| timeout        | documented boundary: remaining 0 but not expired                     | witness        | sat      | sat    | PASS   |
-| timeout        | a watchdog pass reports the expired operation once                   | witness        | sat      | sat    | PASS   |
-| timeout        | active count is non-negative and at most max_concurrent              | proof          | unsat    | unsat  | PASS   |
-| timeout        | count equals accepted starts minus tracked ends                      | proof          | unsat    | unsat  | PASS   |
-| timeout        | next_id stays positive and is returned on acceptance                 | proof          | unsat    | unsat  | PASS   |
-| timeout        | a refused start leaves count and id untouched                        | proof          | unsat    | unsat  | PASS   |
-| timeout        | an accepted start increments count and returns the old id            | proof          | unsat    | unsat  | PASS   |
-| timeout        | ending an unknown id is a no-op                                      | proof          | unsat    | unsat  | PASS   |
-| timeout        | balanced start/end pairs return the count to zero                    | reachability   | unsat    | unsat  | PASS   |
-| timeout        | three start/end pairs leave active_count() == 0                      | witness        | sat      | sat    | PASS   |
-| timeout        | refusal at the cap does not grow the active count                    | witness        | sat      | sat    | PASS   |
-| timeout        | child remaining time never exceeds parent remaining time             | proof          | unsat    | unsat  | PASS   |
-| timeout        | a zero child timeout inherits the parent's remaining time            | proof          | unsat    | unsat  | PASS   |
-| timeout        | parent and child remaining times only decrease                       | proof          | unsat    | unsat  | PASS   |
-| timeout        | an expired parent forces the child to expire too                     | proof          | unsat    | unsat  | PASS   |
-| timeout        | pre-fix: child(5000ms) outlives parent(50ms)                         | counterexample | sat      | sat    | PASS   |
-| timeout        | fixed replay: child is capped at the parent's 50ms                   | counterexample | sat      | sat    | PASS   |
-| timeout        | fixed: zero-timeout child inherits 49ms from a 50ms parent           | witness        | sat      | sat    | PASS   |
-| timeout        | sanity: refusal-incrementing model breaks the count bound            | sanity         | sat      | sat    | PASS   |
-| timeout        | sanity: pre-fix model breaks parent propagation                      | sanity         | sat      | sat    | PASS   |
-| memory/pool    | allocated bytes equal the sum of live allocations                    | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | allocated + available equals the block capacity                      | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | allocation sizes, offsets and counters stay in range                 | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | every live allocation lies inside an allocated block                 | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | block offsets cover their live allocations                           | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | live allocations never overlap                                       | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | releasing everything returns the whole capacity                      | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | available space is capacity minus live bytes plus holes              | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | allocate moves exactly the requested bytes                           | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | deallocate releases the recorded size, not the reported one          | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | a stale or unknown pointer is a no-op                                | proof          | unsat    | unsat  | PASS   |
-| memory/pool    | all released: allocated 0, full capacity available                   | witness        | sat      | sat    | PASS   |
-| memory/pool    | double release of an unknown pointer is a no-op                      | witness        | sat      | sat    | PASS   |
-| memory/pool    | historical rewind bug: two live allocations share a range            | counterexample | sat      | sat    | PASS   |
-| memory/pool    | sanity: rewind model violates non-overlap                            | sanity         | sat      | sat    | PASS   |
-| memory/pool    | historical caller-size bug: overstated release underflows accounting | counterexample | sat      | sat    | PASS   |
-| memory/pool    | sanity: caller-size model breaks the allocation sum                  | sanity         | sat      | sat    | PASS   |
-| memory/kvcache | allocated + free blocks equals total_blocks                          | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | block counters never leave [0, total_blocks]                         | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | allocated blocks equal the sequences' held blocks                    | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | used_memory is allocated_blocks * block_memory_size                  | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | request and failure counters stay non-negative                       | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | a successful allocate moves exactly k blocks                         | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | eviction moves exactly one block                                     | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | free releases exactly the sequence's blocks (prefix caching on)      | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | free of a missing id is a no-op                                      | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | a refused oversized request changes no counts                        | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | prefix on: second free of a freed sequence is a no-op                | witness        | sat      | sat    | PASS   |
-| memory/kvcache | exhaustion: oversized request is refused, counters conserved         | witness        | sat      | sat    | PASS   |
-| memory/kvcache | new counterexample: prefix-off double free exceeds total_blocks      | counterexample | sat      | sat    | PASS   |
-| memory/kvcache | sanity: prefix-off double free breaks the counter bounds             | sanity         | sat      | sat    | PASS   |
-| memory/kvcache | refcount: allocated + free equals total_blocks                       | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | refcount: allocated equals physically in-use blocks                  | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | refcount: every sequence reference points to an in-use block         | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | refcount: free count and free-list pushes are consistent             | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | new counterexample: freeing a fork frees the source's shared block   | counterexample | sat      | sat    | PASS   |
-| memory/kvcache | sanity: code refcount model breaks holder validity                   | sanity         | sat      | sat    | PASS   |
-| memory/kvcache | fragmentation: largest free run matches the block layout             | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | fragmentation: num_free_blocks matches the free blocks               | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | fragmentation: ratio, average and zero-free case agree               | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache | historical fragmentation bug: two free blocks reported as one        | counterexample | sat      | sat    | PASS   |
-| memory/kvcache | fixed fragmentation: used/free/free/used reports 32 tokens           | witness        | sat      | sat    | PASS   |
-| memory/kvcache | sanity: old fragmentation scan breaks the largest-run invariant      | sanity         | sat      | sat    | PASS   |
+| component       | check                                                                          | kind           | expected | actual | result |
+| --------------- | ------------------------------------------------------------------------------ | -------------- | -------- | ------ | ------ |
+| preemption      | non-positive extension is refused and changes nothing                          | proof          | unsat    | unsat  | PASS   |
+| preemption      | positive extension while active adds exactly dt                                | proof          | unsat    | unsat  | PASS   |
+| preemption      | only a reset or extend_timeout changes the budget                              | proof          | unsat    | unsat  | PASS   |
+| preemption      | budget and remaining time are non-negative                                     | proof          | unsat    | unsat  | PASS   |
+| preemption      | elapsed time only decreases remaining time                                     | proof          | unsat    | unsat  | PASS   |
+| preemption      | effective request_shutdown resets budget to config                             | proof          | unsat    | unsat  | PASS   |
+| preemption      | request_shutdown during a round is ignored                                     | proof          | unsat    | unsat  | PASS   |
+| preemption      | shutdown() during a live round does not reset state                            | proof          | unsat    | unsat  | PASS   |
+| preemption      | phase stays in the declared ShutdownPhase range                                | proof          | unsat    | unsat  | PASS   |
+| preemption      | no active round is stuck before Complete                                       | reachability   | unsat    | unsat  | PASS   |
+| preemption      | a requested shutdown reaches Complete                                          | witness        | sat      | sat    | PASS   |
+| preemption      | pre-fix: extend_timeout(1s - 14s) shrinks 14s to 1s                            | counterexample | sat      | sat    | PASS   |
+| preemption      | fixed replay: the same call is refused and leaves 14s                          | counterexample | sat      | sat    | PASS   |
+| preemption      | pre-fix: stored budget 14s shrinks to 1s                                       | counterexample | sat      | sat    | PASS   |
+| preemption      | sanity: pre-fix model violates the refusal property                            | sanity         | sat      | sat    | PASS   |
+| preemption      | sanity: off-by-one model violates exact extension                              | sanity         | sat      | sat    | PASS   |
+| retry           | attempts never exceed max_attempts                                             | proof          | unsat    | unsat  | PASS   |
+| retry           | the loop cannot still be running at the cap                                    | proof          | unsat    | unsat  | PASS   |
+| retry           | each executed attempt increments the count by one                              | proof          | unsat    | unsat  | PASS   |
+| retry           | an open circuit does not count as an attempt                                   | proof          | unsat    | unsat  | PASS   |
+| retry           | execute() resets the attempt count (zero cap exits at once)                    | proof          | unsat    | unsat  | PASS   |
+| retry           | a retry loop positive distance to the cap shrinks                              | proof          | unsat    | unsat  | PASS   |
+| retry           | no reachable running state has no enabled loop step                            | reachability   | unsat    | unsat  | PASS   |
+| retry           | all-failure run stops after max_attempts                                       | witness        | sat      | sat    | PASS   |
+| retry           | max_attempts == 0 throws without an attempt                                    | witness        | sat      | sat    | PASS   |
+| retry           | computed backoff is non-decreasing between failures                            | proof          | unsat    | unsat  | PASS   |
+| retry           | computed backoff respects max_delay                                            | proof          | unsat    | unsat  | PASS   |
+| retry           | sleep stays within the jittered delay                                          | proof          | unsat    | unsat  | PASS   |
+| retry           | sleep never exceeds max_delay                                                  | proof          | unsat    | unsat  | PASS   |
+| retry           | default config sleeps 100/200/400/800 ms                                       | witness        | sat      | sat    | PASS   |
+| retry           | known limitation: jittered sleeps are not monotone                             | counterexample | sat      | sat    | PASS   |
+| retry           | known historical bug: calculate_backoff(0) returned 50 ms                      | counterexample | sat      | sat    | PASS   |
+| retry           | fixed calculate_backoff rejects attempt < 1                                    | proof          | unsat    | unsat  | PASS   |
+| retry           | sanity: off-by-one loop exceeds max_attempts                                   | sanity         | sat      | sat    | PASS   |
+| timeout         | remaining time never increases as the clock advances                           | proof          | unsat    | unsat  | PASS   |
+| timeout         | expired is monotone while the operation stays tracked                          | proof          | unsat    | unsat  | PASS   |
+| timeout         | an expired operation reports zero remaining                                    | proof          | unsat    | unsat  | PASS   |
+| timeout         | start sets deadline and reports the requested timeout                          | proof          | unsat    | unsat  | PASS   |
+| timeout         | the watchdog reports an operation at most once                                 | proof          | unsat    | unsat  | PASS   |
+| timeout         | the watchdog reports only expired operations                                   | proof          | unsat    | unsat  | PASS   |
+| timeout         | documented boundary: remaining 0 but not expired                               | witness        | sat      | sat    | PASS   |
+| timeout         | a watchdog pass reports the expired operation once                             | witness        | sat      | sat    | PASS   |
+| timeout         | active count is non-negative and at most max_concurrent                        | proof          | unsat    | unsat  | PASS   |
+| timeout         | count equals accepted starts minus tracked ends                                | proof          | unsat    | unsat  | PASS   |
+| timeout         | next_id stays positive and is returned on acceptance                           | proof          | unsat    | unsat  | PASS   |
+| timeout         | a refused start leaves count and id untouched                                  | proof          | unsat    | unsat  | PASS   |
+| timeout         | an accepted start increments count and returns the old id                      | proof          | unsat    | unsat  | PASS   |
+| timeout         | ending an unknown id is a no-op                                                | proof          | unsat    | unsat  | PASS   |
+| timeout         | balanced start/end pairs return the count to zero                              | reachability   | unsat    | unsat  | PASS   |
+| timeout         | three start/end pairs leave active_count() == 0                                | witness        | sat      | sat    | PASS   |
+| timeout         | refusal at the cap does not grow the active count                              | witness        | sat      | sat    | PASS   |
+| timeout         | child remaining time never exceeds parent remaining time                       | proof          | unsat    | unsat  | PASS   |
+| timeout         | a zero child timeout inherits the parent's remaining time                      | proof          | unsat    | unsat  | PASS   |
+| timeout         | parent and child remaining times only decrease                                 | proof          | unsat    | unsat  | PASS   |
+| timeout         | an expired parent forces the child to expire too                               | proof          | unsat    | unsat  | PASS   |
+| timeout         | pre-fix: child(5000ms) outlives parent(50ms)                                   | counterexample | sat      | sat    | PASS   |
+| timeout         | fixed replay: child is capped at the parent's 50ms                             | counterexample | sat      | sat    | PASS   |
+| timeout         | fixed: zero-timeout child inherits 49ms from a 50ms parent                     | witness        | sat      | sat    | PASS   |
+| timeout         | sanity: refusal-incrementing model breaks the count bound                      | sanity         | sat      | sat    | PASS   |
+| timeout         | sanity: pre-fix model breaks parent propagation                                | sanity         | sat      | sat    | PASS   |
+| memory/pool     | allocated bytes equal the sum of live allocations                              | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | allocated + available equals the block capacity                                | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | allocation sizes, offsets and counters stay in range                           | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | every live allocation lies inside an allocated block                           | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | block offsets cover their live allocations                                     | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | live allocations never overlap                                                 | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | releasing everything returns the whole capacity                                | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | available space is capacity minus live bytes plus holes                        | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | allocate moves exactly the requested bytes                                     | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | deallocate releases the recorded size, not the reported one                    | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | a stale or unknown pointer is a no-op                                          | proof          | unsat    | unsat  | PASS   |
+| memory/pool     | all released: allocated 0, full capacity available                             | witness        | sat      | sat    | PASS   |
+| memory/pool     | double release of an unknown pointer is a no-op                                | witness        | sat      | sat    | PASS   |
+| memory/pool     | historical rewind bug: two live allocations share a range                      | counterexample | sat      | sat    | PASS   |
+| memory/pool     | sanity: rewind model violates non-overlap                                      | sanity         | sat      | sat    | PASS   |
+| memory/pool     | historical caller-size bug: overstated release underflows accounting           | counterexample | sat      | sat    | PASS   |
+| memory/pool     | sanity: caller-size model breaks the allocation sum                            | sanity         | sat      | sat    | PASS   |
+| memory/kvcache  | allocated + free blocks equals total_blocks                                    | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | block counters never leave [0, total_blocks]                                   | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | allocated blocks equal the sequences' held blocks                              | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | used_memory is allocated_blocks * block_memory_size                            | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | request and failure counters stay non-negative                                 | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | a successful allocate moves exactly k blocks                                   | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | eviction moves exactly one block                                               | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | free releases exactly the sequence's blocks (prefix caching on)                | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | free of a missing id is a no-op                                                | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | a refused oversized request changes no counts                                  | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | prefix on: second free of a freed sequence is a no-op                          | witness        | sat      | sat    | PASS   |
+| memory/kvcache  | exhaustion: oversized request is refused, counters conserved                   | witness        | sat      | sat    | PASS   |
+| memory/kvcache  | new counterexample: prefix-off double free exceeds total_blocks                | counterexample | sat      | sat    | PASS   |
+| memory/kvcache  | sanity: prefix-off double free breaks the counter bounds                       | sanity         | sat      | sat    | PASS   |
+| memory/kvcache  | refcount: allocated + free equals total_blocks                                 | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | refcount: allocated equals physically in-use blocks                            | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | refcount: every sequence reference points to an in-use block                   | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | refcount: free count and free-list pushes are consistent                       | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | new counterexample: freeing a fork frees the source's shared block             | counterexample | sat      | sat    | PASS   |
+| memory/kvcache  | sanity: code refcount model breaks holder validity                             | sanity         | sat      | sat    | PASS   |
+| memory/kvcache  | fragmentation: largest free run matches the block layout                       | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | fragmentation: num_free_blocks matches the free blocks                         | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | fragmentation: ratio, average and zero-free case agree                         | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache  | historical fragmentation bug: two free blocks reported as one                  | counterexample | sat      | sat    | PASS   |
+| memory/kvcache  | fixed fragmentation: used/free/free/used reports 32 tokens                     | witness        | sat      | sat    | PASS   |
+| memory/kvcache  | sanity: old fragmentation scan breaks the largest-run invariant                | sanity         | sat      | sat    | PASS   |
+| inference/sched | continuous: sequence counters equal the state sets                             | proof          | unsat    | unsat  | PASS   |
+| inference/sched | continuous: no sequence state skips or is referenced after free                | proof          | unsat    | unsat  | PASS   |
+| inference/sched | continuous: batch and pending sets are disjoint and bounded                    | proof          | unsat    | unsat  | PASS   |
+| inference/sched | continuous: active batch never exceeds max_batch_size                          | proof          | unsat    | unsat  | PASS   |
+| inference/sched | continuous: completion moves the id out of the batch                           | proof          | unsat    | unsat  | PASS   |
+| inference/sched | continuous: free removes every scheduler reference                             | proof          | unsat    | unsat  | PASS   |
+| inference/sched | static: sequence counters equal the state sets                                 | proof          | unsat    | unsat  | PASS   |
+| inference/sched | static: no sequence state skips or is referenced after free                    | proof          | unsat    | unsat  | PASS   |
+| inference/sched | static: batch and pending sets are disjoint and bounded                        | proof          | unsat    | unsat  | PASS   |
+| inference/sched | static: active batch never exceeds max_batch_size                              | proof          | unsat    | unsat  | PASS   |
+| inference/sched | static: completion moves the id out of the batch                               | proof          | unsat    | unsat  | PASS   |
+| inference/sched | static: free removes every scheduler reference                                 | proof          | unsat    | unsat  | PASS   |
+| inference/sched | static: compose does not grow a non-empty cohort                               | proof          | unsat    | unsat  | PASS   |
+| inference/sched | historical static bug: batch stays empty and pending grows                     | counterexample | sat      | sat    | PASS   |
+| inference/sched | fixed static batching admits its first cohort                                  | witness        | sat      | sat    | PASS   |
+| inference/sched | continuous batching refills a completed slot                                   | witness        | sat      | sat    | PASS   |
+| inference/sched | sanity: old static path leaves requests pending                                | sanity         | sat      | sat    | PASS   |
+| inference/sched | decode: reported length equals the BlockManager token count                    | proof          | unsat    | unsat  | PASS   |
+| inference/sched | decode: each token advances by exactly one and stops at max                    | proof          | unsat    | unsat  | PASS   |
+| inference/sched | sanity: old token path never reaches completion                                | sanity         | sat      | sat    | PASS   |
+| inference/sched | historical token bug: 3 calls leave count 0, never finished                    | counterexample | sat      | sat    | PASS   |
+| inference/sched | fixed decode: 3 tokens finish the sequence                                     | witness        | sat      | sat    | PASS   |
+| inference/block | live sequences have unique block-table slots                                   | proof          | unsat    | unsat  | PASS   |
+| inference/block | KV blocks are conserved and never negative                                     | proof          | unsat    | unsat  | PASS   |
+| inference/block | table length is blocks(num_tokens)..blocks(max_tokens)                         | proof          | unsat    | unsat  | PASS   |
+| inference/block | a published table fits its GPU slot                                            | proof          | unsat    | unsat  | PASS   |
+| inference/block | create allocates exactly table blocks                                          | proof          | unsat    | unsat  | PASS   |
+| inference/block | free returns exactly the sequence's blocks                                     | proof          | unsat    | unsat  | PASS   |
+| inference/block | append stays within max_tokens                                                 | proof          | unsat    | unsat  | PASS   |
+| inference/block | freeing everything recovers the slot and KV pools                              | proof          | unsat    | unsat  | PASS   |
+| inference/block | historical slot bug: create reuses a live block-table slot                     | counterexample | sat      | sat    | PASS   |
+| inference/block | sanity: old slot counter double-books an index                                 | sanity         | sat      | sat    | PASS   |
+| inference/block | fixed slot pool reuses the freed index instead of a live one                   | witness        | sat      | sat    | PASS   |
+| inference/block | historical block-table overrun: 3-block table published into 2-block slot      | counterexample | sat      | sat    | PASS   |
+| inference/block | sanity: old forward publication breaks the slot bound                          | sanity         | sat      | sat    | PASS   |
+| inference/block | fixed publication accepts a table that fits its slot                           | witness        | sat      | sat    | PASS   |
+| inference/block | freeing all sequences restores the slot and KV pools                           | witness        | sat      | sat    | PASS   |
+| memory/stream   | prefetch queue: requests = pending + completed                                 | proof          | unsat    | unsat  | PASS   |
+| memory/stream   | prefetch queue: sync_prefetch drains every pending request                     | proof          | unsat    | unsat  | PASS   |
+| memory/stream   | prefetch queue: disabled prefetch is a no-op                                   | proof          | unsat    | unsat  | PASS   |
+| memory/stream   | queue witness: two prefetches then sync clears the queue                       | witness        | sat      | sat    | PASS   |
+| memory/stream   | eviction: fixed path frees at least the requested blocks                       | proof          | unsat    | unsat  | PASS   |
+| memory/stream   | eviction: fixed path keeps free in [0, total]                                  | proof          | unsat    | unsat  | PASS   |
+| memory/stream   | sanity: old eviction breaks the request guarantee                              | sanity         | sat      | sat    | PASS   |
+| memory/stream   | historical eviction bug: requesting 1 block with no weights frees 0            | counterexample | sat      | sat    | PASS   |
+| memory/stream   | fixed eviction witness: whole-sequence overshoot frees 3 for a 1-block request | witness        | sat      | sat    | PASS   |
+| memory/stream   | should_evict_async matches free/total < 10%                                    | proof          | unsat    | unsat  | PASS   |
+| memory/stream   | threshold witness: 0/8 free requests eviction                                  | witness        | sat      | sat    | PASS   |
 
 ## Limitations
 
@@ -523,9 +663,31 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   (the prefix-sharing tests call `merge_prefix_blocks()` directly), so they
   should be reproduced with the real allocator before being treated as live
   production defects.
-- **Deadlock checks are structural.** The timeout, accounting and memory models
-  contain no blocking transitions, so no liveness/deadlock query is claimed for
-  them.
+- **Scheduler scope.** 3 sequence ids and a max batch of 2; the pending queue is
+  a set rather than FIFO, `Waiting` is never stored by `states_`, `Evicted` is
+  only the unseen-id answer, and there is no reset method in the class. Compose
+  may choose any admissible Running ids (the code takes the FIFO front) and the
+  token model assumes `BlockManager::append_tokens` succeeds. Threads, CUDA
+  streams and the actual `forward_batch` launch are out of scope.
+- **BlockManager scope.** 2 block-table slots, 3 sequence ids and 4 KV blocks;
+  a create whose blocks do not fit the KV pool is disabled rather than modelled
+  as a throwing rollback. The normal create-from-`max_tokens` lifecycle makes
+  append table growth unreachable, which is what the model checks; slot reuse is
+  any free slot rather than the exact LIFO `free_indices_.back()`. The real
+  `cudaMemcpyAsync`/event path is not modelled -- the model checks the length
+  guard that protects the slot, not device memory.
+- **StreamingCache scope.** The queue is a counter; eviction tracks free/
+  allocated blocks, not sequence identities or importance ordering, and a fixed
+  eviction can overshoot the request because whole sequences are freed. The 10%
+  threshold is modelled as `10*free < total` for integer block counts; negative
+  `num_tokens_ahead` and the exact float rounding are not modelled.
+- **No reset API.** None of `Scheduler`, `BlockManager` or
+  `StreamingCacheManager` exposes a `reset()`. The models prove the equivalent
+  empty/all-freed recovery instead (counters zero, KV and slot pools restored,
+  queue drained); they do not invent a reset transition that the code lacks.
+- **Deadlock checks are structural.** The timeout, accounting, memory and
+  inference models contain no blocking transitions, so no liveness/deadlock
+  query is claimed for them.
   The preemption stuck check proves guard coverage of the abstract worker; the
   retry loop checks prove the loop always has an enabled step and that the
   ranking measure decreases. None of this models lock acquisition, thread
@@ -540,19 +702,22 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 
 ## Files
 
-| File                    | Purpose                                                                                                                                |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `pyproject.toml`        | uv project: `z3-solver` dependency, `ruff`/`ty` dev group, `target-version = "py312"`, `[tool.ty.environment] python-version = "3.12"` |
-| `uv.lock`               | locked interpreter-facing dependency set                                                                                               |
-| `verify.py`             | single entry point; result table, traces, summary, exit status                                                                         |
-| `formal/bmc.py`         | bounded-model-checking core, query helpers, trace rendering                                                                            |
-| `formal/preemption.py`  | `ShutdownCoordinator::extend_timeout` model and checks                                                                                 |
-| `formal/retry.py`       | `retry_executor` attempt-bound and delay models                                                                                        |
-| `formal/timeout_ctx.py` | `timeout_context` / `timeout_manager` models                                                                                           |
-| `formal/memory_pool.py` | `MemoryPool` bump allocation and accounting models                                                                                     |
-| `formal/kv_cache.py`    | `KVCacheAllocator` block counts, ref counts and fragmentation scan                                                                     |
-| `README.md`             | this document                                                                                                                          |
+| File                            | Purpose                                                                                                                                |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `pyproject.toml`                | uv project: `z3-solver` dependency, `ruff`/`ty` dev group, `target-version = "py312"`, `[tool.ty.environment] python-version = "3.12"` |
+| `uv.lock`                       | locked interpreter-facing dependency set                                                                                               |
+| `verify.py`                     | single entry point; result table, traces, summary, exit status                                                                         |
+| `formal/bmc.py`                 | bounded-model-checking core, query helpers, trace rendering                                                                            |
+| `formal/preemption.py`          | `ShutdownCoordinator::extend_timeout` model and checks                                                                                 |
+| `formal/retry.py`               | `retry_executor` attempt-bound and delay models                                                                                        |
+| `formal/timeout_ctx.py`         | `timeout_context` / `timeout_manager` models                                                                                           |
+| `formal/memory_pool.py`         | `MemoryPool` bump allocation and accounting models                                                                                     |
+| `formal/kv_cache.py`            | `KVCacheAllocator` block counts, ref counts and fragmentation scan                                                                     |
+| `formal/inference_scheduler.py` | `Scheduler` sequence/batch/token state machines                                                                                        |
+| `formal/inference_block.py`     | `BlockManager` slot and block-table accounting                                                                                         |
+| `formal/streaming_cache.py`     | `StreamingCacheManager` prefetch/eviction counters                                                                                     |
+| `README.md`                     | this document                                                                                                                          |
 
 To re-generate the result table after changing a model, run
 `uv run python verify.py`; the table above was copied from its output. The
-recorded run took about 12.5 s on the machine used for this prototype.
+recorded run took about 25 s on the machine used for this prototype.
