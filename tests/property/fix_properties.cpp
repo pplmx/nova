@@ -15,12 +15,16 @@
 #include <cuda/algo/flash_attention.h>
 #include <cuda/algo/sample_sort.h>
 #include <cuda/algo/segmented_sort.h>
+#include <cuda/algo/spmv.h>
 #include <cuda/algo/sort.h>
+#include <cuda/async/async_copy.h>
 #include <cuda/async/pinned_memory.h>
 #include <cuda/async/stream_manager.h>
 #include <cuda/benchmark/benchmark.h>
 #include <cuda/checkpoint/checkpoint_manager.h>
 #include <cuda/comm/comm_error_recovery.h>
+#include <cuda/device/error.h>
+#include <cuda/distributed/matmul.h>
 #include <cuda/error/cublas_error.hpp>
 #include <cuda/error/cuda_error.hpp>
 #include <cuda/error/degrade.hpp>
@@ -34,6 +38,7 @@
 #include <cuda/graph/csr_graph.h>
 #include <cuda/graph/pagerank.h>
 #include <cuda/inference/beam_search.h>
+#include <cuda/inference/block_manager.h>
 #include <cuda/inference/scheduler.h>
 #include <cuda/inference/speculative_decoding.h>
 #include <cuda/memory/buffer-inl.h>
@@ -42,6 +47,8 @@
 #include <cuda/memory/memory_pool.h>
 #include <cuda/neural/matmul.h>
 #include <cuda/neural/tensor_parallel_attention.h>
+#include <cuda/neural/layer_norm.h>
+#include <cuda/neural/softmax.h>
 #include <cuda/quantize/fp8_types.hpp>
 #include <cuda/memory_error/memory_error_handler.h>
 #include <cuda/memory_opt/memory_optimizer.h>
@@ -50,6 +57,7 @@
 #include <cuda/nccl/nccl_types.h>
 #include <cuda/nccl/nccl_validation.h>
 #include <cuda/neural/loss/loss_functions.h>
+#include <cuda/neural/fusion/fused_matmul_bias_act.h>
 #include <cuda/neural/fusion/kernel_fusion.h>
 #include <cuda/neural/optimizers/optimizers.h>
 #include <cuda/neural/sync_batch_norm.h>
@@ -58,6 +66,7 @@
 #include <cuda/numeric/numeric.h>
 #include <cuda/observability/bandwidth_tracker.h>
 #include <cuda/observability/kernel_stats.h>
+#include <cuda/observability/occupancy_analyzer.h>
 #include <cuda/observability/timeline.h>
 #include <cuda/performance/autotuner.h>
 #include <cuda/performance/bandwidth/cache_analyzer.h>
@@ -76,8 +85,10 @@
 #include <cuda/pipeline/stage_balance.h>
 #include <cuda/preemption/preemption_handler.h>
 #include <cuda/production/l2_persistence.h>
+#include <cuda/production/error_injection.h>
 #include <cuda/production/graph_executor.h>
 #include <cuda/production/health_metrics.h>
+#include <cuda/quantize/fp8_gemm.hpp>
 #include <cuda/quantize/benchmark.hpp>
 #include <cuda/quantize/calibrator.hpp>
 #include <cuda/quantize/fp8_types.hpp>
@@ -92,6 +103,7 @@
 #include <cuda/tools/bank_conflict_analyzer.h>
 #include <cuda/tools/timeline_visualizer.h>
 #include <cuda/topology/topology_map.h>
+#include <convolution/conv2d.h>
 #include <image/gaussian_blur.h>
 #include <image/morphology.h>
 #include <parallel/histogram.h>
@@ -120,6 +132,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -2534,6 +2547,7 @@ namespace {
 
     using FailAllocations = InjectionArm<cuda_test::fail_allocation_after, cuda_test::stop_failing_allocations>;
     using FailEvents = InjectionArm<cuda_test::fail_event_after, cuda_test::stop_failing_events>;
+    using FailStreams = InjectionArm<cuda_test::fail_stream_after, cuda_test::stop_failing_streams>;
     using FailAsyncCopies = InjectionArm<cuda_test::fail_memcpy_after, cuda_test::stop_failing_memcpys>;
     using FailAsyncFills = InjectionArm<cuda_test::fail_memset_after, cuda_test::stop_failing_memsets>;
     using FailHostAllocations = InjectionArm<cuda_test::fail_host_allocation_after, cuda_test::stop_failing_host_allocations>;
@@ -6103,6 +6117,920 @@ namespace {
         return completed;
     }
 
+    // A deadlock cannot be observed by a case that would itself hang, so the properties that
+    // drive a lock-holding callback run the call on a worker thread and abandon it after a
+    // deadline. A regression is then reported as a failure instead of stopping the suite.
+    bool CompletesWithin(const std::atomic<bool>& done, std::chrono::seconds budget) {
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        while (!done.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return done.load();
+    }
+
+    // 0a5e195a2d: run_concurrent_stream_test() allocated one buffer per stream in a loop and freed
+    // them in a second loop after every stream had been synchronized. A cudaMalloc that failed part
+    // way through -- or a synchronize() that threw -- left every buffer taken before it with no
+    // owner, because the free loop was never reached. Each buffer now has a unique_ptr owner, which
+    // releases it on every way out. The failing allocation index is randomized.
+    bool ConcurrentStreamTestReleasesTheBuffersItAlreadyTook(RandomGenerator& gen) {
+        cuda::production::StressTestConfig config;
+        config.max_concurrent_streams = gen.Uniform<size_t>(3, 8);
+        config.allocation_size = gen.Uniform<size_t>(1 << 10, 1 << 20);
+        const int failing_allocation = gen.Uniform<int>(1, static_cast<int>(config.max_concurrent_streams) - 1);
+
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAllocations arm(failing_allocation);
+            try {
+                (void)cuda::production::run_concurrent_stream_test(config);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_allocations = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live_allocations == 0;
+    }
+
+    // c8eb35cd74: Profiler::start_timer() created two events and only then inserted the timer into
+    // a map, and stop_timer() was the only place that destroyed them. Failing the second create
+    // leaked the first. The events are carried by a guard until the map insert has taken over.
+    bool ProfilerStartTimerReleasesItsEventsWhenACreateFails(RandomGenerator& gen) {
+        cuda::performance::Profiler& profiler = cuda::performance::Profiler::instance();
+        profiler.enable();
+        const std::string name = "prop-profiler-leak-" + std::to_string(gen.Uniform<int>(0, 1 << 20));
+        const int failing_create = gen.Uniform<int>(0, 1);
+
+        bool threw = false;
+        cuda_test::reset_event_count();
+        {
+            FailEvents arm(failing_create);
+            try {
+                profiler.start_timer(name.c_str());
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_events = cuda_test::live_event_count();
+        cuda_test::reset_event_count();
+        return threw && live_events == 0;
+    }
+
+    // 427550b03b: SyncBatchNorm declared defaulted moves while owning nine cudaMalloc'd buffers
+    // that its destructor frees. A defaulted move copies the pointers and leaves the source
+    // untouched, so both objects owned the same device memory and both destructors freed it. The
+    // moves are deleted rather than hand-written; a layer still constructs and destroys normally.
+    bool SyncBatchNormOwnsItsDeviceBuffersExclusively(RandomGenerator& gen) {
+        using cuda::neural::SyncBatchNorm;
+
+        if (::std::is_copy_constructible_v<SyncBatchNorm> || ::std::is_copy_assignable_v<SyncBatchNorm>) {
+            return false;
+        }
+        if (::std::is_move_constructible_v<SyncBatchNorm> || ::std::is_move_assignable_v<SyncBatchNorm>) {
+            return false;
+        }
+
+        const int num_features = gen.Uniform<int>(1, 32);
+        cuda_test::reset_allocation_count();
+        {
+            SyncBatchNorm layer(num_features);
+            (void)layer;
+        }
+        const int live_allocations = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return live_allocations == 0;
+    }
+
+    // 6b99435a48: initialize() created two streams and only then set initialized_, while shutdown()
+    // begins with `if (!initialized_) return;`. A failure between the creations therefore left the
+    // global stream alive with no way to reach it. The acquisitions now release what they took
+    // before re-raising. The failing create is randomized.
+    bool MultiNodeInitializeReleasesTheStreamItAlreadyCreated(RandomGenerator& gen) {
+        cuda::multinode::MultiNodeContext& context = cuda::multinode::MultiNodeContext::instance();
+        if (context.is_initialized()) {
+            context.shutdown();
+        }
+        const int failing_create = gen.Uniform<int>(0, 1);
+
+        bool threw = false;
+        cuda_test::reset_stream_count();
+        {
+            FailStreams arm(failing_create);
+            try {
+                context.initialize(cuda::multinode::MultiNodeContext::NodeConfig {});
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_streams = cuda_test::live_stream_count();
+        const bool initialized = context.is_initialized();
+        cuda_test::reset_stream_count();
+        if (initialized) {
+            context.shutdown();
+        }
+        return threw && !initialized && live_streams == 0;
+    }
+
+    // 1e8dfc9d26: ShutdownCoordinator::shutdown() reset phase and the two completion flags but
+    // left checkpoint_callback and stage_callback in place. Those are caller-supplied and usually
+    // capture something that dies with the caller's scope, so a later shutdown round invoked a
+    // dangling std::function (ASan reports stack-use-after-return). shutdown() drops both, so a
+    // fresh round has no callbacks.
+    bool ShutdownCoordinatorDropsItsCallbacksOnShutdown(RandomGenerator& gen) {
+        using nova::preemption::ShutdownConfig;
+        using nova::preemption::ShutdownCoordinator;
+        using nova::preemption::ShutdownPhase;
+
+        ShutdownConfig config;
+        config.checkpoint_on_shutdown = true;
+        config.max_checkpoint_retries = gen.Uniform<int>(1, 5);
+        ShutdownCoordinator& coordinator = ShutdownCoordinator::instance();
+
+        int checkpoint_invocations = 0;
+        int stage_invocations = 0;
+        coordinator.initialize(config);
+        coordinator.set_checkpoint_callback([&checkpoint_invocations] {
+            ++checkpoint_invocations;
+            return true;
+        });
+        coordinator.set_stage_callback([&stage_invocations](ShutdownPhase) { ++stage_invocations; });
+        coordinator.shutdown();
+
+        // A second round must not see the callbacks the first round registered: invoking the
+        // checkpoint callback would report a save that will not happen, and the stage callback
+        // would run a function whose captures the caller has dropped.
+        coordinator.initialize(config);
+        const bool checkpoint_claimed = coordinator.checkpoint_coordinated();
+        const int stages_after = stage_invocations;
+        coordinator.shutdown();
+        return !checkpoint_claimed && checkpoint_invocations == 0 && stages_after == 0;
+    }
+
+    // 02a9f6ef92: benchmark_fp8_quantization() allocated d_data, then d_quantized, then a host
+    // vector, each step checked, and freed the two device buffers only at the end. A failure after
+    // the first cudaMalloc stranded it, because the free was never reached -- and this benchmark
+    // exists to run on a busy device. Both buffers are owned by a guard now.
+    bool QuantizationBenchmarkReleasesItsBuffersWhenALaterAllocationFails(RandomGenerator& gen) {
+        using nova::quantize::benchmark::QuantizationBenchmark;
+
+        QuantizationBenchmark::Config config;
+        config.warmup_runs = 0;
+        config.benchmark_runs = 1;
+        config.verify_accuracy = false;
+        QuantizationBenchmark benchmark(config);
+        const size_t size = gen.Uniform<size_t>(1, 1024);
+        std::vector<float> data(size);
+        for (float& value : data) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            // The first cudaMalloc is d_data; the second is d_quantized. Failing the second is the
+            // case whose old body stranded d_data.
+            FailAllocations arm(1);
+            try {
+                (void)benchmark.benchmark_fp8_quantization(data);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_allocations = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live_allocations == 0;
+    }
+
+    // 23f059a98c: LayerNormResult's constructor made three host arrays with new[] and three device
+    // buffers with cudaMalloc, without a guard. A throwing constructor does not run its destructor,
+    // so everything taken before the failure had no owner. The body now calls clear() and rethrows.
+    bool LayerNormResultConstructorReleasesHostArraysWhenALaterOneFails(RandomGenerator& gen) {
+        const int size = gen.Uniform<int>(1, 256);
+        const int failing_allocation = gen.Uniform<int>(0, 1);
+
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        cuda_test::reset_live_host_allocation_count();
+        {
+            FailHostAllocations arm(failing_allocation);
+            try {
+                cuda::neural::LayerNormResult result(size);
+                (void)result;
+            } catch (const ::std::bad_alloc&) {
+                threw = true;
+            }
+        }
+        const int live_host = cuda_test::live_host_allocation_count();
+        const int live_device = cuda_test::live_allocation_count();
+        cuda_test::reset_live_host_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live_host == 0 && live_device == 0;
+    }
+
+    // 3df6416476: MemoryPool's constructor filled the pool with max_blocks cudaMalloc'd blocks in a
+    // loop. If a later allocation failed, CUDA_CHECK threw out of the constructor -- which does not
+    // run the destructor -- so every block already taken leaked. The loop now releases what it took
+    // and rethrows.
+    bool MemoryPoolConstructorReleasesBlocksWhenAPreallocationFails(RandomGenerator& gen) {
+        cuda::memory::MemoryPool::Config config;
+        config.block_size = static_cast<size_t>(gen.Uniform<int>(1 << 16, 1 << 19));
+        config.max_blocks = static_cast<size_t>(gen.Uniform<int>(3, 6));
+        config.preallocate = true;
+        const int failing_allocation = gen.Uniform<int>(1, 2);
+
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAllocations arm(failing_allocation);
+            try {
+                cuda::memory::MemoryPool pool(config);
+                (void)pool;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_allocations = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live_allocations == 0;
+    }
+
+    // 8ad8d479c6: ScopedTimelineEvent closes an event in its destructor by calling end_event(), and
+    // it declared no special members, so the compiler generated a copy. Every copy pops the
+    // exporter's open-event stack once, closing records that belong to other scopes and leaving
+    // mismatched durations with no error anywhere. The copy operations are deleted now.
+    bool ScopedTimelineEventIsExclusiveToItsScope(RandomGenerator& gen) {
+        using cuda::observability::ScopedTimelineEvent;
+        using cuda::observability::TimelineExporter;
+
+        if (::std::is_copy_constructible_v<ScopedTimelineEvent> || ::std::is_copy_assignable_v<ScopedTimelineEvent>) {
+            return false;
+        }
+
+        TimelineExporter& exporter = TimelineExporter::instance();
+        exporter.clear();
+        const int scopes = gen.Uniform<int>(1, 4);
+        for (int i = 0; i < scopes; ++i) {
+            const std::string name = "prop-scoped-timeline-" + std::to_string(i) + "-" + std::to_string(gen.Uniform<int>(0, 1 << 20));
+            ScopedTimelineEvent scoped(name.c_str(), "prop");
+        }
+        const size_t recorded = exporter.event_count();
+        exporter.clear();
+        return recorded == static_cast<size_t>(scopes);
+    }
+
+    // c9c6bbb063: ScopedKernelTiming owns two CUDA events and destroys both in its destructor, and
+    // it declared no copy or move operations. The generated copy made two objects own the same two
+    // handles, and both destructors destroyed them. Copy is deleted and moving is refused because
+    // the timing is recorded when the object dies.
+    bool ScopedKernelTimingIsExclusiveToItsScope(RandomGenerator& gen) {
+        using cuda::observability::KernelStatsCollector;
+        using cuda::observability::ScopedKernelTiming;
+
+        if (::std::is_copy_constructible_v<ScopedKernelTiming> || ::std::is_copy_assignable_v<ScopedKernelTiming>) {
+            return false;
+        }
+
+        KernelStatsCollector collector;
+        const int scopes = gen.Uniform<int>(1, 3);
+        cuda_test::reset_event_count();
+        for (int i = 0; i < scopes; ++i) {
+            const std::string name = "prop-scoped-timing-" + std::to_string(i) + "-" + std::to_string(gen.Uniform<int>(0, 1 << 20));
+            ScopedKernelTiming timing(name.c_str(), collector);
+        }
+        const int live_events = cuda_test::live_event_count();
+        cuda_test::reset_event_count();
+        return live_events == 0;
+    }
+
+    // 79bc8cf7fb: MultiHeadAttention owns three cudaMalloc'd buffers and cudaFree()s them in its
+    // destructor, but it declared none of the special members. The generated copy shared all three
+    // pointers, so whichever object died second freed memory already gone. Copy and move are
+    // deleted now; the constructor still accepts its configuration.
+    bool MultiHeadAttentionOwnsItsDeviceBuffersExclusively(RandomGenerator& gen) {
+        using cuda::neural::transformer::MultiHeadAttention;
+        using cuda::neural::transformer::MultiHeadAttentionConfig;
+
+        if (::std::is_copy_constructible_v<MultiHeadAttention> || ::std::is_copy_assignable_v<MultiHeadAttention>) {
+            return false;
+        }
+        if (::std::is_move_constructible_v<MultiHeadAttention> || ::std::is_move_assignable_v<MultiHeadAttention>) {
+            return false;
+        }
+
+        MultiHeadAttentionConfig config;
+        config.num_heads = gen.Uniform<int>(1, 8);
+        config.head_dim = gen.Uniform<int>(4, 64);
+        config.dropout_rate = static_cast<float>(gen.UniformFloat<double>(0.0, 0.2));
+        MultiHeadAttention attention(config);
+        return attention.get_num_heads() == config.num_heads && attention.get_head_dim() == config.head_dim;
+    }
+
+    // 8966b2a067: PositionalEncoding owns a cudaMalloc'd encoding buffer and FusedMatmulBiasAct
+    // owns the cuBLAS handles its destructor destroys, and neither declared copy or move control,
+    // so a copy shared a handle that both destructors then released. Both are move- and
+    // copy-deleted now. PositionalEncoding is also constructed, because its constructor is where
+    // the encoding buffer is acquired.
+    bool PositionalEncodingAndFusedMatmulOwnTheirHandlesExclusively(RandomGenerator& gen) {
+        using cuda::neural::fusion::FusedMatmulBiasAct;
+        using cuda::neural::transformer::PositionalEncoding;
+        using cuda::neural::transformer::PositionalEncodingConfig;
+        using cuda::neural::transformer::PositionalEncodingType;
+
+        if (::std::is_copy_constructible_v<PositionalEncoding> || ::std::is_copy_assignable_v<PositionalEncoding> || ::std::is_move_constructible_v<PositionalEncoding>
+            || ::std::is_move_assignable_v<PositionalEncoding>) {
+            return false;
+        }
+        if (::std::is_copy_constructible_v<FusedMatmulBiasAct> || ::std::is_copy_assignable_v<FusedMatmulBiasAct> || ::std::is_move_constructible_v<FusedMatmulBiasAct>
+            || ::std::is_move_assignable_v<FusedMatmulBiasAct>) {
+            return false;
+        }
+
+        PositionalEncodingConfig config;
+        config.type = gen.Uniform<int>(0, 1) == 0 ? PositionalEncodingType::Sinusoidal : PositionalEncodingType::Learned;
+        config.max_seq_len = gen.Uniform<int>(1, 64);
+        config.embed_dim = gen.Uniform<int>(4, 32);
+        PositionalEncoding encoding(config);
+        return encoding.get_dropout() == config.dropout_rate;
+    }
+
+    // 79c6bc469a: async_copy_from_pinned() and async_copy_to_pinned() took an offset and a count
+    // and formed `pinned.data() + offset` for count elements, without checking the pair fits in the
+    // pinned buffer. Both were only ever called at offset 0 with count equal to the full buffer.
+    // An out-of-range span read or wrote host memory outside the allocation, and the copy itself
+    // succeeds, so nothing reported it. The bound is checked now; the in-range path still honours
+    // the offset.
+    bool PinnedCopyHelpersRefuseOutOfRangeSpans(RandomGenerator& gen) {
+        const size_t size = gen.Uniform<size_t>(8, 128);
+        auto pinned = cuda::async::make_pinned<int>(size);
+        cuda::memory::Buffer<int> device(size + 16);  // headroom so a mutated, unchecked span stays inside this allocation
+        if (pinned.data() == nullptr || device.data() == nullptr) {
+            return false;
+        }
+
+        const size_t offset = gen.Uniform<size_t>(0, size - 1);
+        const size_t overshoot = gen.Uniform<size_t>(1, 8);
+        const size_t too_long_count = size - offset + overshoot;
+        const size_t past_the_end_offset = size + gen.Uniform<size_t>(0, 4);
+
+        bool from_rejected = false;
+        bool to_rejected = false;
+        try {
+            cuda::async::async_copy_from_pinned(device.data(), pinned, offset, too_long_count, 0);
+        } catch (const ::std::invalid_argument&) {
+            from_rejected = true;
+        } catch (...) {
+            // A regression that drops the bound check copies out of range instead: the CUDA call
+            // then fails. The property fails either way, but the error state must not be left
+            // pending for the next property to read.
+            (void)cudaGetLastError();
+        }
+        try {
+            cuda::async::async_copy_to_pinned(pinned, device.data(), offset, too_long_count, 0);
+        } catch (const ::std::invalid_argument&) {
+            to_rejected = true;
+        } catch (...) {
+            (void)cudaGetLastError();
+        }
+        if (!from_rejected || !to_rejected) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        bool past_the_end_rejected = false;
+        try {
+            cuda::async::async_copy_from_pinned(device.data(), pinned, past_the_end_offset, 1, 0);
+        } catch (const ::std::invalid_argument&) {
+            past_the_end_rejected = true;
+        } catch (...) {
+            (void)cudaGetLastError();
+            past_the_end_rejected = true;
+        }
+        if (!past_the_end_rejected) {
+            return false;
+        }
+
+        for (size_t i = 0; i < size; ++i) {
+            pinned.data()[i] = static_cast<int>(i * 3);
+        }
+        const size_t in_range_offset = gen.Uniform<size_t>(0, size - 1);
+        const size_t in_range_count = gen.Uniform<size_t>(1, size - in_range_offset);
+        cuda::async::async_copy_from_pinned(device.data(), pinned, in_range_offset, in_range_count, 0);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<int> copied(in_range_count);
+        if (cudaMemcpy(copied.data(), device.data(), in_range_count * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (copied.front() != static_cast<int>(in_range_offset * 3) || copied.back() != static_cast<int>((in_range_offset + in_range_count - 1) * 3)) {
+            return false;
+        }
+
+        // And the reverse direction's in-range path, to show the bound rejects only bad spans.
+        cuda::async::async_copy_to_pinned(pinned, device.data(), in_range_offset, in_range_count, 0);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return pinned.data()[in_range_offset] == static_cast<int>(in_range_offset * 3);
+    }
+
+    // da764aedb9: both convolution kernel loops walk -half..+half, which covers (2*half+1)^2
+    // entries while the buffer holds size*size. Those agree for an odd size; for an even one the
+    // walk is one row and one column longer than the buffer, so a 4x4 kernel read past its end.
+    // A non-positive size was accepted too, and a zero sigma gave every Gaussian weight NaN. All
+    // three are refused now.
+    bool ConvolutionRefusesAnEvenOrNonPositiveKernelSize(RandomGenerator& gen) {
+        const size_t width = gen.Uniform<size_t>(4, 16);
+        const size_t height = gen.Uniform<size_t>(4, 16);
+        cuda::memory::Buffer<float> input(width * height);
+        cuda::memory::Buffer<float> output(width * height);
+        // Large enough that an even kernel size, if it were accepted, would still read inside this
+        // buffer instead of faulting the mutation run: the property checks the refusal, not the
+        // fault the old implementation would have produced on a tight buffer.
+        cuda::memory::Buffer<float> kernel(64);
+
+        const int even_size = 2 * gen.Uniform<int>(1, 3);
+        try {
+            cuda::algo::convolve2D(input, output, kernel, width, height, even_size);
+            return false;
+        } catch (const ::std::invalid_argument&) {}
+
+        const int non_positive_size = gen.Uniform<int>(0, 1) == 0 ? 0 : -gen.Uniform<int>(1, 2);
+        try {
+            cuda::algo::convolve2D(input, output, kernel, width, height, non_positive_size);
+            return false;
+        } catch (const ::std::invalid_argument&) {}
+
+        try {
+            cuda::algo::createGaussianKernel(kernel, 3, gen.Uniform<int>(0, 1) == 0 ? 0.0f : -1.0f);
+            return false;
+        } catch (const ::std::invalid_argument&) {}
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // 98badc00f9: the SpMV entries take their sizes as ints and used them where a size_t is
+    // expected, so a negative extent became a larger request: multiply_csc asked to zero 2^64-4
+    // bytes, and multiply_csr clamped the block count to one and launched a kernel whose only
+    // threads all failed `row < num_rows`, leaving y untouched. A negative extent is refused now.
+    bool SpmvRefusesANegativeExtent(RandomGenerator& gen) {
+        using cuda::algo::spmv::Format;
+
+        const int negative_rows = -gen.Uniform<int>(1, 1024);
+        const int negative_cols = -gen.Uniform<int>(1, 1024);
+        const auto rejects = [](auto&& call) {
+            try {
+                call();
+            } catch (const ::std::invalid_argument&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+            return false;
+        };
+
+        if (!rejects([&] { cuda::algo::spmv::multiply_csr<float>(nullptr, nullptr, nullptr, nullptr, nullptr, negative_rows); })) {
+            return false;
+        }
+        if (!rejects([&] { cuda::algo::spmv::multiply_csc<float>(nullptr, nullptr, nullptr, nullptr, nullptr, negative_rows, 4); })) {
+            return false;
+        }
+        if (!rejects([&] { cuda::algo::spmv::multiply_csc<float>(nullptr, nullptr, nullptr, nullptr, nullptr, 4, negative_cols); })) {
+            return false;
+        }
+        if (!rejects([&] { cuda::algo::spmv::multiply<float>(nullptr, nullptr, nullptr, nullptr, nullptr, negative_rows, Format::CSR); })) {
+            return false;
+        }
+        if (!rejects([&] { cuda::algo::spmv::multiply<float>(nullptr, nullptr, nullptr, nullptr, nullptr, negative_rows, Format::CSC); })) {
+            return false;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // 49e145fc01: FP8E5M2GEMM::forward shared FP8GEMM::forward's geometry and was the entry left
+    // out when that one gained its dimension check: m or n at zero asked for a zero-sized grid,
+    // and the rejection was printed rather than raised. multiply_csr, immediately beside a
+    // multiply_csc that already clamps, sized its grid as ceil(num_rows / block_size), so an empty
+    // matrix turned a request that should do nothing into "invalid configuration argument". Both
+    // ends are fixed: the FP8 entry refuses, the SpMV entry absorbs.
+    bool Fp8E5M2RejectsEmptyDimensionsAndSpmvAbsorbsThem(RandomGenerator& gen) {
+        nova::quantize::FP8E5M2GEMM::Config config;
+        config.scale_a = static_cast<float>(gen.UniformFloat<double>(0.5, 2.0));
+        config.scale_b = static_cast<float>(gen.UniformFloat<double>(0.5, 2.0));
+        config.scale_out = static_cast<float>(gen.UniformFloat<double>(0.5, 2.0));
+        const nova::quantize::FP8E5M2* null_input = nullptr;
+        float* null_output = nullptr;
+        const auto rejects = [&](int m, int k, int n) {
+            try {
+                nova::quantize::FP8E5M2GEMM::forward(null_input, null_input, null_output, m, k, n, config, nullptr);
+            } catch (const ::std::invalid_argument&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+            return false;
+        };
+        if (!rejects(0, 4, 4) || !rejects(4, 0, 4) || !rejects(4, 4, 0) || !rejects(-1, 4, 4)) {
+            return false;
+        }
+
+        try {
+            cuda::algo::spmv::multiply_csr<float>(nullptr, nullptr, nullptr, nullptr, nullptr, 0);
+        } catch (...) {
+            return false;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // 277e0597a3: both grid dimensions of FP8GEMM::forward came from m and n, so either at zero
+    // asked for a zero-sized grid. CUDA rejects it and the only reaction was an fprintf, after
+    // which the function returned normally; backward() had the same two launches and no check at
+    // all. A negative dimension went into dim3's unsigned constructor. Both entries name all three
+    // dimensions now.
+    bool Fp8GemmRefusesNonPositiveDimensions(RandomGenerator& gen) {
+        nova::quantize::FP8GEMM::Config config;
+        config.scale_a = static_cast<float>(gen.UniformFloat<double>(0.5, 2.0));
+        const nova::quantize::FP8E4M3* null_input = nullptr;
+        float* null_output = nullptr;
+        const auto rejects_forward = [&](int m, int k, int n) {
+            try {
+                nova::quantize::FP8GEMM::forward(null_input, null_input, null_output, m, k, n, config, nullptr);
+            } catch (const ::std::invalid_argument&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+            return false;
+        };
+        const auto rejects_backward = [&](int m, int k, int n) {
+            try {
+                nova::quantize::FP8GEMM::backward(null_input, null_input, null_input, null_output, null_output, m, k, n, config, nullptr);
+            } catch (const ::std::invalid_argument&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+            return false;
+        };
+
+        const int bad_m = gen.Uniform<int>(0, 1) == 0 ? 0 : -gen.Uniform<int>(1, 4);
+        const int bad_n = gen.Uniform<int>(0, 1) == 0 ? 0 : -gen.Uniform<int>(1, 4);
+        if (!rejects_forward(bad_m, 4, 4) || !rejects_forward(4, 4, bad_n)) {
+            return false;
+        }
+        if (!rejects_backward(0, 4, 4) || !rejects_backward(4, 0, 4)) {
+            return false;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // a59d00ddb3: the optimizer device kernels sized their grid as ceil(n / block) with no lower
+    // bound on n, so n == 0 asked for a zero-block launch, which CUDA rejects and CUDA_CHECK turned
+    // into an exception. Updating zero parameters is an ordinary request -- an empty tensor, a
+    // filtered parameter list -- and must do nothing.
+    bool AdamWUpdateWithNoElementsIsANoOp(RandomGenerator& gen) {
+        using namespace cuda::neural::optimizers;
+
+        OptimizerConfig config;
+        config.learning_rate = gen.UniformFloat<float>(0.01f, 0.2f);
+        config.weight_decay = 0.0f;
+        AdamWOptimizer optimizer(config);
+        const int step = gen.Uniform<int>(1, 100);
+
+        try {
+            optimizer.step(nullptr, nullptr, 0, step);
+        } catch (...) {
+            return false;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // e2f8c055be: SyncBatchNorm::forward_inference computed its element count and both grids from
+    // batch_size and spatial_size with no validation, and neither launch was checked: a zero
+    // extent left a sticky rejection for some later, unrelated CUDA call to read. The sibling
+    // entries all refuse a non-positive extent; this one does now too, and reads its launch errors.
+    bool SyncBatchNormForwardInferenceRefusesANonPositiveExtent(RandomGenerator& gen) {
+        cuda::neural::SyncBatchNorm batch_norm(gen.Uniform<int>(1, 8));
+        cuda::memory::Buffer<float> input(64);
+        cuda::memory::Buffer<float> output(64);
+        const auto rejects = [&](int batch_size, int spatial_size) {
+            try {
+                batch_norm.forward_inference(input.data(), output.data(), batch_size, spatial_size, nullptr);
+            } catch (const ::std::invalid_argument&) {
+                return true;
+            } catch (...) {
+                return false;
+            }
+            return false;
+        };
+
+        if (!rejects(0, 8) || !rejects(4, 0) || !rejects(-gen.Uniform<int>(1, 4), 8)) {
+            return false;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // f1979d52: add_gradient() reset the accumulator whenever `step` differed from current_step_,
+    // so in the ordinary pattern -- one call per microbatch with an increasing step -- every call
+    // discarded everything accumulated so far and kept only its own gradient, while
+    // is_ready_to_apply() still reported readiness. The gradients are summed now; the failing
+    // observation is that the result equals the last microbatch instead of the sum.
+    bool GradientAccumulatorSumsEveryMicrobatch(RandomGenerator& gen) {
+        const int microbatches = gen.Uniform<int>(2, 6);
+        const size_t size = gen.Uniform<size_t>(1, 16);
+        cuda::memory_opt::GradientAccumulator accumulator(microbatches);
+
+        std::vector<float> expected(size, 0.0f);
+        for (int step = 0; step < microbatches; ++step) {
+            std::vector<float> gradient(size);
+            for (size_t i = 0; i < size; ++i) {
+                gradient[i] = static_cast<float>(gen.UniformFloat<double>(-8.0, 8.0));
+                expected[i] += gradient[i];
+            }
+            accumulator.add_gradient(step, gradient.data(), size);
+        }
+
+        std::vector<float> actual(size, std::numeric_limits<float>::quiet_NaN());
+        accumulator.get_accumulated_gradient(actual.data());
+        for (size_t i = 0; i < size; ++i) {
+            if (!std::isfinite(actual[i]) || std::abs(actual[i] - expected[i]) > 1e-5f * std::max(1.0f, std::abs(expected[i]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // f4ae5fb20: log_softmax() launched softmax_stable_kernel -- the softmax kernel -- so it
+    // returned exp(x - max) / sum rather than the logarithm of that (log_softmax of two equal
+    // classes came back as {0.5, 0.5} where {-0.693, -0.693} is the answer). It also passed zero
+    // dynamic shared memory to a kernel that writes shared_max[tid]. The dedicated kernel computes
+    // x - max - log(sum).
+    bool LogSoftmaxReturnsLogProbabilities(RandomGenerator& gen) {
+        const int outer = gen.Uniform<int>(1, 4);
+        const int inner = gen.Uniform<int>(2, 64);
+        const size_t count = static_cast<size_t>(outer) * static_cast<size_t>(inner);
+
+        std::vector<float> input(count);
+        for (size_t i = 0; i < count; ++i) {
+            input[i] = static_cast<float>(gen.UniformFloat<double>(-8.0, 8.0));
+        }
+        cuda::memory::Buffer<float> device(count);
+        device.copy_from(input.data(), count);
+
+        cuda::neural::log_softmax(device.data(), device.data(), outer, inner, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<float> actual(count);
+        device.copy_to(actual.data(), count);
+
+        for (int row = 0; row < outer; ++row) {
+            const float* row_input = input.data() + static_cast<size_t>(row) * static_cast<size_t>(inner);
+            const float row_max = *std::max_element(row_input, row_input + inner);
+            double sum = 0.0;
+            for (int i = 0; i < inner; ++i) {
+                sum += std::exp(static_cast<double>(row_input[i] - row_max));
+            }
+            const double log_sum = std::log(sum);
+            for (int i = 0; i < inner; ++i) {
+                const double expected = static_cast<double>(row_input[i] - row_max) - log_sum;
+                const float value = actual[static_cast<size_t>(row) * static_cast<size_t>(inner) + i];
+                if (!std::isfinite(value) || std::abs(static_cast<double>(value) - expected) > 2e-4 * std::max(1.0, std::abs(expected))) {
+                    return false;
+                }
+            }
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // b3b80449: Scheduler's constructor built its KVCacheAllocatorConfig with a literal
+    // num_layers = 32, and SchedulerConfig had no such field. One block holds
+    // num_layers * num_kv_heads * head_dim floats per token, K and V, so a 12-layer model wasted
+    // 5 GiB and a 40-layer model was 2 GiB short -- the dangerous direction, because the model
+    // then writes past its blocks. num_layers is part of SchedulerConfig now and sizes the cache.
+    bool SchedulerSizesTheKvCacheFromItsConfiguredLayerCount(RandomGenerator& gen) {
+        cuda::inference::SchedulerConfig config;
+        config.max_batch_size = gen.Uniform<int>(1, 4);
+        config.max_sequence_length = 64;
+        config.prefill_batch_size = 1;
+        config.enable_continuous_batching = true;
+        config.enable_prefix_caching = false;
+        config.num_heads = 2;
+        config.num_kv_heads = 1;
+        config.head_dim = 8;
+        config.block_size = 16;
+        config.num_layers = gen.Uniform<int>(1, 6);
+
+        cuda::inference::Scheduler scheduler(config);
+        cuda::memory::KVCacheAllocator* kv_cache = scheduler.get_block_manager().get_kv_cache();
+        if (kv_cache == nullptr) {
+            return false;
+        }
+        const size_t blocks = static_cast<size_t>(config.max_batch_size) * 64;
+        const size_t block_bytes = static_cast<size_t>(config.num_layers) * static_cast<size_t>(config.num_kv_heads) * static_cast<size_t>(config.head_dim)
+                                   * static_cast<size_t>(config.block_size) * sizeof(float) * 2;
+        return kv_cache->get_gpu_memory_size() == blocks * block_bytes;
+    }
+
+    // 65d60d0c0a: matmul_async() took a cudaStream_t and ignored it -- the parameter was commented
+    // out in the signature -- because no layer below could accept one: MatmulOptions had no stream
+    // field and cublasSetStream was called nowhere in the tree. The stream now reaches cuBLAS, so
+    // the work is visible on the stream the caller passed (queued, not on the null stream).
+    bool MatmulAsyncQueuesOnTheStreamItIsGiven(RandomGenerator& gen) {
+        const int dim = gen.Uniform<int>(0, 1) == 0 ? 1024 : 2048;
+        const size_t count = static_cast<size_t>(dim) * static_cast<size_t>(dim);
+        cuda::memory::Buffer<float> a(count);
+        cuda::memory::Buffer<float> b(count);
+        cuda::memory::Buffer<float> c(count);
+        const std::vector<float> ones(count, 1.0f);
+        a.copy_from(ones.data(), count);
+        b.copy_from(ones.data(), count);
+        c.fill(0.0f);
+
+        cudaStream_t stream = nullptr;
+        if (cudaStreamCreate(&stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        cuda::distributed::DistributedMatmul matmul;
+        matmul.matmul_async(a.data(), b.data(), c.data(), dim, dim, dim, stream, cuda::distributed::DistributedMatmulOptions {});
+
+        // Work submitted to a stream that has not drained is reported as cudaErrorNotReady; a stream
+        // that has no work answers cudaSuccess. This is exactly what the fix moved.
+        const cudaError_t pending = cudaStreamQuery(stream);
+        bool ok = pending == cudaErrorNotReady;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ok = false;
+        }
+        std::vector<float> host(count, 0.0f);
+        c.copy_to(host.data(), count);
+        if (host.front() != static_cast<float>(dim) || host.back() != static_cast<float>(dim)) {
+            ok = false;
+        }
+        (void)cudaStreamDestroy(stream);
+        return ok;
+    }
+
+    // a7b8c48a6d: ScopedTimer's constructor passed a local `err` to CUDA_CHECK, whose own parameter
+    // is also named `err`, so the macro expanded to `cudaError_t err = err;` and the exception
+    // carried an indeterminate value instead of the failure that got there. The constructor now
+    // throws cuda::device::CudaException(err, ...) directly, so the message names the real error.
+    bool ScopedTimerReportsTheFailureThatStoppedIt(RandomGenerator& gen) {
+        cuda::performance::Profiler& profiler = cuda::performance::Profiler::instance();
+        profiler.enable();
+        const std::string name = "prop-scoped-timer-" + std::to_string(gen.Uniform<int>(0, 1 << 20));
+
+        bool threw = false;
+        std::string message;
+        cuda_test::reset_event_count();
+        {
+            // The first create succeeds and the second fails with cudaErrorInitializationError,
+            // which is the error the message has to name.
+            FailEvents arm(1);
+            try {
+                cuda::performance::ScopedTimer timer(name.c_str(), profiler);
+            } catch (const cuda::device::CudaException& error) {
+                threw = true;
+                message = error.what();
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_events = cuda_test::live_event_count();
+        cuda_test::reset_event_count();
+        const std::string expected = cudaGetErrorString(cudaErrorInitializationError);
+        return threw && live_events == 0 && message.find(expected) != std::string::npos;
+    }
+
+    // 9f4201afe5: two raw cudaMalloc calls in transformer::attention were not checked. The
+    // positional-encoding allocation is the reachable one: a failed cudaMalloc left
+    // d_encoding_buffer_ null, the following unchecked cudaMemcpy reported its error to nobody,
+    // and the constructor returned a PositionalEncoding with no encoding. Both calls are
+    // CUDA_CHECKed now, so the failure surfaces where it happened.
+    bool PositionalEncodingReportsAFailedEncodingAllocation(RandomGenerator& gen) {
+        cuda::neural::transformer::PositionalEncodingConfig config;
+        config.type = cuda::neural::transformer::PositionalEncodingType::Sinusoidal;
+        config.max_seq_len = gen.Uniform<int>(1, 64);
+        config.embed_dim = gen.Uniform<int>(4, 32);
+
+        bool threw = false;
+        {
+            FailAllocations arm(0);
+            try {
+                cuda::neural::transformer::PositionalEncoding encoding(config);
+                (void)encoding;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        return threw;
+    }
+
+    // 402b4dbbb3: handle_error() ran the registered callback while holding callback_mutex, and
+    // register_error_callback() takes the same non-recursive mutex. A callback that unregistered
+    // itself -- the natural next move after learning the device is failing -- deadlocked the
+    // calling thread. The callback is copied out and invoked after the lock is released.
+    bool MemoryErrorCallbackMayUnregisterItself(RandomGenerator& gen) {
+        using nova::memory::MemoryError;
+        using nova::memory::MemoryErrorCategory;
+        using nova::memory::MemoryErrorHandler;
+        using nova::memory::MemoryErrorSeverity;
+
+        MemoryErrorHandler& handler = MemoryErrorHandler::instance();
+        const int severity = gen.Uniform<int>(0, 1);
+        std::atomic<bool> callback_ran {false};
+        std::atomic<bool> finished {false};
+
+        handler.register_error_callback([&](const MemoryError&) {
+            callback_ran.store(true);
+            handler.register_error_callback(nullptr);
+            finished.store(true);
+        });
+
+        std::thread worker([&] {
+            MemoryError error;
+            error.category = MemoryErrorCategory::AllocationFailure;
+            error.severity = severity == 0 ? MemoryErrorSeverity::Recoverable : MemoryErrorSeverity::Warning;
+            error.message = "prop-memerr-" + std::to_string(gen.Uniform<int>(0, 1 << 20));
+            handler.handle_error(error);
+            finished.store(true);
+        });
+
+        const bool completed = CompletesWithin(finished, std::chrono::seconds(8));
+        if (completed) {
+            worker.join();
+            handler.register_error_callback(nullptr);
+            handler.reset_telemetry();
+        } else {
+            // A deadlocked worker cannot be joined; leave it detached so the rest of the suite runs.
+            worker.detach();
+        }
+        return callback_ran.load() && completed && finished.load();
+    }
+
+    // f7c5916ef3: KernelProfiler::record_end() invoked its callback while holding mutex_, and
+    // every other member takes the same non-recursive lock. A callback that reads back the latency
+    // it was just handed -- the first thing a metric sink does -- therefore never returned. The
+    // callback is copied out and called after the lock is released.
+    bool KernelProfilerCallbackMayCallBackIntoTheProfiler(RandomGenerator& gen) {
+        cuda::performance::KernelProfiler& profiler = cuda::performance::KernelProfiler::instance();
+        profiler.enable();
+        const std::string name = "prop-kernelprof-" + std::to_string(gen.Uniform<int>(0, 1 << 20));
+        std::atomic<bool> callback_ran {false};
+        std::atomic<bool> done {false};
+
+        profiler.set_callback([&](const std::string& kernel_name, uint64_t) {
+            callback_ran.store(true);
+            (void)cuda::performance::KernelProfiler::instance().get_kernel_latency_ns(kernel_name);
+        });
+        std::thread worker([&] {
+            profiler.record_start(name);
+            profiler.record_end(name);
+            done.store(true);
+        });
+
+        const bool completed = CompletesWithin(done, std::chrono::seconds(8));
+        if (completed) {
+            worker.join();
+            profiler.set_callback(nullptr);
+        } else {
+            worker.detach();
+        }
+        return callback_ran.load() && completed;
+    }
+
+    // a663926782: stop_timer() took mutex_ and then called record_kernel(), which takes the same
+    // non-recursive mutex again -- measured, start_timer() followed by stop_timer() never returned.
+    // The record is appended directly under the lock the frame already owns instead.
+    bool ProfilerStopTimerDoesNotDeadlock(RandomGenerator& gen) {
+        cuda::performance::Profiler& profiler = cuda::performance::Profiler::instance();
+        profiler.enable();
+        const std::string name = "prop-stop-timer-" + std::to_string(gen.Uniform<int>(0, 1 << 20));
+        std::atomic<bool> done {false};
+        cuda_test::reset_event_count();
+
+        std::thread worker([&] {
+            profiler.start_timer(name.c_str());
+            profiler.stop_timer(name.c_str());
+            done.store(true);
+        });
+        const bool completed = CompletesWithin(done, std::chrono::seconds(8));
+        int live_events = -1;
+        if (completed) {
+            worker.join();
+            live_events = cuda_test::live_event_count();
+        } else {
+            worker.detach();
+        }
+        cuda_test::reset_event_count();
+        return completed && live_events == 0;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -6311,6 +7239,58 @@ namespace {
         {"PROP-FLAME-GRAPH-JSON-ESCAPE", "flame-graph writers escape caller names", FlameGraphEscapesCallerSuppliedNames, "3a7a7bbdb708", 20},
         {"PROP-SDPA-HEAD-DIM-LIMIT", "an oversized SDPA head_dim names the shared-memory limit", SdpaHeadDimNamesTheSharedMemoryLimit, "ebf4d1e9d702", 20},
         {"PROP-NVBLOX-MOVE-ASSIGN-NO-DEADLOCK", "two collectors moving into each other complete", NvBloxMoveAssignmentDoesNotDeadlock, "b19d57544419", 1},
+        {"PROP-CONCURRENT-STREAM-TEST-ALLOC-UNWIND",
+         "a failed stream allocation releases the buffers already taken",
+         ConcurrentStreamTestReleasesTheBuffersItAlreadyTook,
+         "0a5e195a2d",
+         8},
+        {"PROP-PROFILER-START-TIMER-EVENT-UNWIND",
+         "a failed timer event releases the event already created",
+         ProfilerStartTimerReleasesItsEventsWhenACreateFails,
+         "c8eb35cd74",
+         10},
+        {"PROP-SYNCBN-NOT-MOVABLE", "SyncBatchNorm does not share its device buffers", SyncBatchNormOwnsItsDeviceBuffersExclusively, "427550b03b", 20},
+        {"PROP-MULTINODE-INIT-STREAM-UNWIND", "a failed initialize releases the stream it already created", MultiNodeInitializeReleasesTheStreamItAlreadyCreated, "6b99435a48", 8},
+        {"PROP-SHUTDOWN-DROPS-CALLBACKS", "shutdown drops the callbacks the caller registered", ShutdownCoordinatorDropsItsCallbacksOnShutdown, "1e8dfc9d26", 4},
+        {"PROP-QUANT-BENCH-ALLOC-UNWIND",
+         "a failed quantization buffer allocation releases the first",
+         QuantizationBenchmarkReleasesItsBuffersWhenALaterAllocationFails,
+         "02a9f6ef92",
+         8},
+        {"PROP-LAYERNORM-CTOR-HOST-UNWIND",
+         "a failed host array releases the ones LayerNormResult already took",
+         LayerNormResultConstructorReleasesHostArraysWhenALaterOneFails,
+         "23f059a98c",
+         8},
+        {"PROP-MEMPOOL-PREALLOC-UNWIND",
+         "a failed preallocation releases the blocks the pool already took",
+         MemoryPoolConstructorReleasesBlocksWhenAPreallocationFails,
+         "3df6416476",
+         6},
+        {"PROP-SCOPED-TIMELINE-EVENT-EXCLUSIVE", "a scoped timeline event is exclusive to its scope", ScopedTimelineEventIsExclusiveToItsScope, "8ad8d479c6", 20},
+        {"PROP-SCOPED-KERNEL-TIMING-EXCLUSIVE", "a scoped kernel timing owns its events exclusively", ScopedKernelTimingIsExclusiveToItsScope, "c9c6bbb063", 20},
+        {"PROP-MHA-OWNS-BUFFERS-EXCLUSIVELY", "MultiHeadAttention does not share its device buffers", MultiHeadAttentionOwnsItsDeviceBuffersExclusively, "79bc8cf7fb", 20},
+        {"PROP-POSENC-FUSED-OWNS-HANDLES",
+         "PositionalEncoding and FusedMatmulBiasAct keep their handles exclusive",
+         PositionalEncodingAndFusedMatmulOwnTheirHandlesExclusively,
+         "8966b2a067",
+         20},
+        {"PROP-PINNED-COPY-SPAN-BOUNDS", "pinned copy helpers refuse a span outside the buffer", PinnedCopyHelpersRefuseOutOfRangeSpans, "79c6bc469a", 20},
+        {"PROP-CONV-KERNEL-SIZE-GUARD", "convolution refuses an even or non-positive kernel size", ConvolutionRefusesAnEvenOrNonPositiveKernelSize, "da764aedb9", 12},
+        {"PROP-SPMV-NEGATIVE-EXTENT", "SpMV refuses a negative extent instead of widening it", SpmvRefusesANegativeExtent, "98badc00f9", 20},
+        {"PROP-FP8E5M2-EMPTY-AND-SPMV-EMPTY", "E5M2 refuses empty dimensions and SpMV absorbs them", Fp8E5M2RejectsEmptyDimensionsAndSpmvAbsorbsThem, "49e145fc01", 10},
+        {"PROP-FP8-GEMM-NONPOSITIVE-DIMS", "FP8 GEMM refuses non-positive dimensions", Fp8GemmRefusesNonPositiveDimensions, "277e0597a3", 10},
+        {"PROP-ADAMW-ZERO-ELEMENTS-NOOP", "AdamW updating zero elements is a no-op", AdamWUpdateWithNoElementsIsANoOp, "a59d00ddb3", 10},
+        {"PROP-SYNCBN-INFERENCE-EXTENT", "forward_inference refuses a non-positive extent", SyncBatchNormForwardInferenceRefusesANonPositiveExtent, "e2f8c055be", 8},
+        {"PROP-GRAD-ACCUM-SUMS-MICROBATCHES", "the accumulator sums every microbatch", GradientAccumulatorSumsEveryMicrobatch, "f1979d52", 40},
+        {"PROP-LOG-SOFTMAX-IS-LOG-PROBABILITY", "log_softmax returns log-probabilities", LogSoftmaxReturnsLogProbabilities, "f4ae5fb20", 15},
+        {"PROP-SCHED-KV-LAYERS-FROM-CONFIG", "the scheduler sizes the KV cache from its configured layers", SchedulerSizesTheKvCacheFromItsConfiguredLayerCount, "b3b80449", 6},
+        {"PROP-MATMUL-ASYNC-HONOURS-STREAM", "matmul_async queues on the stream it is given", MatmulAsyncQueuesOnTheStreamItIsGiven, "65d60d0c0a", 3},
+        {"PROP-SCOPED-TIMER-ERROR-CONTEXT", "ScopedTimer names the error that stopped it", ScopedTimerReportsTheFailureThatStoppedIt, "a7b8c48a6d", 10},
+        {"PROP-POSENC-ENCODING-ALLOC-REPORTED", "a failed encoding allocation surfaces from the constructor", PositionalEncodingReportsAFailedEncodingAllocation, "9f4201afe5", 10},
+        {"PROP-MEMERR-CALLBACK-REENTERS", "a memory-error callback may unregister itself", MemoryErrorCallbackMayUnregisterItself, "402b4dbbb3", 1},
+        {"PROP-KERNELPROF-CALLBACK-REENTERS", "a kernel profiler callback may read back from the profiler", KernelProfilerCallbackMayCallBackIntoTheProfiler, "f7c5916ef3", 1},
+        {"PROP-PROFILER-STOP-TIMER-NO-DEADLOCK", "stopping a profiler timer does not deadlock on its own mutex", ProfilerStopTimerDoesNotDeadlock, "a663926782", 1},
     };
 
     struct ManifestRow {
