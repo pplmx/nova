@@ -8,7 +8,7 @@ report that carries its reproduction command.
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | 100x faster                     | Sort: 497x at 1024 elements, about 1,800x at 16384 and 5,800x at 65536 (odd-even path); bitonic 16384/65536 gain 6.8x/6.1x from the cooperative kernel. Reduce: 11.5x steady state, 285x-827x on the allocator's slow path. | The cooperative path covers inputs up to about 220,000 elements; larger inputs fall back to per-stage launches.           |
 | Delete half the code            | 588 net code/test lines removed across 24 file edits (Batches 0, D1/D2, D3), no test target removed, build and affected suites green.                                                                                       | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
-| Every fixed bug a property test | 49 properties; 48 of 467 product fixes are closed in the manifest, 419 remain; every property is mutation-verified against its pre-fix source.                                                                              | 419 defects, 13 property categories, about 8 harnesses.                                                                   |
+| Every fixed bug a property test | 50 properties; 48 of 467 product fixes are closed in the manifest, 419 remain; every property is mutation-verified against its pre-fix source.                                                                              | 419 defects, 13 property categories, about 8 harnesses.                                                                   |
 | Formal invariants               | 207/207 checks over twelve real components; 120 bounded proofs, 22 known counterexamples, 39 witnesses, 26 sanity mutants.                                                                                                  | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
 
 ## What the two performance results actually mean
@@ -39,14 +39,14 @@ least 5,457 test lines. `docs/reports/dead_code.md` inventories every candidate:
 - Deleting tests to reach a line target would lower coverage, not prove the
   product still works. The report keeps that out of the safe number.
 
-The current tracked source tree is 132,169 lines, not below the baseline: the
+The current tracked source tree is 132,261 lines, not below the baseline: the
 property suite and its manifest add more lines than the deletion batches removed.
 A negative net number requires executing Tier B/C, which is an API
 decision rather than a cleanup.
 
 ## How the property coverage grows
 
-`tests/property/fix_properties.cpp` holds 49 properties; `fix_manifest.tsv` maps
+`tests/property/fix_properties.cpp` holds 50 properties; `fix_manifest.tsv` maps
 all 565 historical fix commits and records which executable property closes each
 product-behaviour row. The default gate reports 48/467 and passes when every
 named property is registered. With `NOVA_PROPERTY_REQUIRE_FULL=1` the remaining
@@ -65,14 +65,17 @@ after the Z3 model had found the first two.
 `tools/formal/` contains bounded Z3 models for shutdown budget, retry/backoff,
 timeout accounting, memory-pool allocation and lifecycle, KV-cache block counters,
 Buffer/unique_ptr ownership, the inference scheduler, block-manager slots/tables and
-streaming-cache eviction. The models produced three counterexamples that were
+streaming-cache eviction. The models produced four counterexamples that were
 reproduced against the real classes and fixed:
 
 - repeated `free()` with prefix caching off drove `allocated_blocks` to -2 and
   `free_blocks` to 6 on a 4-block pool;
 - freeing a forked sequence freed a block the source still held;
 - `merge_prefix_blocks()` dropped a remaining fork's ownership after the source
-  had been freed.
+  had been freed;
+- `MemoryPool::defragment()` never reclaimed anything: every state its guard
+  allowed had `offset == 0`, and the unreachable body also kept the old block
+  size, so the fix added a high-water mark and updated the capacity.
 
 The models are bounded (4-10 steps) and hand-transcribed. `tools/formal/README.md`
 states the abstraction limits per model; none of the results is an unbounded
@@ -80,16 +83,17 @@ proof about the compiled binary.
 
 ## Verification state
 
-Full Debug suite (`ctest -j4`, 2,866 registered tests, latest run): exactly one
-entry failed, `graph_memory_exception_safety_serial`, whose assertion observes a
-device-wide allocation failure. It then passed 5/5 when run alone. Earlier `-j8`
-runs produced two different environment-sensitive failures per run (out-of-memory
-in setup, or an allocation-failure observation), all in suites that compare
-device-wide memory snapshots. The machine is shared, so the suite is reliable
-when those suites are not overlapped with other GPU tenants; the repository's
-existing RUN_SERIAL list covers several of them but not all.
+Full Debug suite (`ctest -j4`, 2,866 registered tests): the run after D3 and the
+third property batch finished with **zero failures**. The cooperative sort, the
+defragment fix, and the fourth property batch landed after it; their targeted
+gates are green (24 sort/reduce tests, 109 pool/memory tests, 50/50 properties),
+and a fresh full-suite run is scheduled. Earlier `-j8` runs produced two
+different environment-sensitive failures per run (out-of-memory in setup, or an
+allocation-failure observation), all in suites that compare device-wide memory
+snapshots; the machine is shared and the existing RUN_SERIAL list covers only
+part of that class.
 
-The property suite (`property_fixes`) runs 49/49 with "Manifest: 48/565 fix
+The property suite (`property_fixes`) runs 50/50 with "Manifest: 48/565 fix
 commits and 48/467 product defects mapped". The formal project runs 207/207 checks.
 The speedup gate passes with 12.0x for reduce (threshold 10x) and 542.8x / 357.4x
 for odd-even sort at 1024 / 16384 (threshold 100x).
