@@ -16,6 +16,7 @@
 #include <cuda/algo/segmented_sort.h>
 #include <cuda/algo/sort.h>
 #include <cuda/async/stream_manager.h>
+#include <cuda/benchmark/benchmark.h>
 #include <cuda/checkpoint/checkpoint_manager.h>
 #include <cuda/comm/comm_error_recovery.h>
 #include <cuda/error/cublas_error.hpp>
@@ -48,24 +49,30 @@
 #include <cuda/observability/bandwidth_tracker.h>
 #include <cuda/observability/kernel_stats.h>
 #include <cuda/observability/timeline.h>
+#include <cuda/performance/autotuner.h>
 #include <cuda/performance/bandwidth/cache_analyzer.h>
 #include <cuda/performance/bandwidth/roofline_model.h>
+#include <cuda/performance/dashboard/flame_graph.h>
 #include <cuda/performance/fusion/fusion_profitability.h>
+#include <cuda/performance/metric_aggregators.h>
 #include <cuda/performance/nvblox_metrics.h>
 #include <cuda/performance/profiler.h>
 #include <cuda/pipeline/activation_buffer.h>
 #include <cuda/pipeline/pipeline_scheduler.h>
 #include <cuda/pipeline/stage_balance.h>
 #include <cuda/preemption/preemption_handler.h>
+#include <cuda/production/graph_executor.h>
 #include <cuda/quantize/benchmark.hpp>
 #include <cuda/quantize/calibrator.hpp>
 #include <cuda/quantize/fp8_types.hpp>
 #include <cuda/quantize/int8_kernels.hpp>
 #include <cuda/raytrace/bvh.h>
 #include <cuda/signal/signal_processing.h>
+#include <cuda/sparse/krylov.hpp>
 #include <cuda/sparse/matrix.hpp>
 #include <cuda/sparse/preconditioner.hpp>
 #include <cuda/sparse/reordering.hpp>
+#include <cuda/sparse/roofline.hpp>
 #include <cuda/tools/bank_conflict_analyzer.h>
 #include <cuda/tools/timeline_visualizer.h>
 #include <cuda/topology/topology_map.h>
@@ -3689,6 +3696,573 @@ namespace {
         }
     }
 
+    // 1f69cef21090: every Krylov solver short-circuited when ||b|| was below epsilon and
+    // reported convergence with zero iterations without writing x. A converged result is the
+    // caller's licence to read x, so the pre-fix code handed back whatever its buffer held.
+    // The zero solution is written now, with zero residuals.
+    bool KrylovZeroRightHandSideWritesZeroSolution(RandomGenerator& gen) {
+        const int n = gen.Uniform<int>(1, 12);
+        const float diagonal = gen.UniformFloat<float>(0.5f, 4.0f);
+        std::vector<float> values(static_cast<size_t>(n), diagonal);
+        std::vector<int> row_offsets(static_cast<size_t>(n) + 1);
+        std::vector<int> col_indices(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            row_offsets[static_cast<size_t>(i)] = i;
+            col_indices[static_cast<size_t>(i)] = i;
+        }
+        row_offsets[static_cast<size_t>(n)] = n;
+
+        nova::sparse::SparseMatrix<float> matrix = nova::sparse::SparseMatrix<float>::FromHostData(values, row_offsets, col_indices, n, n);
+        nova::sparse::SolverConfig<float> config;
+        config.max_iterations = gen.Uniform<int>(4, 16);
+        const std::vector<float> rhs(static_cast<size_t>(n), 0.0f);
+
+        // Each solver starts from a sentinel solution: the old early return left it untouched,
+        // and the documented answer for A x = 0 is x = 0.
+        const auto holds_zero_solution = [&](nova::sparse::KrylovSolver<float>& solver) {
+            std::vector<float> x(static_cast<size_t>(n), 123.5f);
+            const nova::sparse::SolverResult<float> result = solver.solve(matrix, rhs.data(), x.data());
+            return result.converged && result.iterations == 0 && std::all_of(x.begin(), x.end(), [](float value) { return value == 0.0f; });
+        };
+
+        nova::sparse::ConjugateGradient<float> conjugate_gradient(config);
+        nova::sparse::GMRES<float> gmres(config);
+        nova::sparse::BiCGSTAB<float> bicgstab(config);
+        return holds_zero_solution(conjugate_gradient) && holds_zero_solution(gmres) && holds_zero_solution(bicgstab);
+    }
+
+    // 1ca9c0050764: record_launch() created an entry that carried the struct's DBL_MAX
+    // min_time_us initialiser, so a kernel announced but never timed reported the largest
+    // finite double as its minimum. A launch-only entry starts at zero now, and the first real
+    // timing seeds the minimum instead of being clamped by that zero.
+    bool KernelStatsUntimedEntryHasNoSentinel(RandomGenerator& gen) {
+        cuda::observability::KernelStatsCollector collector;
+        const std::string name = "property_launch_" + std::to_string(gen.Uniform<int>(0, 1000000));
+        const size_t blocks = gen.Uniform<size_t>(1, 1024);
+        const size_t threads = gen.Uniform<size_t>(32, 1024);
+        collector.record_launch(name.c_str(), blocks, threads);
+
+        const cuda::observability::KernelStats untimed = collector.get_stats(name.c_str());
+        if (untimed.invocations != 0 || untimed.min_time_us != 0.0 || untimed.max_time_us != 0.0 || untimed.avg_time_us != 0.0) {
+            return false;
+        }
+        if (untimed.blocks_launched != blocks || untimed.threads_per_block != threads) {
+            return false;
+        }
+        const cuda::observability::KernelStats unknown = collector.get_stats("property_missing_kernel");
+        if (unknown.invocations != 0 || unknown.min_time_us != 0.0) {
+            return false;
+        }
+
+        cudaEvent_t start = nullptr;
+        cudaEvent_t stop = nullptr;
+        if (cudaEventCreate(&start) != cudaSuccess) {
+            return false;
+        }
+        if (cudaEventCreate(&stop) != cudaSuccess) {
+            (void)cudaEventDestroy(start);
+            return false;
+        }
+        cuda::memory::Buffer<uint8_t> scratch(8u << 20);
+        const bool timed = cudaEventRecord(start, nullptr) == cudaSuccess && cudaMemsetAsync(scratch.data(), 0x5a, scratch.size(), nullptr) == cudaSuccess
+                           && cudaEventRecord(stop, nullptr) == cudaSuccess && cudaEventSynchronize(stop) == cudaSuccess;
+        if (timed) {
+            collector.record_kernel(name.c_str(), start, stop, blocks, threads);
+        }
+        (void)cudaEventDestroy(start);
+        (void)cudaEventDestroy(stop);
+        if (!timed) {
+            return false;
+        }
+
+        const cuda::observability::KernelStats measured = collector.get_stats(name.c_str());
+        return measured.invocations == 1 && measured.min_time_us > 0.0 && measured.max_time_us >= measured.min_time_us;
+    }
+
+    // 5fafb7bae37b: enable_padding_hints(false) stored a flag that suggest_padding() never read,
+    // so a caller who turned hints off kept receiving a padding figure. The switch gates the
+    // suggestion now: disabled returns 0, enabled returns the figure for the same request.
+    bool PaddingHintSwitchGatesSuggestion(RandomGenerator& gen) {
+        cuda::tools::SharedMemoryAnalyzer& analyzer = cuda::tools::SharedMemoryAnalyzer::instance();
+        const bool previous = analyzer.is_padding_hints_enabled();
+        const int type_size = (gen.Uniform<int>(0, 1) == 0) ? 1 : 4;
+        // A multiple of 1024 bytes makes the stride scan produce a non-zero padding figure, so
+        // the enabled arm can tell "gated" from "the request simply needed none".
+        const int elements = 1024 * gen.Uniform<int>(1, 8) / type_size;
+
+        analyzer.enable_padding_hints(true);
+        const int enabled = analyzer.suggest_padding(type_size, elements);
+        analyzer.enable_padding_hints(false);
+        const int disabled = analyzer.suggest_padding(type_size, elements);
+        analyzer.enable_padding_hints(previous);
+        return enabled > 0 && disabled == 0 && enabled % type_size == 0;
+    }
+
+    // 7797fe2d7cc8: the Chrome-trace entry points accepted their input and returned nothing.
+    // from_chrome_trace() was a stub, and the NVTraceParser methods never looked at the text.
+    // A trace written by to_chrome_trace() must come back as the same events.
+    bool ChromeTraceParsersRoundTripEvents(RandomGenerator& gen) {
+        using cuda::performance::dashboard::ChromeTraceEvent;
+        using cuda::performance::dashboard::FlameGraphGenerator;
+        using cuda::performance::dashboard::NVTraceParser;
+
+        FlameGraphGenerator generator;
+        std::vector<ChromeTraceEvent> expected;
+        const int count = gen.Uniform<int>(1, 6);
+        for (int i = 0; i < count; ++i) {
+            ChromeTraceEvent event;
+            event.name = "kernel_" + std::to_string(gen.Uniform<int>(0, 1000000));
+            event.category = "property";
+            event.ph = "X";
+            event.ts = gen.Uniform<uint64_t>(0, 1000000);
+            event.dur = gen.Uniform<uint64_t>(1, 100000);
+            event.pid = gen.Uniform<int>(0, 8);
+            event.tid = gen.Uniform<int>(0, 32);
+            generator.add_event(event);
+            expected.push_back(event);
+        }
+
+        const std::string json = generator.to_chrome_trace();
+        const std::vector<ChromeTraceEvent> parsed = NVTraceParser().parse_json(json);
+        if (parsed.size() != expected.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (parsed[i].name != expected[i].name || parsed[i].category != expected[i].category || parsed[i].ph != expected[i].ph || parsed[i].ts != expected[i].ts
+                || parsed[i].dur != expected[i].dur || parsed[i].pid != expected[i].pid || parsed[i].tid != expected[i].tid) {
+                return false;
+            }
+        }
+
+        const std::string path = (std::filesystem::temp_directory_path() / ("nova_property_trace_" + std::to_string(gen.Uniform<int>(0, 1000000)) + ".json")).string();
+        {
+            std::ofstream output(path);
+            output << json;
+        }
+        const std::vector<ChromeTraceEvent> from_file = NVTraceParser().parse_file(path);
+        std::error_code remove_error;
+        std::filesystem::remove(path, remove_error);
+        if (from_file.size() != expected.size()) {
+            return false;
+        }
+        return FlameGraphGenerator::from_chrome_trace(json).event_count() == expected.size();
+    }
+
+    // bc63bda69ec3: GraphExecutor::update_param() grew its parameter vector to whatever index
+    // the caller passed, ignoring the MAX_PARAMS bound the class advertises. A slot past that
+    // bound is now reported rather than created.
+    bool GraphExecutorRejectsParameterBeyondBound(RandomGenerator& gen) {
+        cuda::production::GraphExecutor executor;
+        const size_t index = cuda::production::GraphExecutor::MAX_PARAMS + gen.Uniform<size_t>(0, 4);
+        const float value = gen.UniformFloat<float>(-1.0f, 1.0f);
+        bool threw = false;
+        try {
+            executor.update_param(index, &value, sizeof(value));
+        } catch (const std::out_of_range&) {
+            threw = true;
+        }
+        return threw && executor.param_count() == 0;
+    }
+
+    // dd1ab8b2a26b: the autotuner kept its FLT_MAX sentinel as the answer when the search space
+    // was empty or measure_iterations was zero (0/0 = NaN compares false against the sentinel).
+    // Both are refused with invalid_argument now, and the cache is pointed at a temporary path
+    // so a property iteration cannot rewrite the tracked autotune_config.json.
+    bool AutotunerRejectsEmptySearchSpace(RandomGenerator& gen) {
+        const int kind = gen.Uniform<int>(0, 2);
+        const std::filesystem::path path = std::filesystem::temp_directory_path() / ("nova_property_autotune_" + std::to_string(gen.Uniform<int>(0, 1000000)) + ".json");
+        cuda::performance::AutotuneConfig config;
+        config.config_path = path.string();
+        if (kind == 0) {
+            config.block_sizes.clear();
+        } else if (kind == 1) {
+            config.grid_sizes.clear();
+        } else {
+            config.measure_iterations = 0;
+        }
+
+        bool threw = false;
+        {
+            cuda::performance::Autotuner autotuner(config);
+            try {
+                (void)autotuner.tune([](int, int) {});
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+        }
+        std::error_code remove_error;
+        std::filesystem::remove(path, remove_error);
+        return threw;
+    }
+
+    // 02fbc4bacc0b: the sparse roofline peak table computed FP64 as SMs * clock * 16 * 2, half
+    // the real rate, on sm_75..sm_90. FP64 primitive throughput is 32 cores * 2 FMA per SM, so
+    // the FP64 peak is half the FP32 one.
+    bool SparseRooflineFp64PeakIsHalfFp32(RandomGenerator& gen) {
+        (void)gen;
+        const nova::sparse::DevicePeaks peaks = nova::sparse::get_device_peaks();
+        const int compute_capability = peaks.compute_capability_major * 10 + peaks.compute_capability_minor;
+        if (compute_capability != 75 && compute_capability != 80 && compute_capability != 86 && compute_capability != 89 && compute_capability != 90) {
+            // Those are the rows this commit changed; the other architecture rows did not carry
+            // the factor 16 and still derive FP64 from the same 8*2 convention.
+            return true;
+        }
+        if (!(peaks.fp32_peak_gflops > 0.0) || !(peaks.fp64_peak_gflops > 0.0)) {
+            return false;
+        }
+        const double clock_ghz = static_cast<double>(peaks.clock_rate_khz) / 1e6;
+        const double expected_fp64 = static_cast<double>(peaks.multiprocessor_count) * clock_ghz * 32.0 * 2.0;
+        const double ratio = peaks.fp64_peak_gflops / peaks.fp32_peak_gflops;
+        return std::fabs(ratio - 0.5) <= 1e-9 && std::fabs(peaks.fp64_peak_gflops - expected_fp64) <= expected_fp64 * 1e-12;
+    }
+
+    // c2cf9a589c0f: classify_with_confidence() left confidence_percent outside [0, 100] on the
+    // compute-bound branch (intensity 200 reported ~1046%), because the branch formulas were not
+    // bounded while the ratio is unbounded. The figure saturates now.
+    bool RooflineConfidenceStaysInPercentRange(RandomGenerator& gen) {
+        const nova::sparse::DevicePeaks peaks = nova::sparse::get_device_peaks();
+        if (!(peaks.fp32_peak_gflops > 0.0) || !(peaks.memory_bandwidth_gbps > 0.0)) {
+            return false;
+        }
+        nova::sparse::RooflineAnalyzer analyzer;
+        // ratio = intensity * bandwidth / peak, so this picks the ratio directly, independent of
+        // the device's absolute peaks.
+        const double ratio = std::pow(10.0, gen.UniformFloat<double>(-0.5, 1.5));
+        const double intensity = ratio * peaks.fp32_peak_gflops / peaks.memory_bandwidth_gbps;
+        const nova::sparse::RooflineAnalyzer::ClassificationConfidence result = analyzer.classify_with_confidence(intensity, peaks.fp32_peak_gflops);
+        if (!(result.confidence_percent >= 0.0) || !(result.confidence_percent <= 100.0)) {
+            return false;
+        }
+        if (ratio > 3.0 && result.confidence_percent != 100.0) {
+            return false;
+        }
+        if (ratio < 0.85 && result.bound != nova::sparse::PerformanceBound::MEMORY_BOUND) {
+            return false;
+        }
+        if (ratio > 1.15 && result.bound != nova::sparse::PerformanceBound::COMPUTE_BOUND) {
+            return false;
+        }
+        return true;
+    }
+
+    // c6f8929fce9e: compare_to_baseline() divided by a baseline mean of zero, producing inf or
+    // NaN, and "NaN <= tolerance" is false -- so a comparison it could not make used to report a
+    // regression and the report printed an infinite delta. A baseline holding no measurement is
+    // not comparable now.
+    bool BenchmarkEmptyBaselineIsNotARegression(RandomGenerator& gen) {
+        cuda::benchmark::BenchmarkOptions options;
+        options.tolerance_percent = gen.UniformFloat<double>(1.0, 20.0);
+        cuda::benchmark::Benchmark benchmark("property_empty_baseline", options);
+        const cuda::benchmark::BenchmarkResult empty_baseline;
+        benchmark.set_baseline(empty_baseline);
+
+        cuda::benchmark::BenchmarkResult current;
+        current.mean_ms = gen.UniformFloat<double>(0.5, 10.0);
+        current.stddev_ms = 0.0;
+        current.min_ms = current.mean_ms;
+        current.max_ms = current.mean_ms;
+        current.samples = gen.Uniform<size_t>(1, 10);
+
+        if (!benchmark.compare_to_baseline(current)) {
+            return false;
+        }
+        const std::string report = benchmark.format_regression_report(current);
+        return report.find("not comparable") != std::string::npos && report.find("inf") == std::string::npos;
+    }
+
+    // 7e5c7eef2edf: BandwidthAggregator's default device-to-device peak was written as
+    // 90.0 * 1024^3 / 1e9, a bytes-to-GiB conversion applied to a 90 GB/s literal, which
+    // evaluates to 96.64. A sample at exactly the intended 90 GB/s reported 93.13% instead of
+    // 100%. The default is the literal 90 now.
+    bool BandwidthDefaultD2DPeakIsNinety(RandomGenerator& gen) {
+        cuda::performance::BandwidthAggregator aggregator;
+        const uint64_t elapsed_ns = gen.Uniform<uint64_t>(1000, 1000000);
+        const size_t bytes = static_cast<size_t>(90.0 * static_cast<double>(elapsed_ns));
+        aggregator.add_sample(bytes, elapsed_ns, cuda::performance::BandwidthAggregator::TransferType::DeviceToDevice);
+        const double utilization = aggregator.get_d2d_utilization_percent();
+        return std::fabs(utilization - 100.0) <= 1e-9;
+    }
+
+    // 4bae3e2c46b8: DeviceHealthMonitor answered "healthy" for a device it had never measured:
+    // is_device_healthy() returned true for every unknown id while get_health() reported the
+    // same id as "Unknown". "Not measured" is not "healthy", so both accessors agree now.
+    bool UnmeasuredDeviceIsNotReportedHealthy(RandomGenerator& gen) {
+        nova::memory::DeviceHealthMonitor& monitor = nova::memory::DeviceHealthMonitor::instance();
+        monitor.stop_monitoring();
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
+            (void)cudaGetLastError();
+            device_count = 0;
+        }
+        const int device_id = (gen.Uniform<int>(0, 1) == 0) ? -1 - gen.Uniform<int>(0, 100) : device_count + gen.Uniform<int>(1, 100);
+        const nova::memory::DeviceHealthMonitor::DeviceHealth health = monitor.get_health(device_id);
+        const bool healthy = monitor.is_device_healthy(device_id);
+        return !healthy && !health.is_healthy && health.device_id == device_id && health.status_message == "Unknown" && health.memory_used == 0 && health.memory_total == 0;
+    }
+
+    // d53cdcd1f4c0: CSRGraph::degree() indexed row_offsets without checking the vertex, so a
+    // negative or past-the-end id read outside the array and returned garbage. Each accessor
+    // that indexes must report an invalid id.
+    bool CsrDegreeRejectsBadVertex(RandomGenerator& gen) {
+        const int n = gen.Uniform<int>(2, 10);
+        std::vector<std::vector<int>> adjacency(static_cast<size_t>(n));
+        for (int v = 0; v < n; ++v) {
+            const int degree = gen.Uniform<int>(0, 2);
+            for (int k = 0; k < degree; ++k) {
+                adjacency[static_cast<size_t>(v)].push_back(gen.Uniform<int>(0, n - 1));
+            }
+        }
+        const std::unique_ptr<cuda::graph::CSRGraph> graph = cuda::graph::create_csr_from_adjacency(adjacency);
+        for (int v = 0; v < n; ++v) {
+            if (graph->degree(v) != static_cast<int>(adjacency[static_cast<size_t>(v)].size())) {
+                return false;
+            }
+        }
+        const int bad_vertices[] = {-1, n};
+        for (const int bad : bad_vertices) {
+            bool threw = false;
+            try {
+                (void)graph->degree(bad);
+            } catch (const std::out_of_range&) {
+                threw = true;
+            }
+            if (!threw) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // f7fc2690f6e9: create_csr_from_adjacency() stored every neighbour index it was given, with
+    // no bound check, so an adjacency list naming a vertex outside the graph produced a malformed
+    // CSR that spmv then read past x through. An out-of-range neighbour is reported now.
+    bool CsrAdjacencyRejectsBadNeighbor(RandomGenerator& gen) {
+        const int n = gen.Uniform<int>(2, 10);
+        std::vector<std::vector<int>> adjacency(static_cast<size_t>(n));
+        for (int v = 0; v < n; ++v) {
+            const int degree = gen.Uniform<int>(1, 2);
+            for (int k = 0; k < degree; ++k) {
+                adjacency[static_cast<size_t>(v)].push_back(gen.Uniform<int>(0, n - 1));
+            }
+        }
+        const int row = gen.Uniform<int>(0, n - 1);
+        const size_t position = static_cast<size_t>(gen.Uniform<int>(0, static_cast<int>(adjacency[static_cast<size_t>(row)].size()) - 1));
+        adjacency[static_cast<size_t>(row)][position] = (gen.Uniform<int>(0, 1) == 0) ? -1 - gen.Uniform<int>(0, 3) : n + gen.Uniform<int>(0, 3);
+        bool threw = false;
+        try {
+            (void)cuda::graph::create_csr_from_adjacency(adjacency);
+        } catch (const std::out_of_range&) {
+            threw = true;
+        }
+        return threw;
+    }
+
+    // 42877f106e2c: MemoryPool::allocate() created a fresh block for a request larger than the
+    // block size and handed out a pointer into it without comparing the request to the block.
+    // The caller held a pointer to memory that did not exist, and total_available() wrapped.
+    // An oversized request is refused before any block is created.
+    bool MemoryPoolRejectsOversizedRequest(RandomGenerator& gen) {
+        cuda::memory::MemoryPool::Config config;
+        config.block_size = gen.Uniform<size_t>(256, 8192);
+        config.max_blocks = gen.Uniform<size_t>(1, 4);
+        config.preallocate = false;
+        cuda::memory::MemoryPool pool(config);
+        const size_t bytes = config.block_size + gen.Uniform<size_t>(1, 3 * config.block_size);
+        bool threw = false;
+        try {
+            (void)pool.allocate(bytes);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        return threw && pool.num_blocks() == 0 && pool.total_allocated() == 0 && pool.total_available() == 0;
+    }
+
+    // 2f07ae694538: PerChannelCalibrator::calibrate_per_channel() read shape[channel_dim] with
+    // no check on the rank or the value, so a zero channel count returned an empty vector as if
+    // that were a legitimate calibration. A shape that cannot describe channels is reported.
+    bool CalibratorRejectsBadChannelShape(RandomGenerator& gen) {
+        const int channels = gen.Uniform<int>(1, 8);
+        const int inner = gen.Uniform<int>(1, 4);
+        std::vector<float> data(4096, 0.5f);
+        nova::quantize::PerChannelCalibrator valid(0, gen.Uniform<int>(0, 1) != 0);
+        const std::vector<nova::quantize::CalibrationResult> results = valid.calibrate_per_channel(data.data(), {channels, inner});
+        if (static_cast<int>(results.size()) != channels) {
+            return false;
+        }
+
+        nova::quantize::PerChannelCalibrator invalid(0, true);
+        const std::vector<int> bad_shape = {0, gen.Uniform<int>(1, 4)};
+        bool threw = false;
+        try {
+            (void)invalid.calibrate_per_channel(data.data(), bad_shape);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        return threw;
+    }
+
+    // 9de63af952f7: SparseMatrix::copy_to_host() copied num_rows+1 offsets and nnz values
+    // unconditionally, so a default-constructed matrix asked CUDA to copy past its zero-length
+    // buffers and reading an empty matrix threw. The all-empty case reports an empty shape now.
+    bool SparseEmptyCopyIsANoop(RandomGenerator& gen) {
+        (void)gen;
+        nova::sparse::SparseMatrix<float> empty;
+        std::vector<float> values = {1.0f};
+        std::vector<int> row_offsets = {7};
+        std::vector<int> col_indices = {9};
+        try {
+            empty.copy_to_host(values, row_offsets, col_indices);
+        } catch (...) {
+            return false;
+        }
+        return values.empty() && row_offsets.empty() && col_indices.empty() && empty.rows() == 0 && empty.cols() == 0 && empty.nnz() == 0;
+    }
+
+    // 992c1205d77f: linear_interpolation() wrote the global intercept y[i] - slope * x[i] while
+    // the advertised layout is the LOCAL variable t = xv - x[i], so the documented formula was
+    // wrong for every segment whose left knot was not zero. The constant term is y[i] now.
+    bool LinearInterpolationUsesLocalTerm(RandomGenerator& gen) {
+        const int n = gen.Uniform<int>(2, 6);
+        const float width = gen.UniformFloat<float>(1.0f, 5.0f);
+        const float origin = gen.UniformFloat<float>(10.0f, 100.0f);
+        const float delta = gen.UniformFloat<float>(1.0f, 10.0f);
+        const float offset = gen.UniformFloat<float>(-50.0f, 50.0f);
+        std::vector<float> x(static_cast<size_t>(n));
+        std::vector<float> y(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            x[static_cast<size_t>(i)] = origin + width * static_cast<float>(i);
+            y[static_cast<size_t>(i)] = offset + delta * static_cast<float>(i);
+        }
+
+        const cuda::numeric::InterpolationResult result = cuda::numeric::linear_interpolation(x.data(), y.data(), static_cast<size_t>(n));
+        if (result.n != static_cast<size_t>(n) || result.coeffs.size() != static_cast<size_t>(n - 1) * 2) {
+            return false;
+        }
+        std::vector<float> coefficients(static_cast<size_t>(n - 1) * 2);
+        result.coeffs.copy_to(coefficients.data(), coefficients.size());
+
+        for (int i = 0; i < n - 1; ++i) {
+            const float slope = (y[static_cast<size_t>(i) + 1] - y[static_cast<size_t>(i)]) / (x[static_cast<size_t>(i) + 1] - x[static_cast<size_t>(i)]);
+            const float local_term = coefficients[static_cast<size_t>(i) * 2 + 1];
+            const float expected_local = y[static_cast<size_t>(i)];
+            if (std::fabs(coefficients[static_cast<size_t>(i) * 2] - slope) > 1e-4f * std::max(1.0f, std::fabs(slope))) {
+                return false;
+            }
+            if (std::fabs(local_term - expected_local) > 1e-4f * std::max(1.0f, std::fabs(expected_local))) {
+                return false;
+            }
+            // The documented evaluation at the segment's end knot must reproduce the data.
+            const float t = x[static_cast<size_t>(i) + 1] - x[static_cast<size_t>(i)];
+            const float documented = coefficients[static_cast<size_t>(i) * 2] * t + local_term;
+            if (std::fabs(documented - y[static_cast<size_t>(i) + 1]) > 1e-4f * std::max(1.0f, std::fabs(y[static_cast<size_t>(i) + 1]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // b73bc2c0a223: computeHistogram() used its bins argument only for the memset while the
+    // kernel wrote all 256 uint8_t buckets, so a smaller request got a partly cleared, partly
+    // accumulated buffer. The kernel can only produce 256 buckets, so any other request is
+    // refused rather than answered incorrectly.
+    bool HistogramRejectsNon256Bins(RandomGenerator& gen) {
+        const size_t width = gen.Uniform<size_t>(1, 64);
+        const size_t height = gen.Uniform<size_t>(1, 64);
+        // The kernel walks width * height * 3 interleaved RGB channel samples.
+        std::vector<uint8_t> host_input(width * height * 3);
+        std::vector<uint32_t> expected(256, 0);
+        for (uint8_t& value : host_input) {
+            value = static_cast<uint8_t>(gen.Uniform<int>(0, 255));
+            ++expected[value];
+        }
+        cuda::memory::Buffer<uint8_t> input(host_input.size());
+        input.copy_from(host_input.data(), host_input.size());
+        cuda::memory::Buffer<uint32_t> histogram(256);
+
+        const int bad_bins = gen.Uniform<int>(1, 255);
+        bool threw = false;
+        try {
+            ::computeHistogram(input.data(), histogram.data(), width, height, bad_bins);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        if (!threw) {
+            return false;
+        }
+
+        ::computeHistogram(input.data(), histogram.data(), width, height, 256);
+        std::vector<uint32_t> host_histogram(256);
+        histogram.copy_to(host_histogram.data(), host_histogram.size());
+        const uint64_t total = std::accumulate(host_histogram.begin(), host_histogram.end(), uint64_t {0});
+        if (total != host_input.size() || host_histogram != expected) {
+            return false;
+        }
+        return true;
+    }
+
+    // 3f78e9a852ee: cuda_check_impl() threw on a failed allocation without clearing CUDA's
+    // per-thread last-error, so the next caller inherited this failure (Thrust/CUB read it in
+    // cub::CurrentDevice()). The error is consumed before the throw; the device stays usable.
+    bool BufferAllocationFailureClearsPendingError(RandomGenerator& gen) {
+        (void)cudaGetLastError();
+        const size_t absurd = static_cast<size_t>(1) << gen.Uniform<int>(40, 55);
+        bool threw = false;
+        try {
+            (void)cuda::memory::Buffer<void>(absurd);
+        } catch (...) {
+            threw = true;
+        }
+        if (!threw) {
+            return false;
+        }
+        if (cudaGetLastError() != cudaSuccess) {
+            return false;
+        }
+        void* probe = nullptr;
+        if (cudaMalloc(&probe, 4096) != cudaSuccess) {
+            return false;
+        }
+        (void)cudaFree(probe);
+        return true;
+    }
+
+    // a689212fb15c: cuda_error_guard::check() overwrote the recorded failure on every call, and
+    // its destructor consumed the caller's sticky CUDA error with cudaGetLastError(). The first
+    // failure wins now, and the destructor leaves the caller's error state alone.
+    bool ErrorGuardKeepsFirstFailureAndStickyError(RandomGenerator& gen) {
+        (void)cudaGetLastError();
+        void* probe = nullptr;
+        const size_t absurd = static_cast<size_t>(1) << gen.Uniform<int>(40, 55);
+        const cudaError_t planted = cudaMalloc(&probe, absurd);
+        if (probe != nullptr) {
+            (void)cudaFree(probe);
+        }
+        if (planted == cudaSuccess) {
+            return false;
+        }
+
+        bool first_failure_kept = false;
+        {
+            nova::error::cuda_error_guard guard("property_error_guard", 0, nullptr, __FILE__, __LINE__);
+            bool first_threw = false;
+            try {
+                guard.check(cudaErrorMemoryAllocation);
+            } catch (...) {
+                first_threw = true;
+            }
+            bool second_threw = false;
+            try {
+                guard.check(cudaErrorInvalidValue);
+            } catch (...) {
+                second_threw = true;
+            }
+            first_failure_kept = first_threw && !second_threw && guard.info().code == cudaErrorMemoryAllocation && !guard.ok();
+        }
+        const cudaError_t remaining = cudaGetLastError();
+        (void)cudaGetLastError();
+        return first_failure_kept && remaining == planted;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -3791,6 +4365,26 @@ namespace {
         {"PROP-BITONIC-SORT-LARGER-THAN-BLOCK", "bitonicSort handles inputs larger than one block", BitonicSortSortsMoreThanABlockHolds, "39f0812fac", 2},
         {"PROP-MORPHOLOGY-REJECTS-KERNEL-SIZE", "morphology refuses non-positive or even kernels", MorphologyRejectsInvalidKernelSize, "5a2fbf48e8", 20},
         {"PROP-FFT-PLAN-PRECISION-MATCHES", "make_fft_plan<T> returns the plan type T names", FftPlanTypeMatchesTemplatePrecision, "38f1a6771b", 10},
+        {"PROP-KRYLOV-ZERO-RHS-WRITES-ZERO", "a zero right-hand side returns and writes the zero solution", KrylovZeroRightHandSideWritesZeroSolution, "1f69cef21090", 12},
+        {"PROP-KERNEL-STATS-UNTIMED-NO-SENTINEL", "an untimed kernel reports no duration, not DBL_MAX", KernelStatsUntimedEntryHasNoSentinel, "1ca9c0050764", 20},
+        {"PROP-PADDING-HINTS-GATE-SUGGESTION", "disabling padding hints actually stops the suggestion", PaddingHintSwitchGatesSuggestion, "5fafb7bae37b", 40},
+        {"PROP-CHROME-TRACE-PARSERS-ROUNDTRIP", "the Chrome-trace parsers return the events they read", ChromeTraceParsersRoundTripEvents, "7797fe2d7cc8", 30},
+        {"PROP-GRAPH-EXECUTOR-PARAM-BOUND", "a parameter slot past MAX_PARAMS is refused", GraphExecutorRejectsParameterBeyondBound, "bc63bda69ec3", 20},
+        {"PROP-AUTOTUNER-REJECTS-EMPTY-SEARCH", "an empty search space is refused, not answered with FLT_MAX", AutotunerRejectsEmptySearchSpace, "dd1ab8b2a26b", 20},
+        {"PROP-SPARSE-ROOFLINE-FP64-PEAK", "the sparse roofline FP64 peak is half the FP32 one", SparseRooflineFp64PeakIsHalfFp32, "02fbc4bacc0b", 5},
+        {"PROP-ROOFLINE-CONFIDENCE-IN-RANGE", "roofline confidence_percent stays inside [0, 100]", RooflineConfidenceStaysInPercentRange, "c2cf9a589c0f", 100},
+        {"PROP-BENCHMARK-EMPTY-BASELINE", "an empty baseline is not comparable, not a regression", BenchmarkEmptyBaselineIsNotARegression, "c6f8929fce9e", 100},
+        {"PROP-BANDWIDTH-DEFAULT-D2D-PEAK", "the default d2d peak is the 90 GB/s literal, not 96.64", BandwidthDefaultD2DPeakIsNinety, "7e5c7eef2edf", 100},
+        {"PROP-UNMEASURED-DEVICE-NOT-HEALTHY", "an unmeasured device is not reported healthy", UnmeasuredDeviceIsNotReportedHealthy, "4bae3e2c46b8", 30},
+        {"PROP-CSR-DEGREE-REJECTS-BAD-VERTEX", "degree() refuses a vertex outside the graph", CsrDegreeRejectsBadVertex, "d53cdcd1f4c0", 50},
+        {"PROP-CSR-ADJACENCY-REJECTS-BAD-NEIGHBOR", "an adjacency list naming a non-vertex is refused", CsrAdjacencyRejectsBadNeighbor, "f7fc2690f6e9", 40},
+        {"PROP-MEMPOOL-REJECTS-OVERSIZED", "a request larger than one block is refused before allocation", MemoryPoolRejectsOversizedRequest, "42877f106e2c", 30},
+        {"PROP-CALIBRATOR-REJECTS-BAD-SHAPE", "a channel shape that cannot describe channels is refused", CalibratorRejectsBadChannelShape, "2f07ae694538", 15},
+        {"PROP-SPARSE-EMPTY-COPY-NOOP", "copying an empty sparse matrix is a no-op, not a CUDA error", SparseEmptyCopyIsANoop, "9de63af952f7", 30},
+        {"PROP-LINEAR-INTERP-LOCAL-TERM", "linear interpolation stores the local constant term", LinearInterpolationUsesLocalTerm, "992c1205d77f", 40},
+        {"PROP-HISTOGRAM-REJECTS-NON-256-BINS", "computeHistogram refuses a bin count it cannot produce", HistogramRejectsNon256Bins, "b73bc2c0a223", 20},
+        {"PROP-BUFFER-FAILED-ALLOC-CLEARS-ERROR", "a failed buffer allocation leaves no pending CUDA error", BufferAllocationFailureClearsPendingError, "3f78e9a852e7", 30},
+        {"PROP-ERROR-GUARD-KEEPS-FIRST-FAILURE", "the guard keeps the first failure and the caller's sticky error", ErrorGuardKeepsFirstFailureAndStickyError, "a689212fb15c", 30},
     };
 
     struct ManifestRow {
