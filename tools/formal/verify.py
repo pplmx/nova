@@ -30,6 +30,7 @@ from formal import (
     inference_scheduler,
     int8_quant,
     kv_cache,
+    memory_defrag_mesh,
     memory_error,
     memory_pool,
     mesh_timeline,
@@ -74,6 +75,7 @@ MODULES = (
     graph,
     comm_recovery,
     graph_executor,
+    memory_defrag_mesh,
     memory_error,
     mesh_timeline,
     optimizer,
@@ -118,6 +120,8 @@ SHORT_COMPONENT = {
     "tools/TimelineVisualizer": "tools/timeline",
     "streaming/importance-eviction": "streaming/evict",
     "nccl/context-lifecycle": "nccl/context",
+    "memory/defragment": "memory/defrag",
+    "mesh/init-lifecycle": "mesh/lifecycle",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")

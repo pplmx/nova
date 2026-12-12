@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-237/237 bounded proofs passed
-77/77 known counterexamples reproduced
-66/66 reachability/witness checks passed
+243/243 bounded proofs passed
+78/78 known counterexamples reproduced
+67/67 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-412/412 total checks, Result: PASS, exit 0
+420/420 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -927,6 +927,14 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [nccl_context.h](/workspace/nova/include/cuda/nccl/nccl_context.h), [nccl_context.cpp](/workspace/nova/src/cuda/nccl/nccl_context.cpp). Proved successful initialize sets initialized, failed initialize stays uninitialized, shutdown clears initialized/rank, and rank is -1 or in [0,8). Limits: flags/rank arithmetic, not NCCL communicator creation or failure cleanup.
 
+### 35. MemoryPool defragmentation
+
+[memory_pool.cpp](/workspace/nova/src/memory/memory_pool.cpp#L349-L400). Proved defrag is a no-op while allocations are live, shrunken block size equals high_water, and total_available is recomputed from block sizes. Historical: the old `offset>0` loop never reclaimed despite high_water (`eb4937c`/`19f0481`); fixed uses high_water. Limits: block-size arithmetic, not cudaMalloc/memcpy or pointer stability across live allocations.
+
+### 36. DeviceMesh init lifecycle
+
+[device_mesh.cu](/workspace/nova/src/cuda/mesh/device_mesh.cu#L78-L112). Proved initialize is idempotent (CAS), initialized count is at least one, and repeated initialize does not rebuild counts. No stream/event creation API exists in `device_mesh.h/.cu`; this covers init/lifecycle only, not stream/event pairing. Limits: flags/count arithmetic, not CUDA enumeration/atomic scheduling.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -1487,6 +1495,14 @@ Full result table (the same rows printed by `verify.py`):
 | nccl/context           | failed initialize leaves it uninitialized                                                        | proof          | unsat    | unsat  | PASS   |
 | nccl/context           | shutdown clears initialized and rank                                                             | proof          | unsat    | unsat  | PASS   |
 | nccl/context           | rank is either -1 or in [0,8)                                                                    | proof          | unsat    | unsat  | PASS   |
+| memory/defrag          | defrag is a no-op while any allocation is live                                                   | proof          | unsat    | unsat  | PASS   |
+| memory/defrag          | historical eb4937c: offset>0 loop never reclaimed                                                | counterexample | sat      | sat    | PASS   |
+| memory/defrag          | shrunk block size equals high_water used bytes                                                   | proof          | unsat    | unsat  | PASS   |
+| memory/defrag          | total_available is recomputed from shrunken block sizes                                          | proof          | unsat    | unsat  | PASS   |
+| mesh/lifecycle         | first initialize sets initialized and count                                                      | witness        | sat      | sat    | PASS   |
+| mesh/lifecycle         | initialize is idempotent (runs at most once)                                                     | proof          | unsat    | unsat  | PASS   |
+| mesh/lifecycle         | initialized device count is at least one                                                         | proof          | unsat    | unsat  | PASS   |
+| mesh/lifecycle         | repeated initialize does not rebuild counts                                                      | proof          | unsat    | unsat  | PASS   |
 
 ## Coverage map
 

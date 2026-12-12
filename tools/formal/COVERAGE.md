@@ -617,9 +617,13 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `src/testing/test_isolation.cpp:49`                           | `CUDATestIsolationContext`         | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:104`                          | `SingletonRegistrations`           | not modelled                                         | test scaffolding, not a product invariant                           |
 
+## Round 18 additions
+
+MemoryPool defragmentation and DeviceMesh init lifecycle now have bounded models in `memory_defrag_mesh.py` (8 checks). The defrag old-loop counterexample is historical (`eb4937c`/`19f0481`). DeviceMesh has no stream/event creation API, so stream/event pairing remains **not modelled**; only CAS initialization/fallback are covered.
+
 ## Highest-value next candidates
 
-1. `src/cuda/multinode/multi_node_context.cpp` / `NcclContext` live communicator state: init failure cleanup, broken rebuild, rank fallback. Current `nccl_importance` covers flags/rank only, not NCCL handles.
+1. `NcclContext` live communicator state: init failure cleanup, broken rebuild, rank fallback. Current `nccl_importance` covers flags/rank only, not NCCL handles.
 2. `MemoryPool`/`KVCacheAllocator` allocator internals beyond the existing pool count/lifecycle models: fragmentation, defrag block state and concurrent allocate/free.
 3. `StreamingCacheManager` importance path beyond ordering: prefetch queue, async eviction ratio and duplicate sequence ids under free/evict races.
 4. `DeviceMesh`/`TimelineVisualizer`: stream/event creation-destroy pairing and export ordering; current models cover peer matrix and begin/end counts only.
