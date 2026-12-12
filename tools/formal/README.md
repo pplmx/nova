@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-197/197 bounded proofs passed
-65/65 known counterexamples reproduced
-61/61 reachability/witness checks passed
+207/207 bounded proofs passed
+70/70 known counterexamples reproduced
+63/63 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-355/355 total checks, Result: PASS, exit 0
+372/372 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -857,6 +857,35 @@ is not decidable in the fragment used); moments are capacity/zero flags, not
 float arrays or device kernels; training-loop loss/accuracy and checkpoint byte
 IO are not modelled.
 
+### 25. observability bandwidth / kernel statistics
+
+Sources: [bandwidth_tracker.cpp](/workspace/nova/src/observability/bandwidth_tracker.cpp#L52-L199),
+[kernel_stats.cpp](/workspace/nova/src/observability/kernel_stats.cpp#L11-L82).
+
+KernelStats is a small state machine over invocations/total/min/max/avg:
+proved `min <= avg <= max`, `total = avg*invocations`, non-negative
+counters/blocks, launch-only/unknown-name records have min=0, and zero-duration
+samples are included (avg 5 for samples 0 and 10 us). Bandwidth checks prove
+non-negative GB/s for positive elapsed and the DDR factor-2 peak formula.
+Historical: unknown/untimed stats leaked **DBL_MAX 1.797e308** as min (fixed 0,
+commits `729129b`/`1ca9c00`); missing DDR factor halved peak bandwidth (commit
+`cb4b7d1`). Model-level finding: a zero elapsed time divides by zero in the
+bandwidth formula and is unguarded. Limits: counters are Real/Int arithmetic,
+not CUDA events; occupancy API and actual transfers are not modelled.
+
+### 26. distributed ring attention shard/step arithmetic
+
+Sources: [ring_attention.cu](/workspace/nova/src/cuda/distributed/ring_attention.cu#L92-L151),
+[sequence_parallel.h](/workspace/nova/include/cuda/distributed/sequence_parallel.h#L460-L517).
+
+Proved empty shard -> 0 blocks and no launch, non-empty -> >=1 block and the
+grid covers every local row, exact query/key/value divisibility, three ring
+steps produce 3 attended blocks/2 sends/1 finalize, and finalize never divides
+by a zero normalizer. Historical: empty-shard init launched a zero-sized grid
+and zero running_l produced NaN before `9f3506e`; fixed skips both. Limits:
+shard sizes and step counts are arithmetic, not device kernels; online-softmax
+numerics are not re-simulated.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -918,11 +947,11 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 197/197 | all unsat         |
-| known counterexamples (SAT expected)   | 65/65   | all sat           |
-| reachability / witness checks          | 61/61   | expected verdicts |
+| bounded safety proofs (UNSAT expected) | 207/207 | all unsat         |
+| known counterexamples (SAT expected)   | 70/70   | all sat           |
+| reachability / witness checks          | 63/63   | expected verdicts |
 | sanity mutants (SAT expected)          | 32/32   | all sat           |
-| total                                  | 355/355 | exit 0            |
+| total                                  | 372/372 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
@@ -993,6 +1022,10 @@ Known counterexamples and their actual numbers:
 | optimizer              | historical double bias correction | beta1=0.9 step1: correct factor 0.1, old squared 0.01; old first step 0.968377 vs textbook 0.9 (commit `a56a31d`)                               |
 | optimizer              | historical stale moment tail      | capacity=8, restore n=4 overwrote half and left a stale tail; fixed throws (optimizers.cpp:133-137)                                             |
 | optimizer              | historical resume step            | checkpoint after step 10 resumed at 10 instead of 11; step counter is not stored and the last bias exponent repeats                             |
+| observability/stats    | historical DBL_MAX sentinel       | unknown/untimed kernel min_time_us=1.797e308 beside zero samples; fixed min 0 (`729129b`/`1ca9c00`)                                             |
+| observability/stats    | model-level zero duration         | positive bytes with elapsed_ms=0 divides by zero in the bandwidth formula; unguarded                                                            |
+| observability/stats    | historical DDR factor             | peak omitted the x2 DDR factor, reporting 968.5 instead of 2039 GB/s on A100; fixed doubles peak (`cb4b7d1`)                                    |
+| distributed/ring       | historical empty shard/NaN        | local_seq=0 launched a zero grid and running_l=0 finalized by 1/0 -> NaN; fixed skips both (`9f3506e`)                                          |
 
 Full result table (the same rows printed by `verify.py`):
 
@@ -1353,6 +1386,23 @@ Full result table (the same rows printed by `verify.py`):
 | optimizer              | resume must continue the optimizer step at K+1                                                   | proof          | unsat    | unsat  | PASS   |
 | optimizer              | historical wrong resume: continuing at K repeats the last step                                   | counterexample | sat      | sat    | PASS   |
 | optimizer              | moment witness: step grows, copy exact, zero-size reset, larger grow                             | witness        | sat      | sat    | PASS   |
+| observability/stats    | kernel stats: min <= avg <= max and total = avg * invocations                                    | proof          | unsat    | unsat  | PASS   |
+| observability/stats    | kernel stats witness: zero duration then 10us                                                    | witness        | sat      | sat    | PASS   |
+| observability/stats    | historical 729129b/1ca9c00: unknown/untimed kernel leaked DBL_MAX                                | counterexample | sat      | sat    | PASS   |
+| observability/stats    | an untimed launch-only entry has no duration                                                     | proof          | unsat    | unsat  | PASS   |
+| observability/stats    | non-zero transfer duration gives a non-negative GB/s rate                                        | proof          | unsat    | unsat  | PASS   |
+| observability/stats    | model-level: zero elapsed gives a non-finite bandwidth                                           | counterexample | sat      | sat    | PASS   |
+| observability/stats    | DDR double-pumping factor doubles the theoretical peak                                           | proof          | unsat    | unsat  | PASS   |
+| observability/stats    | historical cb4b7d1: omitting the DDR factor halved peak bandwidth                                | counterexample | sat      | sat    | PASS   |
+| observability/stats    | directional peak estimates are non-negative and d2d >= h2d                                       | proof          | unsat    | unsat  | PASS   |
+| distributed/ring       | empty shard has zero blocks; non-empty shard at least one                                        | proof          | unsat    | unsat  | PASS   |
+| distributed/ring       | block grid covers every local query row                                                          | proof          | unsat    | unsat  | PASS   |
+| distributed/ring       | historical 9f3506e: empty-shard init launched a zero grid                                        | counterexample | sat      | sat    | PASS   |
+| distributed/ring       | query/key/value sizes divide exactly into local rows                                             | proof          | unsat    | unsat  | PASS   |
+| distributed/ring       | three ring steps send twice and finalize once                                                    | proof          | unsat    | unsat  | PASS   |
+| distributed/ring       | ring witness: 3 blocks, 2 sends, 1 finalize                                                      | witness        | sat      | sat    | PASS   |
+| distributed/ring       | finalize does not divide by a zero normalizer                                                    | proof          | unsat    | unsat  | PASS   |
+| distributed/ring       | historical 9f3506e: zero normalizer produced NaN                                                 | counterexample | sat      | sat    | PASS   |
 
 ## Limitations
 
@@ -1541,6 +1591,9 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   exponent is outside the fragment); moments are capacity/zero flags, not float
   arrays or device kernels; training loss/accuracy and checkpoint byte IO are
   not modelled.
+- **Observability/ring scope.** Counters and shard/step sizes are arithmetic,
+  not CUDA events/kernels; zero-elapsed bandwidth is reported as a model-level
+  unguarded division; online-softmax numerics are not re-simulated.
 - **Deadlock checks are structural.** The timeout, accounting, memory and
   inference models contain no blocking transitions, so no liveness/deadlock
   query is claimed for them.
@@ -1590,6 +1643,8 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/graph_executor.py`      | production GraphExecutor ownership flags, parameter slots and cleanup                                                                  |
 | `formal/memory_error.py`        | memory-error telemetry/callback accounting and health thresholds                                                                       |
 | `formal/optimizer.py`           | AdamW step/bias correction and moment checkpoint state                                                                                 |
+| `formal/observability.py`       | bandwidth/kernel-stat accounting                                                                                                       |
+| `formal/ring_attention.py`      | ring-attention block/step/shard arithmetic                                                                                             |
 | `README.md`                     | this document                                                                                                                          |
 
 To re-generate the result table after changing a model, run

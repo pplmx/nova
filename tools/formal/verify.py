@@ -32,12 +32,14 @@ from formal import (
     memory_error,
     memory_pool,
     nccl_topology,
+    observability,
     optimizer,
     ownership,
     pipeline,
     pool_lifecycle,
     preemption,
     retry,
+    ring_attention,
     streaming_cache,
     timeline,
     timeout_ctx,
@@ -68,6 +70,8 @@ MODULES = (
     graph_executor,
     memory_error,
     optimizer,
+    observability,
+    ring_attention,
 )
 
 SHORT_COMPONENT = {
@@ -96,6 +100,8 @@ SHORT_COMPONENT = {
     "production/GraphExecutor": "production/graph-exec",
     "memory_error/handler+health": "memory_error",
     "neural/AdamW+moments": "optimizer",
+    "observability/bandwidth+kernel_stats": "observability/stats",
+    "distributed/ring-attention": "distributed/ring",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
