@@ -7,7 +7,7 @@ report that carries its reproduction command.
 | Goal                            | Current evidence                                                                                                                                | Gap                                                                                                                       |
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | 100x faster                     | Sort: 334x-543x on two benchmarks, stable and algorithmic. Reduce: 11.5x steady state, 285x-827x when the driver allocator is on its slow path. | One more core path could exceed 100x; bitonic >1024 elements still uses 253 synchronised launches.                        |
-| Delete half the code            | 390 code/test lines removed across 11 files, no test target removed, build and affected suites green.                                           | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
+| Delete half the code            | 588 net code/test lines removed across 24 file edits (Batches 0, D1/D2, D3), no test target removed, build and affected suites green.           | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
 | Every fixed bug a property test | 20 properties; 19 of 467 product fixes are closed in the manifest, 448 remain; every property is mutation-verified against its pre-fix source.  | 448 defects, 13 property categories, about 8 harnesses.                                                                   |
 | Formal invariants               | 103/103 checks over five real components; 64 bounded proofs, 12 known counterexamples, 17 witnesses, 10 sanity mutants.                         | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
 
@@ -32,17 +32,16 @@ every non-test line leaves 54.19% of the baseline, so 50% requires removing at
 least 5,457 test lines. `docs/reports/dead_code.md` inventories every candidate:
 
 - 294 lines are dead in the strong sense (no behaviour and no executed-test
-  change); 390 have been removed including the unbuilt files and the internal
-  dead kernels/helpers.
-- The rest is public API with no in-tree consumer (Tier B, 3,125), duplicate
-  implementations that need a consolidation decision (Tier C, 1,721), or public
-  declarations with no definition (Tier D3, 151).
+  change); 588 have been removed including the unbuilt files, the internal dead
+  kernels/helpers, and the public declarations with no definition (D3).
+- What remains is public API with no in-tree consumer (Tier B, 3,125) and
+  duplicate implementations that need a consolidation decision (Tier C, 1,721).
 - Deleting tests to reach a line target would lower coverage, not prove the
   product still works. The report keeps that out of the safe number.
 
-The current tracked source tree is 130,725 lines, not below the baseline: the
-property suite and its manifest add more lines than the first deletion batch
-removed. A negative net number requires executing Tier B/C, which is an API
+The current tracked source tree is 130,527 lines, not below the baseline: the
+property suite and its manifest add more lines than the deletion batches removed.
+A negative net number requires executing Tier B/C, which is an API
 decision rather than a cleanup.
 
 ## How the property coverage grows

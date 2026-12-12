@@ -90,14 +90,6 @@ namespace cuda::performance {
         return get_device_properties(device_id).global_memory_bytes;
     }
 
-    inline int get_compute_capability_major(int device_id = 0) {
-        return get_device_properties(device_id).compute_capability_major;
-    }
-
-    inline int get_compute_capability_minor(int device_id = 0) {
-        return get_device_properties(device_id).compute_capability_minor;
-    }
-
     inline int get_multiprocessor_count(int device_id = 0) {
         return get_device_properties(device_id).multiprocessor_count;
     }

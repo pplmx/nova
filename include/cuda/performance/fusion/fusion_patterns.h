@@ -15,11 +15,4 @@ namespace cuda::performance::fusion {
         static std::vector<const FusionPattern*> find_profitable(double min_speedup);
     };
 
-    struct FusionPatternRegistry {
-        using Factory = FusionPattern (*)();
-        static void register_pattern(const std::string& name, Factory factory);
-        static const FusionPattern* get(const std::string& name);
-        static std::vector<std::string> list_names();
-    };
-
 }  // namespace cuda::performance::fusion

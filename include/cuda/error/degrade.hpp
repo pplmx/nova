@@ -116,64 +116,6 @@ namespace nova::error {
     using degradation_callback = std::function<void(const degradation_event&)>;
 
     /**
-     * @brief Registry for algorithms with multiple precision implementations
-     * @class algorithm_registry
-     * @ingroup degrade
-     *
-     * Manages registration and lookup of algorithms that support
-     * multiple precision levels for graceful degradation.
-     */
-    class algorithm_registry {
-    public:
-        /** @brief Factory function type for algorithm creation */
-        using factory_func = std::function<std::unique_ptr<void>()>;
-
-        /**
-         * @brief Register an algorithm implementation
-         * @tparam Algorithm Algorithm class type
-         * @param name Algorithm name
-         * @param level Precision level
-         * @param factory Factory function to create instances
-         */
-        template <typename Algorithm>
-        void register_algorithm(std::string_view name, precision_level level, factory_func factory);
-
-        /**
-         * @brief Create an algorithm instance
-         * @tparam Algorithm Algorithm class type
-         * @param name Algorithm name
-         * @param level Desired precision level
-         * @return Unique pointer to algorithm instance, or nullptr if not available
-         */
-        template <typename Algorithm>
-        [[nodiscard]] std::unique_ptr<Algorithm> create(std::string_view name, precision_level level) const;
-
-        /**
-         * @brief Check if fallback exists at specified level
-         * @param name Algorithm name
-         * @param level Precision level
-         * @return true if algorithm available at level
-         */
-        [[nodiscard]] bool has_fallback(std::string_view name, precision_level level) const;
-
-        /**
-         * @brief Get best available precision level
-         * @param name Algorithm name
-         * @param min_level Minimum acceptable level
-         * @return Best available level >= min_level, or min_level if none available
-         */
-        [[nodiscard]] precision_level get_best_available(std::string_view name, precision_level min_level) const;
-
-    private:
-        struct entry {
-            std::string name;
-            precision_level level;
-            factory_func factory;
-        };
-        std::vector<entry> entries_;
-    };
-
-    /**
      * @brief Quality thresholds for degradation decisions
      * @struct quality_threshold
      * @ingroup degrade

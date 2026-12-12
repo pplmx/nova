@@ -214,7 +214,6 @@ namespace cuda::memory {
         void prefill_chunk(int64_t sequence_id, const ChunkedPrefill& chunk, const stream::Stream& stream);
 
     private:
-        void allocate_blocks_internal(int num_blocks);
         void free_block_internal(int block_idx);
         void update_lru(int64_t sequence_id);
         uint64_t compute_prefix_hash(const void* tokens, int num_tokens) const;

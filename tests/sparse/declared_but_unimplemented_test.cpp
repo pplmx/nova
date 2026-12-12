@@ -9,11 +9,9 @@
  * linker decide. A declaration without a definition makes this translation unit fail to link,
  * which is a verdict no scan can fake.
  *
- * Two declarations in the tree have no definition and are deliberately not referenced here,
- * because referencing them would be a link error that says nothing new:
- *
- *   BeamSearchManager::expand_beams   private, never called; documented at its declaration
- *   sha256 helpers in checkpoint code  provided by OpenSSL, not by this library
+ * One declaration in the tree has no definition and is deliberately not referenced here,
+ * because referencing it would be a link error that says nothing new: the sha256 helpers
+ * in checkpoint code are provided by OpenSSL, not by this library.
  *
  * What this file covers is the arithmetic and memory surface that a caller reaches through
  * the public headers.

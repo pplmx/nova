@@ -51,14 +51,6 @@ namespace cuda::multinode {
         [[nodiscard]] bool is_main_node() const { return node_id_ == 0; }
         [[nodiscard]] bool is_main_process() const { return global_rank_ == 0; }
 
-#if NOVA_NCCL_ENABLED
-        [[nodiscard]] ncclComm_t get_global_comm() const { return global_comm_; }
-        [[nodiscard]] ncclComm_t get_local_comm() const { return local_comm_; }
-#else
-        [[nodiscard]] void* get_global_comm() const { return nullptr; }
-        [[nodiscard]] void* get_local_comm() const { return nullptr; }
-#endif
-
         [[nodiscard]] cudaStream_t get_global_stream() const { return global_stream_; }
         [[nodiscard]] cudaStream_t get_local_stream() const { return local_stream_; }
 

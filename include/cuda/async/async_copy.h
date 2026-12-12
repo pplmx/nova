@@ -100,8 +100,4 @@ namespace cuda::async {
         CUDA_CHECK(cudaMemcpyAsync(dst, device_ptr, bytes, cudaMemcpyDeviceToHost, stream));
     }
 
-    inline void async_copy_2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, CopyDirection dir, cudaStream_t stream) {
-        CUDA_CHECK(cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, get_memcpy_kind(dir), stream));
-    }
-
 }  // namespace cuda::async

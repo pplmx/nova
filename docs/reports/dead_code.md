@@ -52,15 +52,23 @@ reduction, not evidence that the library still works (Section 8 makes this preci
 
 ## Execution status
 
-Batch 0 (Tier A, all four files) and the Tier D1/D2 internal kernels and helpers
-were executed on 2026-12-12. The `kTol` constant was kept because it is used 17
-times under `tests/quantize/`; the D2 count above already excludes it. In total
-390 code/test lines were removed across 11 files, with no CMake target and no
-ctest entry disappearing. Verified on the Debug build: `nova-tests`,
-`nova_benchmarks` and `property_fixes` build; the affected filter (*Loss*, *FFT*,
-*Sort*, *DistributedMatmul*, *Integration*) runs 210 passed / 4 skipped; the
-property suite runs 7/7. The remaining Tier B, C and D3 candidates still need the
-API or coverage decisions described below.
+Batch 0 (Tier A, all four files), the Tier D1/D2 internal kernels and helpers, and
+Tier D3 (declarations with no definition and no call) were executed on
+2026-12-12. The `kTol` constant was kept because it is used 17 times under
+`tests/quantize/`; the D2 count above already excludes it. `free_block_internal`
+is no longer dead: the KV release fix in 8704f06 defines and uses it, so D3
+removed only `allocate_blocks_internal`. Actual diffs, which count the doc
+comments that the estimates above do not:
+
+| Batch     | Files | Net lines removed | Verification                                                                                                                                                                                                          |
+| --------- | ----: | ----------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0 + D1/D2 |    11 |               390 | `nova-tests`, `nova_benchmarks`, `property_fixes` build; affected filter 210 passed / 4 skipped                                                                                                                       |
+| D3        |    13 |               198 | header self-containment 172 checked / 0 failed; affected filter (*Error*, *Sparse*, *Nvtx*, *Device*, *Compress*, *MultiNode*, *Beam*, *KVCache*, *Performance*, *Flash*, *Timeout*) 571 passed; property_fixes 20/20 |
+
+The tracked source tree is 130,527 lines (baseline 129,916): the property suite
+and manifest still add more than these batches remove. The remaining candidates
+are Tier B (3,125) and Tier C (1,721), both of which need an API/coverage
+decision rather than a dead-code check.
 
 ## 1. Baseline and method
 
@@ -674,11 +682,13 @@ path.
 | `include/cuda/multinode/multi_node_context.h:55-59`       | `get_global_comm()`, `get_local_comm()` (both NCCL branches)            |    4 | neither name appears outside this header                                                                         |
 | `include/cuda/algo/flash_attention.h:108-109`             | `flash_attention_fwd_kernel`, `flash_attention_bwd_kernel` declarations |    2 | each appears only at its declaration; no definitions or launches exist                                           |
 | `include/cuda/inference/beam_search.h:191`                | `BeamSearchManager::expand_beams` declaration                           |    1 | only definition-site text; `declared_but_unimplemented_test.cpp` records the same fact                           |
-| `include/cuda/memory/kv_cache_allocator.h:217-218`        | `allocate_blocks_internal`, `free_block_internal` declarations          |    2 | private declarations with no definition and no call                                                              |
+| `include/cuda/memory/kv_cache_allocator.h:217`            | `allocate_blocks_internal` declaration                                  |    1 | private declaration with no definition and no call (removed in D3)                                               |
 
-The last two are the only *private* dead declarations and are included in the strict
-safe total. The rest are public API surface; deleting them is safe for in-tree
-builds and tests but is an API cleanup rather than invisible dead code.
+`allocate_blocks_internal` was the only *private* dead declaration left and is included
+in the strict safe total. `free_block_internal` sat beside it in the inventory but is now
+the shared release path of the KV cache fix (8704f06), so it is not dead. The rest are
+public API surface; deleting them is safe for in-tree builds and tests but is an API
+cleanup rather than invisible dead code.
 
 ```sh
 # One command per claim: the count should be 1 (or 0 for a qualified definition).

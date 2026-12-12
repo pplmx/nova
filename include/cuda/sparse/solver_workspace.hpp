@@ -116,55 +116,6 @@ namespace nova {
             std::vector<T> r_tilde_, p_hat_, s_, t_;
         };
 
-        struct SolverDiagnostics {
-            double setup_time_ms = 0.0;
-            double solve_time_ms = 0.0;
-            double total_time_ms = 0.0;
-            std::vector<double> convergence_history;
-
-            double convergence_rate = 0.0;
-            double average_convergence_rate() const {
-                if (convergence_history.size() < 2) {
-                    return 0.0;
-                }
-
-                double product = 1.0;
-                for (size_t i = 1; i < convergence_history.size(); ++i) {
-                    if (convergence_history[i - 1] > 0) {
-                        product *= convergence_history[i] / convergence_history[i - 1];
-                    }
-                }
-                return std::pow(product, 1.0 / static_cast<double>(convergence_history.size() - 1));
-            }
-
-            void compute_convergence_rate(const std::vector<double>& residual_history) {
-                convergence_history = residual_history;
-                convergence_rate = average_convergence_rate();
-            }
-
-            std::string to_string() const {
-                std::ostringstream oss;
-                oss << "Solver Diagnostics:\n";
-                oss << "  Setup time: " << setup_time_ms << " ms\n";
-                oss << "  Solve time: " << solve_time_ms << " ms\n";
-                oss << "  Total time: " << total_time_ms << " ms\n";
-                oss << "  Convergence rate: " << convergence_rate << "\n";
-                oss << "  Iterations: " << convergence_history.size();
-                return oss.str();
-            }
-        };
-
-        template <typename T>
-        struct TimedSolverResult {
-            bool converged = false;
-            int iterations = 0;
-            T residual_norm = T {0};
-            T relative_residual = T {0};
-            SolverError error_code = SolverError::SUCCESS;
-            std::vector<T> residual_history;
-            SolverDiagnostics diagnostics;
-        };
-
     }  // namespace sparse
 }  // namespace nova
 

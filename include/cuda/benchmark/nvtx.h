@@ -46,8 +46,6 @@ namespace cuda::benchmark::nvtx {
 
         void set_payload(int64_t payload) { nvtx3::mark(name_, nvtx3::payload {payload}); }
 
-        void set_message(const char* message) { nvtx3::mark(message); }
-
     private:
         const char* name_;
     };
@@ -102,7 +100,6 @@ namespace cuda::benchmark::nvtx {
     public:
         explicit ScopedRange(const char*) {}
         void set_payload(std::int64_t) {}
-        void set_message(const char*) {}
     };
 
     inline void mark(const char*) {}
@@ -141,19 +138,3 @@ namespace cuda::benchmark::nvtx {
     } while (false)
 
 #endif
-
-namespace cuda::benchmark {
-
-    inline void init_nvtx() {
-#if defined(NOVA_NVTX_ENABLED) && NOVA_NVTX_ENABLED
-        NOVA_NVTX_MARK("benchmark_start");
-#endif
-    }
-
-    inline void finalize_nvtx() {
-#if defined(NOVA_NVTX_ENABLED) && NOVA_NVTX_ENABLED
-        NOVA_NVTX_MARK("benchmark_end");
-#endif
-    }
-
-}  // namespace cuda::benchmark

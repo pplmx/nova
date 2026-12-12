@@ -105,9 +105,6 @@ namespace cuda::algo {
             float dropout_scale;
         };
 
-        __global__ void flash_attention_fwd_kernel(AttentionParams params);
-        __global__ void flash_attention_bwd_kernel(AttentionParams params);
-
     }  // namespace flash_attention_kernel
 
 }  // namespace cuda::algo

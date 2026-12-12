@@ -413,35 +413,4 @@ namespace nova::error {
         bool active_ {true};
     };
 
-    /**
-     * @brief Scope object for timeout configuration
-     * @struct timeout_scope
-     * @ingroup timeout
-     *
-     * Used with with_timeout() helper to specify timeout for operations.
-     */
-    struct timeout_scope {
-        /** @brief Timeout duration */
-        std::chrono::milliseconds timeout;
-    };
-
-    /**
-     * @brief Create a timeout scope
-     * @param t Timeout duration
-     * @return timeout_scope with specified duration
-     * @ingroup timeout
-     *
-     * Example:
-     * @code
-     * void task(timeout_scope scope) {
-     *     // Task with configured timeout
-     * }
-     *
-     * task(with_timeout(std::chrono::seconds(30)));
-     * @endcode
-     */
-    inline timeout_scope with_timeout(std::chrono::milliseconds t) {
-        return {t};
-    }
-
 }  // namespace nova::error
