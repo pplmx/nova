@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-153/153 bounded proofs passed
-40/40 known counterexamples reproduced
-47/47 reachability/witness checks passed
+162/162 bounded proofs passed
+48/48 known counterexamples reproduced
+51/51 reachability/witness checks passed
 30/30 sanity mutants reported SAT
-270/270 total checks, Result: PASS, exit 0
+291/291 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -648,6 +648,63 @@ timestamps, thread ids or the actual JSON; export ordering is represented by a
 snapshot count, not a sequence of records; time is abstract and same-nanosecond
 begin/end is not modelled beyond the zero-duration field.
 
+### 17. `nova::quantize` calibrators (MinMax / Histogram / MSE / PerChannel)
+
+| Source                                     | What it says                                                                                                                                                                            |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/cuda/quantize/calibrator.cpp:19-38`   | `stabilized_scale`: degenerate range uses the magnitude; ordinary scales floor at `1e-6`.                                                                                               |
+| `src/cuda/quantize/calibrator.cpp:50-143`  | MinMax: null/empty rejection, symmetric scale `absmax/127`, asymmetric scale `range/254`, zero point centre clamped to `[-127,127]`; commit `f64b8bc` changed zero point to data units. |
+| `src/cuda/quantize/calibrator.cpp:145-269` | Histogram constructor: `num_bins > 0`, percentile in `(0,100]`; commit `6ef1285`.                                                                                                       |
+| `src/cuda/quantize/calibrator.cpp:271-337` | MSE search bound `max(range, magnitude)`; commit `88416d2`.                                                                                                                             |
+| `src/cuda/quantize/calibrator.cpp:339-438` | PerChannel shape/channel/extent validation and the inner-product overflow guard; commits `2f07ae6`, `afb9c34`; empty input rejected since `9b78f6d`.                                    |
+
+Proven with exact `Real` arithmetic plus the INT8 nearest-even model: the
+calibrated scale is positive and at least `1e-6`; the asymmetric zero point is
+finite and inside `[-127,127]`; a constant symmetric sample round-trips within
+half a step; in-range asymmetric data round-trips within `scale/2`; accepted
+percentiles are exactly in `(0,100]`; the inner extent product is checked
+against `INT_MAX`. Historical counterexamples: zero-range MSE had **no
+candidate** and left the `1.0f` initialiser (fixed bound max(0,magnitude)=3);
+percentiles **-10 and 150** were accepted (fixed rejects); `channel_dim=2` for a
+rank-2 shape read past the shape (fixed rejects); `{2,100000,100000}` multiplied
+to **20,000,000,000 > INT_MAX**; zero samples returned a plausible **0.00787**
+scale (fixed throws).
+
+Limitations: data is assumed finite (Z3 `Real` has no NaN/Inf); the histogram
+GPU kernel, `save_cache`/`load_cache` bytes and the actual float `std::round`/
+overflow behaviour are not modelled; empty-input and percentile/per-channel
+counterexamples are arithmetic reproductions of the cited commits, not executed
+C++.
+
+### 18. `cuda::performance::Autotuner` search and cache
+
+| Source                                        | What it says                                                                                                                      |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `include/cuda/performance/autotuner.h:44-116` | candidate loops, guards for empty candidates/non-positive measurements, `FLT_MAX` sentinel, strict `avg_time < best_time` update. |
+| `src/cuda/performance/autotuner.cpp:100-135`  | cache loading via `parse_result_fields`; malformed/infinite fields keep defaults; commit `d8740c4`.                               |
+| `src/cuda/performance/autotuner.cpp:137-220`  | save/load keyed by kernel + device; overwrite; missing key returns `nullopt`.                                                     |
+| `src/cuda/performance/autotuner.cpp:222-273`  | `AutotuneRegistry` register/get/clear with the same key shape.                                                                    |
+
+The search model is a four-candidate transcript with symbolic measured times:
+after four measurements `best_time` equals the minimum measured time, never the
+`FLT_MAX` sentinel, and never increases. The cache model has two keys and proves
+load-hit consistency, missing-key miss, overwrite without duplicate entries and
+clear. Witnesses: save key0=7 then load gives hit/value 7; load of an unsaved key
+is a miss; save 7 then save 9 loads 9; save+clear loads a miss. Historical
+counterexample: zero `measure_iterations` (or an empty candidate list) left old
+`best_time` at the **3.40282e+38** sentinel, while the fixed guard throws.
+Model-level observation, not a correctness defect: `block_sizes=[128,128]` and
+`grid_sizes=[64]` are measured **twice** for one distinct `(128,64)` pair; the
+code does not deduplicate candidate lists, but the best result is unaffected.
+Malformed cache field reproduction: old `std::stoi("abc")`/`("nan")` threw out of
+the constructor or kept a NaN timing; fixed parsing skips the field and keeps the
+256/64 defaults.
+
+Limitations: four candidates and two keys, exact `Real`/`Int` arithmetic (no
+float timing or CUDA events), no actual GPU measurement, no cache-file string
+parsing beyond the abstracted malformed-field counterexample, and no timing
+synchronisation/threading model.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -709,11 +766,11 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 153/153 | all unsat         |
-| known counterexamples (SAT expected)   | 40/40   | all sat           |
-| reachability / witness checks          | 47/47   | expected verdicts |
+| bounded safety proofs (UNSAT expected) | 162/162 | all unsat         |
+| known counterexamples (SAT expected)   | 48/48   | all sat           |
+| reachability / witness checks          | 51/51   | expected verdicts |
 | sanity mutants (SAT expected)          | 30/30   | all sat           |
-| total                                  | 270/270 | exit 0            |
+| total                                  | 291/291 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
@@ -759,6 +816,14 @@ Known counterexamples and their actual numbers:
 | nccl/topology          | historical open NCCL group        | no-NCCL execute: old depth 1 and executed=true after the early return; fixed depth 0 (nccl_group.cpp:15-33)                                     |
 | observability/timeline | historical E records              | two nested pairs: old events=2, B=0, E=2, X=0; fixed X=2 (commit `185ce21`)                                                                     |
 | observability/timeline | historical zero-duration          | record_event(dur=0) then export: old omits `dur`; fixed writes dur=0 (commit `4b75ac7`)                                                         |
+| quantize/calib         | historical MSE zero-range         | range 0, constant 3: old search had no candidate and kept best_scale 1.0f; fixed bound max(0,3)=3 (commit `88416d2`)                            |
+| quantize/calib         | historical percentile bounds      | percentiles -10 and 150 were accepted; fixed rejects both at construction (commit `6ef1285`)                                                    |
+| quantize/calib         | historical channel_dim OOB        | rank 2 with channel_dim 2 read past shape; fixed checks 0 <= channel_dim < rank (commit `2f07ae6`)                                              |
+| quantize/calib         | historical inner overflow         | {2,100000,100000}: inner product 20,000,000,000 > INT_MAX, narrowed int stride; fixed throws (commit `afb9c34`)                                 |
+| quantize/calib         | historical empty input            | 0 samples: old returned a plausible scale 0.00787; fixed throws (commit `9b78f6d`)                                                              |
+| autotuner              | historical FLT_MAX sentinel       | measure_iterations=0 / empty candidates: old best_time stayed 3.40282e+38; fixed guard throws                                                   |
+| autotuner              | model-level duplicate candidate   | block_sizes [128,128], grid_sizes [64]: two visits for one distinct pair; not deduplicated, best result unaffected                              |
+| autotuner              | historical damaged cache          | block_size=abc / time_ms=nan: old constructor threw / kept NaN; fixed skips fields and keeps 256/64 (commit `d8740c4`)                          |
 
 Full result table (the same rows printed by `verify.py`):
 
@@ -1034,6 +1099,27 @@ Full result table (the same rows printed by `verify.py`):
 | observability/timeline | clear restores the real process id                                                               | witness        | sat      | sat    | PASS   |
 | observability/timeline | sanity: old clear keeps the overridden pid                                                       | sanity         | sat      | sat    | PASS   |
 | observability/timeline | sanity: old clear violates the reset invariant                                                   | sanity         | sat      | sat    | PASS   |
+| quantize/calib         | calibration scale is positive and at least 1e-6                                                  | proof          | unsat    | unsat  | PASS   |
+| quantize/calib         | asymmetric zero point is finite and inside the int8 grid                                         | proof          | unsat    | unsat  | PASS   |
+| quantize/calib         | constant symmetric sample round-trips within half a step                                         | proof          | unsat    | unsat  | PASS   |
+| quantize/calib         | asymmetric calibration round-trips within half a scale                                           | proof          | unsat    | unsat  | PASS   |
+| quantize/calib         | historical 88416d2: zero-range MSE search runs no candidate                                      | counterexample | sat      | sat    | PASS   |
+| quantize/calib         | histogram percentile is accepted exactly in (0,100]                                              | proof          | unsat    | unsat  | PASS   |
+| quantize/calib         | historical percentile validation bug: -10 and 150 accepted                                       | counterexample | sat      | sat    | PASS   |
+| quantize/calib         | historical 2f07ae6: channel_dim 2 accepted for rank 2                                            | counterexample | sat      | sat    | PASS   |
+| quantize/calib         | inner extent product is checked against INT_MAX                                                  | proof          | unsat    | unsat  | PASS   |
+| quantize/calib         | historical afb9c34: 2x100000x100000 overflows the int stride                                     | counterexample | sat      | sat    | PASS   |
+| quantize/calib         | historical 9b78f6d: empty input was accepted                                                     | counterexample | sat      | sat    | PASS   |
+| autotuner              | search best is the minimum measured time, never FLT_MAX                                          | proof          | unsat    | unsat  | PASS   |
+| autotuner              | best time never increases from a measurement                                                     | proof          | unsat    | unsat  | PASS   |
+| autotuner              | historical: zero measurements returned the FLT_MAX sentinel                                      | counterexample | sat      | sat    | PASS   |
+| autotuner              | model-level: duplicate candidate pairs are measured twice                                        | counterexample | sat      | sat    | PASS   |
+| autotuner              | cache load hits exactly when the key was saved                                                   | proof          | unsat    | unsat  | PASS   |
+| autotuner              | cache witness: saved value loads back                                                            | witness        | sat      | sat    | PASS   |
+| autotuner              | cache witness: missing key is a miss                                                             | witness        | sat      | sat    | PASS   |
+| autotuner              | cache witness: overwrite keeps one entry with the new value                                      | witness        | sat      | sat    | PASS   |
+| autotuner              | cache clear removes every entry                                                                  | witness        | sat      | sat    | PASS   |
+| autotuner              | historical d8740c4: malformed cache field threw from constructor                                 | counterexample | sat      | sat    | PASS   |
 
 ## Limitations
 
@@ -1190,6 +1276,16 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 - **Timeline scope.** Records are counts of B/X/E kinds rather than a sequence
   carrying names, timestamps, thread ids or JSON bytes; export ordering is a
   snapshot count, and same-nanosecond begin/end is not modelled beyond `dur=0`.
+- **Calibrator scope.** Data is assumed finite (`Real` has no NaN/Inf); the
+  histogram kernel, cache file bytes and the exact float `std::round`/overflow
+  behavior are not modelled. Empty-input, percentile and per-channel
+  counterexamples are arithmetic reproductions of the cited commits, not
+  executed C++.
+- **Autotuner scope.** Four candidates and two cache keys; timings are exact
+  `Real` values, not CUDA event measurements; cache-file string parsing is
+  abstracted to the malformed-field counterexample; no threads/timing
+  synchronisation. The duplicate-candidate observation is model-level and does
+  not change the selected best result.
 - **Deadlock checks are structural.** The timeout, accounting, memory and
   inference models contain no blocking transitions, so no liveness/deadlock
   query is claimed for them.
@@ -1231,8 +1327,10 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/pipeline.py`            | PipelineScheduler bubble/coverage, ActivationBuffer and StageBalance models                                                            |
 | `formal/nccl_topology.py`       | collective/NIC selection, communicator counts and NcclGroupHandle depth                                                                |
 | `formal/timeline.py`            | TimelineExporter begin/end/export and clear/reset model                                                                                |
+| `formal/calibrator.py`          | MinMax/Histogram/MSE/PerChannel scale, zero-point and shape invariants                                                                 |
+| `formal/autotuner.py`           | Autotuner best/min search, cache consistency and malformed-cache history                                                               |
 | `README.md`                     | this document                                                                                                                          |
 
 To re-generate the result table after changing a model, run
 `uv run python verify.py`; the table above was copied from its output. The
-recorded run took about 59 s on the machine used for this prototype.
+recorded run took about 58 s on the machine used for this prototype.

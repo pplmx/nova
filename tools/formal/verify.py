@@ -18,6 +18,8 @@ from collections.abc import Sequence
 import z3
 
 from formal import (
+    autotuner,
+    calibrator,
     fp8,
     inference_block,
     inference_scheduler,
@@ -52,6 +54,8 @@ MODULES = (
     pipeline,
     nccl_topology,
     timeline,
+    calibrator,
+    autotuner,
 )
 
 SHORT_COMPONENT = {
@@ -72,6 +76,8 @@ SHORT_COMPONENT = {
     "pipeline/PipelineScheduler": "pipeline",
     "distributed/NCCL+topology": "nccl/topology",
     "observability/Timeline": "observability/timeline",
+    "quantize/calibrator": "quantize/calib",
+    "performance/Autotuner": "autotuner",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
