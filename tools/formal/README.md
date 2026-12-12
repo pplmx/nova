@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-213/213 bounded proofs passed
-73/73 known counterexamples reproduced
+221/221 bounded proofs passed
+77/77 known counterexamples reproduced
 65/65 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-383/383 total checks, Result: PASS, exit 0
+395/395 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -903,6 +903,14 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [pinned_memory.h](/workspace/nova/include/cuda/async/pinned_memory.h#L28-L150). Proved a live object has size>0 and an empty one size 0; failed reset leaves it empty (no stale handle); release empties the wrapper; destructor frees only a live buffer. Witnesses: reset failure and reset(8)+release both end empty. Limits: allocation success/failure is a transition choice, not cudaMallocHost; move assignment/copy deletion modeled only through the live/size invariant.
 
+### 29. FFT plan type/size mapping
+
+[fft.cu](/workspace/nova/src/cuda/fft/fft.cu#L20-L139), [fft.h](/workspace/nova/include/cuda/fft/fft.h#L95-L103). Proved all four transform types map to R2C/D2Z/C2R/C2C at 1D/2D/3D, 1D rejects zero after the INT_MAX check, and rank/batch/element counts are consistent. Historical: `make_fft_plan<T>` returned a float plan for double (`38f1a67`) and 2D/3D rejected complex types (`3e57b32`). Model-level finding: 3D `size_=nx*ny*nz` can overflow `size_t` while each dim passes INT_MAX. Limits: arithmetic, not cuFFT plans/execution.
+
+### 30. FP8 activation launch/shape
+
+[fp8_activation.cu](/workspace/nova/src/cuda/quantize/fp8_activation.cu#L60-L110). Proved n=0 makes no launch, n>0 launches once, the 256-thread grid covers every element, and leaky-ReLU alpha is forwarded unchanged. Historical: empty tensors launched a zero-sized grid before the `empty_launch` guard. Limits: launch arithmetic, not kernel numerics/round-trip error.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -964,11 +972,11 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 213/213 | all unsat         |
-| known counterexamples (SAT expected)   | 73/73   | all sat           |
+| bounded safety proofs (UNSAT expected) | 221/221 | all unsat         |
+| known counterexamples (SAT expected)   | 77/77   | all sat           |
 | reachability / witness checks          | 65/65   | expected verdicts |
 | sanity mutants (SAT expected)          | 32/32   | all sat           |
-| total                                  | 383/383 | exit 0            |
+| total                                  | 395/395 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
@@ -1043,7 +1051,10 @@ Known counterexamples and their actual numbers:
 | observability/stats    | model-level zero duration         | positive bytes with elapsed_ms=0 divides by zero in the bandwidth formula; unguarded                                                            |
 | observability/stats    | historical DDR factor             | peak omitted the x2 DDR factor, reporting 968.5 instead of 2039 GB/s on A100; fixed doubles peak (`cb4b7d1`)                                    |
 | distributed/ring       | historical empty shard/NaN        | local_seq=0 launched a zero grid and running_l=0 finalized by 1/0 -> NaN; fixed skips both (`9f3506e`)                                          |
-
+| fft/plan               | historical double->float          | make_fft_plan<double> returned a single-precision R2C plan; fixed selects D2Z (`38f1a67`)                                                       |
+| fft/plan               | historical 2D/3D complex          | ComplexToReal/ComplexToComplex rejected at rank 2/3; fixed accepts all types (`3e57b32`)                                                        |
+| fft/plan               | model-level size overflow         | nx=ny=nz=INT_MAX pass per-dim checks but size_=INT_MAX^3 overflows size_t                                                                       |
+| quantize/activation    | historical empty grid             | n=0 launched a zero-sized grid (invalid configuration); fixed returns before launch                                                             |
 Full result table (the same rows printed by `verify.py`):
 
 | component              | check                                                                                            | kind           | expected | actual | result |
@@ -1431,6 +1442,18 @@ Full result table (the same rows printed by `verify.py`):
 | async/pinned           | pinned object is either live with size>0 or empty with size 0                                    | proof          | unsat    | unsat  | PASS   |
 | async/pinned           | failed reset leaves the object empty (no stale handle)                                           | witness        | sat      | sat    | PASS   |
 | async/pinned           | release transfers ownership and empties the wrapper                                              | witness        | sat      | sat    | PASS   |
+| fft/plan               | all four transform types map to their cuFFT counterpart                                          | proof          | unsat    | unsat  | PASS   |
+| fft/plan               | 1D plan rejects zero and narrows only after the INT_MAX check                                    | proof          | unsat    | unsat  | PASS   |
+| fft/plan               | model-level: 3D size product can exceed size_t                                                   | counterexample | sat      | sat    | PASS   |
+| fft/plan               | 1D rank/batch and element count are consistent                                                   | proof          | unsat    | unsat  | PASS   |
+| fft/plan               | 2D rank/batch and element count are consistent                                                   | proof          | unsat    | unsat  | PASS   |
+| fft/plan               | 3D rank/batch and element count are consistent                                                   | proof          | unsat    | unsat  | PASS   |
+| fft/plan               | historical 38f1a67: double requests returned a float plan                                        | counterexample | sat      | sat    | PASS   |
+| fft/plan               | historical 3e57b32: 2D/3D rejected complex transform types                                       | counterexample | sat      | sat    | PASS   |
+| quantize/activation    | empty activation makes no launch; non-empty launches once                                        | proof          | unsat    | unsat  | PASS   |
+| quantize/activation    | activation grid covers every element                                                             | proof          | unsat    | unsat  | PASS   |
+| quantize/activation    | historical empty tensor launched a zero grid                                                     | counterexample | sat      | sat    | PASS   |
+| quantize/activation    | leaky ReLU alpha is passed through unchanged                                                     | proof          | unsat    | unsat  | PASS   |
 
 ## Limitations
 

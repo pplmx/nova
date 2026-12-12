@@ -22,6 +22,7 @@ from formal import (
     calibrator,
     checkpoint,
     comm_recovery,
+    fft_activation,
     fp8,
     graph,
     graph_executor,
@@ -58,6 +59,7 @@ MODULES = (
     streaming_cache,
     pool_lifecycle,
     ownership,
+    fft_activation,
     fp8,
     int8_quant,
     pipeline,
@@ -106,6 +108,8 @@ SHORT_COMPONENT = {
     "distributed/ring-attention": "distributed/ring",
     "production/error_injection+health": "production/health",
     "async/PinnedMemory": "async/pinned",
+    "fft/plan-mapping": "fft/plan",
+    "quantize/fp8-activation": "quantize/activation",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
