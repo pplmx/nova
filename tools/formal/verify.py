@@ -32,6 +32,7 @@ from formal import (
     kv_cache,
     memory_error,
     memory_pool,
+    mesh_timeline,
     nccl_topology,
     observability,
     optimizer,
@@ -72,6 +73,7 @@ MODULES = (
     comm_recovery,
     graph_executor,
     memory_error,
+    mesh_timeline,
     optimizer,
     observability,
     ring_attention,
@@ -110,6 +112,8 @@ SHORT_COMPONENT = {
     "async/PinnedMemory": "async/pinned",
     "fft/plan-mapping": "fft/plan",
     "quantize/fp8-activation": "quantize/activation",
+    "mesh/DeviceMesh+peer": "mesh/device",
+    "tools/TimelineVisualizer": "tools/timeline",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")

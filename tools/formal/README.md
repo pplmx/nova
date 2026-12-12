@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-221/221 bounded proofs passed
+229/229 bounded proofs passed
 77/77 known counterexamples reproduced
-65/65 reachability/witness checks passed
+66/66 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-395/395 total checks, Result: PASS, exit 0
+404/404 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -911,6 +911,14 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [fp8_activation.cu](/workspace/nova/src/cuda/quantize/fp8_activation.cu#L60-L110). Proved n=0 makes no launch, n>0 launches once, the 256-thread grid covers every element, and leaky-ReLU alpha is forwarded unchanged. Historical: empty tensors launched a zero-sized grid before the `empty_launch` guard. Limits: launch arithmetic, not kernel numerics/round-trip error.
 
+### 31. DeviceMesh peer matrix
+
+[device_mesh.h](/workspace/nova/include/cuda/mesh/device_mesh.h), [device_mesh.cu](/workspace/nova/src/cuda/mesh/device_mesh.cu). Proved peer matrix is n x n, valid self-access is true, out-of-range queries are false, single-device is 1x1, and empty mesh has no entries. Limits: matrix arithmetic, not CUDA device enumeration/P2P queries.
+
+### 32. TimelineVisualizer event pairing
+
+[timeline_visualizer.h](/workspace/nova/include/cuda/tools/timeline_visualizer.h). Proved active/event counts never negative, end cannot underflow, clear resets both, and nested begin/begin/end/end yields active=0, events=2. Limits: flags/counts, not NVTX/CUDA events or export ordering.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -1454,6 +1462,15 @@ Full result table (the same rows printed by `verify.py`):
 | quantize/activation    | activation grid covers every element                                                             | proof          | unsat    | unsat  | PASS   |
 | quantize/activation    | historical empty tensor launched a zero grid                                                     | counterexample | sat      | sat    | PASS   |
 | quantize/activation    | leaky ReLU alpha is passed through unchanged                                                     | proof          | unsat    | unsat  | PASS   |
+| mesh/device            | peer matrix has exactly n x n entries                                                            | proof          | unsat    | unsat  | PASS   |
+| mesh/device            | valid devices can access themselves                                                              | proof          | unsat    | unsat  | PASS   |
+| mesh/device            | out-of-range peer queries are false                                                              | proof          | unsat    | unsat  | PASS   |
+| mesh/device            | single-device mesh is 1x1 with self access                                                       | proof          | unsat    | unsat  | PASS   |
+| mesh/device            | empty mesh has no peer entries                                                                   | proof          | unsat    | unsat  | PASS   |
+| tools/timeline         | active/event counts never go negative                                                            | proof          | unsat    | unsat  | PASS   |
+| tools/timeline         | end event cannot drive counts negative                                                           | proof          | unsat    | unsat  | PASS   |
+| tools/timeline         | clear resets active and event counts                                                             | proof          | unsat    | unsat  | PASS   |
+| tools/timeline         | nested events pair down to one recorded event each                                               | witness        | sat      | sat    | PASS   |
 
 ## Limitations
 
