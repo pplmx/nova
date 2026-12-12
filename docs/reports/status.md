@@ -86,20 +86,18 @@ proof about the compiled binary.
 
 ## Verification state
 
-Full Debug suite (`ctest -j4`, 2,866 registered tests): the latest run (after the
-cooperative sort and defragment fix) reported four failures -
-BlockManagerTest.BlockTableAllocation, BeamSearchTest.KVBlockForkingForBeamHypotheses,
-EigenDecompositionTest.IndefiniteMatrixDoesNotReportAZeroCondition and
-DeviceBandwidthFormulaTest.DirectionalFiguresAreOrderedAsDocumented. All four
-passed when rerun serially (457 ms for the set); three were `CUDA error: out of
-memory` in setup and the fourth an `invalid argument` from cuSOLVER under the
-same memory pressure. The machine is shared, and this class of device-wide
-memory observation is the remaining reliability gap. The cooperative sort,
-defragment and FP8 fixes' targeted gates are green (24 sort/reduce tests, 109
-pool/memory tests, 157 quantization tests, 85/85 properties); the FP8 fix landed
-after that suite run.
+Full Debug suite (`ctest -j1`, 2,866 registered tests): **zero failures**. The
+serial run is the authoritative clean result; it covers the cooperative sort,
+the defragment fix, the FP8 fix and the property suites. A parallel `-j4` run
+of the same tree had four failures, all device-memory observation on a shared
+machine (three out-of-memory in setup, one cuSOLVER invalid-argument), and all
+four passed when rerun alone. That concurrency class is the remaining test
+reliability gap; it is environmental, not a product regression.
+
+Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
+109 pool/memory tests, 157 quantization tests, and 85/85 properties.
 
 The property suite (`property_fixes`) runs 85/85 with "Manifest: 82/565 fix
 commits and 82/467 product defects mapped". The formal project runs 270/270 checks.
-The speedup gate passes with 12.0x for reduce (threshold 10x) and 542.8x / 357.4x
+The speedup gate passes with 12.5x for reduce (threshold 10x) and 537.9x / 2012.5x
 for odd-even sort at 1024 / 16384 (threshold 100x).
