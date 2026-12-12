@@ -66,7 +66,7 @@ dominant cost. What is stable is the *structural* result: the per-call allocatio
 the explicit device-wide synchronisation are gone, so the reduction no longer pays a
 driver-dependent cost at all, and the steady-state call is 28.7-29.2 us instead of
 331-340 us. The stable 100x evidence is the sort result below, which is algorithmic
-(23,887 us and 390,728 us of synchronised launches reduced to 48 us and 1,169 us) and
+(23,887 us and 390,728 us of synchronised launches reduced to 48 us and 186-223 us) and
 does not depend on an allocator's slow path.
 
 The same binary pair on 16M elements:
@@ -105,7 +105,9 @@ between stages instead of a device-wide launch per stage. `oddEvenSort` now rout
 through it; the public contract (a sorted output) is unchanged, the comparison network
 is an implementation detail documented in the header.
 
-The same A/B method, same machine, alternating rounds, median of three:
+The same A/B method, same machine, alternating rounds, median of three. This table is the
+state after the one-block change only; the next section removes the remaining per-stage
+launches for larger inputs.
 
 | Benchmark               | Baseline    | After       | Ratio |
 | ----------------------- | ----------- | ----------- | ----- |
@@ -114,9 +116,9 @@ The same A/B method, same machine, alternating rounds, median of three:
 | `BM_SortBitonic/1024`   | 664 us      | 43.8 us     | 15x   |
 | `BM_SortBitonic/16384`  | 1,260 us    | 1,169 us    | 1.08x |
 
-The 16384 bitonic case is unchanged in algorithm: 16384 elements pad to 16384 and do not
-fit one 1024-thread block, so that path still launches one kernel per stage. It is listed
-so the table does not imply a speedup it did not get.
+The 16384 bitonic case is unchanged in algorithm at this point: 16384 elements pad to
+16384 and do not fit one 1024-thread block, so that path still launches one kernel per
+stage. It is listed so the table does not imply a speedup it did not get.
 
 The one-block path also exposed a correctness defect that the old launch hid: the padding
 value for floating-point types was `T{}` (zero), which sorts before an all-positive input
@@ -125,6 +127,44 @@ returned 888 wrong entries before the fix; the padding is now `+infinity` for fl
 point and the maximum value for integers. A property test
 (`PROP-BITONIC-FLOAT-PADDING`) covers both sides of the 1024-element path boundary and was
 verified to fail when the old padding is restored.
+
+## Third result: a cooperative grid barrier for the larger networks
+
+Above 1024 elements the network still needed one synchronised launch per (k, j) stage:
+253 launches for 16384 elements and 630 for 65536. The stages are ordered, so they cannot
+be batched, but they do not need separate kernels: one cooperative kernel can keep every
+block resident and use `cooperative_groups::this_grid().sync()` between stages.
+
+`src/parallel/sort_cooperative.cu` holds that kernel. It is a separate translation unit
+on purpose: `<cooperative_groups.h>` pulls in libcu++, and including it in `sort.cu`
+would put `cuda::std` in front of the Nova headers (docs/include-order.md). The host side
+checks resident capacity with `cudaOccupancyMaxActiveBlocksPerMultiprocessor` before the
+launch and falls back to the staged path when the input is too large for every block to
+be resident at once.
+
+Pre-cooperative vs cooperative, same binaries and machine, two alternating rounds:
+
+| Benchmark              | Staged path    | Cooperative | Ratio |
+| ---------------------- | -------------- | ----------- | ----- |
+| `BM_SortBitonic/16384` | 1,255-1,268 us | 186-187 us  | 6.8x  |
+| `BM_SortBitonic/65536` | 1,648-1,660 us | 272-273 us  | 6.1x  |
+| `BM_SortOddEven/16384` | 1,256-1,259 us | 212-223 us  | 5.8x  |
+| `BM_SortOddEven/65536` | 1,649-1,671 us | 273-276 us  | 6.0x  |
+
+Against the original implementation, in the same A/B run:
+
+| Benchmark              | Original               | Current (single-block + cooperative) | Ratio   |
+| ---------------------- | ---------------------- | ------------------------------------ | ------- |
+| `BM_SortOddEven/1024`  | 23,991-24,191 us       | 48.3-48.6 us                         | ~497x   |
+| `BM_SortOddEven/16384` | 391,250-395,527 us     | 211-223 us                           | ~1,800x |
+| `BM_SortOddEven/65536` | 1,589,891-1,601,457 us | 273 us                               | ~5,800x |
+| `BM_SortBitonic/1024`  | 663-672 us             | 43.5-43.7 us                         | ~15x    |
+| `BM_SortBitonic/16384` | 1,264-1,274 us         | 186 us                               | ~6.8x   |
+| `BM_SortBitonic/65536` | 1,661-1,667 us         | 273 us                               | ~6.1x   |
+
+The cooperative path is used for 2048 to roughly 220,000 elements on an A100 (the resident
+block count times 256 threads); larger inputs take the staged path, which is still six
+times faster than the original because the O(n) odd-even phases are gone.
 
 ## Reproduce
 
@@ -198,9 +238,9 @@ Last run on this machine: reduce 12.0x (PASS at 10x), odd-even 1024 542.8x, odd-
 The same "one allocation or one synchronisation per call" pattern appears elsewhere and
 is the next thing to measure, not to assume:
 
-- `bitonicSort` above 1024 elements still launches one synchronised kernel per comparison
-  stage: 253 launches for 16384 elements, about 1.17 ms. A single cooperative kernel with
-  grid-wide barriers would remove the launch cost, but the win is ~5x, not the 100x the
-  odd-even path needed.
+- `bitonicSort` now uses the cooperative kernel up to about 220,000 elements. Above that
+  it falls back to one launch per stage; a multi-launch grid barrier or a different
+  algorithm would be needed to improve that tail, and it has not been measured as a
+  bottleneck for this project's sizes.
 - Several neural/quantise entry points allocate a device buffer per call through
   `Buffer`. Those need their own before/after measurement before being changed.

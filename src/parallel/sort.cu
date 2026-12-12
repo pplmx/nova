@@ -5,6 +5,7 @@
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
 #include "parallel/sort.h"
+#include "sort_cooperative.cuh"
 
 namespace cuda::parallel {
 
@@ -109,37 +110,43 @@ namespace cuda::parallel {
         if (paddedSize <= kMaxThreadsPerBlock) {
             // One launch, one block: the padding and the whole network can run with
             // block-local barriers.
-            detail::KernelLauncher launcher;
+            cuda::detail::KernelLauncher launcher;
             launcher.block({paddedSize, 1, 1});
             launcher.grid({1, 1, 1});
             launcher.launch(bitonicSortSingleBlockKernel<T>, d_data.data(), size, paddedSize, maxVal);
             launcher.synchronize();
         } else {
-            if (paddedSize > size) {
-                detail::KernelLauncher launcher;
-                launcher.block({256, 1, 1});
-                // padWithMaxKernel writes where `i >= size && i < paddedSize`, so its threads must span
-                // the whole padded array. The grid used to be sized from the pad count instead, which
-                // gave thread indices 0..pad-1 -- all below `size` -- so the condition never held and no
-                // slot was written. Those slots held whatever cudaMalloc returned, and the bitonic
-                // network sorted them into the result. Measured with size = 1000 (pad 24): wrong entries
-                // in the sorted output.
-                launcher.grid(detail::calc_grid_1d(paddedSize, {256, 1, 1}));
-                launcher.launch(padWithMaxKernel<T>, d_data.data(), size, paddedSize, maxVal);
-                launcher.synchronize();
-            }
-
-            // One thread per element, in blocks of at most 256. Every synchronize()
-            // between stages is required: a pass compares against elements another
-            // block may have swapped, so removing the barrier would race.
+            // Prefer the cooperative network when every block it needs can be resident at
+            // once. That kernel lives in its own translation unit: cooperative_groups.h
+            // pulls in libcu++, and including it here would put cuda::std in front of the
+            // Nova headers that this file needs (docs/include-order.md).
             constexpr size_t kStageBlock = 256;
-            for (int k = 2; k <= static_cast<int>(paddedSize); k *= 2) {
-                for (int j = k / 2; j > 0; j /= 2) {
-                    detail::KernelLauncher launcher;
-                    launcher.block({kStageBlock, 1, 1});
-                    launcher.grid(detail::calc_grid_1d(paddedSize, {kStageBlock, 1, 1}));
-                    launcher.launch(bitonicSortKernel<T>, d_data.data(), paddedSize, k, j);
+            if (!detail::try_bitonic_sort_cooperative(d_data.data(), size, paddedSize, maxVal)) {
+                if (paddedSize > size) {
+                    cuda::detail::KernelLauncher launcher;
+                    launcher.block({256, 1, 1});
+                    // padWithMaxKernel writes where `i >= size && i < paddedSize`, so its threads must span
+                    // the whole padded array. The grid used to be sized from the pad count instead, which
+                    // gave thread indices 0..pad-1 -- all below `size` -- so the condition never held and no
+                    // slot was written. Those slots held whatever cudaMalloc returned, and the bitonic
+                    // network sorted them into the result. Measured with size = 1000 (pad 24): wrong entries
+                    // in the sorted output.
+                    launcher.grid(cuda::detail::calc_grid_1d(paddedSize, {256, 1, 1}));
+                    launcher.launch(padWithMaxKernel<T>, d_data.data(), size, paddedSize, maxVal);
                     launcher.synchronize();
+                }
+
+                // One thread per element, in blocks of at most 256. Every synchronize()
+                // between stages is required: a pass compares against elements another
+                // block may have swapped, so removing the barrier would race.
+                for (int k = 2; k <= static_cast<int>(paddedSize); k *= 2) {
+                    for (int j = k / 2; j > 0; j /= 2) {
+                        cuda::detail::KernelLauncher launcher;
+                        launcher.block({kStageBlock, 1, 1});
+                        launcher.grid(cuda::detail::calc_grid_1d(paddedSize, {kStageBlock, 1, 1}));
+                        launcher.launch(bitonicSortKernel<T>, d_data.data(), paddedSize, k, j);
+                        launcher.synchronize();
+                    }
                 }
             }
         }

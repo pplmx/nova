@@ -473,7 +473,14 @@ set(PARALLEL_SOURCES
         ${PARALLEL_DIR}/histogram.cu
         ${PARALLEL_DIR}/scan.cu
         ${PARALLEL_DIR}/sort.cu
+        ${PARALLEL_DIR}/sort_cooperative.cu
 )
+
+# sort_cooperative.cu is the one translation unit that includes <cooperative_groups.h>, which
+# pulls in libcu++. In a unity build its include would land in front of other Nova headers in
+# the same batch and turn unqualified std:: into cuda::std (docs/include-order.md), so keep it
+# out of unity batches and compile it on its own.
+set_source_files_properties(${PARALLEL_DIR}/sort_cooperative.cu PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 set(CONVOLUTION_SOURCES
         ${CONVOLUTION_DIR}/conv2d.cu
