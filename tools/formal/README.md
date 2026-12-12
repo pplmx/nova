@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-120/120 bounded proofs passed
-22/22 known counterexamples reproduced
-39/39 reachability/witness checks passed
-26/26 sanity mutants reported SAT
-207/207 total checks, Result: PASS, exit 0
+132/132 bounded proofs passed
+28/28 known counterexamples reproduced
+40/40 reachability/witness checks passed
+27/27 sanity mutants reported SAT
+227/227 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -493,6 +493,80 @@ the 4 MB-per-run leak documented in `70df2f2`. No historical code defect was
 found in this header; the only historical replay is that documented ownership
 hazard.
 
+### 12. `nova::quantize::FP8E4M3` / `FP8E5M2` encode-decode
+
+| Source                                        | What it says                                                                                               |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `include/cuda/quantize/fp8_types.hpp:61-89`   | E4M3 is the file's own layout: `0x7C` infinity, `0x7D` NaN, max finite 240, 256..448 saturate to infinity. |
+| `include/cuda/quantize/fp8_types.hpp:92-154`  | E4M3 `float_to_fp8`, including subnormal and rounding-carry handling.                                      |
+| `include/cuda/quantize/fp8_types.hpp:156-190` | E4M3 `fp8_to_float` with the `exp_bits == 0` subnormal branch.                                             |
+| `include/cuda/quantize/fp8_types.hpp:224-274` | E5M2 `float_to_fp8`; its `exp <= 0` branch is still the old exponent-folding formula.                      |
+| `include/cuda/quantize/fp8_types.hpp:276-302` | E5M2 `fp8_to_float`; no subnormal branch, so `exp_bits == 0` uses the normal formula.                      |
+| commits `c7dc74f`, `786b978`                  | fixed E4M3 subnormals and the rounding carry; E5M2 was not changed by `c7dc74f`.                           |
+
+The decoder expressions reproduce the field extraction and arithmetic exactly
+for all 256 bit patterns (`bits` is a symbolic 0..255 integer; values are exact
+dyadic `Real`s). The proofs are bounded over that finite bit domain: E4M3
+subnormal decoding uses the `2^-9` step; special codes map to zero/infinity/NaN;
+decoded finite magnitudes stay below 480 (E4M3) and 114688 (E5M2); E4M3
+exp-field-15 codes are finite values above `MAX_NORMAL`; the pre-`c7dc74f` E4M3
+decoder is rejected by the same subnormal query. The encoder is modelled where
+its branch arithmetic is exact: historical carry (`1.9545` encoded 1.0 instead
+of 2.0), historical E4M3 subnormal encoding (`0.01` -> 0.046875 instead of
+0.009765625), and the E5M2 subnormal branch with symbolic
+`mantissa in [0.5, 1)`.
+
+New findings (model-level; **host-reproduced with the real header**, no GPU):
+
+- E5M2 decoding of subnormal codes is wrong. `from_bits(0x01)` decodes to
+  **3.81469727e-05**, while the IEEE-style subnormal value is **1.52587891e-05**
+  (2.5x too large); `0x02` is 1.5x and `0x03` 1.167x. The decoder has no
+  `exp_bits == 0` branch (`fp8_types.hpp:276-302`).
+- E5M2 encoding of subnormal inputs sets exponent bits. `FP8E5M2(2^-16)`
+  produces bits **0x10**, which decode to **0.00048828125** instead of
+  `1.52587891e-05`; `1e-5` produces **0x29** and decodes to **0.0390625**. The
+  branch at `fp8_types.hpp:244-252` truncates
+  `mantissa * 2 * (1 << (2 + shift))` into the low seven bits, so the exponent
+  field is populated instead of being zero.
+- Excluding NaN codes, host enumeration finds **13** E4M3 and **11** E5M2
+  bit-pattern round-trip mismatches; the E4M3 ones are reserved overflow codes
+  such as `0x78..0x7B`, `0x7E`, `0x7F` and their negatives. The 2.5x/32x
+  subnormal cases above are the simplest E5M2 examples.
+
+The host probe is `probes/fp8_probe.cpp`; build and run from `tools/formal`:
+
+```bash
+g++ -std=c++17 -I ../../include probes/fp8_probe.cpp -o /tmp/fp8_probe && /tmp/fp8_probe
+```
+
+Its recorded output includes the two E5M2 subnormal lines above and
+`E5M2 encode 1.52587891e-05 -> bits 0x10 -> 0.00048828125`.
+
+### 13. `nova::quantize` INT8 encode-decode
+
+| Source                                         | What it says                                                                                                |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `include/cuda/quantize/int8_kernels.hpp:28-48` | Contract: `q = round((v - zero_point)/scale)`, `v = q*scale + zero_point`, zero_point in data units.        |
+| `src/cuda/quantize/int8_kernels.cu:22-45`      | Symmetric/asymmetric quantize: `__float2int_rn`, then clamp to `[-127,127]`.                                |
+| `src/cuda/quantize/int8_kernels.cu:47-68`      | Dequantize; the old `(q + zero_point) * scale` is documented as the inverse of a different scheme.          |
+| `src/cuda/quantize/int8_kernels.cu:172-201`    | Calibrated kernel: `scale = range/254`, implicit `zero_point = (min+max)/2`, zero for a range below `1e-6`. |
+
+The model works on the rounding ratio `r = (v - zero_point)/scale` with Z3
+`Real`/`Int`; `__float2int_rn` is round-to-nearest with ties to even. These are quantifier-free
+arithmetic checks (no step unrolling, but still a model rather than a proof
+about the compiled float kernel): the code is always in `[-127,127]`; in-range ratios are
+within half a unit of their rounded code; out-of-range ratios saturate at
+`+/-127`; ratio 0 maps to code 0; ties go to even codes; the fixed dequantize is
+within `scale/2` of the input in the in-range region; and the zero point
+dequantizes back to itself. Historical counterexample: with `scale = 1/254`,
+`zero_point = 1/2`, input `0`, `q = -127`; fixed dequant is `0`, old
+`(q+zero_point)*scale` is **-0.498031** (error far above `scale/2`). A witness
+with `v=0.25` gives `q=-64` and dequant `0.248031`, error `0.001969 = scale/2`.
+
+The model assumes `scale > 0` (the calibrators produce a positive scale) and
+exact arithmetic; float last-bit rounding at ties and integer-overflow behavior
+of `__float2int_rn` are not modelled.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -512,7 +586,7 @@ a stuck state can be padded to the end), and builds the transition relation.
   guard, and pins the final state. It produces the counterexample and witness
   traces above.
 - A **sanity** check runs the *same proof query* against a deliberately broken
-  model and requires SAT. There are twenty-six: pre-fix preemption, off-by-one
+  model and requires SAT. There are twenty-seven: pre-fix preemption, off-by-one
   preemption, off-by-one retry bound, refusal-incrementing accounting, pre-fix
   parent propagation, prefix-off double free, prefix reference-count ordering,
   old constant-value fragmentation, MemoryPool rewind and MemoryPool
@@ -524,9 +598,10 @@ a stuck state can be padded to the end), and builds the transition relation.
   invariant), unguarded pool self move (no-op invariant), pre-fix
   `Buffer::resize` (failed-resize invariant), unguarded Buffer self move
   (buffer freed), unguarded Buffer self move (no-op invariant), unguarded
-  `unique_ptr` self move (block freed) and unguarded `unique_ptr` self move
-  (no-op invariant). If any of these came back UNSAT, `verify.py` would report
-  a harness failure rather than a proof.
+  `unique_ptr` self move (block freed), unguarded `unique_ptr` self move
+  (no-op invariant) and the pre-`c7dc74f` E4M3 subnormal decoder. If any of
+  these came back UNSAT, `verify.py` would report a harness failure rather than
+  a proof.
 
 Bounds: preemption 8 steps; retry bound/delay and timeout 10 steps; MemoryPool
 5 steps; KVCache block counts 6 steps, prefix refcounting 5 steps, fragmentation
@@ -548,11 +623,11 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 120/120 | all unsat         |
-| known counterexamples (SAT expected)   | 22/22   | all sat           |
-| reachability / witness checks          | 39/39   | expected verdicts |
-| sanity mutants (SAT expected)          | 26/26   | all sat           |
-| total                                  | 207/207 | exit 0            |
+| bounded safety proofs (UNSAT expected) | 132/132 | all unsat         |
+| known counterexamples (SAT expected)   | 28/28   | all sat           |
+| reachability / witness checks          | 40/40   | expected verdicts |
+| sanity mutants (SAT expected)          | 27/27   | all sat           |
+| total                                  | 227/227 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
@@ -580,6 +655,12 @@ Known counterexamples and their actual numbers:
 | memory/lifecycle | historical destructor bug         | one block, failing `cudaFree` in `~MemoryPool()` -> model error 2 = terminate (commit `9cb64ae`)                                                |
 | memory/move      | historical move bug               | moved pool: hits 1 -> 0, misses 1 -> 0, peak 3000 -> 0, throw flag false -> true; source keeps hits/misses/peak (commit `637c020`)              |
 | memory/buffer    | historical resize bug             | allocate(16), failed resize(4096): size reports 4096 while block 1 is already freed; destructor frees it again -> faults = 1 (commit `1482b8a`) |
+| quantize/fp8     | new: E5M2 subnormal decode        | `0x01` -> 3.81469727e-05 vs IEEE-style 1.52587891e-05 (2.5x); host probe confirms                                                               |
+| quantize/fp8     | new: E5M2 subnormal encode        | `2^-16` -> bits 0x10 -> 0.00048828125 (32x too large); `1e-5` -> 0x29 -> 0.0390625                                                              |
+| quantize/fp8     | historical E4M3 subnormal decode  | pre-`c7dc74f`: `0x01` -> 0.0087890625 instead of 0.001953125                                                                                    |
+| quantize/fp8     | historical E4M3 carry             | 1.9545 encoded as bits 0x38 -> 1.0 instead of 0x40 -> 2.0 (commit `786b978`)                                                                    |
+| quantize/fp8     | historical E4M3 subnormal encode  | 0.01 -> bits 0x14 -> 0.046875 instead of bits 0x05 -> 0.009765625 (`c7dc74f`)                                                                   |
+| quantize/int8    | historical asymmetric dequantize  | v=0, scale=1/254, zp=1/2: q=-127, fixed=0, old `(q+zp)*scale` = -0.498031                                                                       |
 
 Full result table (the same rows printed by `verify.py`):
 
@@ -601,50 +682,50 @@ Full result table (the same rows printed by `verify.py`):
 | preemption       | pre-fix: stored budget 14s shrinks to 1s                                                         | counterexample | sat      | sat    | PASS   |
 | preemption       | sanity: pre-fix model violates the refusal property                                              | sanity         | sat      | sat    | PASS   |
 | preemption       | sanity: off-by-one model violates exact extension                                                | sanity         | sat      | sat    | PASS   |
-| error/retry      | attempts never exceed max_attempts                                                               | proof          | unsat    | unsat  | PASS   |
-| error/retry      | the loop cannot still be running at the cap                                                      | proof          | unsat    | unsat  | PASS   |
-| error/retry      | each executed attempt increments the count by one                                                | proof          | unsat    | unsat  | PASS   |
-| error/retry      | an open circuit does not count as an attempt                                                     | proof          | unsat    | unsat  | PASS   |
-| error/retry      | execute() resets the attempt count (zero cap exits at once)                                      | proof          | unsat    | unsat  | PASS   |
-| error/retry      | a retry loop positive distance to the cap shrinks                                                | proof          | unsat    | unsat  | PASS   |
-| error/retry      | no reachable running state has no enabled loop step                                              | reachability   | unsat    | unsat  | PASS   |
-| error/retry      | all-failure run stops after max_attempts                                                         | witness        | sat      | sat    | PASS   |
-| error/retry      | max_attempts == 0 throws without an attempt                                                      | witness        | sat      | sat    | PASS   |
-| error/retry      | computed backoff is non-decreasing between failures                                              | proof          | unsat    | unsat  | PASS   |
-| error/retry      | computed backoff respects max_delay                                                              | proof          | unsat    | unsat  | PASS   |
-| error/retry      | sleep stays within the jittered delay                                                            | proof          | unsat    | unsat  | PASS   |
-| error/retry      | sleep never exceeds max_delay                                                                    | proof          | unsat    | unsat  | PASS   |
-| error/retry      | default config sleeps 100/200/400/800 ms                                                         | witness        | sat      | sat    | PASS   |
-| error/retry      | known limitation: jittered sleeps are not monotone                                               | counterexample | sat      | sat    | PASS   |
-| error/retry      | known historical bug: calculate_backoff(0) returned 50 ms                                        | counterexample | sat      | sat    | PASS   |
-| error/retry      | fixed calculate_backoff rejects attempt < 1                                                      | proof          | unsat    | unsat  | PASS   |
-| error/retry      | sanity: off-by-one loop exceeds max_attempts                                                     | sanity         | sat      | sat    | PASS   |
-| error/timeout    | remaining time never increases as the clock advances                                             | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | expired is monotone while the operation stays tracked                                            | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | an expired operation reports zero remaining                                                      | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | start sets deadline and reports the requested timeout                                            | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | the watchdog reports an operation at most once                                                   | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | the watchdog reports only expired operations                                                     | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | documented boundary: remaining 0 but not expired                                                 | witness        | sat      | sat    | PASS   |
-| error/timeout    | a watchdog pass reports the expired operation once                                               | witness        | sat      | sat    | PASS   |
-| error/timeout    | active count is non-negative and at most max_concurrent                                          | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | count equals accepted starts minus tracked ends                                                  | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | next_id stays positive and is returned on acceptance                                             | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | a refused start leaves count and id untouched                                                    | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | an accepted start increments count and returns the old id                                        | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | ending an unknown id is a no-op                                                                  | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | balanced start/end pairs return the count to zero                                                | reachability   | unsat    | unsat  | PASS   |
-| error/timeout    | three start/end pairs leave active_count() == 0                                                  | witness        | sat      | sat    | PASS   |
-| error/timeout    | refusal at the cap does not grow the active count                                                | witness        | sat      | sat    | PASS   |
-| error/timeout    | child remaining time never exceeds parent remaining time                                         | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | a zero child timeout inherits the parent's remaining time                                        | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | parent and child remaining times only decrease                                                   | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | an expired parent forces the child to expire too                                                 | proof          | unsat    | unsat  | PASS   |
-| error/timeout    | pre-fix: child(5000ms) outlives parent(50ms)                                                     | counterexample | sat      | sat    | PASS   |
-| error/timeout    | fixed replay: child is capped at the parent's 50ms                                               | counterexample | sat      | sat    | PASS   |
-| error/timeout    | fixed: zero-timeout child inherits 49ms from a 50ms parent                                       | witness        | sat      | sat    | PASS   |
-| error/timeout    | sanity: refusal-incrementing model breaks the count bound                                        | sanity         | sat      | sat    | PASS   |
-| error/timeout    | sanity: pre-fix model breaks parent propagation                                                  | sanity         | sat      | sat    | PASS   |
+| retry            | attempts never exceed max_attempts                                                               | proof          | unsat    | unsat  | PASS   |
+| retry            | the loop cannot still be running at the cap                                                      | proof          | unsat    | unsat  | PASS   |
+| retry            | each executed attempt increments the count by one                                                | proof          | unsat    | unsat  | PASS   |
+| retry            | an open circuit does not count as an attempt                                                     | proof          | unsat    | unsat  | PASS   |
+| retry            | execute() resets the attempt count (zero cap exits at once)                                      | proof          | unsat    | unsat  | PASS   |
+| retry            | a retry loop positive distance to the cap shrinks                                                | proof          | unsat    | unsat  | PASS   |
+| retry            | no reachable running state has no enabled loop step                                              | reachability   | unsat    | unsat  | PASS   |
+| retry            | all-failure run stops after max_attempts                                                         | witness        | sat      | sat    | PASS   |
+| retry            | max_attempts == 0 throws without an attempt                                                      | witness        | sat      | sat    | PASS   |
+| retry            | computed backoff is non-decreasing between failures                                              | proof          | unsat    | unsat  | PASS   |
+| retry            | computed backoff respects max_delay                                                              | proof          | unsat    | unsat  | PASS   |
+| retry            | sleep stays within the jittered delay                                                            | proof          | unsat    | unsat  | PASS   |
+| retry            | sleep never exceeds max_delay                                                                    | proof          | unsat    | unsat  | PASS   |
+| retry            | default config sleeps 100/200/400/800 ms                                                         | witness        | sat      | sat    | PASS   |
+| retry            | known limitation: jittered sleeps are not monotone                                               | counterexample | sat      | sat    | PASS   |
+| retry            | known historical bug: calculate_backoff(0) returned 50 ms                                        | counterexample | sat      | sat    | PASS   |
+| retry            | fixed calculate_backoff rejects attempt < 1                                                      | proof          | unsat    | unsat  | PASS   |
+| retry            | sanity: off-by-one loop exceeds max_attempts                                                     | sanity         | sat      | sat    | PASS   |
+| timeout          | remaining time never increases as the clock advances                                             | proof          | unsat    | unsat  | PASS   |
+| timeout          | expired is monotone while the operation stays tracked                                            | proof          | unsat    | unsat  | PASS   |
+| timeout          | an expired operation reports zero remaining                                                      | proof          | unsat    | unsat  | PASS   |
+| timeout          | start sets deadline and reports the requested timeout                                            | proof          | unsat    | unsat  | PASS   |
+| timeout          | the watchdog reports an operation at most once                                                   | proof          | unsat    | unsat  | PASS   |
+| timeout          | the watchdog reports only expired operations                                                     | proof          | unsat    | unsat  | PASS   |
+| timeout          | documented boundary: remaining 0 but not expired                                                 | witness        | sat      | sat    | PASS   |
+| timeout          | a watchdog pass reports the expired operation once                                               | witness        | sat      | sat    | PASS   |
+| timeout          | active count is non-negative and at most max_concurrent                                          | proof          | unsat    | unsat  | PASS   |
+| timeout          | count equals accepted starts minus tracked ends                                                  | proof          | unsat    | unsat  | PASS   |
+| timeout          | next_id stays positive and is returned on acceptance                                             | proof          | unsat    | unsat  | PASS   |
+| timeout          | a refused start leaves count and id untouched                                                    | proof          | unsat    | unsat  | PASS   |
+| timeout          | an accepted start increments count and returns the old id                                        | proof          | unsat    | unsat  | PASS   |
+| timeout          | ending an unknown id is a no-op                                                                  | proof          | unsat    | unsat  | PASS   |
+| timeout          | balanced start/end pairs return the count to zero                                                | reachability   | unsat    | unsat  | PASS   |
+| timeout          | three start/end pairs leave active_count() == 0                                                  | witness        | sat      | sat    | PASS   |
+| timeout          | refusal at the cap does not grow the active count                                                | witness        | sat      | sat    | PASS   |
+| timeout          | child remaining time never exceeds parent remaining time                                         | proof          | unsat    | unsat  | PASS   |
+| timeout          | a zero child timeout inherits the parent's remaining time                                        | proof          | unsat    | unsat  | PASS   |
+| timeout          | parent and child remaining times only decrease                                                   | proof          | unsat    | unsat  | PASS   |
+| timeout          | an expired parent forces the child to expire too                                                 | proof          | unsat    | unsat  | PASS   |
+| timeout          | pre-fix: child(5000ms) outlives parent(50ms)                                                     | counterexample | sat      | sat    | PASS   |
+| timeout          | fixed replay: child is capped at the parent's 50ms                                               | counterexample | sat      | sat    | PASS   |
+| timeout          | fixed: zero-timeout child inherits 49ms from a 50ms parent                                       | witness        | sat      | sat    | PASS   |
+| timeout          | sanity: refusal-incrementing model breaks the count bound                                        | sanity         | sat      | sat    | PASS   |
+| timeout          | sanity: pre-fix model breaks parent propagation                                                  | sanity         | sat      | sat    | PASS   |
 | memory/pool      | allocated bytes equal the sum of live allocations                                                | proof          | unsat    | unsat  | PASS   |
 | memory/pool      | allocated + available equals the block capacity                                                  | proof          | unsat    | unsat  | PASS   |
 | memory/pool      | allocation sizes, offsets and counters stay in range                                             | proof          | unsat    | unsat  | PASS   |
@@ -792,6 +873,26 @@ Full result table (the same rows printed by `verify.py`):
 | memory/unique    | release witness: ignoring the returned pointer leaks the block (documented in 70df2f2)           | witness        | sat      | sat    | PASS   |
 | memory/unique    | sanity: self move assignment without the guard frees the owned block                             | sanity         | sat      | sat    | PASS   |
 | memory/unique    | sanity: unguarded self move breaks the no-op invariant                                           | sanity         | sat      | sat    | PASS   |
+| quantize/fp8     | E4M3 subnormal decode uses the 2^-9 step                                                         | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8     | new finding: E5M2 subnormal 0x01 decodes 2.5x too large                                          | counterexample | sat      | sat    | PASS   |
+| quantize/fp8     | historical: pre-c7dc74f E4M3 decoded 0x01 as 0.0087890625                                        | counterexample | sat      | sat    | PASS   |
+| quantize/fp8     | special bit patterns map to zero / infinity / NaN                                                | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8     | E4M3 finite codes stay below 480                                                                 | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8     | E5M2 finite codes stay below 114688                                                              | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8     | E4M3 exp_field=15 finite codes exceed MAX_NORMAL                                                 | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8     | historical 786b978: 1.9545 encoded as 1.0 instead of 2.0                                         | counterexample | sat      | sat    | PASS   |
+| quantize/fp8     | historical c7dc74f: E4M3 0.01 encoded as 0.046875 instead of 0.009765625                         | counterexample | sat      | sat    | PASS   |
+| quantize/fp8     | new finding: E5M2 subnormal encode sets exponent bits                                            | counterexample | sat      | sat    | PASS   |
+| quantize/fp8     | sanity: pre-c7dc74f E4M3 decoder breaks the subnormal spec                                       | sanity         | sat      | sat    | PASS   |
+| quantize/int8    | quantized code is clamped to [-127, 127]                                                         | proof          | unsat    | unsat  | PASS   |
+| quantize/int8    | in-range values round to within half a scale                                                     | proof          | unsat    | unsat  | PASS   |
+| quantize/int8    | out-of-range ratios saturate at the int8 limits                                                  | proof          | unsat    | unsat  | PASS   |
+| quantize/int8    | a ratio of zero maps to code zero                                                                | proof          | unsat    | unsat  | PASS   |
+| quantize/int8    | ties round to even (__float2int_rn convention)                                                   | proof          | unsat    | unsat  | PASS   |
+| quantize/int8    | fixed dequantize is within scale/2 of the input                                                  | proof          | unsat    | unsat  | PASS   |
+| quantize/int8    | zero point dequantizes back to the zero point                                                    | proof          | unsat    | unsat  | PASS   |
+| quantize/int8    | historical asymmetric dequantize bug: (q+zp)*scale                                               | counterexample | sat      | sat    | PASS   |
+| quantize/int8    | fixed asymmetric witness: v=0.25, scale=1/254, zp=0.5                                            | witness        | sat      | sat    | PASS   |
 
 ## Limitations
 
@@ -920,6 +1021,21 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   `StreamingCacheManager` exposes a `reset()`. The models prove the equivalent
   empty/all-freed recovery instead (counters zero, KV and slot pools restored,
   queue drained); they do not invent a reset transition that the code lacks.
+- **FP8 scope.** The decoder is modelled exactly for all 256 bit patterns with
+  rational arithmetic; special values are represented by a finite kind
+  (`zero/inf/nan/finite`) rather than IEEE NaN payloads. Encoder properties are
+  modelled only for branches whose arithmetic can be stated exactly (the
+  E4M3 carry/subnormal history and the E5M2 subnormal branch); `frexp`,
+  floating-point rounding inside `lround`, and signaling/quiet NaN distinctions
+  are not modelled. The E5M2 subnormal findings were reproduced by compiling the
+  real header with g++ 13.3 (no GPU), but not by a GPU test.
+- **INT8 scope.** The model uses the quantization ratio and exact
+  `Real`/`Int` arithmetic; it assumes `scale > 0` (the calibrator's contract) and
+  does not model zero/negative scales, float last-bit rounding at a tie,
+  `__float2int_rn` overflow behavior, or the histogram/percentile calibrator.
+  The calibrated kernel's `[min,max] -> [-127,127]` mapping is documented but
+  only its inverse error bound is checked in the shared `QuantizationParams`
+  path.
 - **Deadlock checks are structural.** The timeout, accounting, memory and
   inference models contain no blocking transitions, so no liveness/deadlock
   query is claimed for them.
@@ -933,7 +1049,9 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   message and the existing C++ regression tests
   (`tests/preemption/preemption_handler_test.cpp:456-477` documents the same
   5 s + 10 s mid-shutdown scenario, and `tests/memory_pool_test.cpp:337-405`
-  covers the two historical MemoryPool bugs replayed here).
+  covers the two historical MemoryPool bugs replayed here). The only compiled
+  probe is `probes/fp8_probe.cpp`, a host-only g++ build of the real
+  `fp8_types.hpp`; it does not use CUDA or gtest.
 
 ## Files
 
@@ -953,8 +1071,11 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/streaming_cache.py`     | `StreamingCacheManager` prefetch/eviction counters                                                                                     |
 | `formal/pool_lifecycle.py`      | `MemoryPool` defragment/clear/release/destructor lifecycle and move ownership models                                                   |
 | `formal/ownership.py`           | `Buffer<T>` resize/move/release and `unique_ptr<T>` move/release/reset ownership models                                                |
+| `formal/fp8.py`                 | FP8 E4M3/E5M2 decode and branch-level encode models, special values and historical carries                                             |
+| `formal/int8_quant.py`          | INT8 round/clamp/dequantize arithmetic and the old asymmetric inverse                                                                  |
+| `probes/fp8_probe.cpp`          | host probe that reproduces the E5M2 subnormal findings with the real header                                                            |
 | `README.md`                     | this document                                                                                                                          |
 
 To re-generate the result table after changing a model, run
 `uv run python verify.py`; the table above was copied from its output. The
-recorded run took about 56 s on the machine used for this prototype.
+recorded run took about 55 s on the machine used for this prototype.

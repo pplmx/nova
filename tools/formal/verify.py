@@ -18,8 +18,10 @@ from collections.abc import Sequence
 import z3
 
 from formal import (
+    fp8,
     inference_block,
     inference_scheduler,
+    int8_quant,
     kv_cache,
     memory_pool,
     ownership,
@@ -42,6 +44,8 @@ MODULES = (
     streaming_cache,
     pool_lifecycle,
     ownership,
+    fp8,
+    int8_quant,
 )
 
 SHORT_COMPONENT = {
@@ -57,6 +61,8 @@ SHORT_COMPONENT = {
     "memory/MemoryPool move": "memory/move",
     "memory/Buffer": "memory/buffer",
     "memory/unique_ptr": "memory/unique",
+    "quantize/FP8": "quantize/fp8",
+    "quantize/INT8": "quantize/int8",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
