@@ -17,6 +17,7 @@
 #include <cuda/error/degrade.hpp>
 #include <cuda/error/timeout.hpp>
 #include <cuda/error/timeout_context.hpp>
+#include <cuda/fft/fft_types.h>
 #include <cuda/graph/csr_graph.h>
 #include <cuda/inference/beam_search.h>
 #include <cuda/inference/speculative_decoding.h>
@@ -36,7 +37,14 @@
 #include <cuda/performance/nvblox_metrics.h>
 #include <cuda/performance/profiler.h>
 #include <cuda/pipeline/stage_balance.h>
+#include <cuda/preemption/preemption_handler.h>
 #include <cuda/quantize/benchmark.hpp>
+#include <cuda/quantize/fp8_types.hpp>
+#include <cuda/raytrace/bvh.h>
+#include <cuda/signal/signal_processing.h>
+#include <cuda/sparse/matrix.hpp>
+#include <cuda/sparse/preconditioner.hpp>
+#include <cuda/sparse/reordering.hpp>
 #include <cuda/tools/bank_conflict_analyzer.h>
 #include <cuda/tools/timeline_visualizer.h>
 #include <parallel/sort.h>
@@ -44,20 +52,27 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
+#include <queue>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1529,6 +1544,819 @@ namespace {
         return callback_cleared;
     }
 
+    // 89c5f2db8e: is_power_of_two(0) reported true (`0 & (0 - 1)` wraps to zero), and
+    // Result::NotSupported carried CUFFT_UNALIGNED_DATA's value instead of
+    // CUFFT_NOT_SUPPORTED's. The predicate sizes plans and the enum reports failures, so both
+    // must agree with the values they name.
+    bool FftHelpersMatchTheirNames(RandomGenerator& gen) {
+        const int bit = gen.Uniform<int>(2, 40);
+        const size_t power = size_t {1} << bit;
+        if (!cuda::fft::is_power_of_two(power) || !cuda::fft::is_power_of_two(1) || !cuda::fft::is_power_of_two(2)) {
+            return false;
+        }
+        if (cuda::fft::is_power_of_two(0)) {
+            return false;
+        }
+        if (cuda::fft::is_power_of_two(power - 1) || cuda::fft::is_power_of_two(power + 1)) {
+            return false;
+        }
+
+        const size_t sample = gen.Uniform<size_t>(2, (size_t {1} << 40) - 1);
+        const bool expected_power = sample != 0 && (sample & (sample - 1)) == 0;
+        if (cuda::fft::is_power_of_two(sample) != expected_power) {
+            return false;
+        }
+
+        const std::pair<cuda::fft::Result, cufftResult> table[] = {
+            {cuda::fft::Result::Success, CUFFT_SUCCESS},
+            {cuda::fft::Result::InvalidPlan, CUFFT_INVALID_PLAN},
+            {cuda::fft::Result::AllocFailed, CUFFT_ALLOC_FAILED},
+            {cuda::fft::Result::InvalidType, CUFFT_INVALID_TYPE},
+            {cuda::fft::Result::InternalError, CUFFT_INTERNAL_ERROR},
+            {cuda::fft::Result::NoWorkSpace, CUFFT_NO_WORKSPACE},
+            {cuda::fft::Result::NotSupported, CUFFT_NOT_SUPPORTED},
+        };
+        std::set<int> seen;
+        for (const auto& [result, expected] : table) {
+            const int value = static_cast<int>(result);
+            if (value != static_cast<int>(expected) || !seen.insert(value).second) {
+                return false;
+            }
+        }
+        return static_cast<int>(cuda::fft::Result::NotSupported) != static_cast<int>(cuda::fft::Result::UnalignedData);
+    }
+
+    // 786b97837c: float_to_fp8() masked the rounded mantissa to its field width, so a
+    // mantissa that rounded up to the first value of the NEXT binade silently wrapped to
+    // zero and kept the old exponent (1.9545 encoded as 1.0 instead of 2.0). The contract
+    // of a cast is the nearest representable value, which the bit pattern must reach.
+    template <typename Fp8>
+    bool Fp8EncodesNearestRepresentable(float value) {
+        const bool negative = value < 0.0f;
+        const float magnitude = std::fabs(value);
+        if (!(magnitude >= Fp8::MIN_NORMAL) || magnitude > Fp8::MAX_NORMAL) {
+            return false;
+        }
+
+        const Fp8 encoded(value);
+        const float recovered = static_cast<float>(encoded);
+        if (!std::isfinite(recovered) || std::fabs(recovered) > Fp8::MAX_NORMAL) {
+            return false;
+        }
+        if (negative != ((encoded.to_bits() & 0x80u) != 0)) {
+            return false;
+        }
+
+        // Nearest finite magnitude in the format's own encoding, enumerated through the
+        // public from_bits()/decode pair rather than assumed from a precision formula.
+        float best = std::numeric_limits<float>::infinity();
+        for (int bits = 0; bits <= 0x7B; ++bits) {
+            const float candidate = std::fabs(static_cast<float>(Fp8::from_bits(static_cast<uint8_t>(bits))));
+            if (std::isfinite(candidate)) {
+                best = std::min(best, std::fabs(candidate - magnitude));
+            }
+        }
+        const float error = std::fabs(std::fabs(recovered) - magnitude);
+        return error <= best + 1e-6f * std::max(1.0f, magnitude);
+    }
+
+    bool Fp8RoundsCarriesIntoTheNextBinade(RandomGenerator& gen) {
+        for (int trial = 0; trial < 3; ++trial) {
+            // Values in the top 1/16 of a binade round up into the next one.
+            const float mantissa = gen.UniformFloat<float>(1.9375f, 1.9995f);
+            const float sign = gen.Uniform<int>(0, 1) == 0 ? 1.0f : -1.0f;
+            const float e4 = sign * std::ldexp(mantissa, gen.Uniform<int>(-6, 5));
+            if (!Fp8EncodesNearestRepresentable<nova::quantize::FP8E4M3>(e4)) {
+                return false;
+            }
+            const float e5 = sign * std::ldexp(mantissa, gen.Uniform<int>(-14, 13));
+            if (!Fp8EncodesNearestRepresentable<nova::quantize::FP8E5M2>(e5)) {
+                return false;
+            }
+        }
+
+        const float sign = gen.Uniform<int>(0, 1) == 0 ? 1.0f : -1.0f;
+        const float random4 = sign * gen.UniformFloat<float>(nova::quantize::FP8E4M3::MIN_NORMAL, nova::quantize::FP8E4M3::MAX_NORMAL);
+        if (!Fp8EncodesNearestRepresentable<nova::quantize::FP8E4M3>(random4)) {
+            return false;
+        }
+        const float random5 = sign * gen.UniformFloat<float>(nova::quantize::FP8E5M2::MIN_NORMAL, nova::quantize::FP8E5M2::MAX_NORMAL);
+        return Fp8EncodesNearestRepresentable<nova::quantize::FP8E5M2>(random5);
+    }
+
+    // 4b48a03115: reorder() published the inverse of the permutation apply_permutation()
+    // consumes, so P*A*P^T was scrambled; apply_permutation() then also read a still-zero
+    // offset table, writing every row at offset 0. The reordered matrix must contain exactly
+    // the original entries at their permuted positions.
+    bool RcmReorderPublishesThePermutationApplyUses(RandomGenerator& gen) {
+        const int n = gen.Uniform<int>(3, 16);
+        std::set<std::pair<int, int>> edges;
+        // A spanning path in both directions keeps one BFS able to reach every vertex.
+        for (int i = 0; i + 1 < n; ++i) {
+            edges.emplace(i, i + 1);
+            edges.emplace(i + 1, i);
+        }
+        const int extra = gen.Uniform<int>(2, 2 * n);
+        for (int k = 0; k < extra; ++k) {
+            const int a = gen.Uniform<int>(0, n - 1);
+            const int b = gen.Uniform<int>(0, n - 1);
+            if (a != b) {
+                edges.emplace(a, b);
+            }
+        }
+
+        // The adjacency the implementation sees: per-row columns in increasing order.
+        const auto edge_value = [](int a, int b) { return 1.0f + static_cast<float>(a) * 100.0f + static_cast<float>(b); };
+        std::vector<std::vector<int>> adjacency(static_cast<size_t>(n));
+        std::vector<float> values;
+        std::vector<int> row_offsets(1, 0);
+        std::vector<int> col_indices;
+        for (int row = 0; row < n; ++row) {
+            for (int column = 0; column < n; ++column) {
+                if (edges.count({row, column}) != 0) {
+                    adjacency[static_cast<size_t>(row)].push_back(column);
+                    col_indices.push_back(column);
+                    values.push_back(edge_value(row, column));
+                }
+            }
+            row_offsets.push_back(static_cast<int>(values.size()));
+        }
+
+        nova::sparse::SparseMatrix<float> matrix = nova::sparse::SparseMatrix<float>::FromHostData(values, row_offsets, col_indices, n, n);
+        nova::sparse::RCMReorderer<float> reorderer;
+        const nova::sparse::ReorderingResult result = reorderer.reorder(matrix);
+
+        // Independent reference for the documented mapping: a level order from the same
+        // minimum-degree start, with each level reversed (the RCM order). `permutation` maps
+        // OLD vertex -> NEW position, and `inverse_permutation[new]` is the old vertex there.
+        int start = 0;
+        int best_degree = std::numeric_limits<int>::max();
+        for (int v = 0; v < n; ++v) {
+            const int degree = static_cast<int>(adjacency[static_cast<size_t>(v)].size());
+            if (degree > 0 && degree < best_degree) {
+                best_degree = degree;
+                start = v;
+            }
+        }
+        std::vector<int> order;
+        std::vector<char> visited(static_cast<size_t>(n), 0);
+        std::queue<int> pending;
+        pending.push(start);
+        visited[static_cast<size_t>(start)] = 1;
+        while (!pending.empty()) {
+            std::vector<int> level;
+            while (!pending.empty()) {
+                const int node = pending.front();
+                pending.pop();
+                order.push_back(node);
+                for (const int neighbor : adjacency[static_cast<size_t>(node)]) {
+                    if (!visited[static_cast<size_t>(neighbor)]) {
+                        visited[static_cast<size_t>(neighbor)] = 1;
+                        level.push_back(neighbor);
+                    }
+                }
+            }
+            std::reverse(level.begin(), level.end());
+            for (const int neighbor : level) {
+                pending.push(neighbor);
+            }
+        }
+        if (static_cast<int>(order.size()) != n) {
+            return false;
+        }
+        std::vector<int> position(static_cast<size_t>(n), -1);
+        for (int i = 0; i < n; ++i) {
+            position[static_cast<size_t>(order[static_cast<size_t>(i)])] = i;
+        }
+        for (int old_vertex = 0; old_vertex < n; ++old_vertex) {
+            if (result.permutation[static_cast<size_t>(old_vertex)] != position[static_cast<size_t>(old_vertex)]) {
+                return false;
+            }
+            if (result.inverse_permutation[static_cast<size_t>(old_vertex)] != order[static_cast<size_t>(old_vertex)]) {
+                return false;
+            }
+        }
+
+        nova::sparse::SparseMatrix<float> reordered = reorderer.apply_reordering(matrix, result);
+        std::vector<float> out_values;
+        std::vector<int> out_row_offsets;
+        std::vector<int> out_col_indices;
+        reordered.copy_to_host(out_values, out_row_offsets, out_col_indices);
+
+        std::set<std::tuple<int, int, float>> expected;
+        for (const auto& [a, b] : edges) {
+            expected.emplace(position[static_cast<size_t>(a)], position[static_cast<size_t>(b)], edge_value(a, b));
+        }
+        std::set<std::tuple<int, int, float>> actual;
+        for (int row = 0; row < n; ++row) {
+            for (int k = out_row_offsets[row]; k < out_row_offsets[row + 1]; ++k) {
+                actual.emplace(row, out_col_indices[k], out_values[k]);
+            }
+        }
+        if (expected != actual) {
+            return false;
+        }
+        if (result.reordered_bandwidth != nova::sparse::RCMReorderer<float>::compute_bandwidth(reordered)) {
+            return false;
+        }
+        if (result.original_bandwidth > 0) {
+            const double expected_ratio = 1.0 - static_cast<double>(result.reordered_bandwidth) / static_cast<double>(result.original_bandwidth);
+            if (std::fabs(result.bandwidth_reduction_ratio - expected_ratio) > 1e-12) {
+                return false;
+            }
+        } else if (result.bandwidth_reduction_ratio != 0.0) {
+            return false;
+        }
+
+        nova::sparse::SparseMatrix<float> empty;
+        const nova::sparse::ReorderingResult empty_result = reorderer.reorder(empty);
+        return empty_result.permutation.empty() && empty_result.original_bandwidth == 0;
+    }
+
+    // 2d73275c5f: ILUPreconditioner advertised an ILU(0) factorization while setup() only
+    // recorded the shape and both apply() overloads returned the output untouched. Every
+    // operation must fail fast instead of silently doing nothing.
+    bool IluPreconditionerFailsFast(RandomGenerator& gen) {
+        nova::sparse::ILUPreconditioner<float> ilu;
+        nova::sparse::SparseMatrix<float> empty;
+        try {
+            ilu.setup(empty);
+            return false;
+        } catch (const nova::sparse::PreconditionerError&) {
+        } catch (...) {
+            return false;
+        }
+
+        const size_t count = gen.Uniform<size_t>(1, 8);
+        std::vector<float> input(count);
+        std::vector<float> output(count, 7.0f);
+        for (float& value : input) {
+            value = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        try {
+            ilu.apply(input.data(), output.data());
+            return false;
+        } catch (const nova::sparse::PreconditionerError&) {
+        } catch (...) {
+            return false;
+        }
+
+        cuda::memory::Buffer<float> device_in(count);
+        cuda::memory::Buffer<float> device_out(count);
+        device_in.copy_from(input.data(), count);
+        device_out.copy_from(output.data(), count);
+        try {
+            ilu.apply(device_in, device_out);
+            return false;
+        } catch (const nova::sparse::PreconditionerError&) {
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    // d30293de78: SpeculativeDecodingConfig advertised tree attention, async drafting,
+    // EAGLE-3 and xgrammar with no implementation behind any of them; every decode silently
+    // ran the chain-only path. Requesting a flag must fail fast at both configuration
+    // boundaries, and the defaults must describe only what is implemented.
+    bool SpeculativeDecodingRejectsUnimplementedFeatures(RandomGenerator& gen) {
+        using cuda::inference::SpeculativeDecodingConfig;
+        using cuda::inference::SpeculativeDecodingRunner;
+
+        const SpeculativeDecodingConfig defaults;
+        if (defaults.enable_tree_attention || defaults.enable_async_draft || defaults.enable_eagle3 || defaults.enable_xgrammar) {
+            return false;
+        }
+
+        const char* flags[] = {"enable_tree_attention", "enable_async_draft", "enable_eagle3", "enable_xgrammar"};
+        const int chosen = gen.Uniform<int>(0, 3);
+        SpeculativeDecodingConfig bad;
+        switch (chosen) {
+            case 0:
+                bad.enable_tree_attention = true;
+                break;
+            case 1:
+                bad.enable_async_draft = true;
+                break;
+            case 2:
+                bad.enable_eagle3 = true;
+                break;
+            default:
+                bad.enable_xgrammar = true;
+                break;
+        }
+        const auto rejected = [&](auto&& call) {
+            try {
+                call();
+            } catch (const std::runtime_error& error) {
+                return std::string(error.what()).find(flags[chosen]) != std::string::npos;
+            } catch (...) {
+                return false;
+            }
+            return false;
+        };
+        if (!rejected([&] { SpeculativeDecodingRunner runner(nullptr, bad); })) {
+            return false;
+        }
+
+        SpeculativeDecodingRunner runner(nullptr, defaults);
+        if (!rejected([&] { runner.configure(bad); })) {
+            return false;
+        }
+        SpeculativeDecodingConfig supported;
+        supported.draft_depth = gen.Uniform<int>(1, 6);
+        try {
+            runner.configure(supported);
+        } catch (...) {
+            return false;
+        }
+        return runner.get_config().draft_depth == supported.draft_depth;
+    }
+
+    // 61affab77f: decode() appended (k-1) + k = 2k-1 tokens to the verify sequence, which
+    // throws "exceeds max_tokens" once max_draft_depth is smaller than 2k-1, and scored every
+    // draft against one logits pair. The replay must append exactly the k drafted tokens,
+    // score one position each, and release every scratch sequence.
+    bool SpeculativeDecodeDoesNotOverAppendTokens(RandomGenerator& gen) {
+        using namespace cuda::inference;
+        using cuda::memory::Buffer;
+        using cuda::memory::KVCacheAllocatorConfig;
+        using cuda::stream::Stream;
+
+        const int draft_depth = gen.Uniform<int>(3, 5);
+        const int prompt_length = 1;
+        const int vocab_size = 32;
+
+        BlockManagerConfig config;
+        config.max_model_len = 64;
+        config.block_size = 16;
+        config.num_cpu_blocks = 16;
+        config.num_gpu_blocks = 16;
+        config.kv_cache_config = KVCacheAllocatorConfig {
+            .num_heads = 4, .head_dim = 64, .block_size_tokens = 16, .num_blocks = 128, .num_layers = 1, .eviction_threshold_pct = 10, .enable_prefix_caching = true};
+        BlockManager block_manager(config);
+
+        SpeculativeDecodingConfig spec;
+        spec.draft_depth = draft_depth;
+        spec.max_draft_depth = draft_depth;  // no room for the old 2k-1 appends
+        spec.vocab_size = vocab_size;
+        spec.temperature = 0.0f;
+        spec.acceptance_threshold = static_cast<float>(gen.UniformFloat<double>(0.5, 0.99));
+        SpeculativeDecodingRunner runner(&block_manager, spec);
+
+        Sequence* caller = block_manager.create_sequence(500, 64);
+        if (caller == nullptr) {
+            return false;
+        }
+
+        Buffer<float> embeddings(32);
+        Stream stream;
+        const auto forward_fn = [vocab_size](Buffer<float>& logits, const std::vector<int64_t>&, bool, const Stream&) {
+            std::vector<float> host(static_cast<size_t>(vocab_size));
+            for (int i = 0; i < vocab_size; ++i) {
+                host[static_cast<size_t>(i)] = static_cast<float>((i * 37) % 11 - 5);
+            }
+            logits.copy_from(host.data(), host.size());
+        };
+
+        const std::vector<int> output = runner.decode(embeddings, prompt_length, stream, forward_fn);
+        if (output.size() > static_cast<size_t>(draft_depth)) {
+            return false;
+        }
+        if (block_manager.get_sequence(500) != caller) {
+            return false;
+        }
+        if (block_manager.get_active_sequences().size() != 1) {
+            return false;
+        }
+        const auto& tracker = runner.get_logprob_tracker();
+        if (tracker.get_history().size() != static_cast<size_t>(draft_depth)) {
+            return false;
+        }
+        return tracker.num_accepted() + tracker.num_rejected() == draft_depth;
+    }
+
+    // f613cd2380: build_bvh() accepted max_nodes and then wrote past it (`(void)max_nodes`).
+    // A caller whose declared capacity is smaller than the tree must get overflow_error, not a
+    // silently overwritten neighbour array.
+    bool BvhBuildRespectsItsDeclaredNodeCapacity(RandomGenerator& gen) {
+        const size_t prim_count = gen.Uniform<size_t>(2, 24);
+        std::vector<cuda::raytrace::AABB> bounds(prim_count);
+        for (size_t i = 0; i < prim_count; ++i) {
+            const float x = static_cast<float>(gen.UniformFloat<double>(-10.0, 10.0));
+            const float y = static_cast<float>(gen.UniformFloat<double>(-10.0, 10.0));
+            const float z = static_cast<float>(gen.UniformFloat<double>(-10.0, 10.0));
+            const float extent = static_cast<float>(gen.UniformFloat<double>(0.1, 1.0));
+            bounds[i] = cuda::raytrace::AABB(cuda::raytrace::Vec3(x - extent, y - extent, z - extent), cuda::raytrace::Vec3(x + extent, y + extent, z + extent));
+        }
+
+        cuda::raytrace::BVHBuildOptions options;
+        options.max_prims_per_leaf = 1;
+        options.min_prims_per_leaf = 1;
+
+        // One primitive per leaf means a full binary tree: exactly 2N-1 nodes.
+        const size_t max_nodes = 2 * prim_count - 1;
+        std::vector<cuda::raytrace::BVHNode> nodes(max_nodes);
+        std::vector<uint32_t> indices(prim_count);
+        const size_t built = cuda::raytrace::build_bvh(bounds.data(), prim_count, nodes.data(), indices.data(), max_nodes, options);
+        if (built != max_nodes) {
+            return false;
+        }
+
+        const size_t declared = gen.Uniform<size_t>(1, max_nodes - 1);
+        std::vector<cuda::raytrace::BVHNode> guarded(max_nodes);
+        for (cuda::raytrace::BVHNode& node : guarded) {
+            node.bounds.min_point.x = -12345.0f;
+        }
+        bool refused = false;
+        try {
+            (void)cuda::raytrace::build_bvh(bounds.data(), prim_count, guarded.data(), indices.data(), declared, options);
+        } catch (const std::overflow_error&) {
+            refused = true;
+        }
+        if (!refused) {
+            return false;
+        }
+        for (size_t i = declared; i < max_nodes; ++i) {
+            if (guarded[i].bounds.min_point.x != -12345.0f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 62cc9b970a: compute_degrees() documented its in_degrees parameter as an output and then
+    // ended in `(void)in_degrees`, leaving a caller's buffer uninitialized.
+    bool ComputeDegreesFillsTheRequestedInDegreeBuffer(RandomGenerator& gen) {
+        const int n = gen.Uniform<int>(1, 48);
+        std::vector<std::vector<int>> adjacency(static_cast<size_t>(n));
+        for (int v = 0; v < n; ++v) {
+            const int degree = gen.Uniform<int>(0, 3);
+            for (int k = 0; k < degree; ++k) {
+                adjacency[static_cast<size_t>(v)].push_back(gen.Uniform<int>(0, n - 1));
+            }
+        }
+
+        std::vector<int> expected_out(static_cast<size_t>(n), 0);
+        std::vector<int> expected_in(static_cast<size_t>(n), 0);
+        for (int v = 0; v < n; ++v) {
+            expected_out[static_cast<size_t>(v)] = static_cast<int>(adjacency[static_cast<size_t>(v)].size());
+            for (const int neighbor : adjacency[static_cast<size_t>(v)]) {
+                ++expected_in[static_cast<size_t>(neighbor)];
+            }
+        }
+
+        std::unique_ptr<cuda::graph::CSRGraph> graph = cuda::graph::create_csr_from_adjacency(adjacency);
+        graph->upload();
+        cuda::memory::Buffer<int> device_out(static_cast<size_t>(n));
+        cuda::memory::Buffer<int> device_in(static_cast<size_t>(n));
+        const std::vector<int> sentinel(static_cast<size_t>(n), -777);
+        device_out.copy_from(sentinel.data(), sentinel.size());
+        device_in.copy_from(sentinel.data(), sentinel.size());
+
+        cuda::graph::compute_degrees(*graph, device_out.data(), device_in.data());
+
+        std::vector<int> host_out(static_cast<size_t>(n));
+        std::vector<int> host_in(static_cast<size_t>(n));
+        device_out.copy_to(host_out.data(), host_out.size());
+        device_in.copy_to(host_in.data(), host_in.size());
+        return host_out == expected_out && host_in == expected_in;
+    }
+
+    // 9d3ea44375: create_csr_from_adjacency() accepted a `weighted` flag and wrote 1.0f on
+    // both branches, so weighted adjacency silently became unweighted. Per-edge weights must
+    // reach the graph, absent weights mean unit weight, and a shape mismatch must be refused.
+    bool CsrAdjacencyWeightsReachTheGraph(RandomGenerator& gen) {
+        const int n = gen.Uniform<int>(1, 16);
+        std::vector<std::vector<int>> adjacency(static_cast<size_t>(n));
+        std::vector<std::vector<float>> weights(static_cast<size_t>(n));
+        for (int v = 0; v < n; ++v) {
+            const int degree = gen.Uniform<int>(1, 3);
+            for (int k = 0; k < degree; ++k) {
+                adjacency[static_cast<size_t>(v)].push_back(gen.Uniform<int>(0, n - 1));
+                weights[static_cast<size_t>(v)].push_back(gen.UniformFloat<float>(-4.0f, 4.0f));
+            }
+        }
+
+        std::unique_ptr<cuda::graph::CSRGraph> graph = cuda::graph::create_csr_from_adjacency(adjacency, weights);
+        int offset = 0;
+        for (int v = 0; v < n; ++v) {
+            for (size_t k = 0; k < adjacency[static_cast<size_t>(v)].size(); ++k) {
+                if (graph->columns[offset] != adjacency[static_cast<size_t>(v)][k]) {
+                    return false;
+                }
+                if (graph->weights[offset] != weights[static_cast<size_t>(v)][k]) {
+                    return false;
+                }
+                ++offset;
+            }
+        }
+
+        std::unique_ptr<cuda::graph::CSRGraph> unit = cuda::graph::create_csr_from_adjacency(adjacency);
+        for (int edge = 0; edge < unit->num_edges; ++edge) {
+            if (unit->weights[edge] != 1.0f) {
+                return false;
+            }
+        }
+
+        // Wrong row count and a wrong row length are both refused. The longer-row case stays
+        // safe even if the validation is removed: only the adjacency-length prefix is indexed.
+        std::vector<std::vector<float>> extra_rows = weights;
+        extra_rows.push_back({1.0f});
+        try {
+            (void)cuda::graph::create_csr_from_adjacency(adjacency, extra_rows);
+            return false;
+        } catch (const std::invalid_argument&) {}
+        std::vector<std::vector<float>> longer_row = weights;
+        longer_row[0].push_back(1.0f);
+        try {
+            (void)cuda::graph::create_csr_from_adjacency(adjacency, longer_row);
+            return false;
+        } catch (const std::invalid_argument&) {}
+        return true;
+    }
+
+    class InMemoryBackend : public nova::checkpoint::StorageBackend {
+    public:
+        void write(const std::string& path, const void* data, size_t size) override {
+            if (size == 0) {
+                files_[path].clear();
+                return;
+            }
+            const auto* bytes = static_cast<const char*>(data);
+            files_[path].assign(bytes, bytes + size);
+        }
+
+        void read(const std::string& path, void* data, size_t size) override {
+            const auto it = files_.find(path);
+            if (it == files_.end()) {
+                throw std::runtime_error("missing blob: " + path);
+            }
+            if (it->second.size() < size) {
+                throw std::runtime_error("short blob: " + path);
+            }
+            if (size > 0) {
+                std::memcpy(data, it->second.data(), size);
+            }
+        }
+
+        size_t size(const std::string& path) override {
+            const auto it = files_.find(path);
+            return it == files_.end() ? 0u : it->second.size();
+        }
+
+        bool exists(const std::string& path) const override {
+            if (files_.count(path) > 0 || directories_.count(path) > 0) {
+                return true;
+            }
+            const std::string prefix = path + "/";
+            for (const auto& entry : files_) {
+                if (entry.first.rfind(prefix, 0) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void remove(const std::string& path) override {
+            const std::string prefix = path + "/";
+            for (auto it = files_.begin(); it != files_.end();) {
+                if (it->first == path || it->first.rfind(prefix, 0) == 0) {
+                    it = files_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            directories_.erase(path);
+        }
+
+        std::vector<std::string> list(const std::string& dir) const override {
+            std::vector<std::string> result;
+            const std::string prefix = dir.empty() ? "" : dir + "/";
+            for (const auto& entry : files_) {
+                if (!prefix.empty() && entry.first.rfind(prefix, 0) != 0) {
+                    continue;
+                }
+                const std::string relative = prefix.empty() ? entry.first : entry.first.substr(prefix.size());
+                const auto slash = relative.find('/');
+                result.push_back(slash == std::string::npos ? relative : relative.substr(0, slash));
+            }
+            std::sort(result.begin(), result.end());
+            result.erase(std::unique(result.begin(), result.end()), result.end());
+            return result;
+        }
+
+        void create_directory(const std::string& path) override { directories_.insert(path); }
+
+        std::string resolve_path(const std::string& path) const override { return path; }
+
+    private:
+        std::map<std::string, std::vector<char>> files_;
+        std::set<std::string> directories_;
+    };
+
+    class ScopedTempDir {
+    public:
+        ScopedTempDir() {
+            static std::atomic<unsigned> counter {0};
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            path = std::filesystem::temp_directory_path() / ("nova-ckpt-property-" + std::to_string(stamp) + "-" + std::to_string(counter++));
+        }
+
+        ~ScopedTempDir() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+
+        ScopedTempDir(const ScopedTempDir&) = delete;
+        ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+
+        std::filesystem::path path;
+    };
+
+    // 2fd5ee4976: save_checkpoint() wrote the tensor payload with no length prefix while
+    // load_checkpoint() expected one, and resolve_path() allowed absolute paths and "..".
+    // A saved checkpoint must round-trip through any StorageBackend, and no path may escape
+    // the backend's base directory.
+    bool CheckpointBlobsRoundTripAndPathsStayContained(RandomGenerator& gen) {
+        auto backend = std::make_shared<InMemoryBackend>();
+        nova::checkpoint::CheckpointManager& manager = nova::checkpoint::CheckpointManager::instance();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(8);
+
+        const int step = gen.Uniform<int>(1, 100000);
+        std::map<std::string, std::vector<float>> model;
+        std::map<std::string, std::vector<float>> optimizer;
+        const int model_tensors = gen.Uniform<int>(1, 3);
+        for (int i = 0; i < model_tensors; ++i) {
+            std::vector<float> data(static_cast<size_t>(gen.Uniform<int>(0, 8)));
+            for (float& value : data) {
+                value = gen.UniformFloat<float>(-100.0f, 100.0f);
+            }
+            model["w" + std::to_string(i)] = std::move(data);
+        }
+        const int optimizer_tensors = gen.Uniform<int>(1, 2);
+        for (int i = 0; i < optimizer_tensors; ++i) {
+            std::vector<float> data(static_cast<size_t>(gen.Uniform<int>(0, 8)));
+            for (float& value : data) {
+                value = gen.UniformFloat<float>(-1.0f, 1.0f);
+            }
+            optimizer["m" + std::to_string(i)] = std::move(data);
+        }
+
+        manager.save_checkpoint(step, model, optimizer);
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        if (!manager.load_checkpoint("ckpt_" + std::to_string(step), loaded_model, loaded_optimizer)) {
+            return false;
+        }
+        if (loaded_model != model || loaded_optimizer != optimizer) {
+            return false;
+        }
+
+        const ScopedTempDir temp;
+        nova::checkpoint::FileStorageBackend file_backend(temp.path.string());
+        const auto refused = [&](const std::string& path) {
+            try {
+                (void)file_backend.resolve_path(path);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        if (!refused("/etc/passwd") || !refused("../escape.bin") || !refused("nested/../../escape.bin")) {
+            return false;
+        }
+        const std::string resolved = file_backend.resolve_path("nested/model.bin");
+        if (resolved.find(temp.path.string()) != 0) {
+            return false;
+        }
+        // The rejection is a path COMPONENT, not the two characters: these names are legal.
+        (void)file_backend.resolve_path("file..name.bin");
+        (void)file_backend.resolve_path("v1..2/weights.bin");
+        return true;
+    }
+
+    // 8f9d6b3ad6: the manager built "/ckpt_<step>" (absolute) while FileStorageBackend
+    // rejects absolute paths, so every save threw; get_checkpoint_info() returned a struct
+    // with indeterminate timestamp/size_bytes. Saving through the backend must work, publish
+    // a relative directory, and report a fully initialized info record.
+    bool CheckpointManagerPersistsThroughItsBackend(RandomGenerator& gen) {
+        const ScopedTempDir temp;
+        auto backend = std::make_shared<nova::checkpoint::FileStorageBackend>(temp.path.string());
+        nova::checkpoint::CheckpointManager& manager = nova::checkpoint::CheckpointManager::instance();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(8);
+
+        const int step = gen.Uniform<int>(1, 1000);
+        const std::map<std::string, std::vector<float>> model {{"w0", {1.5f, -2.25f}}};
+        const std::map<std::string, std::vector<float>> optimizer {{"m0", {0.5f}}};
+        manager.save_checkpoint(step, model, optimizer);
+
+        const std::string directory = "ckpt_" + std::to_string(step);
+        if (!std::filesystem::exists(temp.path / directory / "model.bin")) {
+            return false;
+        }
+
+        const std::optional<nova::checkpoint::CheckpointInfo> info = manager.get_checkpoint_info(step);
+        if (!info.has_value() || info->step != step || info->path != directory) {
+            return false;
+        }
+        const size_t expected_payload = (sizeof(size_t) + 2 + sizeof(size_t) + sizeof(int64_t) + sizeof(int) + 2 * sizeof(float))
+                                        + (sizeof(size_t) + 2 + sizeof(size_t) + sizeof(int64_t) + sizeof(int) + 1 * sizeof(float));
+        if (info->size_bytes != expected_payload) {
+            return false;
+        }
+
+        const std::vector<int> available = manager.available_checkpoints();
+        if (std::find(available.begin(), available.end(), step) == available.end()) {
+            return false;
+        }
+
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        if (!manager.load_checkpoint(directory, loaded_model, loaded_optimizer)) {
+            return false;
+        }
+        return loaded_model == model && loaded_optimizer == optimizer;
+    }
+
+    // 52878cb316: checkpoint_coordinated() printed "Saving checkpoint before shutdown" and
+    // saved nothing. It now reports the misconfiguration instead of claiming success: false
+    // when checkpointing is requested without a callback or the callback fails, true when it
+    // ran and succeeded (or was not requested).
+    bool ShutdownCheckpointingNeverPretendsToSave(RandomGenerator& gen) {
+        using namespace nova::preemption;
+
+        ShutdownCoordinator& coordinator = ShutdownCoordinator::instance();
+        ShutdownConfig config;
+        config.checkpoint_on_shutdown = gen.Uniform<int>(0, 1) != 0;
+        coordinator.initialize(config);
+        coordinator.set_checkpoint_callback(nullptr);
+
+        if (!config.checkpoint_on_shutdown) {
+            int calls = 0;
+            coordinator.set_checkpoint_callback([&calls] {
+                ++calls;
+                return true;
+            });
+            const bool result = coordinator.checkpoint_coordinated();
+            coordinator.set_checkpoint_callback(nullptr);
+            return result && calls == 0;
+        }
+
+        // Requested but unwired: must be reported as not saved.
+        if (coordinator.checkpoint_coordinated()) {
+            return false;
+        }
+
+        int calls = 0;
+        const bool callback_result = gen.Uniform<int>(0, 1) != 0;
+        coordinator.set_checkpoint_callback([&calls, callback_result] {
+            ++calls;
+            return callback_result;
+        });
+        const bool result = coordinator.checkpoint_coordinated();
+        coordinator.set_checkpoint_callback(nullptr);
+        return calls == 1 && result == callback_result;
+    }
+
+    // 0f23210117: fft_convolution() sized its output as signal_len + kernel_len - 1 even when
+    // an input was empty (and hung for two empty inputs), and ignored the BoundaryMode
+    // parameter. An empty input has an empty convolution, and an unimplemented boundary mode
+    // must be refused rather than silently returning a zero-padded result.
+    bool ConvolutionRefusesEmptyInputsAndUnimplementedModes(RandomGenerator& gen) {
+        using namespace cuda::signal;
+
+        const size_t length = gen.Uniform<size_t>(2, 32);
+        const ConvolutionResult empty_signal = fft_convolution(nullptr, 0, nullptr, length);
+        if (empty_signal.output_size != 0 || empty_signal.output.size() != 0) {
+            return false;
+        }
+        const ConvolutionResult empty_kernel = fft_convolution(nullptr, length, nullptr, 0);
+        if (empty_kernel.output_size != 0 || empty_kernel.output.size() != 0) {
+            return false;
+        }
+
+        cuda::memory::Buffer<float> signal(length);
+        cuda::memory::Buffer<float> kernel(length);
+        std::vector<float> host(length);
+        for (size_t i = 0; i < length; ++i) {
+            host[i] = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        signal.copy_from(host.data(), host.size());
+        kernel.copy_from(host.data(), host.size());
+        const BoundaryMode mode = gen.Uniform<int>(0, 1) == 0 ? BoundaryMode::Reflect : BoundaryMode::Wrap;
+        try {
+            (void)fft_convolution(signal.data(), length, kernel.data(), length, mode);
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -1574,6 +2402,19 @@ namespace {
         {"PROP-SPLINE-NATURAL-CUBIC", "the spline is the natural cubic its name promises", CubicSplineIsActuallyNaturalCubic, "0a621d497827", 40},
         {"PROP-SPLINE-SMALL-N", "fewer than two knots describe no segment", CubicSplineAcceptsFewerThanTwoPoints, "3de974025459", 40},
         {"PROP-DEGRADE-RESET", "degradation reset clears callback, threshold and state", DegradationResetClearsInstalledState, "ddc3c8770875", 100},
+        {"PROP-FFT-HELPERS-MATCH-NAMES", "FFT predicate and result codes match their names", FftHelpersMatchTheirNames, "89c5f2db8e", 100},
+        {"PROP-FP8-NEAREST-ROUNDING", "FP8 casts round to the nearest representable value", Fp8RoundsCarriesIntoTheNextBinade, "786b97837c", 100},
+        {"PROP-RCM-PERMUTATION-MAPPING", "RCM permutation and reordered matrix agree", RcmReorderPublishesThePermutationApplyUses, "4b48a03115", 40},
+        {"PROP-ILU-FAIL-FAST", "ILU preconditioner fails fast instead of no-oping", IluPreconditionerFailsFast, "2d73275c5f", 50},
+        {"PROP-SPEC-FLAGS-FAIL-FAST", "unimplemented speculative flags are refused", SpeculativeDecodingRejectsUnimplementedFeatures, "d30293de78", 100},
+        {"PROP-SPEC-DECODE-NO-OVERAPPEND", "decode appends only its drafted tokens", SpeculativeDecodeDoesNotOverAppendTokens, "61affab77f", 8},
+        {"PROP-BVH-NODE-CAPACITY", "build_bvh enforces its declared node capacity", BvhBuildRespectsItsDeclaredNodeCapacity, "f613cd2380", 60},
+        {"PROP-CSR-IN-DEGREES", "compute_degrees fills the in-degree buffer", ComputeDegreesFillsTheRequestedInDegreeBuffer, "62cc9b970a", 60},
+        {"PROP-CSR-ADJACENCY-WEIGHTS", "adjacency weights reach the CSR graph", CsrAdjacencyWeightsReachTheGraph, "9d3ea44375", 60},
+        {"PROP-CKPT-BLOB-ROUNDTRIP-PATHS", "checkpoint blobs round-trip and paths stay contained", CheckpointBlobsRoundTripAndPathsStayContained, "2fd5ee4976", 20},
+        {"PROP-CKPT-FILE-BACKEND-PERSIST", "checkpoint save/load works through its backend", CheckpointManagerPersistsThroughItsBackend, "8f9d6b3ad6", 20},
+        {"PROP-PREEMPTION-CHECKPOINT-TRUTH", "shutdown checkpointing never claims an unsaved save", ShutdownCheckpointingNeverPretendsToSave, "52878cb316", 30},
+        {"PROP-SIGNAL-CONV-EMPTY-AND-MODE", "convolution refuses empty inputs and unimplemented modes", ConvolutionRefusesEmptyInputsAndUnimplementedModes, "0f23210117", 60},
     };
 
     struct ManifestRow {
