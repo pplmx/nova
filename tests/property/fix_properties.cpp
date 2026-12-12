@@ -31,6 +31,7 @@
 #include <cuda/graph/csr_graph.h>
 #include <cuda/graph/pagerank.h>
 #include <cuda/inference/beam_search.h>
+#include <cuda/inference/scheduler.h>
 #include <cuda/inference/speculative_decoding.h>
 #include <cuda/memory/buffer-inl.h>
 #include <cuda/memory/buffer.h>
@@ -43,7 +44,10 @@
 #include <cuda/nccl/nccl_context.h>
 #include <cuda/nccl/nccl_types.h>
 #include <cuda/nccl/nccl_validation.h>
+#include <cuda/neural/loss/loss_functions.h>
+#include <cuda/neural/optimizers/optimizers.h>
 #include <cuda/neural/sync_batch_norm.h>
+#include <cuda/neural/tensor_parallel_profile.h>
 #include <cuda/neural/transformer/attention.h>
 #include <cuda/numeric/numeric.h>
 #include <cuda/observability/bandwidth_tracker.h>
@@ -52,8 +56,11 @@
 #include <cuda/performance/autotuner.h>
 #include <cuda/performance/bandwidth/cache_analyzer.h>
 #include <cuda/performance/bandwidth/roofline_model.h>
+#include <cuda/performance/dashboard/dashboard_exporter.h>
 #include <cuda/performance/dashboard/flame_graph.h>
+#include <cuda/performance/fusion/fusion_patterns.h>
 #include <cuda/performance/fusion/fusion_profitability.h>
+#include <cuda/performance/kernel_profiler.h>
 #include <cuda/performance/metric_aggregators.h>
 #include <cuda/performance/nvblox_metrics.h>
 #include <cuda/performance/profiler.h>
@@ -62,6 +69,7 @@
 #include <cuda/pipeline/stage_balance.h>
 #include <cuda/preemption/preemption_handler.h>
 #include <cuda/production/graph_executor.h>
+#include <cuda/production/health_metrics.h>
 #include <cuda/quantize/benchmark.hpp>
 #include <cuda/quantize/calibrator.hpp>
 #include <cuda/quantize/fp8_types.hpp>
@@ -4263,6 +4271,942 @@ namespace {
         return first_failure_kept && remaining == planted;
     }
 
+    // Restores an environment variable to the value it had when the guard was created, so a
+    // property that publishes a tuning value cannot leak it into another case.
+    class ScopedEnvVar {
+    public:
+        explicit ScopedEnvVar(const char* name)
+            : name_(name) {
+            if (const char* previous = std::getenv(name)) {
+                saved_ = previous;
+                had_previous_ = true;
+            }
+        }
+
+        ~ScopedEnvVar() {
+            if (had_previous_) {
+                setenv(name_.c_str(), saved_.c_str(), 1);
+            } else {
+                unsetenv(name_.c_str());
+            }
+        }
+
+        ScopedEnvVar(const ScopedEnvVar&) = delete;
+        ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+    private:
+        std::string name_;
+        std::string saved_;
+        bool had_previous_ {false};
+    };
+
+    // 2032309d: ShutdownCoordinator::extend_timeout() added whatever it was given and returned
+    // true unconditionally, so a negative argument -- exactly what the natural
+    // extend_timeout(needed - remaining) call produces once enough time is left -- SHRANK the
+    // shutdown budget. A non-positive argument must be refused and leave the budget alone.
+    bool ShutdownExtendRefusesNonPositive(RandomGenerator& gen) {
+        using namespace nova::preemption;
+
+        ShutdownCoordinator& coordinator = ShutdownCoordinator::instance();
+        coordinator.shutdown();
+        ShutdownConfig config;
+        config.shutdown_timeout = std::chrono::seconds(gen.Uniform<int>(3, 9));
+        config.checkpoint_on_shutdown = false;
+        coordinator.initialize(config);
+        coordinator.request_shutdown(0);
+        for (int i = 0; i < 500 && !coordinator.is_shutdown_complete(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!coordinator.is_shutdown_complete()) {
+            coordinator.shutdown();
+            return false;
+        }
+
+        const int64_t before = coordinator.get_remaining_timeout().count();
+        const int refunded = gen.Uniform<int>(1, static_cast<int>(config.shutdown_timeout.count()));
+        const bool applied = coordinator.extend_timeout(std::chrono::seconds(-refunded));
+        const int64_t after = coordinator.get_remaining_timeout().count();
+        // The countdown has whole-second resolution, so allow one second of clock movement; the
+        // old code nonetheless loses several seconds here and reports success.
+        if (applied || std::llabs(after - before) > 1) {
+            coordinator.shutdown();
+            return false;
+        }
+
+        const int extension = gen.Uniform<int>(1, 5);
+        const bool extended = coordinator.extend_timeout(std::chrono::seconds(extension));
+        const int64_t after_extension = coordinator.get_remaining_timeout().count();
+        coordinator.shutdown();
+        return extended && after_extension >= after + extension - 1;
+    }
+
+    // a56a31dc: AdamW computed lr_t = lr * sqrt(1 - beta2^t) / (1 - beta1^t) and the step kernel
+    // then divided m and v by the same bias corrections AGAIN, so the step moved by a fraction of
+    // the learning rate. With a constant gradient of 1 the textbook update moves each parameter
+    // by exactly lr per step.
+    bool AdamWMovesEachParameterByItsLearningRate(RandomGenerator& gen) {
+        using namespace cuda::neural::optimizers;
+
+        const int steps = gen.Uniform<int>(1, 4);
+        const float learning_rate = gen.UniformFloat<float>(0.01f, 0.2f);
+        OptimizerConfig config;
+        config.learning_rate = learning_rate;
+        config.beta1 = 0.9f;
+        config.beta2 = 0.999f;
+        config.epsilon = 1e-8f;
+        config.weight_decay = 0.0f;
+        AdamWOptimizer optimizer(config);
+
+        const size_t count = 4;
+        const std::vector<float> host_params(count, 1.0f);
+        const std::vector<float> host_grads(count, 1.0f);
+        cuda::memory::Buffer<float> params(count);
+        cuda::memory::Buffer<float> grads(count);
+        params.copy_from(host_params.data(), count);
+        grads.copy_from(host_grads.data(), count);
+        for (int step = 1; step <= steps; ++step) {
+            optimizer.step(params.data(), grads.data(), count, step);
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+
+        std::vector<float> updated(count);
+        params.copy_to(updated.data(), count);
+        const float expected = 1.0f - static_cast<float>(steps) * learning_rate;
+        for (const float value : updated) {
+            if (!std::isfinite(value) || std::fabs(value - expected) > 1e-4f * std::max(1.0f, std::fabs(expected))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // d8a6e294: step 0 makes the bias-correction denominator 1 - beta1^0 zero, so the update scale
+    // was NaN and every parameter became NaN while cudaDeviceSynchronize still reported success.
+    // A non-positive step is refused before the parameter buffer is touched.
+    bool AdamWRejectsNonPositiveStep(RandomGenerator& gen) {
+        using namespace cuda::neural::optimizers;
+
+        OptimizerConfig config;
+        config.learning_rate = gen.UniformFloat<float>(0.01f, 0.2f);
+        config.weight_decay = 0.0f;
+        AdamWOptimizer optimizer(config);
+
+        const size_t count = gen.Uniform<size_t>(1, 8);
+        std::vector<float> host_params(count);
+        std::vector<float> host_grads(count);
+        for (size_t i = 0; i < count; ++i) {
+            host_params[i] = gen.UniformFloat<float>(-2.0f, 2.0f);
+            host_grads[i] = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        cuda::memory::Buffer<float> params(count);
+        cuda::memory::Buffer<float> grads(count);
+        params.copy_from(host_params.data(), count);
+        grads.copy_from(host_grads.data(), count);
+
+        const int bad_step = -static_cast<int>(gen.Uniform<int>(0, 2));
+        try {
+            optimizer.step(params.data(), grads.data(), count, bad_step);
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+        std::vector<float> rejected(count);
+        params.copy_to(rejected.data(), count);
+        if (rejected != host_params) {
+            return false;
+        }
+
+        optimizer.step(params.data(), grads.data(), count, 1);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<float> updated(count);
+        params.copy_to(updated.data(), count);
+        for (const float value : updated) {
+            if (!std::isfinite(value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // e0ecfc48: KernelProfiler::estimate_occupancy() computed
+    // blocks_needed = ceil(threads_per_block / maxThreadsPerBlock), which is 1 for every block
+    // size a device can launch, so active_blocks = min(max_blocks_per_sm, 1) was always 1 and the
+    // caller's max_blocks_per_sm argument was inert. Occupancy must count resident blocks.
+    bool EstimateOccupancyCountsResidentBlocks(RandomGenerator& gen) {
+        cudaDeviceProp prop {};
+        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        if (prop.maxThreadsPerBlock <= 0 || prop.maxThreadsPerMultiProcessor <= 0) {
+            return true;
+        }
+
+        cuda::performance::KernelProfiler& profiler = cuda::performance::KernelProfiler::instance();
+        int block_size = prop.maxThreadsPerBlock;
+        int blocks_that_fit = prop.maxThreadsPerMultiProcessor / block_size;
+        while (blocks_that_fit < 2 && block_size > 32) {
+            block_size /= 2;
+            blocks_that_fit = prop.maxThreadsPerMultiProcessor / block_size;
+        }
+        if (blocks_that_fit < 2) {
+            return true;
+        }
+        const int max_blocks = gen.Uniform<int>(2, 64);
+        const int resident = std::min(max_blocks, blocks_that_fit);
+        const float expected = std::min(1.0f, static_cast<float>(resident * block_size) / static_cast<float>(prop.maxThreadsPerMultiProcessor));
+        const float reported = profiler.estimate_occupancy(block_size, max_blocks);
+        if (std::fabs(reported - expected) > 1e-5f) {
+            return false;
+        }
+        // The same block size with fewer resident blocks must report less occupancy.
+        const float one_block = profiler.estimate_occupancy(block_size, 1);
+        if (!(one_block < reported)) {
+            return false;
+        }
+        // A block larger than the device allows cannot launch: no occupancy rather than a
+        // silently clamped answer about a different kernel.
+        return profiler.estimate_occupancy(prop.maxThreadsPerBlock + 1, 1) == 0.0f;
+    }
+
+    // 248f4c72: OccupancyCalculator::calculate_theoretical_occupancy() divided by the caller's
+    // block size without a guard. A negative size slipped through std::min's clamp and produced a
+    // nonsense occupancy instead of refusing the request.
+    bool OccupancyCalculatorRejectsNonPositiveBlockSize(RandomGenerator& gen) {
+        const int invalid_block = -gen.Uniform<int>(1, 4096);
+        try {
+            (void)cuda::performance::OccupancyCalculator::calculate_theoretical_occupancy(invalid_block, gen.Uniform<int>(1, 64), gen.Uniform<int>(0, 1024));
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+
+        const int block_size = 32 * gen.Uniform<int>(1, 32);
+        const float occupancy = cuda::performance::OccupancyCalculator::calculate_theoretical_occupancy(block_size, gen.Uniform<int>(1, 64), gen.Uniform<int>(0, 1024));
+        return occupancy >= 0.0f && occupancy <= 1.0f;
+    }
+
+    // f8720886: linear_interpolation() divided by every segment width without checking that the
+    // knots increase, so a repeated or decreasing knot wrote inf and NaN coefficients and returned
+    // normally. The documented precondition is strictly increasing x.
+    bool LinearInterpolationRejectsNonIncreasingKnots(RandomGenerator& gen) {
+        using namespace cuda::numeric;
+
+        const size_t n = gen.Uniform<size_t>(3, 8);
+        std::vector<float> knots(n);
+        std::vector<float> values(n);
+        float knot = gen.UniformFloat<float>(-4.0f, 0.0f);
+        for (size_t i = 0; i < n; ++i) {
+            knots[i] = knot;
+            values[i] = gen.UniformFloat<float>(-2.0f, 2.0f);
+            knot += gen.UniformFloat<float>(0.1f, 1.0f);
+        }
+        const size_t broken = gen.Uniform<size_t>(0, n - 2);
+        if (gen.Uniform<int>(0, 1) == 0) {
+            knots[broken + 1] = knots[broken];  // zero segment width
+        } else {
+            knots[broken + 1] = knots[broken] - gen.UniformFloat<float>(0.1f, 1.0f);  // negative width
+        }
+        try {
+            (void)linear_interpolation(knots.data(), values.data(), n);
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+
+        // Strictly increasing knots still produce two coefficients per segment.
+        std::vector<float> increasing(n);
+        float next = gen.UniformFloat<float>(-4.0f, 0.0f);
+        for (size_t i = 0; i < n; ++i) {
+            increasing[i] = next;
+            next += gen.UniformFloat<float>(0.1f, 1.0f);
+        }
+        const InterpolationResult result = linear_interpolation(increasing.data(), values.data(), n);
+        return result.n == n && result.coeffs.size() == (n - 1) * 2;
+    }
+
+    // 268ee649: cross_entropy_loss() used targets[b] as an index without validating it and divided
+    // by batch_size, so an empty batch returned NaN. A mean over no samples is zero by convention,
+    // and a negative batch is not a batch at all.
+    bool CrossEntropyEmptyBatchAndNegativeBatch(RandomGenerator& gen) {
+        using namespace cuda::neural::loss;
+
+        const int classes = gen.Uniform<int>(2, 7);
+        CrossEntropyConfig config;
+        config.num_classes = classes;
+        float sample = 0.0f;
+        if (cross_entropy_loss(nullptr, nullptr, &sample, 0, classes, config) != 0.0f) {
+            return false;
+        }
+
+        const int negative_batch = -gen.Uniform<int>(1, 5);
+        try {
+            (void)cross_entropy_loss(nullptr, nullptr, &sample, negative_batch, classes, config);
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+
+        // A valid batch still computes the mean cross-entropy of the full softmax.
+        const int batch = gen.Uniform<int>(1, 4);
+        std::vector<float> predictions(static_cast<size_t>(batch) * classes);
+        std::vector<int> targets(batch);
+        std::vector<float> per_sample(batch);
+        for (size_t i = 0; i < predictions.size(); ++i) {
+            predictions[i] = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        for (int b = 0; b < batch; ++b) {
+            targets[b] = gen.Uniform<int>(0, classes - 1);
+        }
+        const float mean = cross_entropy_loss(predictions.data(), targets.data(), per_sample.data(), batch, classes, config);
+        double expected_sum = 0.0;
+        for (int b = 0; b < batch; ++b) {
+            float max_logit = -INFINITY;
+            for (int c = 0; c < classes; ++c) {
+                max_logit = std::max(max_logit, predictions[b * classes + c]);
+            }
+            double sum_exp = 0.0;
+            for (int c = 0; c < classes; ++c) {
+                sum_exp += std::exp(static_cast<double>(predictions[b * classes + c] - max_logit));
+            }
+            const double log_prob = static_cast<double>(predictions[b * classes + targets[b]] - max_logit) - std::log(sum_exp);
+            expected_sum -= log_prob;
+        }
+        const double expected_mean = expected_sum / batch;
+        return std::isfinite(mean) && std::fabs(static_cast<double>(mean) - expected_mean) <= 1e-4 * std::max(1.0, std::fabs(expected_mean)) && std::isfinite(per_sample[0]);
+    }
+
+    // 7c9070b3: focal_loss() divided each probability by the RUNNING partial sum while still
+    // accumulating it, so probs[class 0] was exp(0)/exp(0) == 1.0 for every row and only the last
+    // class saw the full denominator. Every probability must come from the full softmax.
+    bool FocalLossUsesTheFullSoftmaxDenominator(RandomGenerator& gen) {
+        using namespace cuda::neural::loss;
+
+        const int classes = gen.Uniform<int>(2, 6);
+        const int batch = gen.Uniform<int>(1, 3);
+        std::vector<float> predictions(static_cast<size_t>(batch) * classes);
+        std::vector<int> targets(batch);
+        std::vector<float> per_sample(batch);
+        for (size_t i = 0; i < predictions.size(); ++i) {
+            predictions[i] = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        for (int b = 0; b < batch; ++b) {
+            targets[b] = gen.Uniform<int>(0, classes - 1);
+        }
+        FocalLossConfig config;
+        config.num_classes = classes;
+        config.alpha = gen.UniformFloat<float>(0.25f, 1.0f);
+        config.gamma = gen.UniformFloat<float>(0.0f, 3.0f);
+        config.epsilon = 1e-7f;
+
+        const float mean = focal_loss(predictions.data(), targets.data(), per_sample.data(), batch, classes, config);
+        double expected_total = 0.0;
+        for (int b = 0; b < batch; ++b) {
+            float max_logit = -INFINITY;
+            for (int c = 0; c < classes; ++c) {
+                max_logit = std::max(max_logit, predictions[b * classes + c]);
+            }
+            double sum_exp = 0.0;
+            for (int c = 0; c < classes; ++c) {
+                sum_exp += std::exp(static_cast<double>(predictions[b * classes + c] - max_logit));
+            }
+            double probability = std::exp(static_cast<double>(predictions[b * classes + targets[b]] - max_logit)) / sum_exp;
+            probability = std::min(std::max(probability, static_cast<double>(config.epsilon)), 1.0 - static_cast<double>(config.epsilon));
+            const double loss = -static_cast<double>(config.alpha) * std::pow(1.0 - probability, static_cast<double>(config.gamma)) * std::log(probability);
+            expected_total += loss;
+            if (std::fabs(static_cast<double>(per_sample[b]) - loss) > 1e-4 * std::max(1.0, std::fabs(loss))) {
+                return false;
+            }
+        }
+        const double expected_mean = expected_total / batch;
+        return std::isfinite(mean) && std::fabs(static_cast<double>(mean) - expected_mean) <= 1e-4 * std::max(1.0, std::fabs(expected_mean));
+    }
+
+    // e591e797: focal_loss() was the one loss entry that validated nothing. A negative batch
+    // surfaced as std::length_error naming the container and an empty batch divided by zero; the
+    // two siblings in the same file return zero for an empty batch and refuse a negative one.
+    bool FocalLossValidatesItsBatch(RandomGenerator& gen) {
+        using namespace cuda::neural::loss;
+
+        const int classes = gen.Uniform<int>(2, 6);
+        FocalLossConfig config;
+        config.num_classes = classes;
+        float sample = 0.0f;
+        if (focal_loss(nullptr, nullptr, &sample, 0, classes, config) != 0.0f) {
+            return false;
+        }
+        const int negative_batch = -gen.Uniform<int>(1, 4);
+        try {
+            (void)focal_loss(nullptr, nullptr, &sample, negative_batch, classes, config);
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+
+        // A valid batch yields a positive loss for every sample.
+        const int batch = gen.Uniform<int>(1, 3);
+        std::vector<float> predictions(static_cast<size_t>(batch) * classes);
+        std::vector<int> targets(batch);
+        std::vector<float> per_sample(batch);
+        for (size_t i = 0; i < predictions.size(); ++i) {
+            predictions[i] = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        for (int b = 0; b < batch; ++b) {
+            targets[b] = gen.Uniform<int>(0, classes - 1);
+        }
+        const float mean = focal_loss(predictions.data(), targets.data(), per_sample.data(), batch, classes, config);
+        if (!std::isfinite(mean) || mean <= 0.0f) {
+            return false;
+        }
+        for (const float loss : per_sample) {
+            if (!std::isfinite(loss) || loss <= 0.0f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // de81cce5: contrastive_loss() skipped both loops for an empty batch and returned 0/0 as the
+    // loss; a negative batch reached std::vector's size parameter. The mean over no pairs is zero,
+    // and a negative batch is refused.
+    bool ContrastiveLossHandlesEmptyAndNegativeBatches(RandomGenerator& gen) {
+        using namespace cuda::neural::loss;
+
+        ContrastiveLossConfig config;
+        config.embedding_dim = gen.Uniform<int>(1, 8);
+        float sample = 0.0f;
+        if (contrastive_loss(nullptr, nullptr, &sample, 0, config.embedding_dim, config) != 0.0f) {
+            return false;
+        }
+        const int negative_batch = -gen.Uniform<int>(1, 4);
+        try {
+            (void)contrastive_loss(nullptr, nullptr, &sample, negative_batch, config.embedding_dim, config);
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    // e24d93af: contrastive_loss() divided a cosine similarity by config.temperature twice, so a
+    // zero temperature produced inf and then a NaN loss and a negative one inverted every pair
+    // weight. The divisor must be positive or the call is refused.
+    bool ContrastiveLossRejectsNonPositiveTemperature(RandomGenerator& gen) {
+        using namespace cuda::neural::loss;
+
+        const int batch = gen.Uniform<int>(1, 3);
+        const int embedding_dim = gen.Uniform<int>(1, 8);
+        std::vector<float> first(static_cast<size_t>(batch) * embedding_dim);
+        std::vector<float> second(static_cast<size_t>(batch) * embedding_dim);
+        for (size_t i = 0; i < first.size(); ++i) {
+            first[i] = gen.UniformFloat<float>(-1.0f, 1.0f);
+            second[i] = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        std::vector<float> output(batch);
+        ContrastiveLossConfig config;
+        config.embedding_dim = embedding_dim;
+        config.temperature = gen.Uniform<int>(0, 1) == 0 ? 0.0f : -gen.UniformFloat<float>(0.001f, 1.0f);
+        try {
+            (void)contrastive_loss(first.data(), second.data(), output.data(), batch, embedding_dim, config);
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+
+        // The default temperature still yields a finite loss.
+        config.temperature = 0.07f;
+        return std::isfinite(contrastive_loss(first.data(), second.data(), output.data(), batch, embedding_dim, config));
+    }
+
+    // 0ebfffd7: the in-place Haar layout halves the region at each level, so a length that is not
+    // a power of two silently loses samples: the detail write overwrites the odd sample the level
+    // never transformed. Such lengths must be refused instead of corrupting the data.
+    bool HaarRejectsNonPowerOfTwoLengths(RandomGenerator& gen) {
+        using namespace cuda::signal;
+
+        size_t length = 0;
+        do {
+            length = gen.Uniform<size_t>(3, 127);
+        } while ((length & (length - 1)) == 0);
+        cuda::memory::Buffer<float> signal(length);
+        std::vector<float> host(length);
+        for (float& value : host) {
+            value = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        signal.copy_from(host.data(), length);
+        try {
+            (void)haar_wavelet_forward(signal.data(), length);
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+
+        // A power-of-two length is accepted and round-trips.
+        const size_t power = static_cast<size_t>(1) << gen.Uniform<int>(2, 6);
+        cuda::memory::Buffer<float> padded(power);
+        std::vector<float> padded_host(power);
+        for (float& value : padded_host) {
+            value = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        padded.copy_from(padded_host.data(), power);
+        const WaveletResult coefficients = haar_wavelet_forward(padded.data(), power);
+        if (coefficients.levels == 0 || coefficients.coefficients.size() != power) {
+            return false;
+        }
+        const cuda::memory::Buffer<float> restored = haar_wavelet_inverse(coefficients, power);
+        std::vector<float> reconstructed(power);
+        restored.copy_to(reconstructed.data(), power);
+        for (size_t i = 0; i < power; ++i) {
+            if (std::fabs(reconstructed[i] - padded_host[i]) > 1e-4f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 4d933b05: find_by_op_type() tested only p.ops[0], so a query for an operation that appears
+    // anywhere but first came back empty. The answer must be exactly the patterns whose whole op
+    // sequence contains the type -- the same set all() makes visible.
+    bool FusionFindsAnOperationAnywhereInItsPattern(RandomGenerator& gen) {
+        using namespace cuda::performance::fusion;
+
+        (void)gen;
+        static const OpType types[] = {
+            OpType::Matmul,
+            OpType::Conv,
+            OpType::Activation,
+            OpType::Pooling,
+            OpType::Reduction,
+            OpType::ElementWise,
+            OpType::Softmax,
+            OpType::LayerNorm,
+            OpType::Dropout,
+            OpType::Unknown,
+        };
+        for (const OpType type : types) {
+            size_t expected = 0;
+            for (const FusionPattern& pattern : FusionPatterns::all()) {
+                if (std::find(pattern.ops.begin(), pattern.ops.end(), type) != pattern.ops.end()) {
+                    ++expected;
+                }
+            }
+            const std::vector<const FusionPattern*> found = FusionPatterns::find_by_op_type(type);
+            if (found.size() != expected) {
+                return false;
+            }
+            for (const FusionPattern* pattern : found) {
+                if (pattern == nullptr || std::find(pattern->ops.begin(), pattern->ops.end(), type) == pattern->ops.end()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // b2fdf50e: parse_op_type() was built from four activation keywords, so tanh and leakyrelu
+    // were Unknown, while the ElementWise keywords were bare substrings, so "accumulate" and
+    // "simulate" classified as element-wise through "mul". Names are matched by whole words.
+    bool FusionClassificationUsesWholeWordMatches(RandomGenerator& gen) {
+        using namespace cuda::performance::fusion;
+
+        (void)gen;
+        for (const char* name : {"tanh", "hyperbolic_tanh", "leaky_relu", "leakyrelu", "tanh_backward_bias"}) {
+            if (parse_op_type(name) != OpType::Activation) {
+                return false;
+            }
+        }
+        for (const char* name : {"accumulate", "simulate", "accumulator"}) {
+            if (parse_op_type(name) == OpType::ElementWise) {
+                return false;
+            }
+        }
+        for (const char* name : {"mul", "mul_kernel", "x_mul_y", "multiply", "multiplied", "bias_add"}) {
+            if (parse_op_type(name) != OpType::ElementWise) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 8108aa6b: classify() split at 0.9/1.1 of the ridge while classify_with_confidence() used its
+    // own 0.85/1.15 band, so the same analyzer answered the same question two ways for a ratio in
+    // either gap. The two queries must agree.
+    bool SparseClassifyAgreesWithClassifyWithConfidence(RandomGenerator& gen) {
+        nova::sparse::RooflineAnalyzer analyzer;
+        const nova::sparse::DevicePeaks peaks = nova::sparse::get_device_peaks();
+        if (!(peaks.fp32_peak_gflops > 0.0) || !(peaks.memory_bandwidth_gbps > 0.0)) {
+            return true;
+        }
+
+        // Both old thresholds were 0.85/1.15 for the confidence path and 0.9/1.1 for the direct
+        // one; these are the two bands where the two answers disagreed.
+        const double ratio = gen.Uniform<int>(0, 1) == 0 ? gen.UniformFloat<double>(0.855, 0.895) : gen.UniformFloat<double>(1.105, 1.145);
+        const double intensity = ratio * peaks.fp32_peak_gflops / peaks.memory_bandwidth_gbps;
+        const nova::sparse::PerformanceBound direct = analyzer.classify(intensity, peaks.fp32_peak_gflops);
+        const nova::sparse::RooflineAnalyzer::ClassificationConfidence confident = analyzer.classify_with_confidence(intensity, peaks.fp32_peak_gflops);
+        return direct == confident.bound;
+    }
+
+    // e86c0805: benchmark_accuracy_comparison() accepted any metric string and answered an
+    // unrecognised one with the 0.0 initialiser, which reads as "the quantized tensor is identical
+    // to the original". Only "l2" and "kl" have a formula; everything else is refused.
+    bool BenchmarkAccuracyRejectsUnknownMetrics(RandomGenerator& gen) {
+        using nova::quantize::benchmark::QuantizationBenchmark;
+
+        const size_t count = gen.Uniform<size_t>(4, 32);
+        std::vector<float> original(count);
+        std::vector<float> quantized(count);
+        for (size_t i = 0; i < count; ++i) {
+            original[i] = gen.UniformFloat<float>(0.01f, 1.0f);
+            quantized[i] = original[i] * gen.UniformFloat<float>(0.5f, 1.5f);
+        }
+        QuantizationBenchmark benchmark;
+        for (const char* metric : {"l1", "", "L2", "KL", "mse", "cosine", "l2 "}) {
+            try {
+                (void)benchmark.benchmark_accuracy_comparison(original, quantized, metric);
+                return false;
+            } catch (const std::invalid_argument&) {
+            } catch (...) {
+                return false;
+            }
+        }
+        for (const char* metric : {"l2", "kl"}) {
+            const nova::quantize::benchmark::BenchmarkResult result = benchmark.benchmark_accuracy_comparison(original, quantized, metric);
+            if (!std::isfinite(result.relative_error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 94af9355: from_env() compared the WHOLE NCCL_ALGO string against each algorithm name, so
+    // the comma-separated value set_nccl_env() publishes ("Tree,LL128") matched nothing and read
+    // back as the Ring default. What the library publishes must be what it reads back.
+    bool TopologyAlgoRoundTripsThroughACommaList(RandomGenerator& gen) {
+        using namespace cuda::topology;
+
+        const ScopedEnvVar env("NCCL_ALGO");
+        static const CollectiveAlgorithm algorithms[] = {
+            CollectiveAlgorithm::Ring,
+            CollectiveAlgorithm::Tree,
+            CollectiveAlgorithm::CollNet,
+            CollectiveAlgorithm::Pipeline,
+        };
+        static const char* tuning[] = {"", "LL128", "LL", "Simple"};
+        AlgorithmConfig published;
+        published.algorithm = algorithms[gen.Uniform<int>(0, 3)];
+        published.nccl_tuning_env = tuning[gen.Uniform<int>(0, 3)];
+        CollectiveSelector::set_nccl_env(published);
+        const AlgorithmConfig restored = CollectiveSelector::from_env();
+        return restored.algorithm == published.algorithm && restored.nccl_tuning_env == published.nccl_tuning_env;
+    }
+
+    // d9077b8b: HealthMonitor::to_csv() emitted nine bare numbers with no header row and no
+    // trailing newline, so the fields could not be mapped back to their columns and two records
+    // ran together. Every other to_csv() in the tree starts with its header.
+    bool HealthMonitorCsvNamesItsColumns(RandomGenerator& gen) {
+        (void)gen;
+        static const std::string header =
+            "timestamp_ns,device_id,utilization_percent,memory_used_mb,memory_total_mb,allocated_bytes,error_count_24h,temperature_celsius,power_usage_watts";
+        cuda::production::HealthMonitor monitor;
+        const std::string csv = monitor.to_csv();
+        if (csv.size() <= header.size() + 1 || csv.compare(0, header.size(), header) != 0) {
+            return false;
+        }
+        if (csv[header.size()] != '\n' || csv.back() != '\n') {
+            return false;
+        }
+        if (static_cast<size_t>(std::count(csv.begin(), csv.end(), '\n')) != 2) {
+            return false;
+        }
+        const auto fields = [](const std::string& line) { return static_cast<size_t>(std::count(line.begin(), line.end(), ',')) + 1; };
+        return fields(header) == 9 && fields(csv.substr(header.size() + 1)) == fields(header);
+    }
+
+    // 1a01e812: get_health_snapshot() assigned memory_used_mb three times and the last assignment
+    // was total - used, i.e. the FREE figure. A field named used must agree with the driver's used
+    // reading and with get_memory_snapshot()'s allocated_bytes, not with its free reading.
+    bool HealthMonitorReportsUsedMemoryNotFree(RandomGenerator& gen) {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        const size_t reserve = gen.Uniform<size_t>(64ULL << 20, 192ULL << 20);
+        if (free_bytes < reserve + (512ULL << 20)) {
+            return true;
+        }
+        void* hog = nullptr;
+        if (cudaMalloc(&hog, reserve) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        size_t free_after = 0;
+        size_t total_after = 0;
+        const cudaError_t info = cudaMemGetInfo(&free_after, &total_after);
+        cuda::production::HealthMonitor monitor;
+        const cuda::production::HealthMetrics metrics = monitor.get_health_snapshot();
+        const cuda::production::MemorySnapshot memory = monitor.get_memory_snapshot();
+        (void)cudaFree(hog);
+        if (info != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        const double used_mb = static_cast<double>(total_after - free_after) / (1024.0 * 1024.0);
+        const double free_mb = static_cast<double>(free_after) / (1024.0 * 1024.0);
+        const double reported = static_cast<double>(metrics.memory_used_mb);
+        // The old code reported free; require the reported value to be the used one, and let a
+        // few gigabytes of unrelated allocation noise through on a shared device.
+        if (std::fabs(reported - used_mb) >= std::fabs(reported - free_mb) || std::fabs(reported - used_mb) > 4096.0) {
+            return false;
+        }
+        const double allocated_mb = static_cast<double>(memory.allocated_bytes) / (1024.0 * 1024.0);
+        return std::fabs(allocated_mb - reported) <= 64.0;
+    }
+
+    // 0d01b7f4: three of the four benchmark throughputs divided a byte count by a duration in
+    // MICROSECONDS, which is MB/s placed in a field named and printed as GB/s -- up to 1000x too
+    // high. Throughput in GB/s must be bytes / seconds / 1e9, consistent with the latency it
+    // reports from the same measurement.
+    bool QuantizationBenchmarkThroughputMatchesItsLatency(RandomGenerator& gen) {
+        using nova::quantize::benchmark::BenchmarkResult;
+        using nova::quantize::benchmark::QuantizationBenchmark;
+
+        const size_t samples = gen.Uniform<size_t>(1U << 16, 1U << 20);
+        std::vector<float> data(samples, 0.5f);
+        for (size_t i = 0; i < samples; i += 997) {
+            data[i] = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        QuantizationBenchmark::Config config;
+        config.warmup_runs = 2;
+        config.benchmark_runs = gen.Uniform<int>(2, 6);
+        config.verify_accuracy = false;
+        QuantizationBenchmark benchmark(config);
+
+        const auto check = [&](const BenchmarkResult& result) {
+            if (!(result.latency_us > 0.0f) || !(result.throughput_gbps > 0.0f)) {
+                return false;
+            }
+            const double expected = static_cast<double>(samples) * sizeof(float) / (static_cast<double>(result.latency_us) * 1e3);
+            return std::fabs(static_cast<double>(result.throughput_gbps) - expected) <= expected * 0.05;
+        };
+        if (!check(benchmark.benchmark_fp8_quantization(data)) || !check(benchmark.benchmark_int8_quantization(data))) {
+            return false;
+        }
+
+        const int m = gen.Uniform<int>(16, 64);
+        const int k = gen.Uniform<int>(16, 64);
+        const int n = gen.Uniform<int>(16, 64);
+        const auto gemm = nova::quantize::benchmark::benchmark_fp8_gemm_throughput(m, k, n, gen.Uniform<int>(2, 6));
+        if (!(gemm.latency_us > 0.0f) || !(gemm.throughput_gbps > 0.0f)) {
+            return false;
+        }
+        const double operand_bytes = static_cast<double>(m) * k + static_cast<double>(k) * n + static_cast<double>(m) * n;
+        const double expected_gemm = operand_bytes / (static_cast<double>(gemm.latency_us) * 1e3);
+        return std::fabs(static_cast<double>(gemm.throughput_gbps) - expected_gemm) <= expected_gemm * 0.05;
+    }
+
+    // cb4b7d12: DeviceMemoryBandwidth::query() derived peak bandwidth as clock * bus_width bytes
+    // and left out the DDR factor of two, so every reported figure was exactly half. The hardware
+    // attributes the struct publishes must reproduce peak = clock * bus / 8 * 2.
+    bool BandwidthTrackerAppliesTheDdrFactor(RandomGenerator& gen) {
+        (void)gen;
+        const cuda::observability::DeviceMemoryBandwidth bandwidth = cuda::observability::DeviceMemoryBandwidth::query(0);
+        const double clock_ghz = bandwidth.peak_memory_clock_gbps();
+        const double bus_width_bits = bandwidth.memory_bus_width_bits();
+        if (!(clock_ghz > 0.0) || !(bus_width_bits > 0.0)) {
+            return true;
+        }
+        const double peak = clock_ghz * (bus_width_bits / 8.0) * 2.0;
+        if (std::fabs(bandwidth.theoretical_bandwidth_gbps() - peak * 0.95) > peak * 1e-6) {
+            return false;
+        }
+        // Directional rates stay ordered and below the modelled peak.
+        return bandwidth.d2d_gbps <= peak && bandwidth.h2d_gbps <= peak && bandwidth.d2h_gbps <= peak;
+    }
+
+    // aa8956bd: DevicePeaks::query() stored FLOP/s in fields named *_gflops and used core counts
+    // that did not match the hardware (8 FP64 cores for Ampere, no FMA factor of two), reporting
+    // an A100's FP64 peak 8x too low. The peaks are GFLOPS derived from this device.
+    bool RooflinePeaksAreGflopsOfThisDevice(RandomGenerator& gen) {
+        (void)gen;
+        cudaDeviceProp prop {};
+        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        if (prop.multiProcessorCount <= 0 || prop.clockRate <= 0) {
+            return true;
+        }
+        const double fp64_cores_per_sm = prop.major >= 9 ? 64.0 : 32.0;
+        const double expected = static_cast<double>(prop.multiProcessorCount) * fp64_cores_per_sm * 2.0 * static_cast<double>(prop.clockRate) * 1e3 / 1e9;
+        const cuda::performance::bandwidth::DevicePeaks peaks = cuda::performance::bandwidth::DevicePeaks::query(0);
+        if (!(peaks.fp64_gflops > 0.0) || !(peaks.hbm_bandwidth_gbs > 0.0)) {
+            return false;
+        }
+        if (std::fabs(peaks.fp64_gflops - expected) > expected * 0.2) {
+            return false;
+        }
+        if (std::fabs(peaks.fp32_gflops - 2.0 * peaks.fp64_gflops) > peaks.fp32_gflops * 1e-6) {
+            return false;
+        }
+        // A GFLOPS field makes the ridge point a FLOP/Byte figure, not a 1e9-scaled one.
+        return peaks.fp64_gflops / peaks.hbm_bandwidth_gbs < 1e4;
+    }
+
+    // 0a02dcf8: estimate_memory_per_gpu() is a constexpr inline in a public header and divided by
+    // tp_degree without a guard, so a non-positive geometry either divided by zero or wrapped a
+    // negative dimension through size_t into a plausible-looking 44 bytes. It answers 0 now.
+    bool TensorParallelProfileRejectsNonPositiveGeometry(RandomGenerator& gen) {
+        using cuda::neural::TensorParallelProfiler;
+
+        const int hidden_dim = -gen.Uniform<int>(1, 4096);
+        const int tp_degree = gen.Uniform<int>(1, 8);
+        if (TensorParallelProfiler::estimate_memory_per_gpu(hidden_dim, tp_degree) != 0) {
+            return false;
+        }
+        const int valid_hidden = 32 * gen.Uniform<int>(1, 128);
+        const size_t one_gpu = TensorParallelProfiler::estimate_memory_per_gpu(valid_hidden, 1);
+        const size_t four_gpus = TensorParallelProfiler::estimate_memory_per_gpu(valid_hidden, 4);
+        // Splitting a tensor-parallel degree four ways divides every weight tensor by four.
+        return one_gpu > 0 && four_gpus > 0 && four_gpus * 4 == one_gpu;
+    }
+
+    // 7f300e6d: with continuous batching disabled, get_batch() and step() called nothing at all,
+    // so requests stayed queued forever and the batch stayed empty. Static batching forms a cohort
+    // from the pending queue and refills only once that cohort has drained.
+    bool SchedulerStaticBatchingFormsACohort(RandomGenerator& gen) {
+        using namespace cuda::inference;
+
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        if (free_bytes < (256ULL << 20)) {
+            return true;
+        }
+        const int max_batch_size = gen.Uniform<int>(1, 4);
+        SchedulerConfig config;
+        config.max_batch_size = max_batch_size;
+        config.max_sequence_length = 64;
+        config.prefill_batch_size = 1;
+        config.enable_continuous_batching = false;
+        config.enable_prefix_caching = false;
+        config.num_heads = 4;
+        config.num_kv_heads = 2;
+        config.head_dim = 32;
+        config.block_size = 16;
+        config.num_layers = 1;
+
+        std::unique_ptr<Scheduler> scheduler;
+        try {
+            scheduler = std::make_unique<Scheduler>(config);
+        } catch (...) {
+            // The KV cache request is small, so a failure here is environmental rather than the
+            // behaviour under test.
+            return true;
+        }
+        const int requests = max_batch_size + gen.Uniform<int>(0, 3);
+        std::vector<int64_t> ids;
+        for (int i = 0; i < requests; ++i) {
+            ids.push_back(scheduler->add_request(gen.Uniform<int>(2, 50)));
+        }
+
+        const std::vector<int64_t> first = scheduler->get_batch();
+        const size_t expected_first = std::min(static_cast<size_t>(max_batch_size), ids.size());
+        if (first.size() != expected_first) {
+            return false;
+        }
+        for (size_t i = 0; i < first.size(); ++i) {
+            if (first[i] != ids[i]) {
+                return false;
+            }
+        }
+        // The cohort is not refilled while it still has running sequences.
+        if (scheduler->get_batch() != first) {
+            return false;
+        }
+        for (const int64_t id : first) {
+            scheduler->on_sequence_complete(id);
+        }
+        const std::vector<int64_t> second = scheduler->get_batch();
+        const size_t expected_second = std::min(static_cast<size_t>(max_batch_size), ids.size() - expected_first);
+        if (second.size() != expected_second) {
+            return false;
+        }
+        for (size_t i = 0; i < second.size(); ++i) {
+            if (second[i] != ids[expected_first + i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 66ee84e8: DashboardExporter::get_data() built its result from a fresh DashboardData that
+    // never incorporated data_, so a count add_kernel_count() stored reached nothing and the
+    // exported report always said 0. A caller's count must reach the data and the JSON.
+    bool DashboardExporterReportsTheRecordedKernelCount(RandomGenerator& gen) {
+        using namespace cuda::performance::dashboard;
+
+        DashboardExporter exporter;
+        const size_t count = gen.Uniform<size_t>(1, 1000000);
+        exporter.add_kernel_count(count);
+        const DashboardData data = exporter.get_data();
+        if (data.kernels.kernel_count != count) {
+            return false;
+        }
+        if (exporter.to_json().find(std::to_string(count)) == std::string::npos) {
+            return false;
+        }
+        // The computed sections still populate; starting from data_ must not replace them.
+        return !data.header.version.empty() && !data.header.timestamp.empty();
+    }
+
+    // d3eb4cd1: timeout_manager::get_config() returned a reference to one function-local static
+    // that every call overwrote, so a caller holding the reference it took first saw a later
+    // set_config()'s values. The getter is a snapshot by value.
+    bool TimeoutConfigGetterReturnsASnapshot(RandomGenerator& gen) {
+        using namespace nova::error;
+
+        timeout_manager& manager = timeout_manager::instance();
+        const timeout_config original = manager.get_config();
+        timeout_config first = original;
+        first.default_timeout = std::chrono::milliseconds(gen.Uniform<int>(1, 1000));
+        first.max_concurrent_operations = static_cast<size_t>(gen.Uniform<int>(1, 100));
+        timeout_config second = original;
+        second.default_timeout = std::chrono::milliseconds(first.default_timeout.count() + gen.Uniform<int>(1, 1000));
+        second.max_concurrent_operations = first.max_concurrent_operations + static_cast<size_t>(gen.Uniform<int>(1, 100));
+
+        manager.set_config(first);
+        const timeout_config& snapshot = manager.get_config();
+        manager.set_config(second);
+        // The old getter returned the same function-local static on every call; reading it once
+        // more after set_config() is what overwrote the object the first reference pointed at.
+        // A by-value snapshot cannot be reached by this call.
+        (void)manager.get_config();
+        const bool stable = snapshot.default_timeout == first.default_timeout && snapshot.max_concurrent_operations == first.max_concurrent_operations;
+        manager.set_config(original);
+        return stable;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -4385,6 +5329,48 @@ namespace {
         {"PROP-HISTOGRAM-REJECTS-NON-256-BINS", "computeHistogram refuses a bin count it cannot produce", HistogramRejectsNon256Bins, "b73bc2c0a223", 20},
         {"PROP-BUFFER-FAILED-ALLOC-CLEARS-ERROR", "a failed buffer allocation leaves no pending CUDA error", BufferAllocationFailureClearsPendingError, "3f78e9a852e7", 30},
         {"PROP-ERROR-GUARD-KEEPS-FIRST-FAILURE", "the guard keeps the first failure and the caller's sticky error", ErrorGuardKeepsFirstFailureAndStickyError, "a689212fb15c", 30},
+        {"PROP-SHUTDOWN-EXTEND-REJECTS-NONPOSITIVE", "extending the shutdown budget with a non-positive amount is refused", ShutdownExtendRefusesNonPositive, "2032309d830b", 8},
+        {"PROP-ADAMW-STEP-IS-LEARNING-RATE", "a constant gradient moves each parameter by the learning rate", AdamWMovesEachParameterByItsLearningRate, "a56a31dc9550", 4},
+        {"PROP-ADAMW-REJECTS-BAD-STEP", "a non-positive step is refused before it can write NaN", AdamWRejectsNonPositiveStep, "d8a6e294699c", 12},
+        {"PROP-OCCUPANCY-RESIDENT-BLOCKS", "occupancy counts every resident block the caller allows", EstimateOccupancyCountsResidentBlocks, "e0ecfc48d146", 20},
+        {"PROP-OCCUPANCY-REJECTS-BAD-BLOCK",
+         "a non-positive block size is refused by the occupancy calculator",
+         OccupancyCalculatorRejectsNonPositiveBlockSize,
+         "248f4c727b9c",
+         20},
+        {"PROP-LINEAR-INTERP-REJECTS-BAD-KNOTS", "non-increasing interpolation knots are refused", LinearInterpolationRejectsNonIncreasingKnots, "f8720886f5f3", 12},
+        {"PROP-CE-EMPTY-AND-NEGATIVE-BATCH", "an empty cross-entropy batch is zero and a negative one is refused", CrossEntropyEmptyBatchAndNegativeBatch, "268ee6492302", 20},
+        {"PROP-FOCAL-FULL-SOFTMAX", "focal loss divides by the full softmax denominator", FocalLossUsesTheFullSoftmaxDenominator, "7c9070b3026f", 20},
+        {"PROP-FOCAL-REJECTS-BAD-BATCH", "focal loss refuses a negative batch and zeroes an empty one", FocalLossValidatesItsBatch, "e591e7976595", 20},
+        {"PROP-CONTRASTIVE-EMPTY-AND-NEGATIVE",
+         "an empty contrastive batch is zero and a negative one is refused",
+         ContrastiveLossHandlesEmptyAndNegativeBatches,
+         "de81cce52530",
+         20},
+        {"PROP-CONTRASTIVE-REJECTS-BAD-TEMPERATURE", "a non-positive contrastive temperature is refused", ContrastiveLossRejectsNonPositiveTemperature, "e24d93afc613", 20},
+        {"PROP-HAAR-REJECTS-NON-POWER-OF-TWO", "the Haar transform refuses lengths it cannot halve", HaarRejectsNonPowerOfTwoLengths, "0ebfffd7c901", 6},
+        {"PROP-FUSION-FINDS-OP-ANYWHERE", "a pattern query finds the operation anywhere in the sequence", FusionFindsAnOperationAnywhereInItsPattern, "4d933b05ee69", 2},
+        {"PROP-FUSION-CLASSIFIES-WHOLE-WORDS", "kernel names classify by whole words and every activation", FusionClassificationUsesWholeWordMatches, "b2fdf50e4853", 2},
+        {"PROP-SPARSE-CLASSIFY-AGREES-WITH-CONFIDENCE",
+         "the two roofline classifiers split at the same ridge",
+         SparseClassifyAgreesWithClassifyWithConfidence,
+         "8108aa6b2272",
+         100},
+        {"PROP-BENCH-REJECTS-UNKNOWN-METRIC", "an unknown accuracy metric is refused, not reported as zero error", BenchmarkAccuracyRejectsUnknownMetrics, "e86c08054748", 10},
+        {"PROP-TOPO-ALGO-ROUNDTRIP-THROUGH-LIST", "the published NCCL algorithm reads back through its comma list", TopologyAlgoRoundTripsThroughACommaList, "94af9355f85b", 30},
+        {"PROP-HEALTH-CSV-NAMES-COLUMNS", "the health CSV starts with its header and ends its row", HealthMonitorCsvNamesItsColumns, "d9077b8be178", 5},
+        {"PROP-HEALTH-USED-MEMORY", "memory_used_mb is the used figure, not the free one", HealthMonitorReportsUsedMemoryNotFree, "1a01e812bc7a", 6},
+        {"PROP-QUANT-BENCH-UNIT-CONSISTENT", "quantization throughput is GB/s consistent with its latency", QuantizationBenchmarkThroughputMatchesItsLatency, "0d01b7f4affb", 4},
+        {"PROP-BANDWIDTH-DDR-FACTOR", "the modelled peak bandwidth includes the DDR factor of two", BandwidthTrackerAppliesTheDdrFactor, "cb4b7d12b4f5", 10},
+        {"PROP-ROOFLINE-PEAKS-ARE-GFLOPS", "DevicePeaks reports this device's GFLOPS peaks", RooflinePeaksAreGflopsOfThisDevice, "aa8956bd6a6e", 5},
+        {"PROP-TP-PROFILE-REJECTS-BAD-GEOMETRY",
+         "a non-positive tensor-parallel geometry estimates zero bytes",
+         TensorParallelProfileRejectsNonPositiveGeometry,
+         "0a02dcf89f35",
+         40},
+        {"PROP-SCHED-STATIC-BATCH-FORMS-COHORT", "static batching forms a cohort and waits for it to drain", SchedulerStaticBatchingFormsACohort, "7f300e6d1389", 8},
+        {"PROP-DASHBOARD-RECORDED-KERNEL-COUNT", "a recorded kernel count reaches the exported data", DashboardExporterReportsTheRecordedKernelCount, "66ee84e8e874", 10},
+        {"PROP-TIMEOUT-CONFIG-IS-A-SNAPSHOT", "the timeout config getter returns a snapshot, not one shared static", TimeoutConfigGetterReturnsASnapshot, "d3eb4cd10549", 30},
     };
 
     struct ManifestRow {
