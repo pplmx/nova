@@ -20,7 +20,9 @@ import z3
 from formal import (
     autotuner,
     calibrator,
+    checkpoint,
     fp8,
+    graph,
     inference_block,
     inference_scheduler,
     int8_quant,
@@ -56,6 +58,8 @@ MODULES = (
     timeline,
     calibrator,
     autotuner,
+    checkpoint,
+    graph,
 )
 
 SHORT_COMPONENT = {
@@ -78,6 +82,8 @@ SHORT_COMPONENT = {
     "observability/Timeline": "observability/timeline",
     "quantize/calibrator": "quantize/calib",
     "performance/Autotuner": "autotuner",
+    "checkpoint/manifest": "checkpoint",
+    "graph/BFS+PageRank": "graph/bfs+pr",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")

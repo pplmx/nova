@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-162/162 bounded proofs passed
-48/48 known counterexamples reproduced
-51/51 reachability/witness checks passed
+173/173 bounded proofs passed
+55/55 known counterexamples reproduced
+56/56 reachability/witness checks passed
 30/30 sanity mutants reported SAT
-291/291 total checks, Result: PASS, exit 0
+314/314 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -705,6 +705,61 @@ float timing or CUDA events), no actual GPU measurement, no cache-file string
 parsing beyond the abstracted malformed-field counterexample, and no timing
 synchronisation/threading model.
 
+### 19. checkpoint manifest / tensor-payload encode-decode
+
+| Source                                               | What it says                                                                                                                       |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `src/cuda/checkpoint/checkpoint_manager.cpp:230-367` | save: five manifest header lines, `key hex` checksum lines, 8-byte payload prefix + per-tensor length-prefixed fields.             |
+| `src/cuda/checkpoint/checkpoint_manager.cpp:369-408` | checksum-line parser and `in_bounds`.                                                                                              |
+| `src/cuda/checkpoint/checkpoint_manager.cpp:410-521` | bounded tensor-stream decoder; commit `35abd24` documents the old trusted length prefix and `35555f0` the empty-manifest `memcpy`. |
+| `src/cuda/checkpoint/checkpoint_manager.cpp:524-610` | read_blob prefix/actual-size match, decode into temporaries, checksum verification; commit `91a4c76` stored the checksums.         |
+| `src/cuda/checkpoint/checkpoint_manager.cpp:612-653` | step-counter rollback reset; commit `6c80662`.                                                                                     |
+
+Proven: an accepted field range is inside the blob; `in_bounds` cannot overflow the
+offset; the declared payload prefix must equal the actual payload length; a
+truncated tensor record cannot decode; present checksums must match before a
+load is accepted; a legacy manifest without checksums is accepted; manifest line
+count is five headers plus checksums; and a failed decode leaves the caller's
+model/optimizer maps untouched (all-or-nothing temporary maps). Historical
+counterexamples: actual blob 9 bytes/declared prefix **2^63** was trusted for
+allocation (fixed rejects); an empty payload hit `memcpy(nullptr, 0)`
+(`35555f0`); a rotted payload with mismatched checksums loaded before
+`91a4c76`. Witness: an empty 8-byte payload decodes to zero tensors.
+
+Limitations: checksums are abstract booleans (SHA-256 bytes and hash collision
+not modelled); field sizes are integer arithmetic, not actual serialized bytes;
+the storage backend and file I/O are not modelled; the step-counter and
+emergency-checkpoint scheduling are not re-simulated.
+
+### 20. graph BFS frontier and PageRank option/iteration contract
+
+| Source                                | What it says                                                                                                                                                                  |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/cuda/graph/bfs.cu:180-247`       | accumulated distances/visited plus a freshly discovered frontier, merge kernel, `changed` flag, `current_level < n` bound; commit `2befaba` fixed the old one-level loop.     |
+| `src/cuda/graph/bfs.cu:249-260`       | `visited_count`/`max_distance` scan distances >= 0.                                                                                                                           |
+| `src/cuda/graph/pagerank.cu:245-317`  | options validation, zero-vertex early return, `iters_run < max_iterations` loop; commits `410385f` (validation), `fd8c583` (zero vertices), `2befaba` (delta against itself). |
+| `include/cuda/graph/pagerank.h:43-56` | `rank_at` bounds; commit `7cb28e6`.                                                                                                                                           |
+
+The BFS model is a bounded four-vertex path `0->1->2->3`: every frontier expansion
+discovers only unvisited neighbours at `level+1`, a level step folds the frontier
+in, and the loop stops when nothing new appears. Proven: distances stay in
+`[-1,n-1]` and visited count in `[0,n]`; a halted run on the path has distances
+`0,1,2,3` and max distance 3. Historical counterexample: old BFS stopped after
+level 1 -> `level=1`, `visited=2`, `dist2/dist3=-1` (fixed reaches level 3,
+visited 4). PageRank checks prove accepted options are exactly damping in
+`[0,1)`, tolerance > 0 and max_iterations > 0; at most `max_iterations`
+updates run; `top_k` clamps the request to the result size; a zero-vertex graph
+returns an empty result without iterating; `rank_at` stays inside
+`[0,num_vertices)`. Historical counterexamples: damping=1/zero
+tolerance/iterations accepted before `410385f` (fixed throws); delta against
+itself converged in one iteration regardless of graph (`2befaba`); `rank_at(4)`
+on four vertices read past the array (`7cb28e6`).
+
+Limitations: BFS is a fixed four-vertex path, not arbitrary graphs or the GPU
+frontier/merge kernels; PageRank checks are option/iteration arithmetic, not a
+rank simulation (dangling-sink semantics and convergence values are not
+modelled); distances/top_k are integer arithmetic.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -766,11 +821,11 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 162/162 | all unsat         |
-| known counterexamples (SAT expected)   | 48/48   | all sat           |
-| reachability / witness checks          | 51/51   | expected verdicts |
+| bounded safety proofs (UNSAT expected) | 173/173 | all unsat         |
+| known counterexamples (SAT expected)   | 55/55   | all sat           |
+| reachability / witness checks          | 56/56   | expected verdicts |
 | sanity mutants (SAT expected)          | 30/30   | all sat           |
-| total                                  | 291/291 | exit 0            |
+| total                                  | 314/314 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
@@ -824,6 +879,13 @@ Known counterexamples and their actual numbers:
 | autotuner              | historical FLT_MAX sentinel       | measure_iterations=0 / empty candidates: old best_time stayed 3.40282e+38; fixed guard throws                                                   |
 | autotuner              | model-level duplicate candidate   | block_sizes [128,128], grid_sizes [64]: two visits for one distinct pair; not deduplicated, best result unaffected                              |
 | autotuner              | historical damaged cache          | block_size=abc / time_ms=nan: old constructor threw / kept NaN; fixed skips fields and keeps 256/64 (commit `d8740c4`)                          |
+| checkpoint             | historical huge prefix            | actual blob 9 bytes (1 payload), declared prefix 2^63 trusted for allocation; fixed requires declared == actual-8 (commit `35abd24`)            |
+| checkpoint             | historical empty manifest         | zero tensors -> old memcpy(nonnull, null, 0) UB; fixed skips the copy when the vector is empty (commit `35555f0`)                               |
+| checkpoint             | historical missing checksums      | checksums present but payload hash differs: old load accepted; fixed rejects (commit `91a4c76`)                                                 |
+| graph/bfs+pr           | historical one-level BFS          | K=path 0->1->2->3: old level=1, visited=2, dist2/dist3=-1; fixed level=3, visited=4 (commit `2befaba`)                                          |
+| graph/bfs+pr           | historical PageRank validation    | damping=1, tolerance=0, max_iterations=0 accepted; fixed throws (commit `410385f`)                                                              |
+| graph/bfs+pr           | historical delta-vs-itself        | old `compute_pagerank_delta(ranks,ranks)` returned 0 and converged in 1 iteration regardless of graph (commit `2befaba`)                        |
+| graph/bfs+pr           | historical rank_at OOB            | num_vertices=4, rank_at(4) read past the array; fixed throws (commit `7cb28e6`)                                                                 |
 
 Full result table (the same rows printed by `verify.py`):
 
@@ -1120,6 +1182,29 @@ Full result table (the same rows printed by `verify.py`):
 | autotuner              | cache witness: overwrite keeps one entry with the new value                                      | witness        | sat      | sat    | PASS   |
 | autotuner              | cache clear removes every entry                                                                  | witness        | sat      | sat    | PASS   |
 | autotuner              | historical d8740c4: malformed cache field threw from constructor                                 | counterexample | sat      | sat    | PASS   |
+| checkpoint             | every accepted field range is inside the blob                                                    | proof          | unsat    | unsat  | PASS   |
+| checkpoint             | a length prefix must equal the real payload size                                                 | proof          | unsat    | unsat  | PASS   |
+| checkpoint             | historical 35abd24: a huge declared prefix was trusted                                           | counterexample | sat      | sat    | PASS   |
+| checkpoint             | a truncated tensor record cannot decode                                                          | proof          | unsat    | unsat  | PASS   |
+| checkpoint             | an empty model payload decodes to zero tensors                                                   | witness        | sat      | sat    | PASS   |
+| checkpoint             | historical 35555f0: empty manifest passed null to memcpy                                         | counterexample | sat      | sat    | PASS   |
+| checkpoint             | present checksums must match before a load is accepted                                           | proof          | unsat    | unsat  | PASS   |
+| checkpoint             | historical 91a4c76: missing checksums accepted every payload                                     | counterexample | sat      | sat    | PASS   |
+| checkpoint             | a legacy manifest without checksums is accepted                                                  | witness        | sat      | sat    | PASS   |
+| checkpoint             | manifest line count is five header lines plus checksums                                          | proof          | unsat    | unsat  | PASS   |
+| checkpoint             | a failed decode leaves the caller's maps untouched                                               | proof          | unsat    | unsat  | PASS   |
+| checkpoint             | failed load witness: caller maps keep their old values                                           | witness        | sat      | sat    | PASS   |
+| graph/bfs+pr           | BFS distances stay in [-1, n-1] and visited is bounded                                           | proof          | unsat    | unsat  | PASS   |
+| graph/bfs+pr           | BFS completes the four-level path before halting                                                 | proof          | unsat    | unsat  | PASS   |
+| graph/bfs+pr           | BFS witness: path 0-1-2-3 gives distances 0/1/2/3                                                | witness        | sat      | sat    | PASS   |
+| graph/bfs+pr           | historical 2befaba: old BFS stops after level 1                                                  | counterexample | sat      | sat    | PASS   |
+| graph/bfs+pr           | PageRank accepts exactly damping in [0,1), tol>0, max_iter>0                                     | proof          | unsat    | unsat  | PASS   |
+| graph/bfs+pr           | historical 410385f: damping=1 accepted without validation                                        | counterexample | sat      | sat    | PASS   |
+| graph/bfs+pr           | PageRank runs at most max_iterations updates                                                     | proof          | unsat    | unsat  | PASS   |
+| graph/bfs+pr           | historical 2befaba: delta against itself converged in one iteration                              | counterexample | sat      | sat    | PASS   |
+| graph/bfs+pr           | a zero-vertex PageRank returns an empty result without iterating                                 | witness        | sat      | sat    | PASS   |
+| graph/bfs+pr           | historical 7cb28e6: rank_at accepted the out-of-range index                                      | counterexample | sat      | sat    | PASS   |
+| graph/bfs+pr           | top_k clamps the request to the result size                                                      | proof          | unsat    | unsat  | PASS   |
 
 ## Limitations
 
@@ -1286,6 +1371,13 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   abstracted to the malformed-field counterexample; no threads/timing
   synchronisation. The duplicate-candidate observation is model-level and does
   not change the selected best result.
+- **Checkpoint scope.** Checksums are abstract booleans (SHA-256 and collisions
+  not modelled); field sizes are integer arithmetic, not serialized bytes; the
+  storage backend/file I/O and step-counter/emergency scheduling are not
+  re-simulated.
+- **Graph scope.** BFS is a fixed four-vertex path graph, not arbitrary graphs or
+  the GPU frontier/merge kernels; PageRank checks cover option/iteration
+  arithmetic and accessor bounds, not rank values or dangling-sink semantics.
 - **Deadlock checks are structural.** The timeout, accounting, memory and
   inference models contain no blocking transitions, so no liveness/deadlock
   query is claimed for them.
@@ -1329,6 +1421,8 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/timeline.py`            | TimelineExporter begin/end/export and clear/reset model                                                                                |
 | `formal/calibrator.py`          | MinMax/Histogram/MSE/PerChannel scale, zero-point and shape invariants                                                                 |
 | `formal/autotuner.py`           | Autotuner best/min search, cache consistency and malformed-cache history                                                               |
+| `formal/checkpoint.py`          | checkpoint manifest/payload bounds, checksums and transactional load                                                                   |
+| `formal/graph.py`               | BFS path frontier/level invariants and PageRank options/iteration bounds                                                               |
 | `README.md`                     | this document                                                                                                                          |
 
 To re-generate the result table after changing a model, run
