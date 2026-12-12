@@ -70,6 +70,7 @@
 #include <cuda/neural/fusion/kernel_fusion.h>
 #include <cuda/neural/optimizers/optimizers.h>
 #include <cuda/neural/sync_batch_norm.h>
+#include <cuda/neural/training.h>
 #include <cuda/neural/tensor_parallel_profile.h>
 #include <cuda/neural/transformer/attention.h>
 #include <cuda/numeric/numeric.h>
@@ -99,6 +100,7 @@
 #include <cuda/production/error_injection.h>
 #include <cuda/production/graph_executor.h>
 #include <cuda/production/memory_node.h>
+#include <cuda/production/priority_stream.h>
 #include <cuda/production/health_metrics.h>
 #include <cuda/quantize/fp8_gemm.hpp>
 #include <cuda/quantize/benchmark.hpp>
@@ -154,6 +156,7 @@
 #include <vector>
 
 #include <unistd.h>
+#include <sys/wait.h>
 
 namespace {
 
@@ -11520,6 +11523,915 @@ namespace {
         return throwing.size() == larger;
     }
 
+    // Runs one probe in a forked child so a pre-fix crash is observable as a failed property
+    // instead of terminating the suite. The child calls no CUDA function: it only runs the
+    // host-side check it is handed, then leaves through _exit so no static destructor touches
+    // the driver.
+    bool ChildExitsCleanly(const std::function<void()>& probe) {
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            try {
+                probe();
+            } catch (...) {
+                _exit(2);
+            }
+            _exit(0);
+        }
+        int status = 0;
+        if (waitpid(child, &status, 0) != child) {
+            return false;
+        }
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+
+    // A directory under the system temporary directory that removes itself, so a failing case
+    // cannot leave checkpoint fixtures behind.
+    class ScopedTemporaryDirectory {
+    public:
+        explicit ScopedTemporaryDirectory(const std::string& label) {
+            static std::atomic<unsigned> counter {0};
+            path_ = std::filesystem::temp_directory_path() / (label + "-" + std::to_string(static_cast<long long>(::getpid())) + "-" + std::to_string(counter.fetch_add(1)));
+            std::error_code error;
+            std::filesystem::remove_all(path_, error);
+            std::filesystem::create_directories(path_);
+        }
+
+        ~ScopedTemporaryDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path_, error);
+        }
+
+        ScopedTemporaryDirectory(const ScopedTemporaryDirectory&) = delete;
+        ScopedTemporaryDirectory& operator=(const ScopedTemporaryDirectory&) = delete;
+
+        const std::filesystem::path& path() const { return path_; }
+
+    private:
+        std::filesystem::path path_;
+    };
+
+    void WriteTextFile(const std::filesystem::path& path, const std::string& contents) {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output << contents;
+    }
+
+    // bcc83e7f62: validate_version() answered a build with NCCL compiled out with "Could not
+    // detect NCCL version", which reads as a broken installation and sends an operator after a
+    // reinstall. The failure has to name the build configuration instead, because rebuilding
+    // with NCCL enabled is the actual remedy.
+    bool NcclVersionNamesTheBuildWithoutNccl(RandomGenerator& gen) {
+        (void)gen;
+        const cuda::nccl::ValidationResult result = cuda::nccl::validate_version();
+        if (result.valid) {
+            return true;
+        }
+        if (result.message.find("Could not detect NCCL version") != std::string::npos) {
+            return false;
+        }
+        return result.message.find("not enabled in this build") != std::string::npos;
+    }
+
+    // fcae6b2662: the no-NCCL branch of create_streams_and_comms() created one stream per device
+    // in a plain loop, so a failure on device i left devices 0..i-1's handles in the vector with
+    // nothing to release them -- the destructor only runs on a fully constructed object. Asking
+    // for a device that is not visible fails part-way through the loop, which is the reachable
+    // shape of that unwind.
+    bool NcclContextReleasesPartialStreamsOnFailedInitialisation(RandomGenerator& gen) {
+        (void)gen;
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count != 1) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda_test::reset_stream_count();
+        cuda::nccl::NcclContextConfig config;
+        config.device_ids = {0, 1};  // device 1 is outside this process's visibility
+        bool threw = false;
+        {
+            cuda::nccl::NcclContext context;
+            try {
+                context.initialize(config);
+            } catch (...) {
+                threw = true;
+            }
+            const int live_after_failure = cuda_test::live_stream_count();
+            cuda_test::reset_stream_count();
+            (void)cudaGetLastError();
+            if (!threw || live_after_failure != 0) {
+                return false;
+            }
+        }
+        cuda_test::reset_stream_count();
+        return true;
+    }
+
+    // 6e88988074: FusedMatmulBiasAct::forward_fallback() called cublasSgemm without checking
+    // its status, so a failed GEMM fell through to the bias and activation kernels operating on
+    // whatever the output buffer held. A dimension cuBLAS refuses must reach the caller as a
+    // CublasException instead of a silently wrong activation.
+    bool FusedMatmulReportsCublasFailure(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::neural::fusion::ActivationType;
+        using cuda::neural::fusion::FusedMatmulBiasAct;
+        using cuda::neural::fusion::MatmulBiasActConfig;
+
+        MatmulBiasActConfig config;
+        config.activation = ActivationType::None;
+        config.max_workspace_bytes = 0;
+        FusedMatmulBiasAct fused(config);
+
+        const int bad_m = -gen.Uniform<int>(1, 8);
+        const int n = gen.Uniform<int>(1, 8);
+        const int k = gen.Uniform<int>(1, 8);
+        bool reported = false;
+        try {
+            fused.forward(nullptr, nullptr, nullptr, nullptr, bad_m, n, k, nullptr);
+        } catch (const cuda::device::CublasException&) {
+            reported = true;
+        } catch (...) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        (void)cudaGetLastError();
+        return reported;
+    }
+
+    // 7da1ca675a: backward() acquired its five scratch buffers with raw cudaMalloc/cudaFree, so
+    // a failure on any of the later CUDA_CHECKs unwound past the frees and leaked everything
+    // already taken. Randomising which allocation fails covers both "the second" and "the last".
+    bool SyncBatchNormBackwardReleasesFailedAllocations(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::memory::Buffer;
+        using cuda::neural::SyncBatchNorm;
+
+        const int features = gen.Uniform<int>(1, 8);
+        const int batch = gen.Uniform<int>(1, 3);
+        const int spatial = gen.Uniform<int>(1, 3);
+        const size_t elements = static_cast<size_t>(batch) * features * spatial;
+
+        SyncBatchNorm norm(features);
+        Buffer<float> input(elements);
+        Buffer<float> output(elements);
+        Buffer<float> grad_output(elements);
+        Buffer<float> grad_input(elements);
+        Buffer<float> grad_gamma(features);
+        Buffer<float> grad_beta(features);
+        std::vector<float> host(elements, 0.25f);
+        input.copy_from(host.data(), elements);
+        output.copy_from(host.data(), elements);
+        grad_output.copy_from(host.data(), elements);
+        norm.forward_training(input.data(), output.data(), batch, spatial);
+
+        cuda_test::reset_allocation_count();
+        const int trigger = gen.Uniform<int>(1, 3);
+        bool threw = false;
+        {
+            FailAllocations arm(trigger);
+            try {
+                norm.backward(input.data(), grad_output.data(), grad_input.data(), grad_gamma.data(), grad_beta.data(), batch, spatial);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        (void)cudaGetLastError();
+        return threw && live == 0;
+    }
+
+    // 1ffe5696a3: release() pushed a handle into the pool without checking whether the pool
+    // already held it, so releasing the same PriorityStream twice stored two copies and the
+    // destructor destroyed one handle twice. The duplicate is observable in the count before
+    // the crash, which is what this checks; the pool is leaked on the pre-fix branch so the
+    // double destroy is not triggered by the test itself.
+    bool PriorityStreamDoubleReleaseDoesNotDuplicate(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::production::PriorityStreamPool;
+        using cuda::production::StreamPriority;
+
+        auto* pool = new PriorityStreamPool(1);
+        const auto stream = pool->acquire(StreamPriority::Normal);
+        if (!static_cast<bool>(stream)) {
+            delete pool;
+            return false;
+        }
+        pool->release(stream);
+        pool->release(stream);
+        if (pool->available_count(StreamPriority::Normal) != 1) {
+            // Pre-fix state: a second copy of the handle is in the pool. Deleting it would call
+            // cudaStreamDestroy on that handle twice, which is the crash this guards, so the
+            // pool is deliberately abandoned.
+            return false;
+        }
+        delete pool;
+        return true;
+    }
+
+    // fad96128ce: snapshot_kv_state() copied every ACTIVE sequence -- not just the runner's own
+    // scratch id -- and rollback_kv_state() freed each one. A partially rejected draft therefore
+    // deleted the caller's live requests. Two unrelated caller sequences must survive a decode
+    // whose drafts are rejected.
+    bool SpeculativeDecodeKeepsCallerSequences(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using namespace cuda::inference;
+        using cuda::memory::Buffer;
+        using cuda::memory::KVCacheAllocatorConfig;
+        using cuda::stream::Stream;
+
+        const int draft_depth = gen.Uniform<int>(2, 4);
+        const int vocab_size = 16;
+
+        BlockManagerConfig config;
+        config.max_model_len = 64;
+        config.block_size = 16;
+        config.num_cpu_blocks = 16;
+        config.num_gpu_blocks = 16;
+        config.kv_cache_config = KVCacheAllocatorConfig {
+            .num_heads = 4, .head_dim = 64, .block_size_tokens = 16, .num_blocks = 128, .num_layers = 1, .eviction_threshold_pct = 10, .enable_prefix_caching = true};
+        BlockManager block_manager(config);
+
+        Sequence* first_caller = block_manager.create_sequence(701, 64);
+        Sequence* second_caller = block_manager.create_sequence(702, 64);
+        if (first_caller == nullptr || second_caller == nullptr) {
+            return false;
+        }
+
+        SpeculativeDecodingConfig spec;
+        spec.draft_depth = draft_depth;
+        spec.max_draft_depth = draft_depth;
+        spec.vocab_size = vocab_size;
+        spec.temperature = 1.0f;
+        spec.acceptance_threshold = 0.5f;
+        SpeculativeDecodingRunner runner(&block_manager, spec);
+
+        Buffer<float> embeddings(32);
+        std::vector<float> zero(32, 0.0f);
+        embeddings.copy_from(zero.data(), zero.size());
+        Stream stream;
+        const auto forward_fn = [vocab_size](Buffer<float>& logits, const std::vector<int64_t>&, bool draft, const Stream&) {
+            std::vector<float> host(static_cast<size_t>(vocab_size), -10.0f);
+            // The draft model prefers token 7, the target model token 3: every draft token has a
+            // near-zero target probability and is rejected, so decode() takes the rollback path.
+            host[static_cast<size_t>(draft ? 7 : 3)] = 10.0f;
+            logits.copy_from(host.data(), host.size());
+        };
+
+        const std::vector<int> tokens = runner.decode(embeddings, 1, stream, forward_fn);
+        (void)tokens;
+        return block_manager.get_sequence(701) == first_caller && block_manager.get_sequence(702) == second_caller;
+    }
+
+    // 6c2c673af2: detect_bank_conflicts() walks the array with `i += stride`, so a stride of 0
+    // never advances and the loop never terminates; a negative stride walks backwards off the
+    // start. Both come straight from the caller's int argument, so they must be refused rather
+    // than turned into a hang or an out-of-bounds read.
+    bool BankConflictZeroStrideIsRefused(RandomGenerator& gen) {
+        using cuda::tools::detect_bank_conflicts;
+
+        const int elements = gen.Uniform<int>(8, 64);
+        std::vector<float> shared(static_cast<size_t>(elements), 1.0f);
+        std::atomic<bool> finished {false};
+        std::atomic<bool> refused {false};
+        std::thread worker([&] {
+            try {
+                (void)detect_bank_conflicts(shared.data(), elements, 0);
+            } catch (const std::invalid_argument&) {
+                refused.store(true);
+            } catch (...) {}
+            finished.store(true);
+        });
+        const bool completed = CompletesWithin(finished, std::chrono::seconds(2));
+        if (completed) {
+            worker.join();
+        } else {
+            // The pre-fix loop cannot be joined; leave it detached so the rest of the suite runs.
+            worker.detach();
+        }
+        return completed && refused.load();
+    }
+
+    // e3068430d3: register_error_callback() pushed every non-empty callback onto a list that
+    // only grew, so re-registering did not replace the previous listener and a destroyed
+    // listener's captured state stayed reachable. One callback at a time: the second
+    // registration must be the only one invoked.
+    bool MemoryErrorRegistrationReplacesThePreviousCallback(RandomGenerator& gen) {
+        using nova::memory::MemoryError;
+        using nova::memory::MemoryErrorCategory;
+        using nova::memory::MemoryErrorHandler;
+
+        MemoryErrorHandler& handler = MemoryErrorHandler::instance();
+        size_t previous_calls = 0;
+        size_t current_calls = 0;
+        handler.register_error_callback([&previous_calls](const MemoryError&) { ++previous_calls; });
+        handler.register_error_callback([&current_calls](const MemoryError&) { ++current_calls; });
+
+        MemoryError error = nova::memory::make_memory_error(cudaErrorMemoryAllocation, 0, 1u << 20, MemoryErrorCategory::AllocationFailure);
+        error.message = "prop-memerr-registration-" + std::to_string(gen.Uniform<int>(0, 1 << 20));
+        handler.handle_error(error);
+
+        const bool replaced = previous_calls == 0 && current_calls == 1;
+        // An empty callback is the documented way to unregister; leaving it in the list made the
+        // next handled error throw bad_function_call.
+        handler.register_error_callback(nullptr);
+        bool threw = false;
+        try {
+            handler.handle_error(error);
+        } catch (...) {
+            threw = true;
+        }
+        handler.register_error_callback(nullptr);
+        handler.reset_telemetry();
+        (void)cudaGetLastError();
+        return replaced && !threw;
+    }
+
+    // c3dfe1ba03: create_csr_from_edges() indexed a host counts array with the caller's source
+    // vertices and stored the caller's destinations without bounding either, and checked no
+    // dimensions. A destination outside the vertex range produced a graph that validate_csr
+    // would only reject after the fact; it must be refused while it is being built.
+    bool CsrFromEdgesRefusesDestinationsOutsideTheGraph(RandomGenerator& gen) {
+        const int vertices = gen.Uniform<int>(2, 8);
+        const int outside = vertices + gen.Uniform<int>(1, 4);
+        const std::vector<int> sources = {0};
+        const std::vector<int> targets = {outside};
+
+        try {
+            const std::unique_ptr<cuda::graph::CSRGraph> graph = cuda::graph::create_csr_from_edges(sources.data(), targets.data(), nullptr, vertices, 1);
+            (void)graph;
+            return false;
+        } catch (const std::out_of_range& error) {
+            if (std::string(error.what()).find("dst_vertices") == std::string::npos) {
+                return false;
+            }
+        } catch (...) {
+            return false;
+        }
+
+        // A non-positive vertex count is refused by name before any allocation is indexed.
+        try {
+            (void)cuda::graph::create_csr_from_edges(nullptr, nullptr, nullptr, 0, 0);
+        } catch (const std::invalid_argument&) {
+            return true;
+        } catch (...) {
+            return false;
+        }
+        return false;
+    }
+
+    // 1bf33b70bb: validate_csr() read row_offsets[0] before checking the pointer, so a graph
+    // constructed but never filled in -- exactly what the default constructor and clear()
+    // produce -- crashed the function whose job is to report that the graph is invalid. A
+    // crash is only observable out of process, so the probe runs in a forked child.
+    bool ValidateCsrRejectsAGraphWithNoArrays(RandomGenerator& gen) {
+        (void)gen;
+        return ChildExitsCleanly([] {
+            cuda::graph::CSRGraph graph;
+            if (cuda::graph::validate_csr(graph)) {
+                _exit(1);
+            }
+        });
+    }
+
+    // 5f6154dbe1: upload() asked the driver to read an int through a null host pointer for an
+    // unfilled graph. The driver happens to refuse, but that is its behaviour rather than this
+    // function's contract. The precondition must be stated by the function and name row_offsets.
+    bool CsrUploadNamesItsNullPrecondition(RandomGenerator& gen) {
+        (void)gen;
+        cuda::graph::CSRGraph graph;
+        try {
+            graph.upload();
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what()).find("row_offsets") != std::string::npos;
+        } catch (...) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        (void)cudaGetLastError();
+        return false;
+    }
+
+    // db3cfb6827: KernelMetrics carries the launch geometry and timestamp, record_kernel()
+    // stores the whole struct, and neither exporter wrote those fields. Both formats must carry
+    // every field, under its own key.
+    bool KernelMetricsExportersCarryLaunchGeometry(RandomGenerator& gen) {
+        using cuda::performance::KernelMetrics;
+        using cuda::performance::NVBloxMetricsCollector;
+
+        (void)gen;
+        KernelMetrics metrics;
+        metrics.name = "prop_metrics_geometry";
+        metrics.latency_ns = 41;
+        metrics.throughput_gflops = 2.5;
+        metrics.sm_occupancy = 0.75f;
+        metrics.arithmetic_intensity = 3.5;
+        metrics.memory_bandwidth_gbs = 4.5;
+        metrics.timestamp_ns = 123456;
+        metrics.block_x = 7;
+        metrics.block_y = 8;
+        metrics.block_z = 9;
+        metrics.grid_x = 11;
+        metrics.grid_y = 12;
+        metrics.grid_z = 13;
+
+        NVBloxMetricsCollector collector;
+        collector.record_kernel(metrics);
+        const std::string json = collector.to_json();
+        const std::string csv = collector.to_csv();
+
+        if (json.find("\"block_x\": 7") == std::string::npos || json.find("\"grid_z\": 13") == std::string::npos || json.find("\"timestamp_ns\": 123456") == std::string::npos) {
+            return false;
+        }
+        if (csv.find("block_x,block_y,block_z,grid_x,grid_y,grid_z") == std::string::npos) {
+            return false;
+        }
+        return csv.find(",123456,7,8,9,11,12,13") != std::string::npos;
+    }
+
+    // 0b5ee090e8: load_state() applied each weight tensor as it read it, so a truncated stream
+    // left the trainer half-restored even though it threw. The whole stream must be validated
+    // before any state is written, or a rejected checkpoint silently changes the weights it
+    // promised to leave alone.
+    bool TrainerCheckpointLoadIsTransactional(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::nccl::NcclContext;
+        using cuda::neural::training::MicroTrainer;
+
+        const int hidden = 4;
+        const int intermediate = 8;
+        NcclContext& context = NcclContext::instance();
+        MicroTrainer source(context, hidden, intermediate);
+        const size_t gate_count = static_cast<size_t>(hidden) * intermediate;
+        const size_t down_count = static_cast<size_t>(intermediate) * hidden;
+        std::vector<float> gate(gate_count);
+        std::vector<float> up(gate_count);
+        std::vector<float> down(down_count);
+        for (float& value : gate) {
+            value = gen.UniformFloat<float>(-1.5f, 1.5f);
+        }
+        for (float& value : up) {
+            value = gen.UniformFloat<float>(-1.5f, 1.5f);
+        }
+        for (float& value : down) {
+            value = gen.UniformFloat<float>(-1.5f, 1.5f);
+        }
+        source.set_weight(gate.data(), up.data(), down.data());
+        std::ostringstream saved(std::ios::binary);
+        source.save_state(saved);
+        const std::string blob = saved.str();
+        if (blob.size() < 16) {
+            return false;
+        }
+
+        MicroTrainer target(context, hidden, intermediate);
+        // The shard setters require a weight first; use a different set so a partial restore is
+        // visible, and so copy_weights() is legal before the load is attempted.
+        std::vector<float> target_gate(gate_count);
+        std::vector<float> target_up(gate_count);
+        std::vector<float> target_down(down_count);
+        for (float& value : target_gate) {
+            value = gen.UniformFloat<float>(-0.5f, 0.5f);
+        }
+        for (float& value : target_up) {
+            value = gen.UniformFloat<float>(-0.5f, 0.5f);
+        }
+        for (float& value : target_down) {
+            value = gen.UniformFloat<float>(-0.5f, 0.5f);
+        }
+        target.set_weight(target_gate.data(), target_up.data(), target_down.data());
+        std::vector<float> before_gate(gate_count);
+        std::vector<float> before_up(gate_count);
+        std::vector<float> before_down(down_count);
+        target.copy_weights(before_gate.data(), before_up.data(), before_down.data());
+
+        std::istringstream truncated(blob.substr(0, blob.size() - 8), std::ios::binary);
+        bool threw = false;
+        try {
+            target.load_state(truncated);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        std::vector<float> after_gate(gate_count);
+        std::vector<float> after_up(gate_count);
+        std::vector<float> after_down(down_count);
+        target.copy_weights(after_gate.data(), after_up.data(), after_down.data());
+        (void)cudaGetLastError();
+        return threw && after_gate == before_gate && after_up == before_up && after_down == before_down;
+    }
+
+    // ce6a3e3edb: the top-k tie breaker did one pass of adjacent swaps. With three tied
+    // candidates the third can never reach the front, so a caller reading the first entry as
+    // the drawn token could not draw it at all. Across seeds every tied candidate must appear
+    // first.
+    bool TopKTieShuffleCanPutEveryTiedCandidateFirst(RandomGenerator& gen) {
+        using cuda::inference::TopKSampler;
+
+        (void)gen;
+        TopKSampler sampler(3);
+        const float logits[5] = {5.0f, 5.0f, 5.0f, -20.0f, -20.0f};
+        bool seen[3] = {false, false, false};
+        for (uint64_t seed = 1; seed <= 300; ++seed) {
+            const std::vector<std::pair<int, float>> top = sampler.sample(logits, 5, 1.0f, seed);
+            if (top.size() != 3) {
+                return false;
+            }
+            const int token = top[0].first;
+            if (token < 0 || token >= 3) {
+                return false;
+            }
+            seen[token] = true;
+        }
+        return seen[0] && seen[1] && seen[2];
+    }
+
+    // 9c3324f462: FP8E5M2GEMM::forward() reinterpret_cast its E5M2 inputs to E4M3, so the
+    // exponent/mantissa split used to decode them was the wrong one. 2.0 encodes identically in
+    // both formats but 3.0 does not, which is why a 1x1 product separates them: 6.0 is correct.
+    bool Fp8E5M2GemmDecodesItsOwnFormat(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::memory::Buffer;
+        using nova::quantize::FP8E5M2;
+        using nova::quantize::FP8E5M2GEMM;
+
+        (void)gen;
+        const std::vector<FP8E5M2> host_a = {FP8E5M2(2.0f)};
+        const std::vector<FP8E5M2> host_b = {FP8E5M2(3.0f)};
+        Buffer<FP8E5M2> a(1);
+        Buffer<FP8E5M2> b(1);
+        a.copy_from(host_a.data(), 1);
+        b.copy_from(host_b.data(), 1);
+        Buffer<float> output(1);
+        const float sentinel = -12345.0f;
+        output.copy_from(&sentinel, 1);
+
+        FP8E5M2GEMM::Config config;
+        config.scale_a = 1.0f;
+        config.scale_b = 1.0f;
+        config.scale_out = 1.0f;
+        FP8E5M2GEMM::forward(a.data(), b.data(), output.data(), 1, 1, 1, config, nullptr);
+
+        float result = 0.0f;
+        output.copy_to(&result, 1);
+        (void)cudaGetLastError();
+        return std::abs(result - 6.0f) < 0.01f;
+    }
+
+    // 797aeac53a: ResumeValidator::validate_checkpoint() parsed the manifest's step line with a
+    // bare std::stoi, so the shapes it exists to reject (no step line, non-numeric step, a value
+    // outside int) threw out of a function returning ValidationResult. Parsing must be total.
+    bool ResumeValidatorReportsAMalformedManifest(RandomGenerator& gen) {
+        using nova::preemption::ResumeValidator;
+
+        (void)gen;
+        ScopedTemporaryDirectory directory("prop-resume-validator");
+        ResumeValidator& validator = ResumeValidator::instance();
+        const std::vector<std::string> manifests = {"", "1\n", "1\nnot-a-step\n", "1\n999999999999999999999999\n"};
+        for (const std::string& manifest : manifests) {
+            WriteTextFile(directory.path() / "manifest.txt", manifest);
+            try {
+                const ResumeValidator::ValidationResult result = validator.validate_checkpoint(directory.path().string());
+                if (result.is_valid || result.checkpoint_step != -1) {
+                    return false;
+                }
+            } catch (...) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 3f59cf0844: circuit_breaker_config::reset_timeout was std::chrono::seconds, so a
+    // sub-second window -- the natural way to make the state machine transition without
+    // wall-clock waits -- truncated to zero and the breaker went half-open immediately. A
+    // 120 ms window must stay open for a fraction of that time.
+    bool CircuitBreakerResetTimeoutHasMillisecondResolution(RandomGenerator& gen) {
+        using nova::error::circuit_breaker;
+        using nova::error::circuit_breaker_config;
+
+        (void)gen;
+        circuit_breaker_config config;
+        config.failure_threshold = 1;
+        config.reset_timeout = std::chrono::milliseconds(120);
+        circuit_breaker breaker(config);
+        breaker.record_failure();
+        if (breaker.state() != nova::error::circuit_state::open) {
+            return false;
+        }
+        if (breaker.allow_request()) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        return breaker.allow_request();
+    }
+
+    // 095a5044bc: gcn_propagate() treated every hop count <= 1 as one full aggregation, so a
+    // caller asking for zero rounds got one and a count that went negative from a loop got one
+    // instead of an error. Zero hops means a copy-through.
+    bool GcnPropagateZeroHopsCopiesThrough(RandomGenerator& gen) {
+        using nova::gnn::MessagePassing;
+        using nova::sparse::SparseMatrixCSR;
+
+        const int nodes = gen.Uniform<int>(3, 6);
+        std::vector<float> values;
+        std::vector<int> row_offsets;
+        std::vector<int> columns;
+        row_offsets.push_back(0);
+        for (int node = 0; node < nodes; ++node) {
+            values.push_back(1.0f);
+            columns.push_back((node + 1) % nodes);
+            row_offsets.push_back(static_cast<int>(values.size()));
+        }
+        const SparseMatrixCSR<float> graph(values, row_offsets, columns, nodes, nodes);
+
+        std::vector<float> features(static_cast<size_t>(nodes));
+        for (float& value : features) {
+            value = gen.UniformFloat<float>(-4.0f, 4.0f);
+        }
+        std::vector<float> output(static_cast<size_t>(nodes), -777.0f);
+        MessagePassing passing;
+        passing.gcn_propagate(graph, features.data(), output.data(), 0);
+        if (output != features) {
+            return false;
+        }
+        try {
+            passing.gcn_propagate(graph, features.data(), output.data(), -gen.Uniform<int>(1, 5));
+        } catch (const std::invalid_argument&) {
+            return true;
+        } catch (...) {
+            return false;
+        }
+        return false;
+    }
+
+    // 9226b08cf0: NCCL reads its algorithm from NCCL_ALGO, and set_nccl_env() wrote
+    // "NCCL_ALGO=..." into NCCL_TUNING instead, so the selection reached nothing. The three
+    // selectors must also agree: select_for_allgather() returned Ring unconditionally while
+    // allreduce and broadcast applied the same large-message threshold.
+    bool NcclAlgorithmPublishesToTheVariableNcclReads(RandomGenerator& gen) {
+        using namespace cuda::topology;
+
+        (void)gen;
+        const ScopedEnvVar algorithm_env("NCCL_ALGO");
+        const ScopedEnvVar tuning_env("NCCL_TUNING");
+        unsetenv("NCCL_ALGO");
+        unsetenv("NCCL_TUNING");
+
+        AlgorithmConfig published;
+        published.algorithm = CollectiveAlgorithm::Tree;
+        published.nccl_tuning_env.clear();
+        CollectiveSelector::set_nccl_env(published);
+
+        const char* algorithm = std::getenv("NCCL_ALGO");
+        if (algorithm == nullptr || std::string(algorithm) != "Tree") {
+            return false;
+        }
+        const char* tuning = std::getenv("NCCL_TUNING");
+        if (tuning != nullptr && std::string(tuning).find("NCCL_ALGO=") != std::string::npos) {
+            return false;
+        }
+
+        const uint64_t large_message = 64ull * 1024ull * 1024ull;
+        const int many_workers = 64;
+        const AlgorithmConfig gather = CollectiveSelector::select_for_allgather(large_message, many_workers);
+        const AlgorithmConfig broadcast = CollectiveSelector::select_for_broadcast(large_message, many_workers);
+        return gather.algorithm == broadcast.algorithm;
+    }
+
+    // ad7f748b74: create_streams_and_comms() resizes communicators_ to the device count before
+    // either branch runs and only the NCCL branch fills it, so in a build that compiles NCCL
+    // out the readiness gate answered true for a context whose collectives can only fail.
+    bool NcclContextIsNeverReadyWithoutNccl(RandomGenerator& gen) {
+        (void)gen;
+#if NOVA_NCCL_ENABLED
+        return true;
+#else
+        cuda::nccl::NcclContext context;
+        try {
+            context.initialize();
+        } catch (...) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return !context.has_nccl();
+#endif
+    }
+
+    // feb025b111: benchmark_fp8_quantization() and benchmark_accuracy_comparison() divided the
+    // L2 NORM by the element count, so a uniform 100% error read as 0.5 at n=4 and 0.25 at
+    // n=16 -- accuracy that shrinks as the batch grows cannot compare two configurations. The
+    // per-element figure is the RMSE, identical at every size.
+    bool BenchmarkAccuracyIsIndependentOfBatchSize(RandomGenerator& gen) {
+        using nova::quantize::benchmark::QuantizationBenchmark;
+
+        (void)gen;
+        QuantizationBenchmark benchmark;
+        const std::vector<float> ones_small(4, 1.0f);
+        const std::vector<float> zeros_small(4, 0.0f);
+        const std::vector<float> ones_large(16, 1.0f);
+        const std::vector<float> zeros_large(16, 0.0f);
+        const nova::quantize::benchmark::BenchmarkResult small = benchmark.benchmark_accuracy_comparison(ones_small, zeros_small, "l2");
+        const nova::quantize::benchmark::BenchmarkResult large = benchmark.benchmark_accuracy_comparison(ones_large, zeros_large, "l2");
+        return std::abs(small.relative_error - 1.0f) < 1e-4f && std::abs(large.relative_error - 1.0f) < 1e-4f;
+    }
+
+    // 74614e8725: the naive FP8 GEMM kernel took its row from blockIdx.x and its column from
+    // blockIdx.y while the grid was launched as (ceil(n/16), ceil(m/16)). For either dimension
+    // above one 16-wide block the rows or columns past the block boundary were never computed,
+    // so the output kept whatever the caller's buffer held. A row-major 17x2 product must fill
+    // every element.
+    bool Fp8GemmUsesTheLaunchedRowMajorGeometry(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::memory::Buffer;
+        using nova::quantize::FP8E4M3;
+        using nova::quantize::FP8GEMM;
+
+        (void)gen;
+        constexpr int m = 17;
+        constexpr int k = 2;
+        constexpr int n = 2;
+        std::vector<FP8E4M3> host_a(static_cast<size_t>(m) * k);
+        std::vector<FP8E4M3> host_b(static_cast<size_t>(k) * n);
+        for (int row = 0; row < m; ++row) {
+            for (int i = 0; i < k; ++i) {
+                host_a[static_cast<size_t>(row) * k + i] = FP8E4M3(static_cast<float>((row % 3) + 1));
+            }
+        }
+        for (int i = 0; i < k; ++i) {
+            for (int col = 0; col < n; ++col) {
+                host_b[static_cast<size_t>(i) * n + col] = FP8E4M3(static_cast<float>(i + col + 1));
+            }
+        }
+
+        Buffer<FP8E4M3> a(host_a.size());
+        Buffer<FP8E4M3> b(host_b.size());
+        a.copy_from(host_a.data(), host_a.size());
+        b.copy_from(host_b.data(), host_b.size());
+        Buffer<float> output(static_cast<size_t>(m) * n);
+        std::vector<float> sentinel(static_cast<size_t>(m) * n, -12345.0f);
+        output.copy_from(sentinel.data(), sentinel.size());
+
+        FP8GEMM::Config config;
+        config.scale_a = 1.0f;
+        config.scale_b = 1.0f;
+        config.scale_out = 1.0f;
+        FP8GEMM::forward(a.data(), b.data(), output.data(), m, k, n, config, nullptr);
+
+        std::vector<float> result(static_cast<size_t>(m) * n);
+        output.copy_to(result.data(), result.size());
+        (void)cudaGetLastError();
+        for (int row = 0; row < m; ++row) {
+            for (int col = 0; col < n; ++col) {
+                float expected = 0.0f;
+                for (int i = 0; i < k; ++i) {
+                    expected += static_cast<float>(host_a[static_cast<size_t>(row) * k + i]) * static_cast<float>(host_b[static_cast<size_t>(i) * n + col]);
+                }
+                if (std::abs(result[static_cast<size_t>(row) * n + col] - expected) > 1e-3f) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // 684f4179e1: NSCK v3 stores the writer's rank id so a same-topology checkpoint written by
+    // another rank is rejected instead of silently restoring the wrong shard. The field sits
+    // after magic, version, kind and TP degree; corrupting it to another rank must be reported
+    // by name, not left to a later size check.
+    bool TrainerCheckpointRejectsAnotherRanksFile(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::nccl::NcclContext;
+        using cuda::neural::training::MicroTrainer;
+
+        const int hidden = 4;
+        const int intermediate = 8;
+        NcclContext& context = NcclContext::instance();
+        MicroTrainer source(context, hidden, intermediate);
+        const size_t gate_count = static_cast<size_t>(hidden) * intermediate;
+        const size_t down_count = static_cast<size_t>(intermediate) * hidden;
+        std::vector<float> gate(gate_count);
+        std::vector<float> up(gate_count);
+        std::vector<float> down(down_count);
+        for (float& value : gate) {
+            value = gen.UniformFloat<float>(-1.5f, 1.5f);
+        }
+        for (float& value : up) {
+            value = gen.UniformFloat<float>(-1.5f, 1.5f);
+        }
+        for (float& value : down) {
+            value = gen.UniformFloat<float>(-1.5f, 1.5f);
+        }
+        source.set_weight(gate.data(), up.data(), down.data());
+        std::ostringstream saved(std::ios::binary);
+        source.save_state(saved);
+        const std::string blob = saved.str();
+        if (blob.size() < 20) {
+            return false;
+        }
+
+        // The unmodified file still loads, so the guard cannot pass by refusing everything.
+        MicroTrainer target(context, hidden, intermediate);
+        {
+            std::istringstream original(blob, std::ios::binary);
+            try {
+                target.load_state(original);
+            } catch (...) {
+                return false;
+            }
+        }
+
+        // magic(4), version(4), kind(4), tp(4), then the writer's rank.
+        std::string forged = blob;
+        const uint32_t other_rank = 1;
+        for (int byte = 0; byte < 4; ++byte) {
+            forged[16 + byte] = static_cast<char>((other_rank >> (8 * byte)) & 0xFFu);
+        }
+        std::istringstream rejected(forged, std::ios::binary);
+        try {
+            target.load_state(rejected);
+        } catch (const std::exception& error) {
+            return std::string(error.what()).find("rank") != std::string::npos;
+        } catch (...) {
+            return false;
+        }
+        return false;
+    }
+
+    // db002142cb: forward_fallback() fell back to cuda::neural's process-global cuBLAS handle
+    // when the caller injected none, and called cublasSetStream on it -- a permanent rebind.
+    // Once the caller's stream died the global handle dangled and every later matmul through it
+    // failed. The instance must own its private handle and leave the global one unbound.
+    bool FusedMatmulKeepsTheGlobalCublasHandleUnbound(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::memory::Buffer;
+        using cuda::neural::fusion::ActivationType;
+        using cuda::neural::fusion::FusedMatmulBiasAct;
+        using cuda::neural::fusion::MatmulBiasActConfig;
+
+        (void)gen;
+        cublasHandle_t global = cuda::neural::get_cublas_handle();
+        cudaStream_t before = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(1));
+        if (cublasGetStream(global, &before) != CUBLAS_STATUS_SUCCESS || before != nullptr) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        cudaStream_t stream = nullptr;
+        if (cudaStreamCreate(&stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        {
+            MatmulBiasActConfig config;
+            config.activation = ActivationType::None;
+            config.max_workspace_bytes = 0;
+            FusedMatmulBiasAct fused(config);
+            Buffer<float> a(4);
+            Buffer<float> b(4);
+            Buffer<float> bias(2);
+            Buffer<float> out(4);
+            const std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f};
+            const std::vector<float> zeros = {0.0f, 0.0f};
+            a.copy_from(values.data(), 4);
+            b.copy_from(values.data(), 4);
+            bias.copy_from(zeros.data(), 2);
+            out.copy_from(values.data(), 4);
+            fused.forward(a.data(), b.data(), bias.data(), out.data(), 2, 2, 2, stream);
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            (void)cudaStreamDestroy(stream);
+            return true;
+        }
+
+        cudaStream_t after = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(1));
+        const bool read_back = cublasGetStream(global, &after) == CUBLAS_STATUS_SUCCESS;
+        (void)cudaStreamDestroy(stream);
+        (void)cudaGetLastError();
+        return read_back && after == nullptr;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -11902,6 +12814,38 @@ namespace {
         {"PROP-NCCL-STUB-CONSTANTS", "the non-NCCL stub constants match the real NCCL values", NcclStubConstantsMatchTheRealHeader, "aa8e174ee412", 1},
         {"PROP-NCCL-MAPPINGS-HONOR-ARGS", "NCCL type and operation mappings honour their arguments", NcclMappingsHonourTheirArguments, "8a8001394942", 10},
         {"PROP-SOLVER-WORKSPACE-RESIZE", "SolverWorkspace::resize keeps its size and buffers consistent", SolverWorkspaceResizeKeepsItsStateConsistent, "6d842481a312", 10},
+        {"PROP-NCCL-VERSION-NAMES-NO-NCCL-BUILD", "a build without NCCL names itself, not a broken install", NcclVersionNamesTheBuildWithoutNccl, "bcc83e7f62", 1},
+        {"PROP-NCCL-CONTEXT-RELEASES-PARTIAL-STREAMS",
+         "a failed NCCL initialisation releases the streams it already made",
+         NcclContextReleasesPartialStreamsOnFailedInitialisation,
+         "fcae6b2662",
+         5},
+        {"PROP-FUSED-MATMUL-CUBLAS-FAILURE-REPORTED", "a refused FusedMatmulBiasAct GEMM becomes a CublasException", FusedMatmulReportsCublasFailure, "6e88988074", 20},
+        {"PROP-SYNCBN-BACKWARD-ALLOC-UNWIND",
+         "backward releases every scratch buffer when a later allocation fails",
+         SyncBatchNormBackwardReleasesFailedAllocations,
+         "7da1ca675a",
+         20},
+        {"PROP-PRIORITY-POOL-DOUBLE-RELEASE", "a second release of one stream does not duplicate it", PriorityStreamDoubleReleaseDoesNotDuplicate, "1ffe5696a3", 10},
+        {"PROP-SPEC-DECODE-KEEPS-CALLER-SEQUENCES", "a partially rejected draft leaves the caller's sequences alive", SpeculativeDecodeKeepsCallerSequences, "fad96128ce", 8},
+        {"PROP-BANK-CONFLICT-ZERO-STRIDE", "a zero stride is refused instead of spinning forever", BankConflictZeroStrideIsRefused, "6c2c673af2", 10},
+        {"PROP-MEMERR-REGISTRATION-REPLACES", "registering a callback replaces the previous one", MemoryErrorRegistrationReplacesThePreviousCallback, "e3068430d3", 10},
+        {"PROP-CSR-EDGES-REJECT-DST-OUTSIDE", "create_csr_from_edges refuses destinations outside the graph", CsrFromEdgesRefusesDestinationsOutsideTheGraph, "c3dfe1ba03", 20},
+        {"PROP-VALIDATE-CSR-NULL-ARRAYS", "validate_csr reports an unfilled graph instead of crashing", ValidateCsrRejectsAGraphWithNoArrays, "1bf33b70bb", 4},
+        {"PROP-CSR-UPLOAD-NAMES-NULL-ARRAYS", "upload states its null row_offsets precondition", CsrUploadNamesItsNullPrecondition, "5f6154dbe1", 4},
+        {"PROP-KERNEL-METRICS-EXPORT-GEOMETRY", "both kernel-metric exporters carry the launch geometry", KernelMetricsExportersCarryLaunchGeometry, "db3cfb6827", 10},
+        {"PROP-TRAINER-LOAD-TRANSACTIONAL", "a rejected checkpoint leaves the trainer untouched", TrainerCheckpointLoadIsTransactional, "0b5ee090e8", 4},
+        {"PROP-TOPK-TIE-SHUFFLE-COVERS-RUN", "every tied top-k candidate can be drawn first", TopKTieShuffleCanPutEveryTiedCandidateFirst, "ce6a3e3edb", 1},
+        {"PROP-FP8E5M2-GEMM-DECODES-OWN-FORMAT", "E5M2 GEMM decodes its inputs as E5M2", Fp8E5M2GemmDecodesItsOwnFormat, "9c3324f462", 10},
+        {"PROP-RESUME-VALIDATOR-NEVER-THROWS", "a malformed checkpoint manifest is reported, not thrown", ResumeValidatorReportsAMalformedManifest, "797aeac53a", 4},
+        {"PROP-CIRCUIT-BREAKER-MS-RESOLUTION", "the circuit-breaker reset window has millisecond resolution", CircuitBreakerResetTimeoutHasMillisecondResolution, "3f59cf0844", 2},
+        {"PROP-GCN-PROPAGATE-ZERO-HOPS", "zero hops propagates nothing and a negative count is refused", GcnPropagateZeroHopsCopiesThrough, "095a5044bc", 20},
+        {"PROP-NCCL-ALGO-ENV-TARGET", "the algorithm reaches NCCL_ALGO and every selector agrees", NcclAlgorithmPublishesToTheVariableNcclReads, "9226b08cf0", 10},
+        {"PROP-NCCL-CONTEXT-NEVER-READY-WITHOUT-NCCL", "a no-NCCL context never reports collectives as ready", NcclContextIsNeverReadyWithoutNccl, "ad7f748b74", 5},
+        {"PROP-BENCH-ACCURACY-SIZE-INVARIANT", "accuracy does not shrink as the batch grows", BenchmarkAccuracyIsIndependentOfBatchSize, "feb025b111", 2},
+        {"PROP-FP8-GEMM-HONOURS-ROW-MAJOR", "the FP8 GEMM fills every row of a tall product", Fp8GemmUsesTheLaunchedRowMajorGeometry, "74614e8725", 4},
+        {"PROP-TRAINER-REJECTS-OTHER-RANK-CHECKPOINT", "a checkpoint from another rank is rejected by name", TrainerCheckpointRejectsAnotherRanksFile, "684f4179e1", 4},
+        {"PROP-FUSED-MATMUL-KEEPS-GLOBAL-HANDLE", "a fused matmul leaves the global cuBLAS handle unbound", FusedMatmulKeepsTheGlobalCublasHandleUnbound, "db002142cb", 4},
     };
 
     struct ManifestRow {
