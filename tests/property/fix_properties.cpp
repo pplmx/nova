@@ -10,27 +10,39 @@
 
 #include "property_test.hpp"
 
+#include <cuda/algo/kernel_launcher.h>
 #include <cuda/checkpoint/checkpoint_manager.h>
+#include <cuda/error/cublas_error.hpp>
+#include <cuda/error/cuda_error.hpp>
 #include <cuda/error/degrade.hpp>
+#include <cuda/error/timeout.hpp>
+#include <cuda/error/timeout_context.hpp>
 #include <cuda/graph/csr_graph.h>
+#include <cuda/inference/beam_search.h>
 #include <cuda/inference/speculative_decoding.h>
 #include <cuda/memory/buffer-inl.h>
 #include <cuda/memory/buffer.h>
 #include <cuda/memory/kv_cache_allocator.h>
 #include <cuda/memory_error/memory_error_handler.h>
+#include <cuda/memory_opt/memory_optimizer.h>
 #include <cuda/multinode/multi_node_context.h>
 #include <cuda/nccl/nccl_types.h>
+#include <cuda/numeric/numeric.h>
 #include <cuda/observability/kernel_stats.h>
+#include <cuda/observability/timeline.h>
+#include <cuda/performance/bandwidth/cache_analyzer.h>
 #include <cuda/performance/bandwidth/roofline_model.h>
 #include <cuda/performance/fusion/fusion_profitability.h>
 #include <cuda/performance/nvblox_metrics.h>
 #include <cuda/performance/profiler.h>
+#include <cuda/pipeline/stage_balance.h>
 #include <cuda/quantize/benchmark.hpp>
 #include <cuda/tools/bank_conflict_analyzer.h>
 #include <cuda/tools/timeline_visualizer.h>
 #include <parallel/sort.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -45,6 +57,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -861,6 +874,661 @@ namespace {
         return handler.get_recommended_tp_degree() >= 1;
     }
 
+    // eab4189a821b: add_gradient() marked the accumulator as holding data only inside the
+    // step-changed branch, so the very first microbatch -- the ordinary step-0 call on a fresh
+    // accumulator -- left has_gradients_ false. is_ready_to_apply() then said "nothing to apply"
+    // and get_accumulated_gradient() did not write the values it had just summed.
+    bool GradientAccumulatorMarksFirstMicrobatch(RandomGenerator& gen) {
+        const int max_steps = 1;
+        cuda::memory_opt::GradientAccumulator accumulator(max_steps);
+        const size_t size = gen.Uniform<size_t>(1, 32);
+        std::vector<float> gradient(size);
+        for (float& value : gradient) {
+            value = static_cast<float>(gen.UniformFloat<double>(-8.0, 8.0));
+        }
+
+        accumulator.add_gradient(0, gradient.data(), size);
+        if (accumulator.current_step() != 0 || accumulator.max_steps() != max_steps) {
+            return false;
+        }
+        if (!accumulator.is_ready_to_apply()) {
+            return false;
+        }
+
+        const float sentinel = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> accumulated(size, sentinel);
+        accumulator.get_accumulated_gradient(accumulated.data());
+        return accumulated == gradient;
+    }
+
+    // 7cf4cfe4c7ae: PoolTuningConfig::max_pool_size defaulted to `2 * 1024 * 1024 * 1024`,
+    // which is 2^31 and overflows signed int to -2147483648. The intended 2 GiB cap became a
+    // near-2^64 size_t, so the tuner's documented cap was effectively unbounded.
+    bool DefaultPoolCapIsFiniteAndEnforced(RandomGenerator& gen) {
+        cuda::memory_opt::AdaptiveMemoryPoolTuner& tuner = cuda::memory_opt::AdaptiveMemoryPoolTuner::instance();
+        tuner.reset_stats();
+        const cuda::memory_opt::PoolTuningConfig config;
+        constexpr uint64_t kIntendedCap = 2ULL * 1024 * 1024 * 1024;
+        if (config.max_pool_size != kIntendedCap || config.max_pool_size < config.initial_pool_size || config.max_pool_size > (8ULL * 1024 * 1024 * 1024)) {
+            tuner.reset_stats();
+            return false;
+        }
+
+        tuner.set_config(config);
+        const size_t allocation = gen.Uniform<size_t>(32ULL * 1024 * 1024, 64ULL * 1024 * 1024);
+        const int samples = gen.Uniform<int>(1, 8);
+        for (int i = 0; i < samples; ++i) {
+            tuner.record_allocation(allocation + static_cast<size_t>(i));
+        }
+        const size_t suggested = tuner.suggest_pool_size();
+        tuner.reset_stats();
+        tuner.set_config(cuda::memory_opt::PoolTuningConfig {});
+
+        // Under enough pressure the adaptive formula asks for more than the cap; the cap is
+        // what the caller configured and therefore the most the tuner may suggest.
+        return suggested >= config.initial_pool_size && suggested <= kIntendedCap;
+    }
+
+    // df1913838a4a: MemoryOptimizationManager::get_stats() guarded the compression ratio on
+    // total_original_bytes_ but divided by total_compressed_bytes_, so recording originals
+    // before anything was compressed produced +inf. The two enable_* flags were stored but
+    // reported nowhere, so a caller could not tell "compression off" from "nothing recorded".
+    bool MemoryOptimizationStatsGuardCompression(RandomGenerator& gen) {
+        cuda::memory_opt::MemoryOptimizationManager& manager = cuda::memory_opt::MemoryOptimizationManager::instance();
+        const bool compression = gen.Uniform<int>(0, 1) != 0;
+        const bool defragmentation = gen.Uniform<int>(0, 1) != 0;
+        manager.reset_stats();
+        manager.enable_checkpoint_compression(compression);
+        manager.enable_defragmentation(defragmentation);
+
+        const size_t original = gen.Uniform<size_t>(1, 1U << 20);
+        manager.record_checkpoint_size(original, 0);
+        cuda::memory_opt::MemoryOptimizationStats stats = manager.get_stats();
+        // Nothing was compressed, so the only honest ratio is 1.0, not a division by zero.
+        if (!std::isfinite(stats.compression_ratio) || stats.compression_ratio != 1.0f) {
+            return false;
+        }
+        if (stats.original_bytes != original || stats.compressed_bytes != 0) {
+            return false;
+        }
+        if (stats.compression_enabled != compression || stats.defragmentation_enabled != defragmentation) {
+            return false;
+        }
+
+        const size_t compressed = gen.Uniform<size_t>(1, original);
+        manager.record_checkpoint_size(original, compressed);
+        stats = manager.get_stats();
+        const float expected = static_cast<float>(2 * original) / static_cast<float>(compressed);
+        const bool quotient_ok = std::isfinite(stats.compression_ratio) && std::abs(stats.compression_ratio - expected) <= 1e-5f * std::max(1.0f, expected);
+
+        manager.enable_checkpoint_compression(true);
+        manager.enable_defragmentation(true);
+        manager.reset_stats();
+        return quotient_ok;
+    }
+
+    // 05a2a05601d6: NVBloxMetricsCollector::reset() cleared samples and kernel metrics but left
+    // the registered-metric registry populated, so registered_metric_count() kept reporting
+    // process-lifetime totals instead of the state a fresh collector would have.
+    bool NvBloxResetClearsRegisteredMetrics(RandomGenerator& gen) {
+        cuda::performance::NVBloxMetricsCollector collector;
+        const int count = gen.Uniform<int>(1, 5);
+        for (int i = 0; i < count; ++i) {
+            collector.register_metric("metric_" + std::to_string(i) + "_" + std::to_string(gen.Uniform<int>(0, 9999)), cuda::performance::MetricType::Latency);
+        }
+        if (collector.registered_metric_count() != static_cast<size_t>(count)) {
+            return false;
+        }
+
+        cuda::performance::KernelMetrics metrics;
+        metrics.name = "kernel_" + std::to_string(gen.Uniform<int>(0, 9999));
+        metrics.latency_ns = gen.Uniform<uint64_t>(0, 1000000);
+        collector.record_kernel(metrics);
+
+        collector.reset();
+        return collector.registered_metric_count() == 0 && collector.total_kernel_count() == 0 && collector.get_kernel_metrics().empty();
+    }
+
+    // 499a39ad0a6: scoped_timeout started two operations -- once through its timeout_context
+    // member and again in its constructor body -- while its destructor ended only the member's,
+    // leaking one tracked operation in the process-wide singleton on every scope exit.
+    bool ScopedTimeoutRegistersExactlyOneOperation(RandomGenerator& gen) {
+        nova::error::timeout_manager& manager = nova::error::timeout_manager::instance();
+        manager.reset();
+        nova::error::timeout_config config;
+        config.watchdog_enabled = false;
+        config.default_timeout = std::chrono::milliseconds(gen.Uniform<int>(100, 10000));
+        manager.set_config(config);
+
+        const size_t baseline = manager.active_count();
+        bool registered_once = false;
+        {
+            nova::error::scoped_timeout timer("property_scope", std::chrono::milliseconds(gen.Uniform<int>(50, 5000)));
+            registered_once = timer.context().is_tracked() && manager.active_count() == baseline + 1;
+        }
+        const bool released = manager.active_count() == baseline;
+        manager.reset();
+        return registered_once && released;
+    }
+
+    // ae74dad2da26: the watchdog held mutex_ while invoking the timeout callback, so a callback
+    // that asked the manager about the operation it was handed (is_cancelled, get_remaining)
+    // deadlocked. The same pass also re-reported an expired operation on every tick instead of
+    // notifying once. The reentrant phase runs only after the single-notification phase passes,
+    // because a reentrant probe hangs against the pre-fix code.
+    bool ExpiredOperationIsNotifiedOnceAndCallbackMayReenter(RandomGenerator& gen) {
+        nova::error::timeout_manager& manager = nova::error::timeout_manager::instance();
+        const auto wait_for_callback = [](const std::atomic<size_t>& counter) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (counter.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+
+        manager.reset();
+        nova::error::timeout_config config;
+        config.watchdog_enabled = true;
+        config.watchdog_interval = std::chrono::milliseconds(1);
+        config.default_timeout = std::chrono::milliseconds(5);
+        manager.set_config(config);
+
+        std::atomic<size_t> notifications {0};
+        manager.set_callback([&notifications](nova::error::operation_id, std::error_code) { notifications.fetch_add(1); });
+        const nova::error::operation_id first = manager.start_operation("property_notify_once", std::chrono::milliseconds(gen.Uniform<int>(2, 6)));
+        wait_for_callback(notifications);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const size_t repeated = notifications.load();
+        manager.end_operation(first);
+        manager.reset();
+        // An expired operation that is never ended must be reported exactly once, not once per tick.
+        if (repeated != 1) {
+            return false;
+        }
+
+        manager.set_config(config);
+        std::atomic<size_t> reentrant {0};
+        manager.set_callback([&manager, &reentrant](nova::error::operation_id fired, std::error_code) {
+            // The natural callback asks about the operation it was told about; this must not
+            // deadlock on the manager's own mutex.
+            (void)manager.is_cancelled(fired);
+            (void)manager.get_remaining(fired);
+            reentrant.fetch_add(1);
+        });
+        const nova::error::operation_id second = manager.start_operation("property_reentrant", std::chrono::milliseconds(gen.Uniform<int>(2, 6)));
+        wait_for_callback(reentrant);
+        const size_t reentrant_calls = reentrant.load();
+        manager.end_operation(second);
+        manager.reset();
+        return reentrant_calls == 1;
+    }
+
+    // 353c1ecf6e11: the Chrome-trace exporter wrote its metadata key as " exporter" with a
+    // leading space, so a consumer looking up "exporter" found nothing, and it advertised pid 0
+    // for every event because nothing seeded the process id. The metadata assertion carries the
+    // reverse mutation; the pid assertion pins the second half of the same commit.
+    bool TraceExportMetadataAndPid(RandomGenerator& gen) {
+        cuda::observability::TimelineExporter& exporter = cuda::observability::TimelineExporter::instance();
+        exporter.clear();
+        const int expected_pid = cuda::observability::detail::current_process_id();
+        if (expected_pid <= 0) {
+            return false;
+        }
+
+        const std::string name = "event_" + std::to_string(gen.Uniform<int>(0, 9999));
+        exporter.record_event(name.c_str(), "property", static_cast<int64_t>(gen.Uniform<uint64_t>(0, 1000000)));
+        const std::string path = TempPath("nova_property_trace_export.json");
+        const bool exported = exporter.export_to_file(path);
+        std::string document;
+        const bool read = exported && ReadTextFile(path, &document);
+        exporter.clear();
+        if (!read) {
+            return false;
+        }
+
+        if (document.find("\"exporter\": \"Nova Timeline Exporter\"") == std::string::npos) {
+            return false;
+        }
+        if (document.find("\" exporter\"") != std::string::npos) {
+            return false;
+        }
+        if (document.find("\"pid\": " + std::to_string(expected_pid)) == std::string::npos) {
+            return false;
+        }
+        return document.find("\"name\": \"" + name + "\"") != std::string::npos;
+    }
+
+    // 4ec9177aee7e: all four calc_grid_* helpers returned a zero-block grid for zero-size input,
+    // which CUDA rejects as "invalid configuration argument"; a caller with an empty batch or a
+    // graph with no vertices wanted a launch that does nothing. The clamp must still compute the
+    // ordinary ceildiv for non-zero sizes, not return 1 everywhere.
+    bool CalcGridClampsZeroSizedInput(RandomGenerator& gen) {
+        const auto expected_blocks = [](size_t n, unsigned int block) { return static_cast<unsigned int>(n == 0 ? 1 : (n + block - 1) / block); };
+        const dim3 block1d {static_cast<unsigned int>(gen.Uniform<int>(1, 1024)), 1, 1};
+        const dim3 block2d {static_cast<unsigned int>(gen.Uniform<int>(1, 64)), static_cast<unsigned int>(gen.Uniform<int>(1, 64)), 1};
+        const dim3 block3d {
+            static_cast<unsigned int>(gen.Uniform<int>(1, 16)), static_cast<unsigned int>(gen.Uniform<int>(1, 16)), static_cast<unsigned int>(gen.Uniform<int>(1, 16))};
+
+        const size_t zero = 0;
+        const size_t nonzero1 = gen.Uniform<size_t>(1, 100000);
+        const size_t nonzero2 = gen.Uniform<size_t>(1, 100000);
+        const size_t nonzero3 = gen.Uniform<size_t>(1, 100000);
+
+        const dim3 one_dimensional = cuda::detail::calc_grid_1d(zero, block1d);
+        if (one_dimensional.x != 1 || one_dimensional.y != 1 || one_dimensional.z != 1) {
+            return false;
+        }
+        const dim3 one_dimensional_sized = cuda::detail::calc_grid_1d(nonzero1, block1d);
+        if (one_dimensional_sized.x != expected_blocks(nonzero1, block1d.x) || one_dimensional_sized.y != 1 || one_dimensional_sized.z != 1) {
+            return false;
+        }
+
+        const dim3 two_dimensional = cuda::detail::calc_grid_2d(zero, zero, block2d);
+        if (two_dimensional.x != 1 || two_dimensional.y != 1 || two_dimensional.z != 1) {
+            return false;
+        }
+        const dim3 two_dimensional_sized = cuda::detail::calc_grid_2d(nonzero1, nonzero2, block2d);
+        if (two_dimensional_sized.x != expected_blocks(nonzero1, block2d.x) || two_dimensional_sized.y != expected_blocks(nonzero2, block2d.y) || two_dimensional_sized.z != 1) {
+            return false;
+        }
+
+        const dim3 three_dimensional = cuda::detail::calc_grid_3d(zero, zero, zero, block3d);
+        if (three_dimensional.x != 1 || three_dimensional.y != 1 || three_dimensional.z != 1) {
+            return false;
+        }
+        const dim3 three_dimensional_sized = cuda::detail::calc_grid_3d(nonzero1, nonzero2, nonzero3, block3d);
+        return three_dimensional_sized.x == expected_blocks(nonzero1, block3d.x) && three_dimensional_sized.y == expected_blocks(nonzero2, block3d.y)
+               && three_dimensional_sized.z == expected_blocks(nonzero3, block3d.z);
+    }
+
+    // 8ae64c772f23: StageBalanceValidator treated unprofiled gaps as zero-cost stages, so two
+    // equal profiled times around a gap reported a mean divided by the gap slots and a bogus
+    // variance; fastest_stage() then returned a gap index that held no profile at all. Negative
+    // indices and non-finite times were also accepted: the first wrote before the vector, the
+    // second made variance NaN and is_balanced() confidently false.
+    bool StageBalanceCountsOnlyProfiledStages(RandomGenerator& gen) {
+        cuda::pipeline::StageBalanceValidator validator;
+        const int first_stage = gen.Uniform<int>(0, 2);
+        const int second_stage = first_stage + gen.Uniform<int>(1, 4);
+        const float first_time = static_cast<float>(gen.UniformFloat<double>(1.0, 20.0));
+        float second_time = static_cast<float>(gen.UniformFloat<double>(1.0, 20.0));
+        if (second_time == first_time) {
+            second_time = first_time + 0.5f;
+        }
+
+        validator.profile_stage(first_stage, first_time);
+        validator.profile_stage(second_stage, second_time);
+        const double mean = (static_cast<double>(first_time) + second_time) / 2.0;
+        const double variance = std::abs(static_cast<double>(first_time) - second_time) / (static_cast<double>(first_time) + second_time) * 100.0;
+        const auto close = [](double actual, double expected) { return std::abs(actual - expected) <= 1e-4 * std::max(1.0, std::abs(expected)); };
+        if (!close(validator.average_time_ms(), mean) || !close(validator.variance_percent(), variance)) {
+            return false;
+        }
+        if (validator.is_balanced() != (variance < cuda::pipeline::StageBalanceValidator::BALANCE_THRESHOLD_PERCENT)) {
+            return false;
+        }
+        const int slowest = first_time > second_time ? first_stage : second_stage;
+        const int fastest = first_time < second_time ? first_stage : second_stage;
+        if (validator.slowest_stage() != slowest || validator.fastest_stage() != fastest) {
+            return false;
+        }
+
+        // The value checks are last: against the pre-fix code the statistics above already fail,
+        // and the negative index would then write before the vector instead of throwing.
+        const int invalid_stage = -gen.Uniform<int>(1, 10);
+        try {
+            validator.profile_stage(invalid_stage, 1.0f);
+            return false;
+        } catch (const std::invalid_argument&) {}
+        const float nan_time = std::numeric_limits<float>::quiet_NaN();
+        try {
+            validator.profile_stage(0, nan_time);
+            return false;
+        } catch (const std::invalid_argument&) {}
+        try {
+            validator.profile_stage(0, -1.0f);
+            return false;
+        } catch (const std::invalid_argument&) {}
+        return close(validator.average_time_ms(), mean);
+    }
+
+    // 7a525022ebe2: both recovery-hint tables were keyed on numeric literals that had drifted
+    // from the enums, so hints were attached to the wrong error or unreachable: cudaErrorNotReady
+    // is 600 but its hint sat on case 500, 201 is cudaErrorDeviceUninitialized but carried
+    // InvalidContext advice, shared-object failure is 302 not 303, and cuBLAS statuses 11/13/14
+    // carried the wrong hints while two status names were missing entirely.
+    bool ErrorRecoveryHintsMatchTheirEnumerators(RandomGenerator& gen) {
+        const nova::error::cuda_error_category cuda_category;
+        if (std::string(cuda_category.recovery_hint(static_cast<int>(cudaErrorNotReady))).find("not yet complete") == std::string::npos) {
+            return false;
+        }
+        const std::string uninitialized(cuda_category.recovery_hint(static_cast<int>(cudaErrorDeviceUninitialized)));
+        if (uninitialized.find("initialized") == std::string::npos || uninitialized.find("Invalid device context") != std::string::npos) {
+            return false;
+        }
+        if (std::string(cuda_category.recovery_hint(static_cast<int>(cudaErrorSharedObjectSymbolNotFound))).find("Shared library") == std::string::npos) {
+            return false;
+        }
+        // 3 is not a CUDA error enumerator; the old table answered it with cudaInit advice.
+        if (std::string(cuda_category.recovery_hint(3)).find("Consult CUDA documentation") == std::string::npos) {
+            return false;
+        }
+
+        struct CudaHintCase {
+            cudaError_t code;
+            const char* needle;
+        };
+        static const CudaHintCase known_cases[] = {
+            {cudaErrorMemoryAllocation, "batch size"},
+            {cudaErrorInvalidDevice, "device ID"},
+            {cudaErrorNoDevice, "No CUDA device"},
+            {cudaErrorFileNotFound, "file paths"},
+            {cudaErrorIllegalAddress, "indices"},
+        };
+        const CudaHintCase& chosen = known_cases[gen.Uniform<int>(0, static_cast<int>(sizeof(known_cases) / sizeof(known_cases[0])) - 1)];
+        if (std::string(cuda_category.recovery_hint(static_cast<int>(chosen.code))).find(chosen.needle) == std::string::npos) {
+            return false;
+        }
+
+        if (std::string(nova::error::cublas_status_name(CUBLAS_STATUS_MAPPING_ERROR)) != "CUBLAS_STATUS_MAPPING_ERROR") {
+            return false;
+        }
+        if (std::string(nova::error::cublas_status_name(CUBLAS_STATUS_EXECUTION_FAILED)) != "CUBLAS_STATUS_EXECUTION_FAILED") {
+            return false;
+        }
+        const nova::error::cublas_error_category cublas_category;
+        if (std::string(cublas_category.recovery_hint(static_cast<int>(CUBLAS_STATUS_MAPPING_ERROR))).find("device-allocated") == std::string::npos) {
+            return false;
+        }
+        return std::string(cublas_category.recovery_hint(static_cast<int>(CUBLAS_STATUS_EXECUTION_FAILED))).find("Kernel execution failed") != std::string::npos;
+    }
+
+    // 232d0ebe99a3: neither sampler validated the inputs it reads unconditionally. temperature
+    // divides the logits, so 0 made every probability NaN; vocab_size was used to size vectors
+    // and to read logits[0] before any check, so 0 aborted and a negative size surfaced as a
+    // container error. The invalid-temperature probe runs before the invalid-vocabulary probe:
+    // removal of the guard is detected by the missing exception, not by a crash.
+    bool SamplerInputValidation(RandomGenerator& gen) {
+        const int vocabulary = gen.Uniform<int>(1, 32);
+        std::vector<float> logits(vocabulary);
+        for (float& value : logits) {
+            value = static_cast<float>(gen.UniformFloat<double>(-4.0, 4.0));
+        }
+
+        const int k = gen.Uniform<int>(1, vocabulary);
+        cuda::inference::TopKSampler top_k(k);
+        const std::vector<std::pair<int, float>> pairs =
+            top_k.sample(logits.data(), vocabulary, static_cast<float>(gen.UniformFloat<double>(0.05, 2.0)), gen.Uniform<uint64_t>(0, 1000000));
+        if (pairs.size() != static_cast<size_t>(std::min(k, vocabulary))) {
+            return false;
+        }
+        double total = 0.0;
+        float previous = std::numeric_limits<float>::infinity();
+        for (const auto& [token, probability] : pairs) {
+            // Probabilities that differ by less than the implementation's 1e-6 tie window may be
+            // shuffled among themselves, so the order is non-increasing only within that window.
+            if (token < 0 || token >= vocabulary || !std::isfinite(probability) || probability < 0.0f || probability > 1.0f || probability > previous + 1e-5f) {
+                return false;
+            }
+            previous = probability;
+            total += probability;
+        }
+        // Truncating to the k most likely tokens leaves a mass below one unless k covers the
+        // whole vocabulary; the probabilities themselves are still the softmax over all of it.
+        if (k == vocabulary ? std::abs(total - 1.0) > 1e-3 : (total <= 0.0 || total > 1.0 + 1e-3)) {
+            return false;
+        }
+
+        cuda::inference::TopPSampler top_p(static_cast<float>(gen.UniformFloat<double>(0.2, 1.0)));
+        const int sampled = top_p.sample(logits.data(), vocabulary, static_cast<float>(gen.UniformFloat<double>(0.05, 2.0)), gen.Uniform<uint64_t>(0, 1000000));
+        if (sampled < 0 || sampled >= vocabulary) {
+            return false;
+        }
+
+        const float invalid_temperature = gen.Uniform<int>(0, 1) == 0 ? 0.0f : -static_cast<float>(gen.UniformFloat<double>(0.05, 3.0));
+        try {
+            (void)top_k.sample(logits.data(), vocabulary, invalid_temperature, 1);
+            return false;
+        } catch (const std::invalid_argument&) {}
+        try {
+            (void)top_p.sample(logits.data(), vocabulary, invalid_temperature, 1);
+            return false;
+        } catch (const std::invalid_argument&) {}
+
+        const int invalid_vocabulary = gen.Uniform<int>(0, 1) == 0 ? 0 : -gen.Uniform<int>(1, 16);
+        try {
+            (void)top_k.sample(logits.data(), invalid_vocabulary, 1.0f, 1);
+            return false;
+        } catch (const std::invalid_argument&) {}
+        return true;
+    }
+
+    // c377b9034e51: BandwidthAnalysis stored the configured roofline peaks in four members that
+    // nothing read. Every reported number came from RooflineModel::peaks() (queried at
+    // construction) or from BandwidthUtilizationTracker (whose peaks stayed at their defaults),
+    // so configuring a device had no effect on either half of the report.
+    bool BandwidthPeaksReachReportedNumbers(RandomGenerator& gen) {
+        cuda::performance::bandwidth::BandwidthAnalysis analysis;
+        const double fp64 = gen.UniformFloat<double>(100.0, 5000.0);
+        const double fp32 = gen.UniformFloat<double>(1000.0, 50000.0);
+        const double fp16 = gen.UniformFloat<double>(2000.0, 100000.0);
+        const double hbm = gen.UniformFloat<double>(100.0, 5000.0);
+        const double sample = hbm * gen.UniformFloat<double>(0.0, 1.0);
+
+        analysis.set_roofline_peak_flops(fp64, fp32, fp16);
+        analysis.set_roofline_peak_bandwidth(hbm);
+        analysis.add_bandwidth_sample(sample, 1024, 1000);
+        const std::string report = analysis.get_report();
+
+        const auto number_after = [&report](const std::string& key, double* value) {
+            const size_t position = report.find(key);
+            if (position == std::string::npos) {
+                return false;
+            }
+            try {
+                *value = std::stod(report.substr(position + key.size()));
+            } catch (...) {
+                return false;
+            }
+            return true;
+        };
+        const auto close = [](double actual, double expected, double tolerance) { return std::abs(actual - expected) <= tolerance; };
+
+        double reported_fp64 = 0.0;
+        double reported_fp32 = 0.0;
+        double reported_bandwidth = 0.0;
+        double reported_utilization = 0.0;
+        if (!number_after("Peak FP64: ", &reported_fp64) || !number_after("Peak FP32: ", &reported_fp32) || !number_after("Peak Bandwidth: ", &reported_bandwidth)
+            || !number_after("Utilization: ", &reported_utilization)) {
+            return false;
+        }
+        // The report formats peaks to one decimal and utilization to two.
+        if (!close(reported_fp64, fp64, 0.06) || !close(reported_fp32, fp32, 0.06) || !close(reported_bandwidth, hbm, 0.06)) {
+            return false;
+        }
+        // A D2D sample is measured against the configured HBM peak, so the configured bandwidth
+        // must also reach the tracker, not only the roofline model.
+        const double expected_utilization = (sample / hbm) * 100.0;
+        return close(reported_utilization, expected_utilization, 0.02);
+    }
+
+    float SquareFunction(float x) {
+        return x * x;
+    }
+
+    // 07bb1e6bbd86: both integrators computed h = (b - a) / n, so n == 0 produced inf and every
+    // field came back NaN. linear_interpolation sized its coefficients as (n - 1) * 2, which
+    // underflows for n == 0 and asked the allocator for roughly 32 exabytes.
+    bool IntegrationHandlesZeroIntervals(RandomGenerator& gen) {
+        const float a = static_cast<float>(gen.UniformFloat<double>(-10.0, 10.0));
+        const float b = a + static_cast<float>(gen.UniformFloat<double>(0.5, 10.0));
+        const cuda::numeric::IntegrationResult trapezoid = cuda::numeric::trapezoidal_integration(SquareFunction, a, b, 0);
+        const cuda::numeric::IntegrationResult simpson = cuda::numeric::simpson_integration(SquareFunction, a, b, 0);
+        const auto empty_result_ok = [](const cuda::numeric::IntegrationResult& result) {
+            return result.value == 0.0f && result.intervals == 0 && result.error_estimate == 0.0f && result.converged && std::isfinite(result.value)
+                   && std::isfinite(result.error_estimate);
+        };
+        if (!empty_result_ok(trapezoid) || !empty_result_ok(simpson)) {
+            return false;
+        }
+
+        std::vector<float> x = {a, b};
+        std::vector<float> y = {a * a, b * b};
+        const size_t point_count = gen.Uniform<size_t>(0, 1);
+        const cuda::numeric::InterpolationResult fewer_than_two = cuda::numeric::linear_interpolation(x.data(), y.data(), point_count);
+        if (fewer_than_two.n != point_count || fewer_than_two.x.size() != point_count || fewer_than_two.y.size() != point_count || fewer_than_two.coeffs.size() != 0) {
+            return false;
+        }
+
+        // Two points still describe one segment; the underflow guard must not disable the routine.
+        const cuda::numeric::InterpolationResult one_segment = cuda::numeric::linear_interpolation(x.data(), y.data(), 2);
+        if (one_segment.n != 2 || one_segment.coeffs.size() != 2) {
+            return false;
+        }
+        std::vector<float> coefficients(2);
+        one_segment.coeffs.copy_to(coefficients.data(), 2);
+        return std::isfinite(coefficients[0]) && std::isfinite(coefficients[1]);
+    }
+
+    // 0a621d497827: cubic_spline_interpolation wrote the linear form into the coefficient buffer
+    // and left the cubic and quadratic slots at zero, so every segment was a straight line. It
+    // also accepted repeated or decreasing knots, which divide by a zero-width segment.
+    bool CubicSplineIsActuallyNaturalCubic(RandomGenerator& gen) {
+        const size_t n = gen.Uniform<size_t>(3, 8);
+        std::vector<float> x(n);
+        std::vector<float> y(n);
+        x[0] = static_cast<float>(gen.UniformFloat<double>(-2.0, 2.0));
+        for (size_t i = 1; i < n; ++i) {
+            x[i] = x[i - 1] + static_cast<float>(gen.UniformFloat<double>(0.2, 1.5));
+        }
+        const double phase = gen.UniformFloat<double>(-1.0, 1.0);
+        const double frequency = gen.UniformFloat<double>(0.5, 2.0);
+        for (size_t i = 0; i < n; ++i) {
+            y[i] = static_cast<float>(std::sin(static_cast<double>(x[i]) * frequency + phase));
+        }
+
+        const cuda::numeric::InterpolationResult result = cuda::numeric::cubic_spline_interpolation(x.data(), y.data(), n);
+        // The coefficient buffer stores four floats per segment and (as the implementation
+        // allocates it) one spare segment; only the first n-1 segments are meaningful.
+        if (result.n != n || result.coeffs.size() < 4 * (n - 1)) {
+            return false;
+        }
+        std::vector<float> coefficients(4 * (n - 1));
+        result.coeffs.copy_to(coefficients.data(), coefficients.size());
+
+        const auto close = [](double actual, double expected) { return std::abs(actual - expected) <= 1e-3 * std::max(1.0, std::abs(expected)); };
+        bool curved = false;
+        for (size_t i = 0; i + 1 < n; ++i) {
+            const double cubic = coefficients[4 * i + 0];
+            const double quadratic = coefficients[4 * i + 1];
+            const double linear = coefficients[4 * i + 2];
+            const double constant = coefficients[4 * i + 3];
+            const double width = static_cast<double>(x[i + 1]) - x[i];
+            if (!close(constant, y[i]) || !close(cubic * width * width * width + quadratic * width * width + linear * width + constant, y[i + 1])) {
+                return false;
+            }
+            if (std::abs(cubic) > 1e-5 || std::abs(quadratic) > 1e-5) {
+                curved = true;
+            }
+            if (i + 2 < n) {
+                const double left_curvature = 6.0 * cubic * width + 2.0 * quadratic;
+                const double right_curvature = 2.0 * coefficients[4 * (i + 1) + 1];
+                if (!close(left_curvature, right_curvature)) {
+                    return false;
+                }
+            }
+        }
+        // The old implementation satisfied every knot and end condition by being linear.
+        if (!curved) {
+            return false;
+        }
+
+        const double last_width = static_cast<double>(x[n - 1]) - x[n - 2];
+        const double last_cubic = coefficients[4 * (n - 2) + 0];
+        const double last_quadratic = coefficients[4 * (n - 2) + 1];
+        if (!close(2.0 * coefficients[1], 0.0) || !close(6.0 * last_cubic * last_width + 2.0 * last_quadratic, 0.0)) {
+            return false;
+        }
+
+        std::vector<float> repeated = x;
+        repeated[1] = repeated[0];
+        try {
+            (void)cuda::numeric::cubic_spline_interpolation(repeated.data(), y.data(), n);
+            return false;
+        } catch (const std::invalid_argument&) {}
+        return true;
+    }
+
+    // 3de974025459: cubic_spline_interpolation had no n < 2 guard; `i < n - 1` with n == 0 ran
+    // i < SIZE_MAX, reading past the caller's arrays and writing past a zero-sized allocation.
+    bool CubicSplineAcceptsFewerThanTwoPoints(RandomGenerator& gen) {
+        const float x0 = static_cast<float>(gen.UniformFloat<double>(-2.0, 2.0));
+        const float y0 = static_cast<float>(gen.UniformFloat<double>(-2.0, 2.0));
+
+        const cuda::numeric::InterpolationResult empty = cuda::numeric::cubic_spline_interpolation(nullptr, nullptr, 0);
+        if (empty.n != 0 || empty.x.size() != 0 || empty.y.size() != 0 || empty.coeffs.size() != 0) {
+            return false;
+        }
+
+        const float x1[1] = {x0};
+        const float y1[1] = {y0};
+        const cuda::numeric::InterpolationResult single = cuda::numeric::cubic_spline_interpolation(x1, y1, 1);
+        if (single.n != 1 || single.x.size() != 1 || single.y.size() != 1) {
+            return false;
+        }
+
+        // Two points describe one straight segment; the guard must not disable the routine.
+        const float width = static_cast<float>(gen.UniformFloat<double>(0.5, 2.0));
+        const float slope = static_cast<float>(gen.UniformFloat<double>(-3.0, 3.0));
+        const float x2[2] = {x0, x0 + width};
+        const float y2[2] = {y0, y0 + slope * width};
+        const cuda::numeric::InterpolationResult two = cuda::numeric::cubic_spline_interpolation(x2, y2, 2);
+        if (two.n != 2 || two.coeffs.size() < 4) {
+            return false;
+        }
+        std::vector<float> coefficients(4);
+        two.coeffs.copy_to(coefficients.data(), 4);
+        return std::abs(coefficients[0]) <= 1e-6f && std::abs(coefficients[1]) <= 1e-6f && std::abs(coefficients[2] - slope) <= 1e-4f * std::max(1.0f, std::abs(slope))
+               && std::abs(coefficients[3] - y0) <= 1e-4f * std::max(1.0f, std::abs(y0));
+    }
+
+    // ddc3c8770875: the degradation manager is a process-wide singleton and had no way to clear
+    // its state: the installed callback, the quality threshold and every operation's precision
+    // and score survived across scopes, so one test's callback could outlive the objects it
+    // captured. reset() must restore all of it to defaults.
+    bool DegradationResetClearsInstalledState(RandomGenerator& gen) {
+        nova::error::degradation_manager& manager = nova::error::degradation_manager::instance();
+        manager.reset();
+
+        size_t callbacks = 0;
+        manager.set_callback([&callbacks](const nova::error::degradation_event&) { ++callbacks; });
+        nova::error::quality_threshold custom;
+        custom.min_quality_score = gen.UniformFloat<double>(0.2, 0.5);
+        custom.max_retry_before_degrade = gen.Uniform<int>(1, 9);
+        custom.min_acceptable_precision = nova::error::precision_level::low;
+        manager.set_threshold(custom);
+
+        const std::string operation = "op_" + std::to_string(gen.Uniform<int>(0, 9999));
+        manager.trigger_degradation(operation, nova::error::precision_level::medium, "property_probe");
+        manager.record_quality(operation, 0.0);
+        if (callbacks != 1 || !manager.should_degrade(operation)) {
+            return false;
+        }
+
+        manager.reset();
+        const nova::error::quality_threshold& defaults = manager.get_threshold();
+        if (defaults.min_quality_score != 0.8 || defaults.max_retry_before_degrade != 3 || defaults.min_acceptable_precision != nova::error::precision_level::medium) {
+            return false;
+        }
+        if (manager.get_precision(operation) != nova::error::precision_level::high || manager.should_degrade(operation)) {
+            return false;
+        }
+        // A callback installed before reset() must not be invoked afterwards.
+        manager.trigger_degradation(operation, nova::error::precision_level::low, "property_after_reset");
+        const bool callback_cleared = callbacks == 1;
+        manager.reset();
+        return callback_cleared;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -890,6 +1558,22 @@ namespace {
         {"PROP-KERNEL-STATS-SENTINEL", "unknown kernel stats carry no DBL_MAX sentinel", KernelStatsSentinelNeverReachesCallers, "729129b029", 100},
         {"PROP-CHECKPOINT-SETTERS", "checkpoint setters refuse non-positive values", CheckpointSettersRejectNonPositiveValues, "aafb284791", 200},
         {"PROP-MEMORY-SETTINGS-GUARDS", "memory settings refuse feature-disabling values", MemorySettingsRejectFeatureDisablingValues, "f41524dde5", 200},
+        {"PROP-GRADIENT-FIRST-ADD", "the first microbatch marks the accumulator ready", GradientAccumulatorMarksFirstMicrobatch, "eab4189a821b", 200},
+        {"PROP-POOL-DEFAULT-CAP", "the default pool cap is the intended finite 2 GiB", DefaultPoolCapIsFiniteAndEnforced, "7cf4cfe4c7ae", 100},
+        {"PROP-MEMORY-OPT-COMPRESSION-STATS", "compression stats guard the divisor and report their flags", MemoryOptimizationStatsGuardCompression, "df1913838a4a", 100},
+        {"PROP-NVBLOX-RESET-REGISTRY", "collector reset clears the registered-metric registry", NvBloxResetClearsRegisteredMetrics, "05a2a05601d6", 100},
+        {"PROP-TIMEOUT-SCOPED-SINGLE-OP", "a scoped timeout tracks exactly one operation", ScopedTimeoutRegistersExactlyOneOperation, "499a39ad0a6", 200},
+        {"PROP-TIMEOUT-NOTIFY-ONCE", "an expired operation is notified once without a deadlock", ExpiredOperationIsNotifiedOnceAndCallbackMayReenter, "ae74dad2da26", 4},
+        {"PROP-TRACE-EXPORT-METADATA", "trace export names its exporter and its process", TraceExportMetadataAndPid, "353c1ecf6e11", 100},
+        {"PROP-CALC-GRID-ZERO", "calc_grid clamps zero-size input to one block", CalcGridClampsZeroSizedInput, "4ec9177aee7e", 200},
+        {"PROP-STAGE-BALANCE-PROFILED", "stage balance counts only profiled stages", StageBalanceCountsOnlyProfiledStages, "8ae64c772f23", 100},
+        {"PROP-ERROR-RECOVERY-HINTS", "recovery hints key on their error enumerators", ErrorRecoveryHintsMatchTheirEnumerators, "7a525022ebe2", 100},
+        {"PROP-SAMPLER-INPUT-VALIDATION", "samplers refuse non-positive temperature and vocabulary", SamplerInputValidation, "232d0ebe99a3", 100},
+        {"PROP-BANDWIDTH-PEAKS-REPORTED", "configured bandwidth peaks reach the reported numbers", BandwidthPeaksReachReportedNumbers, "c377b9034e51", 40},
+        {"PROP-INTEGRATION-ZERO-INTERVALS", "zero intervals integrate to zero without NaN", IntegrationHandlesZeroIntervals, "07bb1e6bbd86", 20},
+        {"PROP-SPLINE-NATURAL-CUBIC", "the spline is the natural cubic its name promises", CubicSplineIsActuallyNaturalCubic, "0a621d497827", 40},
+        {"PROP-SPLINE-SMALL-N", "fewer than two knots describe no segment", CubicSplineAcceptsFewerThanTwoPoints, "3de974025459", 40},
+        {"PROP-DEGRADE-RESET", "degradation reset clears callback, threshold and state", DegradationResetClearsInstalledState, "ddc3c8770875", 100},
     };
 
     struct ManifestRow {
