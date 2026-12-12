@@ -1488,6 +1488,10 @@ Full result table (the same rows printed by `verify.py`):
 | nccl/context           | shutdown clears initialized and rank                                                             | proof          | unsat    | unsat  | PASS   |
 | nccl/context           | rank is either -1 or in [0,8)                                                                    | proof          | unsat    | unsat  | PASS   |
 
+## Coverage map
+
+See [COVERAGE.md](COVERAGE.md) for the auditable inventory of 513 candidate class/struct definitions and 37 singletons: 30 modelled (bounded subset), 122 partially covered by a module, 361 not modelled with concrete reasons. Reproduce with the rg commands in that file; it is a coverage map, not an unbounded proof claim.
+
 ## Limitations
 
 These are bounded, hand-written models of specific code paths, not a proof of
