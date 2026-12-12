@@ -104,16 +104,18 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **8 of 467** product defects (8 of the 565 fix commits):
+`executable_test` is currently filled for **19 of 467** product defects (19 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 8
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 459-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 19
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 448-row gap
 ```
 
-The 18 product fixes that have no test at all are the first batch below. Each implemented property
-was shown to fail on the pre-fix source by reverse-applying its commit and rebuilding, not only by
-passing on HEAD.
+The 18 product fixes that have no test at all are the first batch below. The suite now contains
+20 properties; the 11 added in the second batch cover escaping/serialisation (5), classification
+(3), accounting (1) and input guards (2). Each was shown to fail on the pre-fix source by
+reverse-applying its commit (or point-restoring the changed expression where a later refactor had
+rewritten it) and rebuilding, not only by passing on HEAD.
 
 ## 4. Per-commit detail: product-behaviour defects since 2026-11-01
 
@@ -586,17 +588,20 @@ ones need the same treatment after their grouped representatives are re-read.
 
 ## 9. Defects found after this inventory
 
-Two product defects were found by later work rather than by reading history. Both are fixed and
-have executable properties; neither has a fix commit in the enumerated history, so the manifest
+Three product defects were found by later work rather than by reading history. All are fixed and
+have executable properties; none has a fix commit in the enumerated history, so the manifest
 does not carry a row for them (the properties still appear in the coverage gate with a
 `found-...` fixed-by marker).
 
 | Defect                                                                | Found by                                                                                                | Reproduced as                                                                                                                                                                       | Property                     |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
 | `KVCacheAllocator::free()` double-freed repeated and forked sequences | the Z3 block-counter model in `tools/formal/formal/kv_cache.py`                                         | real allocator, 4-block pool: second free left `allocated_blocks=-2`/`free_blocks=6`; freeing a fork set the source's block `in_use=false`, then freeing the source double-freed it | `PROP-KV-CACHE-ACCOUNTING`   |
+| `KVCacheAllocator::merge_prefix_blocks()` forgot a fork's ownership   | the property's 81-seed sweep after fixing the two defects above                                         | source + f1 + f2, free(source), merge(f1) cleared `shared_by`; merge(f2) then left the block allocated with no holder (17 of 81 seeds failed)                                       | `PROP-KV-CACHE-ACCOUNTING`   |
 | `bitonicSort` padded floating-point arrays with zero                  | optimizing the sort path: the old per-stage launches hid the wrong result behind a correct integer path | `bitonicSort<float>` over 1000 values in [1, 37] returned 888 wrong entries, zeros where the positives belonged                                                                     | `PROP-BITONIC-FLOAT-PADDING` |
 
 The KV fix makes `free()` erase the sequence unconditionally, decrement exactly one reference per
-holder, and return the block to the free list only for the last holder; `evict()` applies the same
-rule. The sort fix pads floating-point types with `+infinity`. Both properties were verified to
-fail against the pre-fix sources by restoring the old code and rebuilding.
+holder, and return the block to the free list only for the last holder; `evict()` and
+`merge_prefix_blocks()` apply the same rule. The sort fix pads floating-point types with
+`+infinity`. Both properties were verified to fail against the pre-fix sources by restoring the
+old code and rebuilding; the KV one fails on 8/8 sampled seeds with the old merge and passes on
+81/81 with the fixed one.
