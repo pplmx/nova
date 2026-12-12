@@ -21,8 +21,10 @@ from formal import (
     autotuner,
     calibrator,
     checkpoint,
+    comm_recovery,
     fp8,
     graph,
+    graph_executor,
     inference_block,
     inference_scheduler,
     int8_quant,
@@ -60,6 +62,8 @@ MODULES = (
     autotuner,
     checkpoint,
     graph,
+    comm_recovery,
+    graph_executor,
 )
 
 SHORT_COMPONENT = {
@@ -84,6 +88,8 @@ SHORT_COMPONENT = {
     "performance/Autotuner": "autotuner",
     "checkpoint/manifest": "checkpoint",
     "graph/BFS+PageRank": "graph/bfs+pr",
+    "comm/CommErrorRecovery+CIRCUIT": "comm/recovery",
+    "production/GraphExecutor": "production/graph-exec",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")

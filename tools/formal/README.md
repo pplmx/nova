@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-173/173 bounded proofs passed
-55/55 known counterexamples reproduced
-56/56 reachability/witness checks passed
-30/30 sanity mutants reported SAT
-314/314 total checks, Result: PASS, exit 0
+186/186 bounded proofs passed
+58/58 known counterexamples reproduced
+59/59 reachability/witness checks passed
+32/32 sanity mutants reported SAT
+335/335 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -760,6 +760,56 @@ frontier/merge kernels; PageRank checks are option/iteration arithmetic, not a
 rank simulation (dangling-sink semantics and convergence values are not
 modelled); distances/top_k are integer arithmetic.
 
+### 21. `nova::comm` circuit breaker, retry delay and error classification
+
+| Source                                            | What it says                                                                                                      |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `include/cuda/comm/comm_error_recovery.h:24-36`   | severity/category enums and `is_recoverable`.                                                                     |
+| `include/cuda/comm/comm_error_recovery.h:80-131`  | retry config and state: failure threshold 5, success reset, 60s circuit window, grow/clamp/subtract-jitter delay. |
+| `include/cuda/comm/comm_error_recovery.h:137-186` | circuit-open precheck, bounded attempts, success resets failures, failure recorded only on exhaustion.            |
+| `src/cuda/comm/comm_error_recovery.cpp:167-190`   | reset and window-expiry handling.                                                                                 |
+| `src/cuda/comm/comm_error_recovery.cpp:240-405`   | ErrorClassifier mapping and `should_retry`.                                                                       |
+
+Proved: failure count stays non-negative and an open circuit has a valid open
+time; reset clears failures and closes; window expiry clears both; five
+consecutive failures open the circuit; a 61s advance over the 60s window
+closes it; the current retry delay never exceeds `max_delay` and is
+non-negative; permanent categories (InvalidArgument/InternalError) are never
+retried; network errors are transient; timeout severity is Transient exactly
+for the "intermittent" detail. Historical counterexample: the old
+clamp-before-jitter order can return up to **1.5x max_delay** (500ms max,
+400ms base, attempt 6 -> up to 750ms); the current grow-clamp-subtract order
+returns <=500ms.
+
+Limitations: a bounded state machine over failures/open/clock, not the real
+atomics, mutexes or NCCL calls; delay uses exact `Real` arithmetic (no integer
+truncation or RNG distribution); the health monitor's stream-query loop,
+thread races and callback lifecycle are not modelled.
+
+### 22. `cuda::production::GraphExecutor` lifecycle and parameter slots
+
+| Source                                            | What it says                                                                                                                                              |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `include/cuda/production/graph_executor.h:60-111` | `MAX_PARAMS = 64`, capture/instantiate/launch/update_param/reset flags.                                                                                   |
+| `src/cuda/production/graph_executor.cu:47-164`    | begin/end capture, instantiate, launch, update_param; commit `43e730d` documents the leaked graph on overwrite and `bc63bda` the ignored parameter bound. |
+| `src/cuda/production/graph_executor.cu:166-204`   | reset/recreate and cleanup.                                                                                                                               |
+| `src/cuda/production/graph_executor.cu:207-227`   | ScopedCapture.                                                                                                                                            |
+
+Proved: graph and exec resources are live exactly once, never leaked and the
+flags are consistent (`capturing -> graph`, `instantiated -> graph+exec`);
+parameter slots stay within `MAX_PARAMS`; `update_param` grows the vector
+exactly to `max(prev, index+1)`; `reset` clears flags/params and recreates the
+graph; the full capture -> instantiate -> launch -> reset -> destructor
+lifecycle leaves no live handle and all allocated handles freed. Historical
+counterexamples: old `end_capture` leaked the previous graph
+(`leaked_graphs=1, graphs_freed=0`, `43e730d`); old `update_param(64)` grew
+`params_count` to **65 > MAX_PARAMS=64** (`bc63bda`).
+
+Limitations: CUDA handles are counted resources; device capture,
+node callbacks, GraphNode/ParameterNode and move assignment are not modelled;
+failure cleanup for CUDA exceptions is represented by the reset/destructor
+success paths only.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -821,11 +871,11 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 173/173 | all unsat         |
-| known counterexamples (SAT expected)   | 55/55   | all sat           |
-| reachability / witness checks          | 56/56   | expected verdicts |
-| sanity mutants (SAT expected)          | 30/30   | all sat           |
-| total                                  | 314/314 | exit 0            |
+| bounded safety proofs (UNSAT expected) | 186/186 | all unsat         |
+| known counterexamples (SAT expected)   | 58/58   | all sat           |
+| reachability / witness checks          | 59/59   | expected verdicts |
+| sanity mutants (SAT expected)          | 32/32   | all sat           |
+| total                                  | 335/335 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
@@ -886,6 +936,9 @@ Known counterexamples and their actual numbers:
 | graph/bfs+pr           | historical PageRank validation    | damping=1, tolerance=0, max_iterations=0 accepted; fixed throws (commit `410385f`)                                                              |
 | graph/bfs+pr           | historical delta-vs-itself        | old `compute_pagerank_delta(ranks,ranks)` returned 0 and converged in 1 iteration regardless of graph (commit `2befaba`)                        |
 | graph/bfs+pr           | historical rank_at OOB            | num_vertices=4, rank_at(4) read past the array; fixed throws (commit `7cb28e6`)                                                                 |
+| comm/recovery          | historical delay order            | old clamp-before-jitter: 500ms max, 400ms base, attempt6 -> up to 750ms; fixed grow-clamp-subtract -> <=500ms                                   |
+| production/graph-exec  | historical graph leak             | old second `end_capture` leaked the previous graph: leaked_graphs=1, graphs_freed=0; fixed frees it (commit `43e730d`)                          |
+| production/graph-exec  | historical parameter bound        | old `update_param(64)` grew params_count to 65 > MAX_PARAMS=64; fixed throws (commit `bc63bda`)                                                 |
 
 Full result table (the same rows printed by `verify.py`):
 
@@ -1205,6 +1258,27 @@ Full result table (the same rows printed by `verify.py`):
 | graph/bfs+pr           | a zero-vertex PageRank returns an empty result without iterating                                 | witness        | sat      | sat    | PASS   |
 | graph/bfs+pr           | historical 7cb28e6: rank_at accepted the out-of-range index                                      | counterexample | sat      | sat    | PASS   |
 | graph/bfs+pr           | top_k clamps the request to the result size                                                      | proof          | unsat    | unsat  | PASS   |
+| comm/recovery          | circuit failure count stays non-negative and open time is valid                                  | proof          | unsat    | unsat  | PASS   |
+| comm/recovery          | reset closes the circuit and clears failures                                                     | proof          | unsat    | unsat  | PASS   |
+| comm/recovery          | window expiry closes the circuit and clears failures                                             | proof          | unsat    | unsat  | PASS   |
+| comm/recovery          | five consecutive failures open the circuit                                                       | witness        | sat      | sat    | PASS   |
+| comm/recovery          | an open circuit expires after the 60s window                                                     | witness        | sat      | sat    | PASS   |
+| comm/recovery          | current retry delay never exceeds max_delay                                                      | proof          | unsat    | unsat  | PASS   |
+| comm/recovery          | current retry delay is never negative                                                            | proof          | unsat    | unsat  | PASS   |
+| comm/recovery          | historical delay bug: clamp-before-jitter exceeds max_delay                                      | counterexample | sat      | sat    | PASS   |
+| comm/recovery          | InvalidArgument and InternalError are permanent                                                  | proof          | unsat    | unsat  | PASS   |
+| comm/recovery          | permanent errors are never retried                                                               | proof          | unsat    | unsat  | PASS   |
+| comm/recovery          | network errors are transient and recoverable                                                     | proof          | unsat    | unsat  | PASS   |
+| comm/recovery          | timeout severity depends on the intermittent detail                                              | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec  | graph/exec resources are live exactly once and never leaked                                      | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec  | parameter slots stay within MAX_PARAMS                                                           | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec  | update_param grows the slot vector exactly to index+1                                            | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec  | reset clears flags/params and recreates the graph                                                | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec  | historical 43e730d: end_capture leaks the previous graph                                         | counterexample | sat      | sat    | PASS   |
+| production/graph-exec  | historical bc63bda: update_param(64) grows past MAX_PARAMS                                       | counterexample | sat      | sat    | PASS   |
+| production/graph-exec  | capture/instantiate/launch/reset/destruct lifecycle witness                                      | witness        | sat      | sat    | PASS   |
+| production/graph-exec  | sanity: old capture end leaks a graph                                                            | sanity         | sat      | sat    | PASS   |
+| production/graph-exec  | sanity: old parameter path breaks MAX_PARAMS                                                     | sanity         | sat      | sat    | PASS   |
 
 ## Limitations
 
@@ -1378,6 +1452,14 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 - **Graph scope.** BFS is a fixed four-vertex path graph, not arbitrary graphs or
   the GPU frontier/merge kernels; PageRank checks cover option/iteration
   arithmetic and accessor bounds, not rank values or dangling-sink semantics.
+- **Comm-recovery scope.** Bounded state over failures/open/clock, not real
+  atomics, mutexes or NCCL calls; retry delay uses exact `Real` arithmetic (no
+  integer truncation/RNG distribution); the health-monitor stream loop, thread
+  races and callback lifecycle are not modelled.
+- **Graph-executor scope.** CUDA graph handles are counted resources; device
+  capture, node callbacks, GraphNode/ParameterNode and move assignment are not
+  modelled; CUDA-exception cleanup is represented only by reset/destructor
+  success paths.
 - **Deadlock checks are structural.** The timeout, accounting, memory and
   inference models contain no blocking transitions, so no liveness/deadlock
   query is claimed for them.
@@ -1423,8 +1505,10 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/autotuner.py`           | Autotuner best/min search, cache consistency and malformed-cache history                                                               |
 | `formal/checkpoint.py`          | checkpoint manifest/payload bounds, checksums and transactional load                                                                   |
 | `formal/graph.py`               | BFS path frontier/level invariants and PageRank options/iteration bounds                                                               |
+| `formal/comm_recovery.py`       | comm circuit breaker, retry-delay bounds and error classification                                                                      |
+| `formal/graph_executor.py`      | production GraphExecutor ownership flags, parameter slots and cleanup                                                                  |
 | `README.md`                     | this document                                                                                                                          |
 
 To re-generate the result table after changing a model, run
 `uv run python verify.py`; the table above was copied from its output. The
-recorded run took about 58 s on the machine used for this prototype.
+recorded run took about 59 s on the machine used for this prototype.
