@@ -1,8 +1,12 @@
 # Performance: the allocation was the reduction
 
-This note records the first measured result of the performance goal: a 1M-element
-reduction became 285x-827x faster. Every number here is paired with the command that
-produced it and the commit it was measured on.
+This note records two measured results of the performance goal. A 1M-element reduction
+went from a per-call allocation to a reused workspace: 11.5x in steady state, and
+285x-827x when the driver's allocator was on its slow path. The stable >=100x result is
+the sort path: 334x-543x, because it removes an algorithmic launch count rather than a
+driver-dependent allocation. Every number here is paired with the command that produced
+it and the commit it was measured on, including the re-measurement that changed the
+reduce ratio.
 
 ## Environment
 
@@ -40,7 +44,30 @@ machine conditions.
 
 The baseline is bimodal because it pays one `cudaMalloc`/`cudaFree` pair per call, and
 that pair measured 25-100 ms in this environment while the kernel itself is about 10 us.
-Both rounds are above the 100x target, and both are reproducible with the commands below.
+Both rounds are above the 100x target *under that allocator behaviour*, and both are
+reproducible with the commands below. The qualifier matters; the next section measures
+the same comparison again after the driver's allocation path returned to normal.
+
+### Re-measurement: the ratio was partly environmental
+
+Several hours later, with the machine idle and the test suite finished, the same two
+binaries were run again, three alternating rounds, median of five:
+
+| Round | Baseline | After   | Ratio |
+| ----- | -------- | ------- | ----- |
+| 1     | 331 us   | 28.7 us | 11.5x |
+| 2     | 333 us   | 28.7 us | 11.6x |
+| 3     | 340 us   | 29.2 us | 11.6x |
+
+The baseline is now stable at 331-340 us, not 8-25 ms. The earlier numbers were real at
+the time: `cudaMalloc`/`cudaFree` of the 8 KiB partial buffer was taking 25-100 ms while
+other tenants and a 2,865-test suite were loading the driver, and that slow path was the
+dominant cost. What is stable is the *structural* result: the per-call allocation and
+the explicit device-wide synchronisation are gone, so the reduction no longer pays a
+driver-dependent cost at all, and the steady-state call is 28.7-29.2 us instead of
+331-340 us. The stable 100x evidence is the sort result below, which is algorithmic
+(23,887 us and 390,728 us of synchronised launches reduced to 48 us and 1,169 us) and
+does not depend on an allocator's slow path.
 
 The same binary pair on 16M elements:
 
@@ -139,6 +166,19 @@ for round in 1 2 3; do
         --benchmark_repetitions=3 --benchmark_report_aggregates_only=true
 done
 ```
+
+The same comparison is packaged as a gate that fails when a claim is absent. It applies
+a lower threshold to the allocation-dependent reduce and a 100x threshold to the two
+sort benchmarks:
+
+```sh
+CUDA_VISIBLE_DEVICES=2 scripts/benchmark/ab_speedup_gate.sh \
+    /tmp/nova-baseline/build-release/bin/nova_benchmarks \
+    ./build-release/bin/nova_benchmarks 100
+```
+
+Last run on this machine: reduce 12.0x (PASS at 10x), odd-even 1024 542.8x, odd-even
+16384 357.4x (both PASS at 100x).
 
 ## What did not change
 
