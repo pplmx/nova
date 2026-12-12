@@ -8,8 +8,8 @@ report that carries its reproduction command.
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | 100x faster                     | Sort: 497x at 1024 elements, about 1,800x at 16384 and 5,800x at 65536 (odd-even path); bitonic 16384/65536 gain 6.8x/6.1x from the cooperative kernel. Reduce: 11.5x steady state, 285x-827x on the allocator's slow path. | The cooperative path covers inputs up to about 220,000 elements; larger inputs fall back to per-stage launches.           |
 | Delete half the code            | 588 net code/test lines removed across 24 file edits (Batches 0, D1/D2, D3), no test target removed, build and affected suites green.                                                                                       | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
-| Every fixed bug a property test | 67 properties; 64 of 467 product fixes are closed in the manifest, 403 remain; every property is mutation-verified against its pre-fix source.                                                                              | 403 defects, 13 property categories, about 8 harnesses.                                                                   |
-| Formal invariants               | 227/227 checks over fourteen real components; 132 bounded proofs, 28 known counterexamples, 40 witnesses, 27 sanity mutants.                                                                                                | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
+| Every fixed bug a property test | 85 properties; 82 of 467 product fixes are closed in the manifest, 385 remain; every property is mutation-verified against its pre-fix source.                                                                              | 385 defects, 13 property categories, about 8 harnesses.                                                                   |
+| Formal invariants               | 270/270 checks over seventeen real components; 153 bounded proofs, 40 known counterexamples, 47 witnesses, 30 sanity mutants.                                                                                               | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
 
 ## What the two performance results actually mean
 
@@ -39,18 +39,18 @@ least 5,457 test lines. `docs/reports/dead_code.md` inventories every candidate:
 - Deleting tests to reach a line target would lower coverage, not prove the
   product still works. The report keeps that out of the safe number.
 
-The current tracked source tree is 132,884 lines, not below the baseline: the
+The current tracked source tree is 133,584 lines, not below the baseline: the
 property suite and its manifest add more lines than the deletion batches removed.
 A negative net number requires executing Tier B/C, which is an API
 decision rather than a cleanup.
 
 ## How the property coverage grows
 
-`tests/property/fix_properties.cpp` holds 67 properties; `fix_manifest.tsv` maps
+`tests/property/fix_properties.cpp` holds 85 properties; `fix_manifest.tsv` maps
 all 565 historical fix commits and records which executable property closes each
-product-behaviour row. The default gate reports 64/467 and passes when every
+product-behaviour row. The default gate reports 82/467 and passes when every
 named property is registered. With `NOVA_PROPERTY_REQUIRE_FULL=1` the remaining
-403 rows fail the gate, so partial coverage cannot be mistaken for completion.
+385 rows fail the gate, so partial coverage cannot be mistaken for completion.
 
 Every property is checked the hard way: the fix commit (or the exact pre-fix
 expression, where a later refactor rewrote the lines) is restored, the target is
@@ -65,7 +65,7 @@ after the Z3 model had found the first two.
 `tools/formal/` contains bounded Z3 models for shutdown budget, retry/backoff,
 timeout accounting, memory-pool allocation and lifecycle, KV-cache block counters,
 Buffer/unique_ptr ownership, the inference scheduler, block-manager slots/tables and
-streaming-cache eviction, and FP8/INT8 conversion. The models produced five counterexamples that were
+streaming-cache eviction, FP8/INT8 conversion, pipeline scheduling, NCCL/topology selection and observability timelines. The models produced five counterexamples that were
 reproduced against the real classes and fixed:
 
 - repeated `free()` with prefix caching off drove `allocated_blocks` to -2 and
@@ -96,10 +96,10 @@ memory` in setup and the fourth an `invalid argument` from cuSOLVER under the
 same memory pressure. The machine is shared, and this class of device-wide
 memory observation is the remaining reliability gap. The cooperative sort,
 defragment and FP8 fixes' targeted gates are green (24 sort/reduce tests, 109
-pool/memory tests, 157 quantization tests, 67/67 properties); the FP8 fix landed
+pool/memory tests, 157 quantization tests, 85/85 properties); the FP8 fix landed
 after that suite run.
 
-The property suite (`property_fixes`) runs 67/67 with "Manifest: 64/565 fix
-commits and 64/467 product defects mapped". The formal project runs 227/227 checks.
+The property suite (`property_fixes`) runs 85/85 with "Manifest: 82/565 fix
+commits and 82/467 product defects mapped". The formal project runs 270/270 checks.
 The speedup gate passes with 12.0x for reduce (threshold 10x) and 542.8x / 357.4x
 for odd-even sort at 1024 / 16384 (threshold 100x).
