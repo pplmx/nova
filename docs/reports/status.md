@@ -77,3 +77,19 @@ classes and fixed:
 The models are bounded (4-10 steps) and hand-transcribed. `tools/formal/README.md`
 states the abstraction limits per model; none of the results is an unbounded
 proof about the compiled binary.
+
+## Verification state
+
+Full Debug suite (`ctest -j4`, 2,866 registered tests, latest run): exactly one
+entry failed, `graph_memory_exception_safety_serial`, whose assertion observes a
+device-wide allocation failure. It then passed 5/5 when run alone. Earlier `-j8`
+runs produced two different environment-sensitive failures per run (out-of-memory
+in setup, or an allocation-failure observation), all in suites that compare
+device-wide memory snapshots. The machine is shared, so the suite is reliable
+when those suites are not overlapped with other GPU tenants; the repository's
+existing RUN_SERIAL list covers several of them but not all.
+
+The property suite (`property_fixes`) runs 20/20 with "Manifest: 19/565 fix
+commits and 19/467 product defects mapped". The formal project runs 103/103 checks.
+The speedup gate passes with 12.0x for reduce (threshold 10x) and 542.8x / 357.4x
+for odd-even sort at 1024 / 16384 (threshold 100x).
