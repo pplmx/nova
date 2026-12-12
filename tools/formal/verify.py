@@ -22,6 +22,8 @@ from formal import (
     inference_scheduler,
     kv_cache,
     memory_pool,
+    ownership,
+    pool_lifecycle,
     preemption,
     retry,
     streaming_cache,
@@ -38,6 +40,8 @@ MODULES = (
     inference_scheduler,
     inference_block,
     streaming_cache,
+    pool_lifecycle,
+    ownership,
 )
 
 SHORT_COMPONENT = {
@@ -49,6 +53,10 @@ SHORT_COMPONENT = {
     "inference/Scheduler": "inference/sched",
     "inference/BlockManager": "inference/block",
     "memory/StreamingCacheManager": "memory/stream",
+    "memory/MemoryPool lifecycle": "memory/lifecycle",
+    "memory/MemoryPool move": "memory/move",
+    "memory/Buffer": "memory/buffer",
+    "memory/unique_ptr": "memory/unique",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
@@ -132,9 +140,10 @@ def main() -> int:
 
     print("Nova implicit-invariant bounded model checking")
     max_depth = max(getattr(module, "PROOF_DEPTH", 0) for module in MODULES)
+    components = {check.component for check in checks}
     print(
         f"z3 {z3.get_version_string()}, "
-        f"{len(checks)} queries across {len(MODULES)} real components, "
+        f"{len(checks)} queries across {len(components)} real components, "
         f"bound depth <= {max_depth} steps"
     )
     print()
