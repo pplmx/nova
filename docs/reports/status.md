@@ -8,8 +8,8 @@ report that carries its reproduction command.
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | 100x faster                     | Sort: 334x-543x on two benchmarks, stable and algorithmic. Reduce: 11.5x steady state, 285x-827x when the driver allocator is on its slow path. | One more core path could exceed 100x; bitonic >1024 elements still uses 253 synchronised launches.                        |
 | Delete half the code            | 588 net code/test lines removed across 24 file edits (Batches 0, D1/D2, D3), no test target removed, build and affected suites green.           | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
-| Every fixed bug a property test | 20 properties; 19 of 467 product fixes are closed in the manifest, 448 remain; every property is mutation-verified against its pre-fix source.  | 448 defects, 13 property categories, about 8 harnesses.                                                                   |
-| Formal invariants               | 103/103 checks over five real components; 64 bounded proofs, 12 known counterexamples, 17 witnesses, 10 sanity mutants.                         | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
+| Every fixed bug a property test | 36 properties; 35 of 467 product fixes are closed in the manifest, 432 remain; every property is mutation-verified against its pre-fix source.  | 432 defects, 13 property categories, about 8 harnesses.                                                                   |
+| Formal invariants               | 151/151 checks over eight real components; 93 bounded proofs, 17 known counterexamples, 26 witnesses, 15 sanity mutants.                        | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
 
 ## What the two performance results actually mean
 
@@ -46,11 +46,11 @@ decision rather than a cleanup.
 
 ## How the property coverage grows
 
-`tests/property/fix_properties.cpp` holds 20 properties; `fix_manifest.tsv` maps
+`tests/property/fix_properties.cpp` holds 36 properties; `fix_manifest.tsv` maps
 all 565 historical fix commits and records which executable property closes each
-product-behaviour row. The default gate reports 19/467 and passes when every
+product-behaviour row. The default gate reports 35/467 and passes when every
 named property is registered. With `NOVA_PROPERTY_REQUIRE_FULL=1` the remaining
-448 rows fail the gate, so partial coverage cannot be mistaken for completion.
+432 rows fail the gate, so partial coverage cannot be mistaken for completion.
 
 Every property is checked the hard way: the fix commit (or the exact pre-fix
 expression, where a later refactor rewrote the lines) is restored, the target is
@@ -63,9 +63,10 @@ after the Z3 model had found the first two.
 ## Proofs that found defects
 
 `tools/formal/` contains bounded Z3 models for shutdown budget, retry/backoff,
-timeout accounting, memory-pool allocation and KV-cache block counters. The
-models produced three counterexamples that were reproduced against the real
-classes and fixed:
+timeout accounting, memory-pool allocation, KV-cache block counters, the inference
+scheduler, block-manager slots/tables and streaming-cache eviction. The models
+produced three counterexamples that were reproduced against the real classes and
+fixed:
 
 - repeated `free()` with prefix caching off drove `allocated_blocks` to -2 and
   `free_blocks` to 6 on a 4-block pool;
@@ -88,7 +89,7 @@ device-wide memory snapshots. The machine is shared, so the suite is reliable
 when those suites are not overlapped with other GPU tenants; the repository's
 existing RUN_SERIAL list covers several of them but not all.
 
-The property suite (`property_fixes`) runs 20/20 with "Manifest: 19/565 fix
-commits and 19/467 product defects mapped". The formal project runs 103/103 checks.
+The property suite (`property_fixes`) runs 36/36 with "Manifest: 35/565 fix
+commits and 35/467 product defects mapped". The formal project runs 151/151 checks.
 The speedup gate passes with 12.0x for reduce (threshold 10x) and 542.8x / 357.4x
 for odd-even sort at 1024 / 16384 (threshold 100x).

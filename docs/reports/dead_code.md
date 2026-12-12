@@ -70,6 +70,16 @@ and manifest still add more than these batches remove. The remaining candidates
 are Tier B (3,125) and Tier C (1,721), both of which need an API/coverage
 decision rather than a dead-code check.
 
+### Deletion decision after execution
+
+Tier B and Tier C are working features with test coverage, not dead code. Retiring them
+would break documented public API and remove the tests that prove those modules work, so
+this effort stops at A + D. If the 50% target is a hard requirement, it has to be
+reformulated as one of: a deprecation cycle that retires the test-only public API
+(Tier B), a consensus that the four duplicate families (Tier C) should collapse to one
+implementation each, or a decision to delete tests. This report quantifies all three;
+it does not pretend any of them is invisible cleanup.
+
 ## 1. Baseline and method
 
 ### 1.1 Baseline verification
