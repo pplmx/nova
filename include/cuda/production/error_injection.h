@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "cuda/device/error.h"
@@ -27,6 +28,8 @@ namespace cuda::production {
 
         void inject_once(ErrorTarget target, cudaError_t error);
         void inject_always(ErrorTarget target, cudaError_t error);
+        /// Inject with the given probability. @p probability must be in [0,1]; a value
+        /// outside that range is a caller error and throws std::invalid_argument.
         void inject_random(ErrorTarget target, cudaError_t error, double probability);
 
         void disable();
@@ -45,6 +48,9 @@ namespace cuda::production {
         struct InjectionConfig {
             cudaError_t error = cudaSuccess;
             bool always = false;
+            /// True after inject_once(): the next should_inject() fires and clears it.
+            bool once = false;
+            mutable std::atomic<bool> fired {false};
             double probability = 0.0;
             std::atomic<size_t> count {0};
         };

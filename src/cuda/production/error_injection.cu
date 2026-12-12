@@ -3,6 +3,7 @@
 
 #include "cuda/memory/unique_ptr.h"
 #include "cuda/stream/stream.h"
+#include <string>
 #include <thread>
 
 namespace cuda::production {
@@ -11,7 +12,13 @@ namespace cuda::production {
         if (static_cast<size_t>(target) < 5) {
             configs_[static_cast<size_t>(target)].error = error;
             configs_[static_cast<size_t>(target)].always = false;
-            configs_[static_cast<size_t>(target)].probability = 1.0;
+            configs_[static_cast<size_t>(target)].once = true;
+            configs_[static_cast<size_t>(target)].fired.store(false, std::memory_order_relaxed);
+            // The one-shot decision is the flag above, not a probability of 1: setting
+            // the probability made every subsequent call inject as well, which is what
+            // "once" must not do. The bounded model in
+            // tools/formal/formal/production_async.py found the mismatch.
+            configs_[static_cast<size_t>(target)].probability = 0.0;
         }
     }
 
@@ -19,14 +26,21 @@ namespace cuda::production {
         if (static_cast<size_t>(target) < 5) {
             configs_[static_cast<size_t>(target)].error = error;
             configs_[static_cast<size_t>(target)].always = true;
+            configs_[static_cast<size_t>(target)].once = false;
             configs_[static_cast<size_t>(target)].probability = 1.0;
         }
     }
 
     void ErrorInjector::inject_random(ErrorTarget target, cudaError_t error, double probability) {
+        // A probability outside [0,1] is not a rate: above 1 it behaved as always-inject,
+        // below 0 as never, both silently. Refuse it like the other caller-error guards.
+        if (!(probability >= 0.0 && probability <= 1.0)) {
+            throw std::invalid_argument("ErrorInjector::inject_random: probability must be in [0,1], got " + std::to_string(probability));
+        }
         if (static_cast<size_t>(target) < 5) {
             configs_[static_cast<size_t>(target)].error = error;
             configs_[static_cast<size_t>(target)].always = false;
+            configs_[static_cast<size_t>(target)].once = false;
             configs_[static_cast<size_t>(target)].probability = probability;
         }
     }
@@ -50,7 +64,13 @@ namespace cuda::production {
 
         const auto& config = configs_[static_cast<size_t>(target)];
 
-        const bool inject = config.always || (std::uniform_real_distribution<double>(0.0, 1.0)(rng_) < config.probability);
+        bool inject = config.always;
+        if (!inject && config.once) {
+            inject = !config.fired.exchange(true, std::memory_order_relaxed);
+        }
+        if (!inject && config.probability > 0.0) {
+            inject = std::uniform_real_distribution<double>(0.0, 1.0)(rng_) < config.probability;
+        }
         if (inject) {
             // Record the injection decision; the CountTracking test relies on
             // should_inject() counting fired injections.
@@ -91,6 +111,8 @@ namespace cuda::production {
         for (auto& config : configs_) {
             config.error = cudaSuccess;
             config.always = false;
+            config.once = false;
+            config.fired.store(false, std::memory_order_relaxed);
             config.probability = 0.0;
             config.count.store(0, std::memory_order_relaxed);
         }
