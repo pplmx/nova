@@ -12,7 +12,12 @@
 
 #include <cuda/graph/csr_graph.h>
 #include <cuda/inference/speculative_decoding.h>
+#include <cuda/memory/buffer-inl.h>
+#include <cuda/memory/buffer.h>
+#include <cuda/performance/bandwidth/roofline_model.h>
+#include <cuda/performance/profiler.h>
 #include <cuda/tools/bank_conflict_analyzer.h>
+#include <parallel/sort.h>
 
 #include <algorithm>
 #include <cmath>
@@ -134,22 +139,148 @@ namespace {
         return graph.vertices() == vertices && graph.edges() == edges;
     }
 
+    // 505e79f9e5: record_copy() divided by time_ms without a guard, so one zero-duration
+    // sample left the accumulated average infinite forever. A non-positive duration must
+    // contribute nothing.
+    bool BandwidthTrackerIgnoresNonPositiveDurations(RandomGenerator& gen) {
+        cuda::performance::MemoryBandwidthTracker tracker;
+        const int count = gen.Uniform<int>(1, 20);
+
+        double expected_sum = 0.0;
+        for (int i = 0; i < count; ++i) {
+            const size_t bytes = gen.Uniform<size_t>(0, 1 << 20);
+            const bool non_positive = gen.Uniform<int>(0, 2) == 0;
+            const float time_ms = non_positive ? static_cast<float>(gen.UniformFloat<double>(-2.0, 0.0)) : static_cast<float>(gen.UniformFloat<double>(0.001, 4.0));
+            tracker.record_copy(bytes, time_ms);
+            if (time_ms > 0.0f) {
+                expected_sum += (static_cast<double>(bytes) / 1e9) / (static_cast<double>(time_ms) / 1e3);
+            }
+        }
+
+        const float average = tracker.get_average_bandwidth();
+        if (!std::isfinite(average)) {
+            return false;
+        }
+        const double expected = expected_sum / static_cast<double>(count);
+        return std::abs(static_cast<double>(average) - expected) <= 1e-4 * std::max(1.0, expected);
+    }
+
+    // 11c65c2f13 and 63857d689d: the global utilization accessor divided by a zero peak
+    // and returned infinity, and each per-direction accessor divided the mean of ALL
+    // directions by its own peak. Both are checked over random samples and peaks.
+    bool RooflineUtilizationUsesItsOwnPeakAndStaysFinite(RandomGenerator& gen) {
+        cuda::performance::bandwidth::BandwidthUtilizationTracker tracker;
+        const double h2d_peak = gen.Uniform<int>(0, 1) ? 0.0 : gen.UniformFloat<double>(0.0, 100.0);
+        const double d2h_peak = gen.Uniform<int>(0, 1) ? 0.0 : gen.UniformFloat<double>(0.0, 100.0);
+        const double d2d_peak = gen.Uniform<int>(0, 1) ? 0.0 : gen.UniformFloat<double>(0.0, 2000.0);
+        tracker.set_peak_bandwidth(h2d_peak, d2h_peak, d2d_peak);
+
+        const int samples = gen.Uniform<int>(0, 8);
+        double h2d_sum = 0.0;
+        double d2h_sum = 0.0;
+        double d2d_sum = 0.0;
+        size_t h2d_count = 0;
+        size_t d2h_count = 0;
+        size_t d2d_count = 0;
+        double all_sum = 0.0;
+        for (int i = 0; i < samples; ++i) {
+            const double bandwidth = gen.UniformFloat<double>(0.0, 2000.0);
+            switch (gen.Uniform<int>(0, 2)) {
+                case 0:
+                    tracker.add_h2d_sample(bandwidth, 1024, 1000);
+                    h2d_sum += bandwidth;
+                    ++h2d_count;
+                    break;
+                case 1:
+                    tracker.add_d2h_sample(bandwidth, 1024, 1000);
+                    d2h_sum += bandwidth;
+                    ++d2h_count;
+                    break;
+                default:
+                    tracker.add_d2d_sample(bandwidth, 1024, 1000);
+                    d2d_sum += bandwidth;
+                    ++d2d_count;
+                    break;
+            }
+            all_sum += bandwidth;
+        }
+
+        const auto close = [](double actual, double expected) { return std::abs(actual - expected) <= 1e-6 * std::max(1.0, std::abs(expected)); };
+        const auto direction = [&](double sum, size_t count, double peak) { return (count == 0 || peak <= 0.0) ? 0.0 : (sum / static_cast<double>(count)) / peak * 100.0; };
+        const double all_mean = samples == 0 ? 0.0 : all_sum / static_cast<double>(samples);
+        const double global_expected = (samples == 0 || d2d_peak <= 0.0) ? 0.0 : all_mean / d2d_peak * 100.0;
+
+        return std::isfinite(tracker.utilization_percent()) && std::isfinite(tracker.h2d_utilization_percent()) && std::isfinite(tracker.d2h_utilization_percent())
+               && std::isfinite(tracker.d2d_utilization_percent()) && close(tracker.utilization_percent(), global_expected)
+               && close(tracker.h2d_utilization_percent(), direction(h2d_sum, h2d_count, h2d_peak))
+               && close(tracker.d2h_utilization_percent(), direction(d2h_sum, d2h_count, d2h_peak))
+               && close(tracker.d2d_utilization_percent(), direction(d2d_sum, d2d_count, d2d_peak));
+    }
+
+    // 6e27cb7fad: bitonicSort left the padded tail uninitialised when the pad grid was
+    // sized from the pad count, and the bitonic network then sorted that garbage into the
+    // result. The property picks sizes that need padding and compares against std::sort.
+    bool BitonicSortMatchesStdSort(RandomGenerator& gen) {
+        const size_t size = gen.Uniform<size_t>(513, 1500);
+        std::vector<int> input(size);
+        for (int& value : input) {
+            value = gen.Uniform<int>(-1000, 1000);
+        }
+
+        cuda::memory::Buffer<int> device_input(size);
+        cuda::memory::Buffer<int> device_output(size);
+        device_input.copy_from(input.data(), size);
+        cuda::parallel::bitonicSort(device_input, device_output, size);
+
+        std::vector<int> actual(size);
+        device_output.copy_to(actual.data(), size);
+        std::sort(input.begin(), input.end());
+        return actual == input;
+    }
+
+    // 4d71c81dfd: oddEvenSort divided its grid by the block size twice, so inputs above
+    // one block only had their first 512 elements compared. Sizes above that bound are
+    // checked against std::sort.
+    bool OddEvenSortMatchesStdSort(RandomGenerator& gen) {
+        const size_t size = gen.Uniform<size_t>(513, 1200);
+        std::vector<int> input(size);
+        for (int& value : input) {
+            value = gen.Uniform<int>(-1000, 1000);
+        }
+
+        cuda::memory::Buffer<int> device_input(size);
+        cuda::memory::Buffer<int> device_output(size);
+        device_input.copy_from(input.data(), size);
+        cuda::parallel::oddEvenSort(device_input, device_output, size);
+
+        std::vector<int> actual(size);
+        device_output.copy_to(actual.data(), size);
+        std::sort(input.begin(), input.end());
+        return actual == input;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
         bool (*run)(RandomGenerator&);
         const char* fixed_commit;
+        size_t iterations;
     };
 
     const PropertyCase kProperties[] = {
-        {"PROP-BANK-CONFLICT-GCD", "bank-conflict degree is gcd(stride, 32)", BankConflictDegreeIsGcd, "915a3d6"},
-        {"PROP-KL-AVERAGE-CONTRIBUTING", "average KL divides by contributing entries", KlAverageDividesByContributingEntries, "8ac7ef0"},
-        {"PROP-CSR-REJECT-NEGATIVE-DIMS", "CSRGraph rejects negative dimensions", CsrGraphRejectsNegativeDimensions, "9ae219a"},
+        {"PROP-BANK-CONFLICT-GCD", "bank-conflict degree is gcd(stride, 32)", BankConflictDegreeIsGcd, "915a3d6", 200},
+        {"PROP-KL-AVERAGE-CONTRIBUTING", "average KL divides by contributing entries", KlAverageDividesByContributingEntries, "8ac7ef0", 200},
+        {"PROP-CSR-REJECT-NEGATIVE-DIMS", "CSRGraph rejects negative dimensions", CsrGraphRejectsNegativeDimensions, "9ae219a", 200},
+        {"PROP-BW-TRACKER-ZERO-DURATION", "non-positive copy durations contribute nothing", BandwidthTrackerIgnoresNonPositiveDurations, "505e79f9e5", 200},
+        {"PROP-ROOFLINE-UTILIZATION", "utilization is finite and uses its own direction", RooflineUtilizationUsesItsOwnPeakAndStaysFinite, "11c65c2f13", 200},
+        {"PROP-BITONIC-SORT-PADDING", "padded bitonic sort matches std::sort", BitonicSortMatchesStdSort, "6e27cb7fad", 12},
+        {"PROP-ODDEVEN-SORT-GRID", "odd-even sort matches std::sort above one block", OddEvenSortMatchesStdSort, "4d71c81dfd", 8},
     };
 
     struct ManifestRow {
         std::string commit;
-        std::string property_id;
+        std::string row_class;
+        std::string executable_test;
     };
 
     std::vector<ManifestRow> ReadManifest(const std::string& path) {
@@ -159,13 +290,33 @@ namespace {
             return rows;
         }
         std::string line;
-        bool header = true;
+        if (!std::getline(input, line)) {
+            return rows;
+        }
+
+        // Locate columns by name rather than position: the manifest also carries the
+        // proposed property category, which is not an executable test id.
+        std::vector<std::string> header;
+        {
+            std::istringstream stream(line);
+            std::string field;
+            while (std::getline(stream, field, '\t')) {
+                header.push_back(field);
+            }
+        }
+        const auto column = [&](const std::string& name) -> size_t {
+            const auto it = std::find(header.begin(), header.end(), name);
+            return it == header.end() ? header.size() : static_cast<size_t>(it - header.begin());
+        };
+        const size_t commit_column = column("commit");
+        const size_t class_column = column("class");
+        const size_t executable_column = column("executable_test");
+        if (commit_column == header.size() || class_column == header.size() || executable_column == header.size()) {
+            return rows;
+        }
+
         while (std::getline(input, line)) {
             if (line.empty()) {
-                continue;
-            }
-            if (header) {
-                header = false;
                 continue;
             }
             std::vector<std::string> fields;
@@ -174,10 +325,12 @@ namespace {
             while (std::getline(stream, field, '\t')) {
                 fields.push_back(field);
             }
-            if (fields.size() < 7) {
-                continue;
+            // A trailing empty column (an unmapped row ends in a tab) is not returned by
+            // std::getline, so a short row is padded rather than dropped.
+            while (fields.size() < header.size()) {
+                fields.emplace_back();
             }
-            rows.push_back({fields[0], fields[6]});
+            rows.push_back({fields[commit_column], fields[class_column], fields[executable_column]});
         }
         return rows;
     }
@@ -197,7 +350,7 @@ int main(int argc, char** argv) {
     size_t passed = 0;
     const size_t total = sizeof(kProperties) / sizeof(kProperties[0]);
     for (const PropertyCase& property : kProperties) {
-        const TestResult result = CheckProperty(property.id, property.run, 200, seed);
+        const TestResult result = CheckProperty(property.id, property.run, property.iterations, seed);
         std::cout << "[" << (result.passed ? "PASS" : "FAIL") << "] " << property.id << " - " << property.description << "\n";
         std::cout << "  Seed: " << result.seed << " | Iterations: " << result.iterations << " | Fixed by: " << property.fixed_commit << "\n";
         if (!result.passed) {
@@ -226,29 +379,48 @@ int main(int argc, char** argv) {
 #endif
     bool manifest_consistent = true;
     size_t manifest_rows = 0;
+    size_t product_rows = 0;
     size_t mapped = 0;
+    size_t product_mapped = 0;
     if (manifest_path != nullptr) {
         for (const ManifestRow& row : ReadManifest(manifest_path)) {
             ++manifest_rows;
-            if (registered.count(row.property_id) != 0) {
-                ++mapped;
-            } else if (row.property_id.rfind("TODO:", 0) == 0) {
+            const bool product = row.row_class == "product-behavior";
+            if (product) {
+                ++product_rows;
+            }
+            if (!row.executable_test.empty()) {
+                if (registered.count(row.executable_test) != 0) {
+                    ++mapped;
+                    if (product) {
+                        ++product_mapped;
+                    }
+                } else {
+                    std::cout << "[FAIL] manifest row " << row.commit << " names unknown property " << row.executable_test << "\n";
+                    manifest_consistent = false;
+                }
+            } else if (product) {
                 // Not covered yet; reported below.
-            } else {
-                std::cout << "[FAIL] manifest row " << row.commit << " names unknown property " << row.property_id << "\n";
-                manifest_consistent = false;
             }
         }
     }
 
     const bool require_full = std::getenv("NOVA_PROPERTY_REQUIRE_FULL") != nullptr;
-    std::cout << "Manifest: " << mapped << "/" << manifest_rows << " fix commits mapped to an executable property";
+    std::cout << "Manifest: " << mapped << "/" << manifest_rows << " fix commits and " << product_mapped << "/" << product_rows
+              << " product defects mapped to an executable property";
     if (manifest_path == nullptr) {
         std::cout << " (no manifest path set)";
     }
     std::cout << "\n";
 
-    const bool coverage_ok = !require_full || (manifest_rows > 0 && mapped == manifest_rows);
+    if (require_full && manifest_path == nullptr) {
+        std::cout << "[FAIL] strict coverage requested but no manifest path is set\n";
+        manifest_consistent = false;
+    }
+    if (require_full && product_mapped != product_rows) {
+        std::cout << "[FAIL] strict coverage: " << (product_rows - product_mapped) << " product defects have no executable property\n";
+    }
+    const bool coverage_ok = !require_full || (product_rows > 0 && product_mapped == product_rows);
     std::cout << "==============================================\n";
     std::cout << "Results: " << passed << "/" << total << " properties passed\n";
     std::cout << "Coverage gate: " << (coverage_ok ? "PASS" : "FAIL") << (require_full ? " (strict)" : " (reporting only)") << "\n";
