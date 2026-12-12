@@ -217,8 +217,9 @@ CUDA_VISIBLE_DEVICES=2 scripts/benchmark/ab_speedup_gate.sh \
     ./build-release/bin/nova_benchmarks 100
 ```
 
-Last run on this machine: reduce 12.0x (PASS at 10x), odd-even 1024 542.8x, odd-even
-16384 357.4x (both PASS at 100x).
+Last run on this machine, against the original baseline binary and with the cooperative
+sort in place: reduce 12.5x (PASS at 10x), odd-even 1024 537.9x, odd-even 16384 2012.5x
+(both PASS at 100x).
 
 ## What did not change
 
