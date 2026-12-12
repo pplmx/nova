@@ -737,26 +737,42 @@ namespace cuda::memory {
             return;
         }
 
-        for (const int block_idx : it->second) {
+        // The sequence is giving up its references without being "freed": the blocks it
+        // shared with its source (or with forks) stay with their remaining holders, and
+        // only a block whose last reference this was returns to the free list.
+        //
+        // This used to erase the sequence entry even when every block was owned outright
+        // and it also normalised `ref_count == 1 && !shared_by.empty()` by clearing the
+        // shared_by list. With a source and two forks, free(source) left shared_by =
+        // [f1, f2] and ref_count = 2; merge(f1) then set ref_count = 1 and cleared the
+        // list, so merge(f2) saw ref_count == 1, decremented nothing, and erased the
+        // sequence: a block stayed allocated with no holder. The property test
+        // PROP-KV-CACHE-ACCOUNTING found that on a seed sweep; this loop now removes
+        // only the merging sequence's own entry from shared_by and frees on the last
+        // reference.
+        const std::vector<int> blocks_to_release = std::move(it->second);
+        sequence_blocks_.erase(it);
+
+        for (const int block_idx : blocks_to_release) {
             KVCacheBlock& block = blocks_[block_idx];
 
-            if (block.ref_count > 1) {
-                block.ref_count--;
-
-                auto& shared = block.shared_by;
-                auto it2 = std::find(shared.begin(), shared.end(), sequence_id);
-                if (it2 != shared.end()) {
-                    shared.erase(it2);
-                }
-
-                if (block.ref_count == 1 && !block.shared_by.empty()) {
-                    block.ref_count = 1;
-                    block.shared_by.clear();
-                }
+            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
+            if (shared != block.shared_by.end()) {
+                block.shared_by.erase(shared);
             }
+
+            if (block.ref_count > 1) {
+                --block.ref_count;
+                if (!block.shared_by.empty()) {
+                    block.sequence_id = block.shared_by.back();
+                }
+                continue;
+            }
+
+            free_block_internal(block_idx);
         }
 
-        sequence_blocks_.erase(it);
+        stats_.used_memory = stats_.allocated_blocks * block_memory_size_;
     }
 
     inline uint64_t KVCacheAllocator::compute_content_hash(const void* tokens, int num_tokens) const {
