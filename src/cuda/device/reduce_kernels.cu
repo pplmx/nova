@@ -67,28 +67,36 @@ namespace cuda::device {
         // Thread index within block
         const size_t tid = threadIdx.x;
 
-        // Global index - each thread handles 2 elements (i and i+blockDim.x)
-        // This 2-element-per-thread pattern hides memory latency
-        const size_t i = blockIdx.x * blockDim.x * 2 + threadIdx.x;
-
         // Initialize to the operation's identity, not zero: zero is only neutral
         // for SUM.
         T val = reduce_identity<T>(op);
 
-        // Load first element (bounds check required for non-multiple-of-2 sizes)
-        if (i < size) {
-            val = input[i];
-        }
-
-        // First level of reduction: combine element i with element i+blockDim.x
-        // This happens before shared memory reduction, hiding more memory latency
-        if (i + blockDim.x < size) {
+        // Each thread handles two elements per step (i and i+blockDim.x) and the
+        // grid strides over the input. The caller caps the grid, so a large input
+        // no longer needs one block per 2*blockDim elements: the old fixed one-pass
+        // grid allocated a partial-result buffer proportional to the input and
+        // launched thousands of blocks that each did almost no work. The stride is
+        // 2*blockDim*gridDim, so the union of all blocks still covers every index
+        // exactly once.
+        const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x * 2;
+        for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x * 2 + tid; i < size; i += stride) {
             if (op == ReduceOp::SUM) {
-                val += input[i + blockDim.x];
+                val += input[i];
             } else if (op == ReduceOp::MAX) {
-                val = max(val, input[i + blockDim.x]);
+                val = max(val, input[i]);
             } else {
-                val = min(val, input[i + blockDim.x]);
+                val = min(val, input[i]);
+            }
+
+            const size_t paired = i + blockDim.x;
+            if (paired < size) {
+                if (op == ReduceOp::SUM) {
+                    val += input[paired];
+                } else if (op == ReduceOp::MAX) {
+                    val = max(val, input[paired]);
+                } else {
+                    val = min(val, input[paired]);
+                }
             }
         }
 
@@ -129,20 +137,27 @@ namespace cuda::device {
 
         const size_t tid = threadIdx.x;
 
-        // Same 2-element-per-thread initial load pattern
-        const size_t i = blockIdx.x * blockDim.x * 2 + threadIdx.x;
-
+        // Same grid-stride, two-elements-per-thread pattern as the basic kernel.
         T val = reduce_identity<T>(op);
-        if (i < size) {
-            val = input[i];
-        }
-        if (i + blockDim.x < size) {
+        const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x * 2;
+        for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x * 2 + tid; i < size; i += stride) {
             if (op == ReduceOp::SUM) {
-                val += input[i + blockDim.x];
+                val += input[i];
             } else if (op == ReduceOp::MAX) {
-                val = max(val, input[i + blockDim.x]);
+                val = max(val, input[i]);
             } else {
-                val = min(val, input[i + blockDim.x]);
+                val = min(val, input[i]);
+            }
+
+            const size_t paired = i + blockDim.x;
+            if (paired < size) {
+                if (op == ReduceOp::SUM) {
+                    val += input[paired];
+                } else if (op == ReduceOp::MAX) {
+                    val = max(val, input[paired]);
+                } else {
+                    val = min(val, input[paired]);
+                }
             }
         }
 
