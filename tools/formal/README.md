@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-186/186 bounded proofs passed
-58/58 known counterexamples reproduced
-59/59 reachability/witness checks passed
+197/197 bounded proofs passed
+65/65 known counterexamples reproduced
+61/61 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-335/335 total checks, Result: PASS, exit 0
+355/355 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -810,6 +810,53 @@ node callbacks, GraphNode/ParameterNode and move assignment are not modelled;
 failure cleanup for CUDA exceptions is represented by the reset/destructor
 success paths only.
 
+### 23. memory_error handler telemetry, callbacks and health gates
+
+| Source                                                   | What it says                                                                                                            |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `include/cuda/memory_error/memory_error_handler.h:28-62` | MemoryError fields and severity recoverability.                                                                         |
+| `src/cuda/memory_error/memory_error_handler.cpp:139-214` | unmeasured devices `is_healthy=false`/“Unknown”; check-interval and threshold validation; commits `4bae3e2`, `f41524d`. |
+| `src/cuda/memory_error/memory_error_handler.cpp:222-320` | telemetry counters, callback copy-out, single callback replace/unregister, `handle_error` accounting.                   |
+| `src/cuda/memory_error/memory_error_handler.cpp:339-377` | reduction/fallback predicates and recommended TP degree.                                                                |
+
+Proven: telemetry conserves `total = critical + recoverable`, reductions never
+exceed total, callback slot is at most one, reset clears counters, TP degree is
+positive; health thresholds accept exactly `0 <= warning < critical <= 1`;
+check interval is positive; an unmeasured device returns not-healthy.
+Historical counterexamples: inverted thresholds warning=0.9/critical=0.2 and
+zero interval accepted before `f41524d`; unmeasured ids reported healthy before
+`4bae3e2`. Witness: critical+warning -> total2/critical1/recoverable1/
+reductions1; register then empty callback -> 1 then 0.
+
+Limitations: counts are integer arithmetic, not atomics; mutex/reentrancy,
+monitor-thread scheduling and real CUDA health queries are not modelled;
+threshold checks are domain predicates rather than the full setter code.
+
+### 24. AdamW step/bias correction and moment checkpointing
+
+| Source                                                           | What it says                                                                                                                 |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `include/cuda/neural/optimizers/optimizers.h:19-84`              | step is 1-based; fresh moment capacity is 0.                                                                                 |
+| `src/cuda/neural/optimizers/optimizers.cpp:32-91`                | step 0/negative rejection, fresh/grow moment allocation, bias correction in the device kernel; commits `d8a6e29`, `a56a31d`. |
+| `src/cuda/neural/optimizers/optimizers.cpp:101-147`              | zero_momentum, exact-capacity `copy_moments_to`, `copy_moments_from` zero-reset/grow/stale-tail rejection.                   |
+| `include/cuda/neural/training.h:120-150`, `training.cpp:185-270` | checkpoint stores weights+moments but not the step counter; two-phase load validates before applying.                        |
+
+Proven: moment capacity never shrinks, `copy_moments_to` uses the exact
+capacity, `step` rejects 0/negative and grows capacity to n, a non-zero
+restore below capacity is rejected, and resume requires step `K+1`. AdamW
+bias factor `1-beta1^step` is in `(0,1]` for bounded steps 1..5 and
+`beta1 in [0,1)`. Historical counterexamples: step 0 produced a zero
+denominator/NaN before `d8a6e29`; double bias correction squared the factor
+(0.1 -> 0.01 at beta1=0.9, step 1) before `a56a31d`; a 4-of-8 moment restore
+would leave a stale tail (fixed throws); resuming at K instead of K+1 repeats
+the last bias exponent (documented contract). Witness: capacity 0->8,
+copy_to(8), zero-size reset, grow to 16.
+
+Limitations: bias correction is checked for steps 1..5 (symbolic real exponent
+is not decidable in the fragment used); moments are capacity/zero flags, not
+float arrays or device kernels; training-loop loss/accuracy and checkpoint byte
+IO are not modelled.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -871,11 +918,11 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 186/186 | all unsat         |
-| known counterexamples (SAT expected)   | 58/58   | all sat           |
-| reachability / witness checks          | 59/59   | expected verdicts |
+| bounded safety proofs (UNSAT expected) | 197/197 | all unsat         |
+| known counterexamples (SAT expected)   | 65/65   | all sat           |
+| reachability / witness checks          | 61/61   | expected verdicts |
 | sanity mutants (SAT expected)          | 32/32   | all sat           |
-| total                                  | 335/335 | exit 0            |
+| total                                  | 355/355 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
@@ -939,6 +986,13 @@ Known counterexamples and their actual numbers:
 | comm/recovery          | historical delay order            | old clamp-before-jitter: 500ms max, 400ms base, attempt6 -> up to 750ms; fixed grow-clamp-subtract -> <=500ms                                   |
 | production/graph-exec  | historical graph leak             | old second `end_capture` leaked the previous graph: leaked_graphs=1, graphs_freed=0; fixed frees it (commit `43e730d`)                          |
 | production/graph-exec  | historical parameter bound        | old `update_param(64)` grew params_count to 65 > MAX_PARAMS=64; fixed throws (commit `bc63bda`)                                                 |
+| memory_error           | historical threshold order        | warning=0.9 >= critical=0.2 accepted; warning band unreachable; fixed throws (commit `f41524d`)                                                 |
+| memory_error           | historical zero interval          | check_interval=0 accepted -> monitor busy-polls; fixed rejects <=0 (commit `f41524d`)                                                           |
+| memory_error           | historical unmeasured health      | ids -1/8/99 never measured: old is_device_healthy -> true, get_health -> Unknown; fixed false (commit `4bae3e2`)                                |
+| optimizer              | historical step 0 NaN             | step=0 -> 1-beta1^0 = 0 and NaN parameters; fixed rejects step<1 (commit `d8a6e29`)                                                             |
+| optimizer              | historical double bias correction | beta1=0.9 step1: correct factor 0.1, old squared 0.01; old first step 0.968377 vs textbook 0.9 (commit `a56a31d`)                               |
+| optimizer              | historical stale moment tail      | capacity=8, restore n=4 overwrote half and left a stale tail; fixed throws (optimizers.cpp:133-137)                                             |
+| optimizer              | historical resume step            | checkpoint after step 10 resumed at 10 instead of 11; step counter is not stored and the last bias exponent repeats                             |
 
 Full result table (the same rows printed by `verify.py`):
 
@@ -1279,6 +1333,26 @@ Full result table (the same rows printed by `verify.py`):
 | production/graph-exec  | capture/instantiate/launch/reset/destruct lifecycle witness                                      | witness        | sat      | sat    | PASS   |
 | production/graph-exec  | sanity: old capture end leaks a graph                                                            | sanity         | sat      | sat    | PASS   |
 | production/graph-exec  | sanity: old parameter path breaks MAX_PARAMS                                                     | sanity         | sat      | sat    | PASS   |
+| memory_error           | telemetry counts conserve total = critical + recoverable                                         | proof          | unsat    | unsat  | PASS   |
+| memory_error           | at most one error callback is registered                                                         | proof          | unsat    | unsat  | PASS   |
+| memory_error           | reset_telemetry clears all error counters                                                        | proof          | unsat    | unsat  | PASS   |
+| memory_error           | telemetry witness: critical+warning and callback replace/unregister                              | witness        | sat      | sat    | PASS   |
+| memory_error           | health thresholds accept exactly 0 <= warning < critical <= 1                                    | proof          | unsat    | unsat  | PASS   |
+| memory_error           | historical f41524d: inverted/zero thresholds were accepted                                       | counterexample | sat      | sat    | PASS   |
+| memory_error           | health check interval must be positive                                                           | proof          | unsat    | unsat  | PASS   |
+| memory_error           | historical f41524d: zero check interval was accepted                                             | counterexample | sat      | sat    | PASS   |
+| memory_error           | unmeasured device is not healthy                                                                 | proof          | unsat    | unsat  | PASS   |
+| memory_error           | historical 4bae3e2: unmeasured device reported healthy                                           | counterexample | sat      | sat    | PASS   |
+| optimizer              | moment capacity never shrinks; copy_to uses the exact capacity                                   | proof          | unsat    | unsat  | PASS   |
+| optimizer              | step rejects 0/negative and grows capacity to n                                                  | proof          | unsat    | unsat  | PASS   |
+| optimizer              | historical d8a6e29: step 0 was accepted and wrote NaN                                            | counterexample | sat      | sat    | PASS   |
+| optimizer              | AdamW bias factor 1-beta^step is in (0,1] for steps 1..5                                         | proof          | unsat    | unsat  | PASS   |
+| optimizer              | historical a56a31d: double bias correction shrinks the step twice                                | counterexample | sat      | sat    | PASS   |
+| optimizer              | a partial moment restore below capacity is rejected                                              | proof          | unsat    | unsat  | PASS   |
+| optimizer              | historical stale-tail restore: n < capacity would leave a stale tail                             | counterexample | sat      | sat    | PASS   |
+| optimizer              | resume must continue the optimizer step at K+1                                                   | proof          | unsat    | unsat  | PASS   |
+| optimizer              | historical wrong resume: continuing at K repeats the last step                                   | counterexample | sat      | sat    | PASS   |
+| optimizer              | moment witness: step grows, copy exact, zero-size reset, larger grow                             | witness        | sat      | sat    | PASS   |
 
 ## Limitations
 
@@ -1460,6 +1534,13 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   capture, node callbacks, GraphNode/ParameterNode and move assignment are not
   modelled; CUDA-exception cleanup is represented only by reset/destructor
   success paths.
+- **memory_error scope.** Counters are integer arithmetic, not atomics;
+  mutex/reentrancy, monitor-thread scheduling and real CUDA health queries are
+  not modelled; health threshold checks are domain predicates.
+- **Optimizer scope.** Bias correction is checked for steps 1..5 (symbolic real
+  exponent is outside the fragment); moments are capacity/zero flags, not float
+  arrays or device kernels; training loss/accuracy and checkpoint byte IO are
+  not modelled.
 - **Deadlock checks are structural.** The timeout, accounting, memory and
   inference models contain no blocking transitions, so no liveness/deadlock
   query is claimed for them.
@@ -1507,6 +1588,8 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/graph.py`               | BFS path frontier/level invariants and PageRank options/iteration bounds                                                               |
 | `formal/comm_recovery.py`       | comm circuit breaker, retry-delay bounds and error classification                                                                      |
 | `formal/graph_executor.py`      | production GraphExecutor ownership flags, parameter slots and cleanup                                                                  |
+| `formal/memory_error.py`        | memory-error telemetry/callback accounting and health thresholds                                                                       |
+| `formal/optimizer.py`           | AdamW step/bias correction and moment checkpoint state                                                                                 |
 | `README.md`                     | this document                                                                                                                          |
 
 To re-generate the result table after changing a model, run

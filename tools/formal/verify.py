@@ -29,8 +29,10 @@ from formal import (
     inference_scheduler,
     int8_quant,
     kv_cache,
+    memory_error,
     memory_pool,
     nccl_topology,
+    optimizer,
     ownership,
     pipeline,
     pool_lifecycle,
@@ -64,6 +66,8 @@ MODULES = (
     graph,
     comm_recovery,
     graph_executor,
+    memory_error,
+    optimizer,
 )
 
 SHORT_COMPONENT = {
@@ -90,6 +94,8 @@ SHORT_COMPONENT = {
     "graph/BFS+PageRank": "graph/bfs+pr",
     "comm/CommErrorRecovery+CIRCUIT": "comm/recovery",
     "production/GraphExecutor": "production/graph-exec",
+    "memory_error/handler+health": "memory_error",
+    "neural/AdamW+moments": "optimizer",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
