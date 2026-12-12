@@ -16,6 +16,7 @@
 #include <cuda/algo/reduce.h>
 #include <cuda/algo/sample_sort.h>
 #include <cuda/algo/segmented_sort.h>
+#include <cuda/algo/sssp.h>
 #include <cuda/algo/spmv.h>
 #include <cuda/algo/sort.h>
 #include <cuda/async/async_copy.h>
@@ -25,8 +26,10 @@
 #include <cuda/checkpoint/checkpoint_manager.h>
 #include <cuda/comm/comm_error_recovery.h>
 #include <cuda/device/error.h>
+#include <cuda/device/cublas_context.h>
 #include <cuda/distributed/sequence_parallel.h>
 #include <cuda/distributed/matmul.h>
+#include <cuda/gnn/message_passing.hpp>
 #include <cuda/error/cublas_error.hpp>
 #include <cuda/error/cuda_error.hpp>
 #include <cuda/error/degrade.hpp>
@@ -102,6 +105,7 @@
 #include <cuda/signal/signal_processing.h>
 #include <cuda/sparse/krylov.hpp>
 #include <cuda/sparse/matrix.hpp>
+#include <cuda/sparse/sparse_matrix.hpp>
 #include <cuda/sparse/preconditioner.hpp>
 #include <cuda/sparse/reordering.hpp>
 #include <cuda/sparse/roofline.hpp>
@@ -2557,6 +2561,7 @@ namespace {
     using FailAsyncCopies = InjectionArm<cuda_test::fail_memcpy_after, cuda_test::stop_failing_memcpys>;
     using FailAsyncFills = InjectionArm<cuda_test::fail_memset_after, cuda_test::stop_failing_memsets>;
     using FailHostAllocations = InjectionArm<cuda_test::fail_host_allocation_after, cuda_test::stop_failing_host_allocations>;
+    using FailFrees = InjectionArm<cuda_test::fail_free_after, cuda_test::stop_failing_frees>;
 
     std::unique_ptr<cuda::graph::CSRGraph> MakeRandomCsrGraph(RandomGenerator& gen, int* vertices) {
         const int num_vertices = gen.Uniform<int>(2, 12);
@@ -9249,6 +9254,1174 @@ namespace {
         return threw && live_allocations == 0;
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Thirteenth batch: one property per historical fix commit.
+    // ---------------------------------------------------------------------------------------------
+
+    // 278facad10dd: matrixMultiply() passed the row-major operands to cuBLAS in column-major
+    // order. For a non-square product the result was a different matrix, and whenever m > n the
+    // leading dimension ldc = n < m made cuBLAS reject the call. A row-major reference product is
+    // compared here for random non-square shapes, in both precisions.
+    bool GemmRowMajorProductMatchesHostReference(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const auto reference = [](const std::vector<float>& a, const std::vector<float>& b, int m, int n, int k) {
+            std::vector<float> c(static_cast<size_t>(m) * n, 0.0f);
+            for (int i = 0; i < m; ++i) {
+                for (int j = 0; j < n; ++j) {
+                    double sum = 0.0;
+                    for (int p = 0; p < k; ++p) {
+                        sum += static_cast<double>(a[static_cast<size_t>(i) * k + p]) * static_cast<double>(b[static_cast<size_t>(p) * n + j]);
+                    }
+                    c[static_cast<size_t>(i) * n + j] = static_cast<float>(sum);
+                }
+            }
+            return c;
+        };
+
+        const int m = gen.Uniform<int>(1, 6);
+        const int n = gen.Uniform<int>(1, 6);
+        const int k = gen.Uniform<int>(1, 6);
+        std::vector<float> a(static_cast<size_t>(m) * k);
+        std::vector<float> b(static_cast<size_t>(k) * n);
+        for (float& value : a) {
+            value = gen.UniformFloat<float>(-3.0f, 3.0f);
+        }
+        for (float& value : b) {
+            value = gen.UniformFloat<float>(-3.0f, 3.0f);
+        }
+        cuda::memory::Buffer<float> d_a(a.size());
+        cuda::memory::Buffer<float> d_b(b.size());
+        cuda::memory::Buffer<float> d_c(static_cast<size_t>(m) * n);
+        d_a.copy_from(a.data(), a.size());
+        d_b.copy_from(b.data(), b.size());
+        cuda::algo::matrixMultiply(d_a, d_b, d_c, m, n, k);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<float> actual(static_cast<size_t>(m) * n);
+        d_c.copy_to(actual.data(), actual.size());
+        const std::vector<float> expected = reference(a, b, m, n, k);
+        for (size_t i = 0; i < actual.size(); ++i) {
+            if (std::abs(actual[i] - expected[i]) > 1e-4f * std::max(1.0f, std::abs(expected[i]))) {
+                return false;
+            }
+        }
+
+        // The double overload shares the same call shape.
+        const int dm = gen.Uniform<int>(1, 5);
+        const int dn = gen.Uniform<int>(1, 5);
+        const int dk = gen.Uniform<int>(1, 5);
+        std::vector<double> da(static_cast<size_t>(dm) * dk);
+        std::vector<double> db(static_cast<size_t>(dk) * dn);
+        for (double& value : da) {
+            value = gen.UniformFloat<double>(-3.0, 3.0);
+        }
+        for (double& value : db) {
+            value = gen.UniformFloat<double>(-3.0, 3.0);
+        }
+        cuda::memory::Buffer<double> dd_a(da.size());
+        cuda::memory::Buffer<double> dd_b(db.size());
+        cuda::memory::Buffer<double> dd_c(static_cast<size_t>(dm) * dn);
+        dd_a.copy_from(da.data(), da.size());
+        dd_b.copy_from(db.data(), db.size());
+        cuda::algo::matrixMultiply(dd_a, dd_b, dd_c, dm, dn, dk);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<double> d_actual(static_cast<size_t>(dm) * dn);
+        dd_c.copy_to(d_actual.data(), d_actual.size());
+        for (int i = 0; i < dm; ++i) {
+            for (int j = 0; j < dn; ++j) {
+                double sum = 0.0;
+                for (int p = 0; p < dk; ++p) {
+                    sum += da[static_cast<size_t>(i) * dk + p] * db[static_cast<size_t>(p) * dn + j];
+                }
+                const double value = d_actual[static_cast<size_t>(i) * dn + j];
+                if (std::abs(value - sum) > 1e-9 * std::max(1.0, std::abs(sum))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // 02e99bb37c39: csr_mv_transpose accumulated weights[edge] * x[edge], but y = A^T x needs x at
+    // the edge's SOURCE row. The property checks the correct reference on random directed graphs.
+    bool CsrTransposeUsesTheEdgeSource(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int num_vertices = gen.Uniform<int>(2, 8);
+        std::vector<int> sources;
+        std::vector<int> targets;
+        std::vector<float> weights;
+        for (int u = 0; u < num_vertices; ++u) {
+            const int degree = gen.Uniform<int>(1, 2);
+            for (int e = 0; e < degree; ++e) {
+                sources.push_back(u);
+                targets.push_back(gen.Uniform<int>(0, num_vertices - 1));
+                weights.push_back(gen.UniformFloat<float>(-2.0f, 2.0f));
+            }
+        }
+        auto graph = cuda::graph::create_csr_from_edges(sources.data(), targets.data(), weights.data(), num_vertices, static_cast<int>(sources.size()));
+        if (graph == nullptr) {
+            return false;
+        }
+        graph->upload();
+
+        std::vector<float> x(static_cast<size_t>(num_vertices));
+        for (float& value : x) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        std::vector<double> expected(static_cast<size_t>(num_vertices), 0.0);
+        for (size_t e = 0; e < sources.size(); ++e) {
+            expected[static_cast<size_t>(targets[e])] += static_cast<double>(weights[e]) * static_cast<double>(x[static_cast<size_t>(sources[e])]);
+        }
+        cuda::memory::Buffer<float> d_x(x.size());
+        cuda::memory::Buffer<float> d_y(static_cast<size_t>(num_vertices));
+        d_x.copy_from(x.data(), x.size());
+        cuda::graph::csr_mv_transpose(*graph, d_x.data(), d_y.data(), nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<float> actual(static_cast<size_t>(num_vertices));
+        d_y.copy_to(actual.data(), actual.size());
+        for (size_t i = 0; i < actual.size(); ++i) {
+            if (std::abs(static_cast<double>(actual[i]) - expected[i]) > 1e-4 * std::max(1.0, std::abs(expected[i]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 90c1aa2e7612: the condition number reported 0 for a singular matrix (a perfect score) and
+    // actual_rank was min_dim regardless of the spectrum. A singular matrix must report infinity
+    // and its numerical rank, a well-conditioned one must report the ratio, and an empty spectrum
+    // must report NaN rather than a number that reads as well conditioned.
+    bool SvdConditionAndRankReflectTheSpectrum(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const std::vector<float> singular = {1.0f, 0.0f, 0.0f, 0.0f};
+        cuda::memory::Buffer<float> d_singular(4);
+        d_singular.copy_from(singular.data(), singular.size());
+        cuda::linalg::SVDResult rank_deficient;
+        cuda::linalg::svd(d_singular.data(), 2, 2, rank_deficient);
+        if (!std::isinf(rank_deficient.condition_number) || rank_deficient.actual_rank != 1) {
+            return false;
+        }
+
+        const float second = gen.UniformFloat<float>(1.2f, 4.0f);
+        const std::vector<float> diagonal = {2.0f * second, 0.0f, 0.0f, second};
+        cuda::memory::Buffer<float> d_diagonal(4);
+        d_diagonal.copy_from(diagonal.data(), diagonal.size());
+        cuda::linalg::SVDResult conditioned;
+        cuda::linalg::svd(d_diagonal.data(), 2, 2, conditioned);
+        if (conditioned.actual_rank != 2 || std::abs(conditioned.condition_number - 2.0f) > 1e-3f) {
+            return false;
+        }
+
+        cuda::linalg::SVDResult empty;
+        cuda::linalg::svd(nullptr, 0, 0, empty);
+        return empty.S.size() == 0 && std::isnan(empty.condition_number);
+    }
+
+    // 117032a5ba7a: the fused layernorm+softmax divided by sum(exp(raw input)) while the numerator
+    // was exp(layernormed), so a row did not sum to one (measured 0.588). Every row of the fused
+    // output must be a probability distribution.
+    bool FusedLayernormSoftmaxRowsSumToOne(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::neural::fusion::FusedLayerNormSoftmax;
+        const int hidden = gen.Uniform<int>(2, 16);
+        const int batch = gen.Uniform<int>(1, 4);
+        const int seq = gen.Uniform<int>(1, 4);
+        const size_t rows = static_cast<size_t>(batch) * seq;
+        const size_t total = rows * hidden;
+        std::vector<float> input(total);
+        std::vector<float> gamma(static_cast<size_t>(hidden));
+        std::vector<float> beta(static_cast<size_t>(hidden));
+        for (float& value : input) {
+            value = gen.UniformFloat<float>(0.0f, 8.0f);
+        }
+        for (float& value : gamma) {
+            value = gen.UniformFloat<float>(0.5f, 2.0f);
+        }
+        for (float& value : beta) {
+            value = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        cuda::memory::Buffer<float> d_input(total);
+        cuda::memory::Buffer<float> d_output(total);
+        cuda::memory::Buffer<float> d_gamma(gamma.size());
+        cuda::memory::Buffer<float> d_beta(beta.size());
+        d_input.copy_from(input.data(), input.size());
+        d_gamma.copy_from(gamma.data(), gamma.size());
+        d_beta.copy_from(beta.data(), beta.size());
+        FusedLayerNormSoftmax fusion(hidden);
+        fusion.forward(d_input.data(), d_output.data(), d_gamma.data(), d_beta.data(), batch, seq, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<float> output(total);
+        d_output.copy_to(output.data(), output.size());
+        for (size_t row = 0; row < rows; ++row) {
+            double sum = 0.0;
+            for (int d = 0; d < hidden; ++d) {
+                const float value = output[row * hidden + static_cast<size_t>(d)];
+                if (!std::isfinite(value) || value < 0.0f) {
+                    return false;
+                }
+                sum += value;
+            }
+            if (std::abs(sum - 1.0) > 2e-3) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 6a8bc0e8220f: select_top_k() sorted only the first K input elements and left the pair indices
+    // uninitialised, so it did not select the top K of the whole input. The property compares the
+    // chosen keys and their paired values against a host sort of the full input.
+    bool TopKSelectsFromTheWholeInput(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const size_t count = gen.Uniform<size_t>(4, 64);
+        const size_t k = gen.Uniform<size_t>(1, count);
+        std::vector<float> keys(count);
+        std::vector<float> values(count);
+        std::vector<std::pair<float, float>> pairs(count);
+        for (size_t i = 0; i < count; ++i) {
+            keys[i] = static_cast<float>(i) * 3.0f + gen.UniformFloat<float>(0.25f, 0.75f);
+            values[i] = gen.UniformFloat<float>(-100.0f, 100.0f);
+            pairs[i] = {keys[i], values[i]};
+        }
+        cuda::memory::Buffer<float> d_keys(count);
+        cuda::memory::Buffer<float> d_values(count);
+        d_keys.copy_from(keys.data(), count);
+        d_values.copy_from(values.data(), count);
+        const cuda::sort::TopKResult<float> result = cuda::sort::select_top_k<float, float>(d_keys.data(), d_values.data(), count, k, cuda::sort::Order::Descending);
+        if (result.actual_k != k || result.keys.size() != k || result.values.size() != k) {
+            return false;
+        }
+        std::vector<float> actual_keys(k);
+        std::vector<float> actual_values(k);
+        result.keys.copy_to(actual_keys.data(), k);
+        result.values.copy_to(actual_values.data(), k);
+        std::sort(pairs.begin(), pairs.end(), [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
+        for (size_t i = 0; i < k; ++i) {
+            if (actual_keys[i] != pairs[i].first || actual_values[i] != pairs[i].second) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 5efcdb90a1a7: fft_convolution() never multiplied the two spectra (it ran one R2C plan and
+    // then C2R on the same plan), so it could not produce any result. The output must equal the
+    // direct linear convolution for random lengths.
+    bool FftConvolutionMatchesDirectConvolution(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using namespace cuda::signal;
+        const size_t signal_len = gen.Uniform<size_t>(1, 12);
+        const size_t kernel_len = gen.Uniform<size_t>(1, 5);
+        std::vector<float> signal(signal_len);
+        std::vector<float> kernel(kernel_len);
+        for (float& value : signal) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        for (float& value : kernel) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        cuda::memory::Buffer<float> d_signal(signal_len);
+        cuda::memory::Buffer<float> d_kernel(kernel_len);
+        d_signal.copy_from(signal.data(), signal_len);
+        d_kernel.copy_from(kernel.data(), kernel_len);
+        const ConvolutionResult result = fft_convolution(d_signal.data(), signal_len, d_kernel.data(), kernel_len);
+        const size_t expected_size = signal_len + kernel_len - 1;
+        if (result.output_size != expected_size || result.output.size() != expected_size) {
+            return false;
+        }
+        std::vector<float> actual(expected_size);
+        result.output.copy_to(actual.data(), expected_size);
+        for (size_t i = 0; i < expected_size; ++i) {
+            double expected = 0.0;
+            for (size_t j = 0; j <= i; ++j) {
+                if (j < signal_len && i - j < kernel_len) {
+                    expected += static_cast<double>(signal[j]) * static_cast<double>(kernel[i - j]);
+                }
+            }
+            if (std::abs(static_cast<double>(actual[i]) - expected) > 2e-3 * std::max(1.0, std::abs(expected))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 30a8cac4c364: SSSPResult carried a hard-coded converged=true and iterations=0, and
+    // Bellman-Ford had no negative-cycle detection, so a graph whose distances are unbounded below
+    // was reported as a successful run. The solver must report what it did.
+    bool SsspReportsRealRunStatistics(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const std::vector<int> healthy_sources = {0, 1};
+        const std::vector<int> healthy_targets = {1, 2};
+        std::vector<float> healthy_weights = {gen.UniformFloat<float>(0.5f, 2.0f), gen.UniformFloat<float>(1.0f, 3.0f)};
+        auto healthy = cuda::graph::create_csr_from_edges(healthy_sources.data(), healthy_targets.data(), healthy_weights.data(), 3, 2);
+        if (healthy == nullptr) {
+            return false;
+        }
+        const cuda::algo::sssp::SSSPResult healthy_result = cuda::algo::sssp::run(*healthy, 0);
+        if (!healthy_result.converged || healthy_result.negative_cycle || healthy_result.iterations <= 0) {
+            return false;
+        }
+        std::vector<float> healthy_distances(3);
+        healthy_result.distances.copy_to(healthy_distances.data(), healthy_distances.size());
+        if (healthy_distances[0] != 0.0f || std::abs(healthy_distances[1] - healthy_weights[0]) > 1e-5f
+            || std::abs(healthy_distances[2] - (healthy_weights[0] + healthy_weights[1])) > 1e-4f) {
+            return false;
+        }
+
+        // 1 -> 2 (-3) and 2 -> 1 (+1) form a cycle of total -2.
+        const std::vector<int> cycle_sources = {0, 1, 2};
+        const std::vector<int> cycle_targets = {1, 2, 1};
+        const std::vector<float> cycle_weights = {1.0f, -3.0f, 1.0f};
+        auto cycle = cuda::graph::create_csr_from_edges(cycle_sources.data(), cycle_targets.data(), cycle_weights.data(), 3, 3);
+        if (cycle == nullptr) {
+            return false;
+        }
+        const cuda::algo::sssp::SSSPResult cycle_result = cuda::algo::sssp::run(*cycle, 0);
+        return cycle_result.negative_cycle && !cycle_result.converged;
+    }
+
+    // 3d8c13113dd8: QR and Cholesky handed row-major matrices to cuSOLVER's column-major entry
+    // points, so the factors described the transpose. The property checks A = Q*R, Q^T Q = I and
+    // A = L*L^T on random row-major inputs.
+    bool LinalgFactorsUseTheRowMajorInput(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int m = gen.Uniform<int>(2, 5);
+        const int n = gen.Uniform<int>(2, 5);
+        std::vector<float> a(static_cast<size_t>(m) * n);
+        for (float& value : a) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        cuda::memory::Buffer<float> d_a(a.size());
+        d_a.copy_from(a.data(), a.size());
+        cuda::linalg::QRResult qr;
+        cuda::linalg::qr_decomposition(d_a.data(), static_cast<size_t>(m), static_cast<size_t>(n), qr);
+        const int k = std::min(m, n);
+        if (qr.Q.size() != static_cast<size_t>(m) * k || qr.R.size() != static_cast<size_t>(k) * n) {
+            return false;
+        }
+        std::vector<float> q(qr.Q.size());
+        std::vector<float> r(qr.R.size());
+        qr.Q.copy_to(q.data(), q.size());
+        qr.R.copy_to(r.data(), r.size());
+        for (int i = 0; i < m; ++i) {
+            for (int j = 0; j < n; ++j) {
+                double sum = 0.0;
+                for (int t = 0; t < k; ++t) {
+                    sum += static_cast<double>(q[static_cast<size_t>(i) * k + t]) * static_cast<double>(r[static_cast<size_t>(t) * n + j]);
+                }
+                if (std::abs(sum - static_cast<double>(a[static_cast<size_t>(i) * n + j])) > 2e-3 * std::max(1.0, std::abs(sum))) {
+                    return false;
+                }
+            }
+        }
+        for (int c1 = 0; c1 < k; ++c1) {
+            for (int c2 = 0; c2 < k; ++c2) {
+                double sum = 0.0;
+                for (int i = 0; i < m; ++i) {
+                    sum += static_cast<double>(q[static_cast<size_t>(i) * k + c1]) * static_cast<double>(q[static_cast<size_t>(i) * k + c2]);
+                }
+                if (std::abs(sum - (c1 == c2 ? 1.0 : 0.0)) > 2e-3) {
+                    return false;
+                }
+            }
+        }
+
+        const int size = gen.Uniform<int>(2, 4);
+        std::vector<float> lower(static_cast<size_t>(size) * size, 0.0f);
+        for (int i = 0; i < size; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                lower[static_cast<size_t>(i) * size + j] = (i == j) ? gen.UniformFloat<float>(0.5f, 2.0f) : gen.UniformFloat<float>(-1.0f, 1.0f);
+            }
+        }
+        std::vector<float> spd(static_cast<size_t>(size) * size, 0.0f);
+        for (int i = 0; i < size; ++i) {
+            for (int j = 0; j < size; ++j) {
+                double sum = 0.0;
+                for (int t = 0; t < size; ++t) {
+                    sum += static_cast<double>(lower[static_cast<size_t>(i) * size + t]) * static_cast<double>(lower[static_cast<size_t>(j) * size + t]);
+                }
+                spd[static_cast<size_t>(i) * size + j] = static_cast<float>(sum);
+            }
+        }
+        cuda::memory::Buffer<float> d_spd(spd.size());
+        d_spd.copy_from(spd.data(), spd.size());
+        cuda::linalg::CholeskyResult cholesky;
+        cuda::linalg::cholesky_decomposition(d_spd.data(), static_cast<size_t>(size), cholesky);
+        if (!cholesky.is_positive_definite || cholesky.L.size() != spd.size()) {
+            return false;
+        }
+        std::vector<float> l(cholesky.L.size());
+        cholesky.L.copy_to(l.data(), l.size());
+        for (int i = 0; i < size; ++i) {
+            for (int j = 0; j < size; ++j) {
+                double sum = 0.0;
+                for (int t = 0; t < size; ++t) {
+                    sum += static_cast<double>(l[static_cast<size_t>(i) * size + t]) * static_cast<double>(l[static_cast<size_t>(j) * size + t]);
+                }
+                if (std::abs(sum - static_cast<double>(spd[static_cast<size_t>(i) * size + j])) > 2e-3 * std::max(1.0, std::abs(sum))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // 96a206b95383: sharpenKernel only writes interior pixels, and sharpenImage never seeded the
+    // output, so the border held whatever the allocation contained. The border must be the input.
+    bool SharpenPreservesBorderPixels(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const size_t width = gen.Uniform<size_t>(3, 24);
+        const size_t height = gen.Uniform<size_t>(3, 24);
+        const size_t bytes = width * height * 3;
+        std::vector<uint8_t> input(bytes);
+        for (uint8_t& value : input) {
+            value = static_cast<uint8_t>(gen.Uniform<int>(0, 255));
+        }
+        cuda::memory::Buffer<uint8_t> d_input(bytes);
+        cuda::memory::Buffer<uint8_t> d_output(bytes);
+        d_input.copy_from(input.data(), input.size());
+        if (cudaMemset(d_output.data(), 0xFF, bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        sharpenImage(d_input.data(), d_output.data(), width, height, gen.UniformFloat<float>(0.5f, 2.5f));
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<uint8_t> output(bytes);
+        d_output.copy_to(output.data(), output.size());
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width; ++x) {
+                const bool border = x == 0 || x + 1 == width || y == 0 || y + 1 == height;
+                if (!border) {
+                    continue;
+                }
+                const size_t offset = (y * width + x) * 3;
+                if (output[offset] != input[offset] || output[offset + 1] != input[offset + 1] || output[offset + 2] != input[offset + 2]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // d7070ce00b7e: PositionalEncoding::forward() copied the encoding OVER the input, so the first
+    // row lost its embeddings and later batch rows got no encoding at all. Every position of every
+    // batch row must be input + encoding.
+    bool PositionalEncodingAddsPerBatchRow(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::neural::transformer::PositionalEncoding;
+        using cuda::neural::transformer::PositionalEncodingConfig;
+        PositionalEncodingConfig config;
+        config.type = cuda::neural::transformer::PositionalEncodingType::Sinusoidal;
+        config.max_seq_len = 64;
+        config.embed_dim = gen.Uniform<int>(2, 16);
+        const int embed = config.embed_dim;
+        const int batch = gen.Uniform<int>(1, 3);
+        const int seq = gen.Uniform<int>(1, 6);
+        const size_t total = static_cast<size_t>(batch) * seq * embed;
+        std::vector<float> input(total);
+        for (float& value : input) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        cuda::memory::Buffer<float> d_input(total);
+        cuda::memory::Buffer<float> d_output(total);
+        cuda::memory::Buffer<float> d_encoding(static_cast<size_t>(seq) * embed);
+        d_input.copy_from(input.data(), input.size());
+        PositionalEncoding encoding(config);
+        encoding.get_encoding(d_encoding.data(), seq);
+        encoding.forward(d_input.data(), d_output.data(), batch, seq, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<float> output(total);
+        std::vector<float> host_encoding(static_cast<size_t>(seq) * embed);
+        d_output.copy_to(output.data(), output.size());
+        d_encoding.copy_to(host_encoding.data(), host_encoding.size());
+        for (int b = 0; b < batch; ++b) {
+            for (int p = 0; p < seq; ++p) {
+                for (int d = 0; d < embed; ++d) {
+                    const size_t index = (static_cast<size_t>(b) * seq + p) * embed + d;
+                    const float expected = input[index] + host_encoding[static_cast<size_t>(p) * embed + d];
+                    if (std::abs(output[index] - expected) > 1e-5f * std::max(1.0f, std::abs(expected))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // 1aee1fffc72b: matmul_batch passed the address of the single A/B/C pointers to
+    // cublasSgemmBatched, which reads them as arrays of device pointers; for batch > 1 the slices
+    // were garbage. Every slice must equal the single matmul of that slice.
+    bool MatmulBatchMatchesPerSliceMatmul(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int batch = gen.Uniform<int>(2, 4);
+        const int m = gen.Uniform<int>(2, 4);
+        const int n = gen.Uniform<int>(2, 4);
+        const int k = gen.Uniform<int>(2, 4);
+        std::vector<float> a(static_cast<size_t>(batch) * m * k);
+        std::vector<float> b(static_cast<size_t>(batch) * k * n);
+        for (float& value : a) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        for (float& value : b) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        cuda::memory::Buffer<float> d_a(a.size());
+        cuda::memory::Buffer<float> d_b(b.size());
+        cuda::memory::Buffer<float> d_c(static_cast<size_t>(batch) * m * n);
+        d_a.copy_from(a.data(), a.size());
+        d_b.copy_from(b.data(), b.size());
+        cuda::neural::matmul_batch(d_a.data(), d_b.data(), d_c.data(), batch, m, n, k);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<float> actual(static_cast<size_t>(batch) * m * n);
+        d_c.copy_to(actual.data(), actual.size());
+        for (int slice = 0; slice < batch; ++slice) {
+            for (int i = 0; i < m; ++i) {
+                for (int j = 0; j < n; ++j) {
+                    double expected = 0.0;
+                    for (int p = 0; p < k; ++p) {
+                        const size_t a_index = (static_cast<size_t>(slice) * m + i) * k + p;
+                        const size_t b_index = (static_cast<size_t>(slice) * k + p) * n + j;
+                        expected += static_cast<double>(a[a_index]) * static_cast<double>(b[b_index]);
+                    }
+                    const float value = actual[(static_cast<size_t>(slice) * m + i) * n + j];
+                    if (std::abs(static_cast<double>(value) - expected) > 1e-4 * std::max(1.0, std::abs(expected))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // ee93c3bda24a: the samplers accepted configurations they could not honour -- TopKSampler(0)
+    // returned an empty list from a successful sample(), and TopPSampler accepted 0, 1.5 and NaN
+    // and returned token 0 as if it had sampled. Impossible configurations must be refused.
+    bool BeamSamplersRejectImpossibleConfigs(RandomGenerator& gen) {
+        const auto rejects_top_k = [](int k) {
+            try {
+                cuda::inference::TopKSampler sampler(k);
+                (void)sampler;
+            } catch (const std::invalid_argument&) {
+                return true;
+            } catch (...) {}
+            return false;
+        };
+        if (!rejects_top_k(0) || !rejects_top_k(-gen.Uniform<int>(1, 8))) {
+            return false;
+        }
+        const auto rejects_top_p = [](float p) {
+            try {
+                cuda::inference::TopPSampler sampler(p);
+                (void)sampler;
+            } catch (const std::invalid_argument&) {
+                return true;
+            } catch (...) {}
+            return false;
+        };
+        if (!rejects_top_p(0.0f) || !rejects_top_p(-0.5f) || !rejects_top_p(1.5f) || !rejects_top_p(std::numeric_limits<float>::quiet_NaN())) {
+            return false;
+        }
+
+        const int vocabulary = gen.Uniform<int>(2, 12);
+        std::vector<float> logits(static_cast<size_t>(vocabulary));
+        for (float& value : logits) {
+            value = gen.UniformFloat<float>(-3.0f, 3.0f);
+        }
+        const int k = gen.Uniform<int>(1, vocabulary);
+        cuda::inference::TopKSampler sampler(k);
+        const std::vector<std::pair<int, float>> pairs = sampler.sample(logits.data(), vocabulary, gen.UniformFloat<float>(0.2f, 2.0f), gen.Uniform<uint64_t>(0, 1000000));
+        if (pairs.size() != static_cast<size_t>(std::min(k, vocabulary))) {
+            return false;
+        }
+        double total = 0.0;
+        for (const auto& [token, probability] : pairs) {
+            if (token < 0 || token >= vocabulary || !std::isfinite(probability) || probability < 0.0f || probability > 1.0f) {
+                return false;
+            }
+            total += probability;
+        }
+        return total <= 1.0 + 1e-3 && total > 0.0;
+    }
+
+    // ecbcf713cd35: cross_entropy_loss_device() used the target as a direct index with no range
+    // check, so an out-of-range target returned a plausible loss from beyond the row. The device
+    // entry point must reject the same inputs the host entry point rejects.
+    bool DeviceLossRejectsOutOfRangeTargets(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int batch = gen.Uniform<int>(2, 6);
+        const int classes = gen.Uniform<int>(2, 6);
+        std::vector<float> logits(static_cast<size_t>(batch) * classes);
+        for (float& value : logits) {
+            value = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        std::vector<int> targets(static_cast<size_t>(batch));
+        for (int& target : targets) {
+            target = gen.Uniform<int>(0, classes - 1);
+        }
+        const int bad_index = gen.Uniform<int>(0, batch - 1);
+        targets[static_cast<size_t>(bad_index)] = gen.Uniform<int>(0, 1) == 0 ? -gen.Uniform<int>(1, 4) : classes + gen.Uniform<int>(0, 4);
+        cuda::memory::Buffer<float> d_logits(logits.size());
+        cuda::memory::Buffer<int> d_targets(targets.size());
+        cuda::memory::Buffer<float> d_loss(1);
+        d_logits.copy_from(logits.data(), logits.size());
+        d_targets.copy_from(targets.data(), targets.size());
+        try {
+            cuda::neural::loss::cross_entropy_loss_device(d_logits.data(), d_targets.data(), d_loss.data(), batch, classes, cuda::neural::loss::CrossEntropyConfig {}, nullptr);
+        } catch (const std::invalid_argument&) {
+            (void)cudaGetLastError();
+            return true;
+        } catch (...) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        (void)cudaGetLastError();
+        return false;
+    }
+
+    // 152157f4da19: the Sobel kernel's grid rounds the image up to whole 16x16 blocks, and its
+    // boundary branch wrote through an index built from x and y without rejecting threads outside
+    // the image. The overrun lands in the allocation's padding, where cudaGetLastError cannot see
+    // it, so this property gives the output a canary tail and checks that it stays untouched.
+    bool SobelStaysInsideItsOutput(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const size_t width = gen.Uniform<size_t>(2, 15);
+        const size_t height = gen.Uniform<size_t>(2, 15);
+        const size_t image_bytes = width * height * 3;
+        const size_t grid_x = (width + 15) / 16;
+        const size_t grid_y = (height + 15) / 16;
+        const size_t highest_write = ((grid_y * 16 - 1) * width + grid_x * 16 - 1) * 3 + 2;
+        const size_t allocation = std::max(image_bytes, highest_write + 1) + 64;
+        std::vector<uint8_t> input(image_bytes);
+        for (uint8_t& value : input) {
+            value = static_cast<uint8_t>(gen.Uniform<int>(0, 255));
+        }
+        cuda::memory::Buffer<uint8_t> d_input(image_bytes);
+        cuda::memory::Buffer<uint8_t> d_output(allocation);
+        d_input.copy_from(input.data(), input.size());
+        if (cudaMemset(d_output.data(), 0xAB, allocation) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        sobelEdgeDetection(d_input.data(), d_output.data(), width, height, 30.0f);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<uint8_t> output(allocation);
+        d_output.copy_to(output.data(), output.size());
+        for (size_t i = image_bytes; i < allocation; ++i) {
+            if (output[i] != 0xAB) {
+                return false;
+            }
+        }
+        // The in-image border is black; a thread outside the image must not have written it.
+        for (size_t x = 0; x < width; ++x) {
+            if (output[(width * 0 + x) * 3] != 0 || output[(width * (height - 1) + x) * 3] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 5d664aec1d8c: FileStorageBackend::remove() called fs::remove() on a checkpoint DIRECTORY,
+    // which throws "Directory not empty"; saving past max_checkpoints_to_keep therefore threw and
+    // left every checkpoint on disk. Rotation must delete the oldest directory and keep the newest.
+    bool CheckpointRotationDeletesOldDirectories(RandomGenerator& gen) {
+        const ScopedTempDir temp;
+        auto backend = std::make_shared<nova::checkpoint::FileStorageBackend>(temp.path.string());
+        nova::checkpoint::CheckpointManager& manager = nova::checkpoint::CheckpointManager::instance();
+        manager.initialize(backend, nullptr);
+        const int keep = gen.Uniform<int>(2, 3);
+        manager.set_max_checkpoints_to_keep(keep);
+        const int base = gen.Uniform<int>(1, 1000);
+        const int saves = keep + gen.Uniform<int>(1, 3);
+        const std::map<std::string, std::vector<float>> model {{"w0", {1.5f, -2.25f}}};
+        const std::map<std::string, std::vector<float>> optimizer {{"m0", {0.5f}}};
+        try {
+            for (int i = 0; i < saves; ++i) {
+                manager.save_checkpoint(base + i, model, optimizer);
+            }
+        } catch (...) {
+            return false;
+        }
+        const auto checkpoint_count = [&] {
+            size_t count = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(temp.path)) {
+                if (entry.is_directory() && entry.path().filename().string().rfind("ckpt_", 0) == 0) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+        if (checkpoint_count() != static_cast<size_t>(keep)) {
+            return false;
+        }
+        if (!std::filesystem::exists(temp.path / ("ckpt_" + std::to_string(base + saves - 1)))) {
+            return false;
+        }
+        return !std::filesystem::exists(temp.path / ("ckpt_" + std::to_string(base)));
+    }
+
+    // 14daf8ce83c5: MessagePassing indexed node_features with the graph's column index without
+    // checking it, so a graph whose entry points past num_rows() read past the caller's buffer. A
+    // column that names no node must be rejected instead.
+    bool MessagePassingRejectsColumnsPastTheNodes(RandomGenerator& gen) {
+        using nova::gnn::MessagePassing;
+        using nova::sparse::SparseMatrixCSR;
+        const int nodes = gen.Uniform<int>(2, 5);
+        std::vector<float> values;
+        std::vector<int> row_offsets;
+        std::vector<int> columns;
+        row_offsets.push_back(0);
+        for (int node = 0; node < nodes; ++node) {
+            values.push_back(1.0f);
+            columns.push_back(node == 0 ? nodes + gen.Uniform<int>(1, 4) : gen.Uniform<int>(0, nodes - 1));
+            row_offsets.push_back(static_cast<int>(values.size()));
+        }
+        const SparseMatrixCSR<float> graph(values, row_offsets, columns, nodes, nodes);
+        std::vector<float> features(static_cast<size_t>(nodes));
+        std::vector<float> output(static_cast<size_t>(nodes), 0.0f);
+        for (float& value : features) {
+            value = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        MessagePassing passing;
+        try {
+            passing.forward(graph, features.data(), output.data());
+        } catch (const std::out_of_range&) {
+            return true;
+        } catch (...) {
+            return false;
+        }
+        return false;
+    }
+
+    // ff845c47078b: a child timeout_context ignored its parent unless its own timeout was zero, so
+    // a child asking for longer than the parent had left outlived the operation it belonged to.
+    // The effective deadline must be min(parent's remaining, child's own timeout).
+    bool TimeoutChildIsCappedByItsParent(RandomGenerator& gen) {
+        using namespace nova::error;
+        const auto parent_timeout = std::chrono::milliseconds(gen.Uniform<int>(40, 120));
+        timeout_context parent(nullptr, parent_timeout, "prop-timeout-parent");
+        const auto parent_limited = parent.remaining();
+        if (parent_limited <= std::chrono::milliseconds::zero()) {
+            return true;
+        }
+        timeout_context child(&parent, std::chrono::milliseconds(gen.Uniform<int>(2000, 6000)), "prop-timeout-child");
+        if (!child.is_tracked() || child.remaining() > parent_limited + std::chrono::milliseconds(10)) {
+            return false;
+        }
+
+        // A zero timeout still means "everything the parent has left".
+        timeout_context inherited(&parent, std::chrono::milliseconds::zero(), "prop-timeout-inherited");
+        if (!inherited.is_tracked() || inherited.remaining() > parent_limited + std::chrono::milliseconds(10)) {
+            return false;
+        }
+
+        // A child's own shorter timeout still wins.
+        const auto short_timeout = std::chrono::milliseconds(std::max<int>(5, parent_timeout.count() / 4));
+        timeout_context shorter(&parent, short_timeout, "prop-timeout-shorter");
+        return shorter.is_tracked() && shorter.remaining() <= short_timeout + std::chrono::milliseconds(10);
+    }
+
+    // 7062a7de1df1: record_kernel() ignored cudaEventElapsedTime's failure and recorded 0 ms,
+    // hiding a measurement that never happened. An invalid event handle must be reported.
+    bool KernelStatsReportsElapsedFailure(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::observability::KernelStatsCollector collector;
+        try {
+            collector.record_kernel("prop-elapsed-failure", nullptr, nullptr, 1, 1);
+        } catch (...) {
+            (void)cudaGetLastError();
+            collector.clear();
+            return true;
+        }
+        (void)cudaGetLastError();
+        collector.clear();
+        return false;
+    }
+
+    float PropertyConstantTwo(float) {
+        return 2.0f;
+    }
+
+    float PropertyConstantThree(float) {
+        return 3.0f;
+    }
+
+    float PropertyConstantFive(float) {
+        return 5.0f;
+    }
+
+    // 8638fcc28a24: monte_carlo_integration() never called func -- it filled its sample buffer with
+    // uniforms in [0,1) and every integrand "integrated" to ~(b-a)/2. A constant integrand has a
+    // closed-form answer that does not depend on the sampling, which discriminates the two bodies.
+    bool MonteCarloEvaluatesItsIntegrand(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        float (*func)(float) = nullptr;
+        float constant = 0.0f;
+        switch (gen.Uniform<int>(0, 2)) {
+            case 0:
+                func = PropertyConstantTwo;
+                constant = 2.0f;
+                break;
+            case 1:
+                func = PropertyConstantThree;
+                constant = 3.0f;
+                break;
+            default:
+                func = PropertyConstantFive;
+                constant = 5.0f;
+                break;
+        }
+        const float a = gen.UniformFloat<float>(-2.0f, 2.0f);
+        const float width = gen.UniformFloat<float>(0.5f, 3.0f);
+        const float b = a + width;
+        const cuda::numeric::MonteCarloResult result = cuda::numeric::monte_carlo_integration(func, a, b, gen.Uniform<size_t>(1000, 4000));
+        const double expected = static_cast<double>(constant) * width;
+        return std::isfinite(result.mean) && std::abs(static_cast<double>(result.mean) - expected) <= 0.02 * std::max(1.0, std::abs(expected));
+    }
+
+    // 9cb64aee3ff1: MemoryPool::clear() threw on the first failing cudaFree and left every later
+    // block counted while unreleased. It must walk the whole list, clear the bookkeeping, and then
+    // report the first error.
+    bool PoolClearReleasesEveryBlockOnFailure(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::memory::MemoryPool::Config config;
+        config.block_size = 1024;
+        config.max_blocks = 4;
+        config.preallocate = false;
+        cuda::memory::MemoryPool pool(config);
+        const size_t first = gen.Uniform<size_t>(600, 900);
+        const size_t second = gen.Uniform<size_t>(600, 900);
+        if (pool.allocate(first) == nullptr || pool.allocate(second) == nullptr) {
+            return false;
+        }
+        if (pool.num_allocations() != 2 || pool.num_blocks() < 2) {
+            return false;
+        }
+        bool threw = false;
+        {
+            FailFrees arm(1);
+            try {
+                pool.clear();
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const bool released = pool.num_allocations() == 0 && pool.total_allocated() == 0 && pool.total_available() == 0;
+        (void)cudaGetLastError();
+        return threw && released;
+    }
+
+    // 72516f5fcc17: SoftmaxResult's constructor allocated its host array with new[] and then its
+    // device buffer with cudaMalloc, with no owner for either when the second failed. The host
+    // array must be released when the device allocation throws.
+    bool SoftmaxResultCtorReleasesItsHostArray(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int outer = gen.Uniform<int>(2, 8);
+        const int inner = gen.Uniform<int>(2, 8);
+        bool threw = false;
+        cuda_test::reset_live_host_allocation_count();
+        {
+            FailAllocations arm(0);
+            try {
+                cuda::neural::SoftmaxResult result(outer, inner);
+                (void)result;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_host_allocation_count();
+        cuda_test::reset_live_host_allocation_count();
+        (void)cudaGetLastError();
+        return threw && live == 0;
+    }
+
+    // 9693d6a63451: sort_by_key() sorted the whole buffer globally and ignored segment_ids, so
+    // elements crossed segment boundaries and the ids no longer described the keys. Every segment
+    // must be sorted independently, with the ids carried with their keys.
+    bool SegmentedSortStaysWithinSegments(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const size_t count = gen.Uniform<size_t>(6, 48);
+        const int num_segments = gen.Uniform<int>(2, 4);
+        std::vector<int> keys(count);
+        std::vector<int> segments(count);
+        size_t position = 0;
+        for (int segment = 0; segment < num_segments && position < count; ++segment) {
+            const size_t remaining = count - position;
+            const size_t left = static_cast<size_t>(num_segments - segment);
+            const size_t take = std::min(remaining - (left - 1), static_cast<size_t>(gen.Uniform<int>(1, 6)));
+            for (size_t i = 0; i < take; ++i) {
+                keys[position] = gen.Uniform<int>(-1000, 1000);
+                segments[position] = segment;
+                ++position;
+            }
+        }
+        while (position < count) {
+            keys[position] = gen.Uniform<int>(-1000, 1000);
+            segments[position] = num_segments - 1;
+            ++position;
+        }
+        cuda::memory::Buffer<int> d_keys(count);
+        cuda::memory::Buffer<int> d_segments(count);
+        cuda::memory::Buffer<int> d_out_keys(count);
+        cuda::memory::Buffer<int> d_out_segments(count);
+        d_keys.copy_from(keys.data(), count);
+        d_segments.copy_from(segments.data(), count);
+        cuda::algo::segmented::sort_by_key<int>(d_keys.data(), d_segments.data(), d_out_keys.data(), d_out_segments.data(), count, static_cast<size_t>(num_segments), nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<int> actual_keys(count);
+        std::vector<int> actual_segments(count);
+        d_out_keys.copy_to(actual_keys.data(), count);
+        d_out_segments.copy_to(actual_segments.data(), count);
+        size_t begin = 0;
+        while (begin < count) {
+            size_t end = begin + 1;
+            while (end < count && segments[end] == segments[begin]) {
+                ++end;
+            }
+            std::vector<int> expected(keys.begin() + static_cast<std::ptrdiff_t>(begin), keys.begin() + static_cast<std::ptrdiff_t>(end));
+            std::sort(expected.begin(), expected.end());
+            for (size_t i = begin; i < end; ++i) {
+                if (actual_keys[i] != expected[i - begin] || actual_segments[i] != segments[begin]) {
+                    return false;
+                }
+            }
+            begin = end;
+        }
+        return true;
+    }
+
+    // 2befaba08018: bfs() ran exactly one level, so nodes at depth 2 or more stayed unreachable.
+    // The distances must equal a host breadth-first traversal from the same source.
+    bool BfsReachesEveryDepth(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int num_vertices = gen.Uniform<int>(4, 12);
+        std::vector<std::vector<int>> adjacency(static_cast<size_t>(num_vertices));
+        for (int vertex = 0; vertex < num_vertices; ++vertex) {
+            const int degree = gen.Uniform<int>(0, 2);
+            for (int edge = 0; edge < degree; ++edge) {
+                adjacency[static_cast<size_t>(vertex)].push_back(gen.Uniform<int>(0, num_vertices - 1));
+            }
+        }
+        // A chain through the first four vertices guarantees depth 3, so a BFS that only
+        // runs one level cannot pass by accident on a shallow random graph.
+        adjacency[0].push_back(1);
+        adjacency[1].push_back(2);
+        adjacency[2].push_back(3);
+        std::unique_ptr<cuda::graph::CSRGraph> graph = cuda::graph::create_csr_from_adjacency(adjacency);
+        if (graph == nullptr) {
+            return false;
+        }
+        graph->upload();
+        const cuda::graph::BFSResult result = cuda::graph::bfs(*graph, 0);
+
+        std::vector<int> expected(static_cast<size_t>(num_vertices), -1);
+        std::queue<int> frontier;
+        expected[0] = 0;
+        frontier.push(0);
+        while (!frontier.empty()) {
+            const int vertex = frontier.front();
+            frontier.pop();
+            for (int neighbor : adjacency[static_cast<size_t>(vertex)]) {
+                if (expected[static_cast<size_t>(neighbor)] < 0) {
+                    expected[static_cast<size_t>(neighbor)] = expected[static_cast<size_t>(vertex)] + 1;
+                    frontier.push(neighbor);
+                }
+            }
+        }
+        int expected_visited = 0;
+        int expected_max = 0;
+        for (int distance : expected) {
+            if (distance >= 0) {
+                ++expected_visited;
+                expected_max = std::max(expected_max, distance);
+            }
+        }
+        for (int vertex = 0; vertex < num_vertices; ++vertex) {
+            if (result.distances[vertex] != expected[static_cast<size_t>(vertex)]) {
+                return false;
+            }
+        }
+        return result.visited_count == expected_visited && result.max_distance == expected_max;
+    }
+
+    // 2e137154c550: BiCGSTAB deviated from van der Vorst's iteration in three places -- alpha
+    // divided by <p, A p>, the x update dropped the alpha * p term, and the p update used A s in
+    // place of A p. The solver must converge on an SPD system to the true solution.
+    bool BicgstabUsesTheReferenceIteration(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int n = gen.Uniform<int>(3, 8);
+        std::vector<float> values;
+        std::vector<int> row_offsets(static_cast<size_t>(n) + 1);
+        std::vector<int> columns;
+        std::vector<float> diagonal(static_cast<size_t>(n));
+        std::vector<float> lower(static_cast<size_t>(n));
+        std::vector<float> upper(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            diagonal[static_cast<size_t>(i)] = gen.UniformFloat<float>(4.0f, 8.0f);
+            lower[static_cast<size_t>(i)] = -gen.UniformFloat<float>(0.1f, 1.5f);
+            upper[static_cast<size_t>(i)] = -gen.UniformFloat<float>(0.1f, 1.5f);
+        }
+        for (int i = 0; i < n; ++i) {
+            row_offsets[static_cast<size_t>(i)] = static_cast<int>(values.size());
+            if (i > 0) {
+                values.push_back(lower[static_cast<size_t>(i - 1)]);
+                columns.push_back(i - 1);
+            }
+            values.push_back(diagonal[static_cast<size_t>(i)]);
+            columns.push_back(i);
+            if (i + 1 < n) {
+                values.push_back(upper[static_cast<size_t>(i)]);
+                columns.push_back(i + 1);
+            }
+        }
+        row_offsets[static_cast<size_t>(n)] = static_cast<int>(values.size());
+        const nova::sparse::SparseMatrix<float> matrix = nova::sparse::SparseMatrix<float>::FromHostData(values, row_offsets, columns, n, n);
+
+        std::vector<float> expected(static_cast<size_t>(n));
+        for (float& value : expected) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        std::vector<float> rhs(static_cast<size_t>(n), 0.0f);
+        for (int i = 0; i < n; ++i) {
+            float value = diagonal[static_cast<size_t>(i)] * expected[static_cast<size_t>(i)];
+            if (i > 0) {
+                value += lower[static_cast<size_t>(i - 1)] * expected[static_cast<size_t>(i - 1)];
+            }
+            if (i + 1 < n) {
+                value += upper[static_cast<size_t>(i)] * expected[static_cast<size_t>(i + 1)];
+            }
+            rhs[static_cast<size_t>(i)] = value;
+        }
+        nova::sparse::SolverConfig<float> config;
+        config.relative_tolerance = 1e-6f;
+        config.max_iterations = gen.Uniform<int>(100, 300);
+        nova::sparse::BiCGSTAB<float> solver(config);
+        std::vector<float> x(static_cast<size_t>(n), 0.0f);
+        const nova::sparse::SolverResult<float> result = solver.solve(matrix, rhs.data(), x.data());
+        if (!result.converged) {
+            return false;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (std::abs(x[static_cast<size_t>(i)] - expected[static_cast<size_t>(i)]) > 1e-3f * (1.0f + std::abs(expected[static_cast<size_t>(i)]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // c57854422982: float_to_fp8() returned positive zero for every zero, dropping the sign
+    // bit of -0.0. The conversion must keep it for both FP8 formats.
+    bool Fp8NegativeZeroKeepsItsSign(RandomGenerator& gen) {
+        const auto negative_zero = std::copysign(0.0f, -1.0f);
+        if (gen.Uniform<int>(0, 1) == 0) {
+            const nova::quantize::FP8E4M3 encoded(negative_zero);
+            const float decoded = static_cast<float>(encoded);
+            return encoded.to_bits() == 0x80 && nova::quantize::FP8E4M3(0.0f).to_bits() == 0x00 && decoded == 0.0f && std::signbit(decoded);
+        }
+        const nova::quantize::FP8E5M2 encoded(negative_zero);
+        const float decoded = static_cast<float>(encoded);
+        return encoded.to_bits() == 0x80 && nova::quantize::FP8E5M2(0.0f).to_bits() == 0x00 && decoded == 0.0f && std::signbit(decoded);
+    }
+
+    // c4497e2ec8b5: BVHNode::is_leaf() read a union word that is a child index on every internal
+    // node, so every internal node claimed to be a leaf and the tree was never descended past its
+    // root; a ray that hit box 0 reported another primitive after a single test. The nearest hit
+    // must match a brute-force walk of the primitive bounds.
+    bool BvhDescendsPastItsRoot(RandomGenerator& gen) {
+        using namespace cuda::raytrace;
+        const size_t num_boxes = gen.Uniform<size_t>(3, 8);
+        std::vector<AABB> bounds;
+        bounds.reserve(num_boxes);
+        for (size_t i = 0; i < num_boxes; ++i) {
+            const float start = static_cast<float>(i) * 10.0f;
+            bounds.emplace_back(Vec3(start, -0.5f, -0.5f), Vec3(start + 5.0f, 0.5f, 0.5f));
+        }
+        const size_t max_nodes = num_boxes * 2 + 8;
+        std::vector<BVHNode> nodes(max_nodes);
+        std::vector<uint32_t> indices(num_boxes);
+        const size_t num_nodes = build_bvh(bounds.data(), num_boxes, nodes.data(), indices.data(), max_nodes);
+        if (num_nodes == 0 || num_nodes > max_nodes) {
+            return false;
+        }
+        const float y = gen.UniformFloat<float>(-0.3f, 0.3f);
+        const float z = gen.UniformFloat<float>(-0.3f, 0.3f);
+        const Ray ray(Vec3(-5.0f, y, z), Vec3(1.0f, 0.0f, 0.0f));
+        const BVHTraversalResult hit = traverse_bvh(ray, nodes.data(), num_nodes, bounds.data(), indices.data());
+        if (!hit.hit || hit.prim_idx != 0 || std::abs(hit.t - 5.0f) > 1e-3f) {
+            return false;
+        }
+        // A ray above every box must miss; the root's own bound is not a primitive.
+        const Ray miss(Vec3(-5.0f, 2.0f, 0.0f), Vec3(1.0f, 0.0f, 0.0f));
+        const BVHTraversalResult missed = traverse_bvh(miss, nodes.data(), num_nodes, bounds.data(), indices.data());
+        return !missed.hit;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -9577,6 +10750,32 @@ namespace {
          SyncBatchNormReleasesItsDeviceBuffersWhenHostScratchFails,
          "a3a75f15f326",
          10},
+        {"PROP-GEMM-ROW-MAJOR-LAYOUT", "matrixMultiply computes the row-major product in both precisions", GemmRowMajorProductMatchesHostReference, "278facad10dd", 10},
+        {"PROP-CSR-TRANSPOSE-EDGE-SOURCE", "csr_mv_transpose reads x at the edge's source row", CsrTransposeUsesTheEdgeSource, "02e99bb37c39", 30},
+        {"PROP-SVD-CONDITION-AND-RANK", "a singular SVD reports infinity and its numerical rank", SvdConditionAndRankReflectTheSpectrum, "90c1aa2e7612", 12},
+        {"PROP-FUSION-SOFTMAX-ROWSUM", "the fused layernorm+softmax rows sum to one", FusedLayernormSoftmaxRowsSumToOne, "117032a5ba7a", 20},
+        {"PROP-TOPK-SELECTS-FULL-INPUT", "select_top_k selects from the whole input", TopKSelectsFromTheWholeInput, "6a8bc0e8220f", 20},
+        {"PROP-FFT-CONV-MATCHES-DIRECT", "fft_convolution equals the direct linear convolution", FftConvolutionMatchesDirectConvolution, "5efcdb90a1a7", 20},
+        {"PROP-SSSP-REPORTED-STATS", "SSSP reports its real iterations and negative cycles", SsspReportsRealRunStatistics, "30a8cac4c364", 20},
+        {"PROP-LINALG-ROW-MAJOR-FACTORS", "QR and Cholesky factor the row-major input", LinalgFactorsUseTheRowMajorInput, "3d8c13113dd8", 10},
+        {"PROP-SHARPEN-PRESERVES-BORDER", "sharpenImage leaves the image border unmodified", SharpenPreservesBorderPixels, "96a206b95383", 20},
+        {"PROP-POSENC-ADDS-PER-BATCH-ROW", "PositionalEncoding adds the encoding to every batch row", PositionalEncodingAddsPerBatchRow, "d7070ce00b7e", 20},
+        {"PROP-MATMUL-BATCH-STRIDED", "matmul_batch matches the per-slice matmul", MatmulBatchMatchesPerSliceMatmul, "1aee1fffc72b", 10},
+        {"PROP-BEAM-SAMPLERS-REJECT-CONFIG", "the samplers refuse impossible configurations", BeamSamplersRejectImpossibleConfigs, "ee93c3bda24a", 20},
+        {"PROP-LOSS-REJECTS-BAD-TARGET", "device cross-entropy rejects an out-of-range target", DeviceLossRejectsOutOfRangeTargets, "ecbcf713cd35", 20},
+        {"PROP-SOBEL-STAYS-INSIDE-OUTPUT", "sobelEdgeDetection writes only inside the image", SobelStaysInsideItsOutput, "152157f4da19", 20},
+        {"PROP-CKPT-ROTATION-REMOVES-DIR", "checkpoint rotation deletes the oldest directory", CheckpointRotationDeletesOldDirectories, "5d664aec1d8c", 6},
+        {"PROP-MSGPASS-REJECTS-BAD-COLUMN", "MessagePassing rejects a column that names no node", MessagePassingRejectsColumnsPastTheNodes, "14daf8ce83c5", 30},
+        {"PROP-TIMEOUT-CHILD-CAPPED-BY-PARENT", "a child timeout is capped by its parent's remaining time", TimeoutChildIsCappedByItsParent, "ff845c47078b", 10},
+        {"PROP-KERNEL-STATS-ELAPSED-FAILURE", "record_kernel reports a failed elapsed-time query", KernelStatsReportsElapsedFailure, "7062a7de1df1", 20},
+        {"PROP-MONTE-CARLO-INTEGRAND", "monte_carlo_integration evaluates its integrand", MonteCarloEvaluatesItsIntegrand, "8638fcc28a24", 10},
+        {"PROP-POOL-CLEAR-RELEASES-ALL", "clear() releases every block before reporting the first error", PoolClearReleasesEveryBlockOnFailure, "9cb64aee3ff1", 10},
+        {"PROP-SOFTMAX-CTOR-RELEASES-HOST", "a failed device allocation releases the host array", SoftmaxResultCtorReleasesItsHostArray, "72516f5fcc17", 10},
+        {"PROP-SEGSORT-STAYS-IN-SEGMENTS", "sort_by_key sorts each segment independently", SegmentedSortStaysWithinSegments, "9693d6a63451", 20},
+        {"PROP-BFS-REACHES-EVERY-DEPTH", "bfs distances match a host breadth-first traversal", BfsReachesEveryDepth, "2befaba08018", 20},
+        {"PROP-BVH-DESCENDS-PAST-ROOT", "traverse_bvh finds the nearest box through the tree", BvhDescendsPastItsRoot, "c4497e2ec8b5", 30},
+        {"PROP-BICGSTAB-REFERENCE-ITERATION", "BiCGSTAB solves an SPD system to the true solution", BicgstabUsesTheReferenceIteration, "2e137154c550", 10},
+        {"PROP-FP8-NEGATIVE-ZERO-SIGN", "FP8 conversion keeps the sign of negative zero", Fp8NegativeZeroKeepsItsSign, "c57854422982", 50},
     };
 
     struct ManifestRow {
