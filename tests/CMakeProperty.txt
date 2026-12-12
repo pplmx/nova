@@ -64,15 +64,34 @@ add_custom_target(run_property_tests
 # same custom-main convention as the three suites above.
 add_executable(property_fixes
     ${PROPERTY_TESTS_DIR}/fix_properties.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cuda_alloc_injection.cpp
 )
 target_link_libraries(property_fixes PRIVATE cuda_impl CUDA::cudart)
 target_include_directories(property_fixes PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${PROPERTY_TESTS_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}
 )
 target_compile_options(property_fixes PRIVATE -std=c++23)
 target_compile_definitions(property_fixes PRIVATE
     NOVA_FIX_MANIFEST_PATH="${PROPERTY_TESTS_DIR}/fix_manifest.tsv"
+)
+
+# The ownership and error-propagation properties need to make a specific CUDA allocation, event
+# or copy fail; tests/cuda_alloc_injection.h provides that through --wrap, same as nova-tests.
+# The wrapper is inert until a property calls one of its fail_* functions, and the shipped
+# libraries are built without these flags.
+target_link_options(property_fixes PRIVATE
+    "LINKER:--wrap=cudaMalloc"
+    "LINKER:--wrap=cudaEventCreate"
+    "LINKER:--wrap=cudaEventDestroy"
+    "LINKER:--wrap=cudaFree"
+    "LINKER:--wrap=cudaStreamCreate"
+    "LINKER:--wrap=cudaStreamDestroy"
+    "LINKER:--wrap=cudaMallocAsync"
+    "LINKER:--wrap=cudaFreeAsync"
+    "LINKER:--wrap=cudaMemsetAsync"
+    "LINKER:--wrap=cudaMemcpyAsync"
 )
 add_test(NAME property_fixes COMMAND property_fixes)
 
