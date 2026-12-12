@@ -24,11 +24,14 @@ from formal import (
     int8_quant,
     kv_cache,
     memory_pool,
+    nccl_topology,
     ownership,
+    pipeline,
     pool_lifecycle,
     preemption,
     retry,
     streaming_cache,
+    timeline,
     timeout_ctx,
 )
 from formal.bmc import Check
@@ -46,6 +49,9 @@ MODULES = (
     ownership,
     fp8,
     int8_quant,
+    pipeline,
+    nccl_topology,
+    timeline,
 )
 
 SHORT_COMPONENT = {
@@ -63,6 +69,9 @@ SHORT_COMPONENT = {
     "memory/unique_ptr": "memory/unique",
     "quantize/FP8": "quantize/fp8",
     "quantize/INT8": "quantize/int8",
+    "pipeline/PipelineScheduler": "pipeline",
+    "distributed/NCCL+topology": "nccl/topology",
+    "observability/Timeline": "observability/timeline",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
