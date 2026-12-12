@@ -1,0 +1,28 @@
+[project]
+name = "nova-formal"
+version = "0.1.0"
+description = "Bounded model checking of implicit invariants in Nova CUDA runtime state machines"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "z3-solver>=4.15",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17",
+    "ty>=1.1",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ty.environment]
+python-version = "3.12"
