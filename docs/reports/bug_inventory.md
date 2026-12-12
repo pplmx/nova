@@ -104,15 +104,15 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **128 of 467** product defects (128 of the 565 fix commits):
+`executable_test` is currently filled for **152 of 467** product defects (152 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 128
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 337-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 152
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 315-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
-131 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
+155 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
 (3), accounting (1) and input guards (2); the 16 added in the third batch cover state machines and
 lifecycle (timeout scoped operation, notify-once, degrade reset, registry reset), accounting and
 units (pool cap, compression stats, bandwidth peaks, trace metadata), numeric formulas (natural
@@ -132,7 +132,10 @@ trace parsers, the graph executor, autotuner, roofline, CSR, MemoryPool,
 calibrator, interpolation, histogram and the CUDA error guard. The 26 added in the
 eighth batch cover preemption/optimizer/occupancy guards, loss and interpolation
 validation, fusion/topology/CSV/unit accounting, TP profiler geometry, static
-batching, dashboard counts and timeout-config snapshot semantics. Each was
+batching, dashboard counts and timeout-config snapshot semantics. The 24 added in the
+ninth batch are mostly ownership/unwind properties (scratch, events, buffers, move and
+clear state, a deadlock watchdog) plus FlashAttention/fusion/SVD/JSON/CSV/edge-list
+semantics. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
 expression where a later refactor had rewritten it) and rebuilding, not only by passing on HEAD.
 
