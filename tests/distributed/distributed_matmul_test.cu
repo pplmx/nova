@@ -88,13 +88,6 @@ namespace {
             }
         }
 
-        // Fill buffer with sequential values starting from offset
-        static void fill_sequential(float* data, size_t count, float start = 0.0f) {
-            for (size_t i = 0; i < count; ++i) {
-                data[i] = start + static_cast<float>(i);
-            }
-        }
-
         // Fill buffer with constant value
         static void fill_constant(float* data, size_t count, float value) {
             for (size_t i = 0; i < count; ++i) {

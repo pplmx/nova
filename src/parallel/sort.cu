@@ -37,18 +37,6 @@ namespace cuda::parallel {
         }
 
         template <typename T>
-        __device__ void bitonicCompare(T* data, size_t i, size_t j, bool ascending) {
-            size_t ixj = i ^ j;
-            if (ixj > i && ixj < blockDim.x * gridDim.x) {
-                if ((data[i] > data[ixj]) == ascending) {
-                    T temp = data[i];
-                    data[i] = data[ixj];
-                    data[ixj] = temp;
-                }
-            }
-        }
-
-        template <typename T>
         __global__ void bitonicSortKernel(T* data, size_t size, int k, int j) {
             size_t i = blockIdx.x * blockDim.x + threadIdx.x;
             size_t ixj = i ^ j;

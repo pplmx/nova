@@ -13,7 +13,6 @@ protected:
         }
     }
 
-    static constexpr float TOLERANCE = 1e-3f;
     static constexpr size_t FFT_SIZE = 256;
 };
 

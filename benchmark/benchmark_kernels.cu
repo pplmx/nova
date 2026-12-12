@@ -32,13 +32,6 @@ namespace {
         }
     }
 
-    __global__ void scale_kernel(float* data, size_t n, float scale) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx < n) {
-            data[idx] *= scale;
-        }
-    }
-
     float* allocate_device(size_t size) {
         float* ptr = nullptr;
         cudaMalloc(&ptr, size * sizeof(float));
@@ -53,10 +46,6 @@ namespace {
 
     void host_to_device(float* dst, const float* src, size_t n) {
         cudaMemcpy(dst, src, n * sizeof(float), cudaMemcpyHostToDevice);
-    }
-
-    void device_to_host(float* dst, const float* src, size_t n) {
-        cudaMemcpy(dst, src, n * sizeof(float), cudaMemcpyDeviceToHost);
     }
 
     void device_to_device(float* dst, const float* src, size_t n) {

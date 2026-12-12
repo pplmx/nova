@@ -50,6 +50,18 @@ deletion is itself a test-coverage decision. The tests/ tree is 70,415 lines (54
 of the baseline); deleting tests to reach a line target would be a coverage
 reduction, not evidence that the library still works (Section 8 makes this precise).
 
+## Execution status
+
+Batch 0 (Tier A, all four files) and the Tier D1/D2 internal kernels and helpers
+were executed on 2026-12-12. The `kTol` constant was kept because it is used 17
+times under `tests/quantize/`; the D2 count above already excludes it. In total
+390 code/test lines were removed across 11 files, with no CMake target and no
+ctest entry disappearing. Verified on the Debug build: `nova-tests`,
+`nova_benchmarks` and `property_fixes` build; the affected filter (*Loss*, *FFT*,
+*Sort*, *DistributedMatmul*, *Integration*) runs 210 passed / 4 skipped; the
+property suite runs 7/7. The remaining Tier B, C and D3 candidates still need the
+API or coverage decisions described below.
+
 ## 1. Baseline and method
 
 ### 1.1 Baseline verification

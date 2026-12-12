@@ -2,17 +2,17 @@
 
 A scan for `.cpp`/`.cu` files under `src/` and `tests/` that no `CMakeLists.txt` mentions
 found nine. A source file that is never compiled cannot rot visibly: nothing fails when its
-APIs change. This round checked each one and fixed what was broken.
+APIs change. This round checked each one and fixed what was broken. Two of the files were
+later removed outright; see "Dead" below.
 
 ## Fixed
 
-| File                                      | Was                                                                                                                                                   | Now                                                                                                                                        |
-| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `tests/benchmark/inference_benchmark.cpp` | 15 compile errors: `namespace cuda::inference::benchmark` shadowed the Google Benchmark library, so `benchmark::State` resolved to a namespace member | `::benchmark::` qualified, `BENCHMARK_MAIN()` moved out of the namespace; also sizes its attention buffers from the benchmark's own config |
-| `tests/fuzz/algorithm_fuzz.cpp`           | `cuda/algo/reduce.hpp`, `cuda/algo/scan.hpp`, `cuda/algo/sort.hpp` — none of those paths exist                                                        | corrected to `cuda/algo/reduce.h`, `parallel/scan.h`, `parallel/sort.h`                                                                    |
-| `tests/fuzz/memory_pool_fuzz.cpp`         | `cuda/memory/memory_pool.hpp` — the header is `.h`                                                                                                    | corrected                                                                                                                                  |
+| File                              | Was                                                                                            | Now                                                                     |
+| --------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `tests/fuzz/algorithm_fuzz.cpp`   | `cuda/algo/reduce.hpp`, `cuda/algo/scan.hpp`, `cuda/algo/sort.hpp` — none of those paths exist | corrected to `cuda/algo/reduce.h`, `parallel/scan.h`, `parallel/sort.h` |
+| `tests/fuzz/memory_pool_fuzz.cpp` | `cuda/memory/memory_pool.hpp` — the header is `.h`                                             | corrected                                                               |
 
-All three now compile.
+Both now compile.
 
 ## Fuzz targets: build state
 
@@ -48,14 +48,16 @@ of the three operations (reduce and bitonic sort both accept more).
 
 ## Dead
 
-One file, and it carries a note at the top saying so:
+Two files were dead and are now deleted:
 
-| File                    | Why                                                             |
-| ----------------------- | --------------------------------------------------------------- |
-| `tests/test_my_lib.cpp` | includes `my_lib.h`, which is not in the tree; a gtest tutorial |
+| File                                      | Why                                                                   |
+| ----------------------------------------- | --------------------------------------------------------------------- |
+| `tests/test_my_lib.cpp`                   | includes `my_lib.h`, which is not in the tree; a gtest tutorial       |
+| `tests/benchmark/inference_benchmark.cpp` | no CMake target ever built it; it compiled by hand but nothing ran it |
 
-Removing it is a decision for the maintainer. This file records the state rather than
-making that choice silently.
+`tests/benchmark/inference_benchmark.cpp` had been repaired in an earlier round so that a
+manual build worked. Repairing it did not give it a target, which was the actual defect:
+an unbuilt file cannot fail. Both removals are listed in `docs/reports/dead_code.md`.
 
 `tests/test_matrix.cpp` used to be listed here; two of its four cases called
 `addMatricesOnGPU`, removed from the tree. It has since been deleted, so it is no longer
@@ -65,6 +67,4 @@ stopped matching the tree some time ago.
 
 Of the sources listed under "Fixed" above, the fuzz targets and the three property tests
 are registered in CMake (`tests/CMakeFuzz.txt` and the `property-${prop_test}-tests` loop
-in `tests/CMakeLists.txt`). `tests/benchmark/inference_benchmark.cpp` is not referenced
-by any CMakeLists at all -- it compiles if built by hand, which is what that entry
-records, but no target builds it.
+in `tests/CMakeLists.txt`).

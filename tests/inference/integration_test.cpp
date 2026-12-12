@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 #include <cuda/inference/scheduler.h>
 #include <cuda/observability/inference_nvtx.h>
-#include <cuda/production/inference_graph.h>
 #include <cuda/stream/stream.h>
 #include <cuda/device/error.h>
 #include <chrono>
