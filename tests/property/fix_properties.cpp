@@ -14,6 +14,7 @@
 #include <cuda/inference/speculative_decoding.h>
 #include <cuda/memory/buffer-inl.h>
 #include <cuda/memory/buffer.h>
+#include <cuda/memory/kv_cache_allocator.h>
 #include <cuda/performance/bandwidth/roofline_model.h>
 #include <cuda/performance/profiler.h>
 #include <cuda/tools/bank_conflict_analyzer.h>
@@ -283,6 +284,94 @@ namespace {
         return actual == input;
     }
 
+    // Not from a fix commit: found by the Z3 model of the block counter and reproduced
+    // against this class on 2026-12-12. Two defects shared one root cause, the release
+    // path:
+    //
+    //   - free() erased sequence_blocks_[id] only through merge_prefix_blocks(), which
+    //     it called only when prefix caching was enabled, so a second free corrupted
+    //     the counters (allocated=-2, free=6 on a 4-block pool).
+    //   - a forked block was freed while the source still listed it, so freeing the
+    //     source double-freed it.
+    //
+    // The property drives random allocate/free/fork/merge/evict sequences and checks
+    // the accounting identities after every operation: allocated + free == total,
+    // free-count accessor agreement, allocated == distinct in-use blocks, every listed
+    // block in use, and ref_count == the number of sequences listing the block.
+    bool KvCacheAccountingInvariantsHold(RandomGenerator& gen) {
+        cuda::memory::KVCacheAllocatorConfig config;
+        config.num_heads = 1;
+        config.head_dim = 1;
+        config.block_size_tokens = 16;
+        config.num_blocks = 8;
+        config.num_layers = 1;
+        config.enable_prefix_caching = true;
+        config.enable_sink_separation = false;
+        config.enable_dynamic_block_sizing = false;
+        config.available_block_sizes = {16};
+        cuda::memory::KVCacheAllocator allocator(config);
+
+        const auto invariants_hold = [&allocator]() -> bool {
+            const cuda::memory::KVCacheStats stats = allocator.get_stats();
+            if (stats.allocated_blocks < 0 || stats.free_blocks < 0 || stats.allocated_blocks + stats.free_blocks != stats.total_blocks) {
+                return false;
+            }
+            if (allocator.get_num_free_blocks() != stats.free_blocks) {
+                return false;
+            }
+
+            std::map<int, int> holder_count;
+            std::map<int, const cuda::memory::KVCacheBlock*> holder_block;
+            for (const int64_t sequence : allocator.get_sequence_ids()) {
+                for (const cuda::memory::KVCacheBlock* block : allocator.get_blocks(sequence)) {
+                    if (block == nullptr || !block->in_use) {
+                        return false;
+                    }
+                    ++holder_count[block->block_id];
+                    holder_block[block->block_id] = block;
+                }
+            }
+
+            if (static_cast<int>(holder_count.size()) != stats.allocated_blocks) {
+                return false;
+            }
+            for (const auto& [block_id, count] : holder_count) {
+                if (holder_block[block_id]->ref_count != count) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        for (int step = 0; step < 60; ++step) {
+            const int op = gen.Uniform<int>(0, 9);
+            if (op < 4) {
+                allocator.allocate(gen.Uniform<int64_t>(1, 4), gen.Uniform<int>(1, 32));
+            } else if (op < 7) {
+                // Deliberately allowed to free a sequence twice or one that was evicted:
+                // both must be no-ops rather than counter changes.
+                allocator.free(gen.Uniform<int64_t>(1, 6));
+            } else if (op == 7) {
+                allocator.fork_prefix_blocks(gen.Uniform<int64_t>(1, 4), 100 + step, gen.Uniform<int>(0, 2));
+            } else if (op == 8) {
+                if (step > 0) {
+                    allocator.merge_prefix_blocks(100 + gen.Uniform<int>(0, step));
+                }
+            } else {
+                allocator.evict(1);
+            }
+
+            if (!invariants_hold()) {
+                return false;
+            }
+        }
+
+        for (const int64_t sequence : allocator.get_sequence_ids()) {
+            allocator.free(sequence);
+        }
+        return invariants_hold() && allocator.get_stats().allocated_blocks == 0;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -300,6 +389,7 @@ namespace {
         {"PROP-BITONIC-SORT-PADDING", "padded bitonic sort matches std::sort", BitonicSortMatchesStdSort, "6e27cb7fad", 12},
         {"PROP-ODDEVEN-SORT-GRID", "odd-even sort matches std::sort above one block", OddEvenSortMatchesStdSort, "4d71c81dfd", 8},
         {"PROP-BITONIC-FLOAT-PADDING", "floating-point padding sorts after the input", BitonicFloatPaddingSortsAfterInput, "found-2026-12-12", 8},
+        {"PROP-KV-CACHE-ACCOUNTING", "KV cache block counters survive random lifecycles", KvCacheAccountingInvariantsHold, "found-2026-12-12-formal", 15},
     };
 
     struct ManifestRow {

@@ -328,6 +328,12 @@ namespace cuda::memory {
             block.last_access = ++access_counter_;
             block.prev = nullptr;
             block.next = nullptr;
+            // A reused block must not inherit the sharing state of its previous life. reset_stats()
+            // and the release paths clear it too; this is the defensive half of that contract.
+            block.ref_count = 1;
+            block.shared_by.clear();
+            block.is_attention_sink = false;
+            block.sink_position = -1;
 
             result.push_back(&block);
             sequence_blocks_[sequence_id].push_back(block_idx);
@@ -395,6 +401,10 @@ namespace cuda::memory {
             block.last_access = ++access_counter_;
             block.prev = last_block;
             block.next = nullptr;
+            block.ref_count = 1;
+            block.shared_by.clear();
+            block.is_attention_sink = false;
+            block.sink_position = -1;
             if (last_block != nullptr) {
                 last_block->next = &block;
             }
@@ -415,6 +425,33 @@ namespace cuda::memory {
         return result;
     }
 
+    // Return one block to the free list and update the two counters that describe it. Every
+    // release path (free(), evict()) goes through here so a block cannot be returned twice and
+    // cannot keep stale sharing or sink state. Callers hold mutex_.
+    inline void KVCacheAllocator::free_block_internal(int block_idx) {
+        KVCacheBlock& block = blocks_[block_idx];
+
+        if (block.is_attention_sink) {
+            const auto sink = std::find(sink_blocks_.begin(), sink_blocks_.end(), &block);
+            if (sink != sink_blocks_.end()) {
+                sink_blocks_.erase(sink);
+            }
+            block.is_attention_sink = false;
+            block.sink_position = -1;
+        }
+
+        block.in_use = false;
+        block.sequence_id = -1;
+        block.prev = nullptr;
+        block.next = nullptr;
+        block.ref_count = 1;
+        block.shared_by.clear();
+        free_list_.push_back(block_idx);
+
+        --stats_.allocated_blocks;
+        ++stats_.free_blocks;
+    }
+
     inline void KVCacheAllocator::free(int64_t sequence_id) {
         std::unique_lock lock(mutex_);
 
@@ -423,25 +460,38 @@ namespace cuda::memory {
             return;
         }
 
-        std::vector<int> blocks_to_free = it->second;
-
-        if (config_.enable_prefix_caching) {
-            merge_prefix_blocks(sequence_id);
-        }
+        // The entry is erased here, unconditionally. It used to be erased only through
+        // merge_prefix_blocks(), which free() called only when prefix caching was enabled, so a
+        // second free(sequence_id) with prefix caching off ran the same block list again:
+        // allocated_blocks went to -2 and free_blocks to 6 on a 4-block pool, with the same blocks
+        // twice in free_list_. Reproduced against this class before the fix.
+        const std::vector<int> blocks_to_free = std::move(it->second);
+        sequence_blocks_.erase(it);
 
         for (const int block_idx : blocks_to_free) {
             KVCacheBlock& block = blocks_[block_idx];
+
+            // Release this sequence's reference. A block forked into another sequence stays in
+            // use until the last holder lets go. The old loop skipped ref_count > 1 without
+            // decrementing anything, and because merge_prefix_blocks() had already decremented
+            // the count it was reading, a forked block reached this loop with ref_count == 1 while
+            // the source still listed it; freeing it then double-freed the block when the source
+            // was freed. Reproduced: free(fork) left the source's block in_use=false, and
+            // free(source) took allocated_blocks to -2 and free_blocks to 6 on a 4-block pool.
+            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
+            if (shared != block.shared_by.end()) {
+                block.shared_by.erase(shared);
+            }
+
             if (block.ref_count > 1) {
+                --block.ref_count;
+                if (!block.shared_by.empty()) {
+                    block.sequence_id = block.shared_by.back();
+                }
                 continue;
             }
-            block.in_use = false;
-            block.sequence_id = -1;
-            block.prev = nullptr;
-            block.next = nullptr;
-            free_list_.push_back(block_idx);
 
-            stats_.allocated_blocks--;
-            stats_.free_blocks++;
+            free_block_internal(block_idx);
         }
 
         stats_.used_memory = stats_.allocated_blocks * block_memory_size_;
@@ -463,14 +513,26 @@ namespace cuda::memory {
             it->second.pop_back();
 
             KVCacheBlock& block = blocks_[block_to_free];
-            block.in_use = false;
-            block.sequence_id = -1;
-            block.prev = nullptr;
-            block.next = nullptr;
-            free_list_.push_back(block_to_free);
 
-            stats_.allocated_blocks--;
-            stats_.free_blocks++;
+            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), oldest_seq);
+            if (shared != block.shared_by.end()) {
+                block.shared_by.erase(shared);
+            }
+
+            // Eviction releases a sequence's reference; it must not free a block another
+            // sequence still lists through a fork.
+            if (block.ref_count > 1) {
+                --block.ref_count;
+                if (!block.shared_by.empty()) {
+                    block.sequence_id = block.shared_by.back();
+                }
+                if (it->second.empty()) {
+                    sequence_blocks_.erase(it);
+                }
+                continue;
+            }
+
+            free_block_internal(block_to_free);
             stats_.evictions++;
 
             if (it->second.empty()) {
@@ -991,6 +1053,9 @@ namespace cuda::memory {
             block.sequence_id = sequence_id;
             block.last_access = ++access_counter_;
             block.ref_count = 1;
+            block.shared_by.clear();
+            block.is_attention_sink = false;
+            block.sink_position = -1;
 
             result.push_back(&block);
             sequence_blocks_[sequence_id].push_back(block_idx);

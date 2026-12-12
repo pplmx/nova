@@ -583,3 +583,20 @@ ones need the same treatment after their grouped representatives are re-read.
   current HEAD, or a qualified name from the commit message. When it could not be determined the
   field is `-`. The file list is exact (from `git log --name-status`).
 - Defect sentences are verbatim commit subjects; no body text was paraphrased into a claim.
+
+## 9. Defects found after this inventory
+
+Two product defects were found by later work rather than by reading history. Both are fixed and
+have executable properties; neither has a fix commit in the enumerated history, so the manifest
+does not carry a row for them (the properties still appear in the coverage gate with a
+`found-...` fixed-by marker).
+
+| Defect                                                                | Found by                                                                                                | Reproduced as                                                                                                                                                                       | Property                     |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `KVCacheAllocator::free()` double-freed repeated and forked sequences | the Z3 block-counter model in `tools/formal/formal/kv_cache.py`                                         | real allocator, 4-block pool: second free left `allocated_blocks=-2`/`free_blocks=6`; freeing a fork set the source's block `in_use=false`, then freeing the source double-freed it | `PROP-KV-CACHE-ACCOUNTING`   |
+| `bitonicSort` padded floating-point arrays with zero                  | optimizing the sort path: the old per-stage launches hid the wrong result behind a correct integer path | `bitonicSort<float>` over 1000 values in [1, 37] returned 888 wrong entries, zeros where the positives belonged                                                                     | `PROP-BITONIC-FLOAT-PADDING` |
+
+The KV fix makes `free()` erase the sequence unconditionally, decrement exactly one reference per
+holder, and return the block to the free list only for the last holder; `evict()` applies the same
+rule. The sort fix pads floating-point types with `+infinity`. Both properties were verified to
+fail against the pre-fix sources by restoring the old code and rebuilding.
