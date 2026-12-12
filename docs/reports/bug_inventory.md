@@ -104,15 +104,15 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **261 of 467** product defects (261 of the 565 fix commits):
+`executable_test` is currently filled for **285 of 467** product defects (285 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 261
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 206-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 285
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 182-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
-265 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
+289 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
 (3), accounting (1) and input guards (2); the 16 added in the third batch cover state machines and
 lifecycle (timeout scoped operation, notify-once, degrade reset, registry reset), accounting and
 units (pool cap, compression stats, bandwidth peaks, trace metadata), numeric formulas (natural
@@ -144,7 +144,9 @@ split and cache-analyzer honesty. The 29 rows added in the twelfth batch cover
 dashboard/roofline accounting, timeline/checkpoint/profiler state, quantize/scheduler/
 KV guards, numeric overflow and grid bounds. The 26 added in the thirteenth batch
 cover linear algebra/numeric algorithms, sort/scan/FFT/BFS/BVH semantics, ownership
-cleanup, loss/sampler/Sobel guards and FP8 signed zero. Each was
+cleanup, loss/sampler/Sobel guards and FP8 signed zero. The 24 added in the fourteenth batch
+cover empty-input no-ops, move-only ownership, option/config guards, accounting
+and classification/ordering contracts. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
 expression where a later refactor had rewritten it) and rebuilding, not only by passing on HEAD.
 
