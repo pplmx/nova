@@ -17,15 +17,17 @@ from collections.abc import Sequence
 
 import z3
 
-from formal import preemption, retry, timeout_ctx
+from formal import kv_cache, memory_pool, preemption, retry, timeout_ctx
 from formal.bmc import Check
 
-MODULES = (preemption, retry, timeout_ctx)
+MODULES = (preemption, retry, timeout_ctx, memory_pool, kv_cache)
 
 SHORT_COMPONENT = {
     "ShutdownCoordinator::extend_timeout": "preemption",
     "retry_executor backoff/attempts": "error/retry",
     "timeout_context/timeout_manager": "error/timeout",
+    "memory/MemoryPool": "memory/pool",
+    "memory/KVCacheAllocator": "memory/kvcache",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
