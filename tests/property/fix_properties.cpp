@@ -12,9 +12,11 @@
 #include "property_test.hpp"
 
 #include <cuda/algo/kernel_launcher.h>
+#include <cuda/algo/flash_attention.h>
 #include <cuda/algo/sample_sort.h>
 #include <cuda/algo/segmented_sort.h>
 #include <cuda/algo/sort.h>
+#include <cuda/async/pinned_memory.h>
 #include <cuda/async/stream_manager.h>
 #include <cuda/benchmark/benchmark.h>
 #include <cuda/checkpoint/checkpoint_manager.h>
@@ -27,6 +29,7 @@
 #include <cuda/error/timeout_context.hpp>
 #include <cuda/fft/fft.h>
 #include <cuda/fft/fft_types.h>
+#include <cuda/linalg/linalg.h>
 #include <cuda/graph/bfs.h>
 #include <cuda/graph/csr_graph.h>
 #include <cuda/graph/pagerank.h>
@@ -37,6 +40,8 @@
 #include <cuda/memory/buffer.h>
 #include <cuda/memory/kv_cache_allocator.h>
 #include <cuda/memory/memory_pool.h>
+#include <cuda/neural/matmul.h>
+#include <cuda/neural/tensor_parallel_attention.h>
 #include <cuda/quantize/fp8_types.hpp>
 #include <cuda/memory_error/memory_error_handler.h>
 #include <cuda/memory_opt/memory_optimizer.h>
@@ -45,6 +50,7 @@
 #include <cuda/nccl/nccl_types.h>
 #include <cuda/nccl/nccl_validation.h>
 #include <cuda/neural/loss/loss_functions.h>
+#include <cuda/neural/fusion/kernel_fusion.h>
 #include <cuda/neural/optimizers/optimizers.h>
 #include <cuda/neural/sync_batch_norm.h>
 #include <cuda/neural/tensor_parallel_profile.h>
@@ -60,6 +66,7 @@
 #include <cuda/performance/dashboard/flame_graph.h>
 #include <cuda/performance/fusion/fusion_patterns.h>
 #include <cuda/performance/fusion/fusion_profitability.h>
+#include <cuda/performance/fusion/kernel_fusion_analyzer.h>
 #include <cuda/performance/kernel_profiler.h>
 #include <cuda/performance/metric_aggregators.h>
 #include <cuda/performance/nvblox_metrics.h>
@@ -68,6 +75,7 @@
 #include <cuda/pipeline/pipeline_scheduler.h>
 #include <cuda/pipeline/stage_balance.h>
 #include <cuda/preemption/preemption_handler.h>
+#include <cuda/production/l2_persistence.h>
 #include <cuda/production/graph_executor.h>
 #include <cuda/production/health_metrics.h>
 #include <cuda/quantize/benchmark.hpp>
@@ -5207,6 +5215,894 @@ namespace {
         return stable;
     }
 
+    bool CudaDeviceIsPresent() {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return count > 0;
+    }
+
+    bool RelativeClose(double actual, double expected, double tolerance = 1e-9) {
+        return std::abs(actual - expected) <= tolerance * std::max(1.0, std::abs(expected));
+    }
+
+    // 1d552d7af0ab: select_top_k took the CUB temporary storage and three host arrays with raw
+    // pointers and released all four on its last lines. A throwing copy in between unwound past
+    // the releases, so whatever had already been taken stayed allocated. The owners release on
+    // every exit now. The second cudaMemcpyAsync is the copy of the top-k keys, which runs after
+    // the temporary storage exists; failing the first one would fail before anything was taken.
+    bool SelectTopKReleasesItsScratchWhenACopyFails(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const size_t count = gen.Uniform<size_t>(2, 64);
+        const size_t k = gen.Uniform<size_t>(1, count);
+        std::vector<float> keys(count);
+        std::vector<float> values(count);
+        for (size_t i = 0; i < count; ++i) {
+            keys[i] = gen.UniformFloat<float>(-100.0f, 100.0f);
+            values[i] = gen.UniformFloat<float>(-100.0f, 100.0f);
+        }
+        cuda::memory::Buffer<float> device_keys(count);
+        cuda::memory::Buffer<float> device_values(count);
+        device_keys.copy_from(keys.data(), count);
+        device_values.copy_from(values.data(), count);
+
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAsyncCopies arm(1);
+            try {
+                cuda::sort::TopKResult<float> result = cuda::sort::select_top_k<float, float>(device_keys.data(), device_values.data(), count, k, cuda::sort::Order::Descending);
+                (void)result;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && live == 0;
+    }
+
+    // 39a5137fa0fe: cross_entropy_loss_device took its flag scratch with cudaMallocAsync and freed
+    // it on the last line, with the kernel launch, its check, the copy and the synchronisation in
+    // between, all throwing. Failing the memset of the flag (index 1; index 0 is the loss output,
+    // which runs before the allocation) exercised that unwind: the old body left the
+    // stream-ordered allocation behind.
+    bool CrossEntropyLossDeviceReleasesItsScratchOnFailure(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int batch = gen.Uniform<int>(1, 8);
+        const int classes = gen.Uniform<int>(2, 16);
+        std::vector<float> logits(static_cast<size_t>(batch) * classes, 0.5f);
+        std::vector<int> targets(static_cast<size_t>(batch), 0);
+        cuda::memory::Buffer<float> device_logits(logits.size());
+        cuda::memory::Buffer<int> device_targets(targets.size());
+        cuda::memory::Buffer<float> device_loss(1);
+        device_logits.copy_from(logits.data(), logits.size());
+        device_targets.copy_from(targets.data(), targets.size());
+        cuda::neural::loss::CrossEntropyConfig config;
+        config.reduction_mean = true;
+
+        bool threw = false;
+        cuda_test::reset_async_allocation_count();
+        {
+            FailAsyncFills arm(1);
+            try {
+                cuda::neural::loss::cross_entropy_loss_device(device_logits.data(), device_targets.data(), device_loss.data(), batch, classes, config, nullptr);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_async_allocation_count();
+        cuda_test::reset_async_allocation_count();
+        (void)cudaGetLastError();
+        return threw && live == 0;
+    }
+
+    // 3194909724c1: FusedLayerNormSoftmax::forward allocated its row-sum scratch before
+    // validating anything and freed it only on its last line. A non-positive extent gave a
+    // zero-sized grid, the launch was refused, and the throwing path never reached the free. The
+    // method now rejects non-positive extents by name and owns the scratch. The old body either
+    // returned without an exception or threw a generic CUDA error and left the allocation live.
+    bool FusedLayerNormSoftmaxRefusesZeroExtent(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::neural::fusion::FusedLayerNormSoftmax;
+
+        FusedLayerNormSoftmax fusion(gen.Uniform<int>(2, 16));
+        const int seq_len = gen.Uniform<int>(1, 8);
+        const bool zero_batch = gen.Uniform<int>(0, 1) != 0;
+        const int batch_size = zero_batch ? 0 : seq_len;
+        const int valid_seq_len = zero_batch ? seq_len : 0;
+
+        bool refused = false;
+        cuda_test::reset_allocation_count();
+        try {
+            fusion.forward(nullptr, nullptr, nullptr, nullptr, batch_size, valid_seq_len, nullptr);
+        } catch (const std::invalid_argument& error) {
+            const std::string message = error.what();
+            refused = message.find("batch_size") != std::string::npos && message.find("seq_len") != std::string::npos;
+        } catch (...) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        (void)cudaGetLastError();
+        return refused && live == 0;
+    }
+
+    // 522ec7da6f82: benchmark_fp8_gemm_throughput acquired three device buffers and two events,
+    // did all the work in between, and released the five at the bottom. A failed second allocation
+    // or second event create left the acquisitions before it with no owner. The guard now releases
+    // whatever exists on every exit; the failure point is randomised between the two arms.
+    bool Fp8GemmThroughputReleasesItsResourcesOnFailure(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int m = gen.Uniform<int>(4, 16);
+        const int k = gen.Uniform<int>(4, 16);
+        const int n = gen.Uniform<int>(4, 16);
+        const bool fail_event = gen.Uniform<int>(0, 1) != 0;
+
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        cuda_test::reset_event_count();
+        if (fail_event) {
+            FailEvents arm(1);
+            try {
+                (void)nova::quantize::benchmark::benchmark_fp8_gemm_throughput(m, k, n, 1);
+            } catch (...) {
+                threw = true;
+            }
+        } else {
+            FailAllocations arm(1);
+            try {
+                (void)nova::quantize::benchmark::benchmark_fp8_gemm_throughput(m, k, n, 1);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live_allocations = cuda_test::live_allocation_count();
+        const int live_events = cuda_test::live_event_count();
+        cuda_test::reset_allocation_count();
+        cuda_test::reset_event_count();
+        (void)cudaGetLastError();
+        return threw && live_allocations == 0 && live_events == 0;
+    }
+
+    // 687f7a9e5aa3: NVBloxMetricsCollector::add_sample created its two events through a
+    // short-circuiting condition. When the second create failed the body was skipped, including
+    // the destroy of the first event, so the successful create leaked. The local guard releases
+    // whatever exists on every exit, and a failed create still records a zero timestamp.
+    bool NvBloxAddSampleReleasesTheFirstEvent(RandomGenerator& gen) {
+        using cuda::performance::NVBloxMetricsCollector;
+
+        NVBloxMetricsCollector collector;
+        const std::string name = "metric" + std::to_string(gen.Uniform<int>(0, 9999));
+        const double value = gen.UniformFloat<double>(-100.0, 100.0);
+        bool threw = false;
+        cuda_test::reset_event_count();
+        {
+            FailEvents arm(1);
+            try {
+                collector.add_sample(name, value);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_event_count();
+        cuda_test::reset_event_count();
+        return !threw && live == 0;
+    }
+
+    // 7bce5489c827: ScopedTimer created its two events with throwing calls and only marked itself
+    // valid after both existed and the first was recorded. Its destructor returns early when the
+    // construction failed, so the first event stayed owned by nobody. Creation is guarded now:
+    // a failure releases what exists and rethrows the real error.
+    bool ScopedTimerReleasesTheFirstEventWhenTheSecondFails(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::performance::Profiler& profiler = cuda::performance::Profiler::instance();
+        profiler.enable();
+        const std::string name = "kernel" + std::to_string(gen.Uniform<int>(0, 9999));
+        bool threw = false;
+        cuda_test::reset_event_count();
+        {
+            FailEvents arm(1);
+            try {
+                cuda::performance::ScopedTimer timer(name.c_str(), profiler);
+                (void)timer;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_event_count();
+        cuda_test::reset_event_count();
+        profiler.disable();
+        return threw && live == 0;
+    }
+
+    // 0ce9b5a8e290: ScopedKernelTiming's constructor created two events and recorded the first; a
+    // throwing constructor does not run its destructor, so a failure on the second create left the
+    // first with no owner (and the members were uninitialised). Both handles start null and the
+    // constructor releases what it created before rethrowing.
+    bool ScopedKernelTimingReleasesTheFirstEventWhenTheSecondFails(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::observability::KernelStatsCollector collector;
+        const std::string name = "kernel" + std::to_string(gen.Uniform<int>(0, 9999));
+        bool threw = false;
+        cuda_test::reset_event_count();
+        {
+            FailEvents arm(1);
+            try {
+                cuda::observability::ScopedKernelTiming timing(name.c_str(), collector, 1, 1);
+                (void)timing;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_event_count();
+        cuda_test::reset_event_count();
+        return threw && live == 0;
+    }
+
+    // 637c020e3d90: MemoryPool's move constructor and move assignment transferred the blocks and
+    // the two byte totals but not the hit/miss counters, the peak or throw_on_failure_. A moved-to
+    // pool therefore reported zero activity for blocks it had just taken over, and a caller that
+    // had turned exceptions off got them back across the move.
+    bool MemoryPoolMoveCarriesItsCountersAndPolicy(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::memory::MemoryPool;
+
+        MemoryPool::Config config;
+        config.block_size = static_cast<size_t>(gen.Uniform<int>(2048, 16384));
+        config.max_blocks = 2;
+        config.preallocate = false;
+        const size_t first_bytes = gen.Uniform<size_t>(64, config.block_size / 4);
+        const size_t second_bytes = gen.Uniform<size_t>(64, config.block_size / 4);
+
+        MemoryPool source(config);
+        source.set_throw_on_failure(false);
+        void* first = source.allocate(first_bytes);
+        void* second = source.allocate(second_bytes);
+        if (first == nullptr || second == nullptr) {
+            return false;
+        }
+        const MemoryPool::PoolMetrics before = source.get_metrics();
+        const size_t allocated = source.total_allocated();
+
+        const bool use_assignment = gen.Uniform<int>(0, 1) != 0;
+        if (use_assignment) {
+            MemoryPool target(config);
+            target = std::move(source);
+            const MemoryPool::PoolMetrics after = target.get_metrics();
+            return after.hits == before.hits && after.misses == before.misses && after.peak_allocated_bytes == before.peak_allocated_bytes && target.total_allocated() == allocated
+                   && !target.get_throw_on_failure() && source.total_allocated() == 0 && source.get_metrics().hits == 0 && source.get_metrics().misses == 0;
+        }
+
+        MemoryPool moved(std::move(source));
+        const MemoryPool::PoolMetrics after = moved.get_metrics();
+        return after.hits == before.hits && after.misses == before.misses && after.peak_allocated_bytes == before.peak_allocated_bytes && moved.total_allocated() == allocated
+               && !moved.get_throw_on_failure() && source.total_allocated() == 0 && source.get_metrics().hits == 0 && source.get_metrics().misses == 0;
+    }
+
+    // 29c3a90040d9: benchmark_int8_quantization (like benchmark_dequantization and
+    // benchmark_fp8_gemm) took its device buffers at the top and freed them only on the success
+    // path, with copies, kernel loops and synchronisations in between that all throw. A failed
+    // second allocation therefore left the first buffer with no owner. Each buffer is held by a
+    // guard now, and the pointers start null so the guard knows what actually exists.
+    bool Int8QuantizationBenchmarkReleasesItsBuffers(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using nova::quantize::benchmark::QuantizationBenchmark;
+
+        QuantizationBenchmark::Config config;
+        config.warmup_runs = 1;
+        config.benchmark_runs = 1;
+        QuantizationBenchmark benchmark(config);
+        std::vector<float> data(gen.Uniform<size_t>(16, 256));
+        for (float& value : data) {
+            value = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+
+        bool threw = false;
+        cuda_test::reset_allocation_count();
+        {
+            FailAllocations arm(1);
+            try {
+                (void)benchmark.benchmark_int8_quantization(data);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        (void)cudaGetLastError();
+        return threw && live == 0;
+    }
+
+    // 4aa14cbf1648: BFSResult::clear() released its two buffers but left num_vertices and
+    // visited_count describing them, and CSRGraph::clear() left both counts set (its
+    // memory_usage() also claimed memory for a graph that never allocated anything). The counts
+    // describe the buffers, so they reset together with them.
+    bool GraphContainersResetTheirCountsOnClear(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        int num_vertices = 0;
+        std::unique_ptr<cuda::graph::CSRGraph> graph = MakeRandomCsrGraph(gen, &num_vertices);
+        graph->upload();
+        if (graph->vertices() != num_vertices || graph->memory_usage() == 0) {
+            return false;
+        }
+        graph->clear();
+        if (graph->vertices() != 0 || graph->edges() != 0 || graph->memory_usage() != 0) {
+            return false;
+        }
+
+        const int bfs_vertices = gen.Uniform<int>(1, 16);
+        cuda::graph::BFSResult result(bfs_vertices);
+        result.visited_count = gen.Uniform<int>(0, bfs_vertices);
+        if (result.memory_usage() == 0) {
+            return false;
+        }
+        result.clear();
+        return result.num_vertices == 0 && result.visited_count == 0 && result.memory_usage() == 0;
+    }
+
+    // 187648161742: PageRankResult::clear() released the host and device rank arrays but left
+    // num_vertices at the old size, so the object claimed vertices whose buffers no longer
+    // existed. memory_usage() is computed from that count, which makes the stale state
+    // observable without touching a released pointer.
+    bool PageRankResultResetsItsCountOnClear(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int num_vertices = gen.Uniform<int>(1, 32);
+        cuda::graph::PageRankResult result(num_vertices);
+        if (result.memory_usage() == 0) {
+            return false;
+        }
+        result.clear();
+        return result.num_vertices == 0 && result.memory_usage() == 0;
+    }
+
+    // 5ff1c13a9ca6: CSRGraph's constructor took its three host arrays with consecutive new[]
+    // calls and no owner, so a bad_alloc from the second or third left the arrays before it with
+    // no owner (a throwing constructor does not run its destructor). The guard releases all three
+    // before rethrowing; failing the second host allocation exercises exactly that window.
+    bool CsrGraphConstructorReleasesItsHostArrays(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int num_vertices = gen.Uniform<int>(1, 1024);
+        const int num_edges = gen.Uniform<int>(1, 2048);
+        bool threw = false;
+        cuda_test::reset_live_host_allocation_count();
+        {
+            FailHostAllocations arm(1);
+            try {
+                cuda::graph::CSRGraph graph(num_vertices, num_edges);
+                (void)graph;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_host_allocation_count();
+        cuda_test::reset_live_host_allocation_count();
+        return threw && live == 0;
+    }
+
+    // 4b7959807470: create_csr_from_edges held its two scratch arrays in raw pointers and released
+    // them only after both loops, so a bad_alloc from the second new[] unwound past both delete[]
+    // calls and leaked the first array. The measured allocation index for that window is five: the
+    // four allocations of the CSRGraph/factory prefix succeed and current_offset fails.
+    bool CsrFromEdgesReleasesItsScratchOnFailure(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int num_vertices = gen.Uniform<int>(2, 64);
+        const int num_edges = gen.Uniform<int>(1, 128);
+        std::vector<int> src(static_cast<size_t>(num_edges));
+        std::vector<int> dst(static_cast<size_t>(num_edges));
+        std::vector<float> weights(static_cast<size_t>(num_edges));
+        for (size_t i = 0; i < static_cast<size_t>(num_edges); ++i) {
+            src[i] = gen.Uniform<int>(0, num_vertices - 1);
+            dst[i] = gen.Uniform<int>(0, num_vertices - 1);
+            weights[i] = gen.UniformFloat<float>(-10.0f, 10.0f);
+        }
+
+        bool threw = false;
+        cuda_test::reset_live_host_allocation_count();
+        {
+            FailHostAllocations arm(5);
+            try {
+                std::unique_ptr<cuda::graph::CSRGraph> graph = cuda::graph::create_csr_from_edges(src.data(), dst.data(), weights.data(), num_vertices, num_edges);
+                (void)graph;
+            } catch (...) {
+                threw = true;
+            }
+        }
+        const int live = cuda_test::live_host_allocation_count();
+        cuda_test::reset_live_host_allocation_count();
+        return threw && live == 0;
+    }
+
+    // 7b36d3ee1d47: PinnedMemory::reset freed the current buffer, updated the size, and only then
+    // tried the new allocation, so a failed reallocation left the handle naming released memory
+    // and the size naming a buffer the object did not hold. The new allocation is taken first and
+    // swapped in only on success, so a failure keeps the previous buffer intact. The allocation is
+    // a template body compiled into this translation unit, so --wrap cannot see it; the failure
+    // comes from a size the driver cannot satisfy.
+    bool PinnedMemoryResetKeepsTheOldBufferOnFailure(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::async::PinnedMemory;
+
+        const size_t count = gen.Uniform<size_t>(8, 64);
+        PinnedMemory<float> buffer(count);
+        if (!buffer || buffer.size() != count) {
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            buffer.get()[i] = static_cast<float>(i) + 0.5f;
+        }
+
+        const size_t impossible = static_cast<size_t>(-1) / sizeof(float) / 2;
+        bool threw = false;
+        try {
+            buffer.reset(impossible);
+        } catch (...) {
+            threw = true;
+        }
+        if (!threw) {
+            return false;
+        }
+        // Check the size first: the old body did report the size it failed to allocate, and
+        // reading its stale handle would be a use-after-free.
+        if (buffer.size() != count || buffer.get() == nullptr) {
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (buffer.get()[i] != static_cast<float>(i) + 0.5f) {
+                return false;
+            }
+        }
+        buffer.reset(0);
+        return !buffer && buffer.size() == 0;
+    }
+
+    // 095407a9b026: L2PersistenceManager's move constructor and move assignment transferred the
+    // saved cache config and active_ but left persistence_size_ behind, so a moved-to manager
+    // reported active with a zero size. The size travels with the active state now.
+    bool L2PersistenceMoveCarriesTheSize(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::production::L2PersistenceManager;
+
+        L2PersistenceManager probe;
+        const size_t maximum = probe.max_persistence_size();
+        if (maximum == 0) {
+            return true;
+        }
+        const size_t requested = std::min(maximum, static_cast<size_t>(gen.Uniform<int>(1, 1 << 20)));
+
+        L2PersistenceManager source;
+        source.set_persistence_size(requested);
+        const size_t applied = source.persistence_size();
+        if (!source.is_active() || applied == 0) {
+            return false;
+        }
+        L2PersistenceManager moved(std::move(source));
+        const bool constructed = moved.is_active() && moved.persistence_size() == applied && source.persistence_size() == 0 && !source.is_active();
+        moved.restore_defaults();
+
+        L2PersistenceManager original;
+        original.set_persistence_size(requested);
+        const size_t applied_assignment = original.persistence_size();
+        L2PersistenceManager target;
+        target = std::move(original);
+        const bool assigned = target.is_active() && target.persistence_size() == applied_assignment && original.persistence_size() == 0;
+        target.restore_defaults();
+        return constructed && assigned && applied_assignment > 0;
+    }
+
+    // 53b5ee287b4f: CheckpointCompressor::compress()'s copy fallback memcpy'd
+    // min(input_size, output_capacity) bytes and returned that count, so a buffer smaller than the
+    // input reported a plausible-looking success while holding a truncated checkpoint. It now
+    // returns 0 when the input cannot fit, like the other paths; a large enough buffer still
+    // round-trips byte for byte.
+    bool CompressorRefusesToTruncate(RandomGenerator& gen) {
+        using cuda::memory_opt::CheckpointCompressor;
+        using cuda::memory_opt::CompressionConfig;
+
+        CheckpointCompressor& compressor = CheckpointCompressor::instance();
+        const CompressionConfig original_config = compressor.get_config();
+        CompressionConfig config = original_config;
+        config.enable_compression = true;
+        config.min_size_for_compression = static_cast<size_t>(gen.Uniform<int>(1, 8));
+        compressor.set_config(config);
+
+        const size_t input_size = gen.Uniform<size_t>(256, 4096);
+        std::vector<char> input(input_size);
+        for (size_t i = 0; i < input_size; ++i) {
+            input[i] = static_cast<char>((i * 37 + gen.Uniform<int>(0, 255)) & 0xFF);
+        }
+        const size_t capacity = gen.Uniform<size_t>(1, input_size - 1);
+        std::vector<char> too_small(capacity, 0x5A);
+        const size_t refused = compressor.compress(input.data(), input_size, too_small.data(), too_small.size());
+
+        std::vector<char> big_enough(input_size + 64, 0);
+        const size_t written = compressor.compress(input.data(), input_size, big_enough.data(), big_enough.size());
+        std::vector<char> recovered(input_size, 0);
+        const size_t back = written > 0 ? compressor.decompress(big_enough.data(), written, recovered.data(), recovered.size()) : 0;
+
+        compressor.set_config(original_config);
+        if (refused != 0) {
+            return false;
+        }
+        if (written == 0 || written > big_enough.size()) {
+            return false;
+        }
+        return back == input_size && std::memcmp(recovered.data(), input.data(), input_size) == 0;
+    }
+
+    // c04aceae1fb3: FlashAttention::forward_bf16() and backward() returned silently when a
+    // caller-provided buffer was smaller than the configured geometry needs. A silent return is
+    // indistinguishable from a computed result, and for backward the gradients keep whatever the
+    // caller left in them. Both now name the buffer, its size and the requirement.
+    bool FlashAttentionRejectsUndersizedBuffers(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::algo::FlashAttentionConfig;
+
+        FlashAttentionConfig config;
+        config.num_heads = gen.Uniform<int>(1, 2);
+        config.num_kv_heads = config.num_heads;
+        config.head_dim = gen.Uniform<int>(2, 8);
+        config.seq_len = gen.Uniform<int>(1, 4);
+        config.batch_size = gen.Uniform<int>(1, 2);
+        const size_t elements = static_cast<size_t>(config.batch_size) * config.seq_len * config.num_heads * config.head_dim;
+        cuda::stream::Stream stream;
+
+        const bool check_backward = gen.Uniform<int>(0, 1) != 0;
+        if (check_backward) {
+            std::unique_ptr<cuda::algo::FlashAttention> attention = cuda::algo::create_flash_attention(config);
+            if (!attention) {
+                return false;
+            }
+            cuda::memory::Buffer<float> query(elements), key(elements), value(elements), output(elements), dout(elements);
+            cuda::memory::Buffer<float> softmax_lse(static_cast<size_t>(config.batch_size) * config.num_heads);
+            cuda::memory::Buffer<float> dq(elements / 2), dk(elements), dv(elements);
+            try {
+                attention->backward(dq, dk, dv, output, dout, query, key, value, softmax_lse, stream);
+                return false;
+            } catch (const std::invalid_argument& error) {
+                const std::string message = error.what();
+                return message.find("dq") != std::string::npos && message.find("elements") != std::string::npos;
+            } catch (...) {
+                (void)cudaGetLastError();
+                return false;
+            }
+        }
+
+        std::unique_ptr<cuda::algo::FlashAttention> attention = cuda::algo::create_flash_attention(config);
+        const size_t bytes = elements * 2;  // sizeof(__nv_bfloat16); the type is only counted here
+        cuda::memory::Buffer<void> query(bytes), key(bytes), value(bytes), output(bytes / 2);
+        cuda::memory::Buffer<float> softmax_lse(static_cast<size_t>(config.batch_size) * config.num_heads);
+        try {
+            attention->forward_bf16(output, softmax_lse, query, key, value, stream);
+            return false;
+        } catch (const std::invalid_argument& error) {
+            const std::string message = error.what();
+            return message.find("output") != std::string::npos && message.find("bytes") != std::string::npos;
+        } catch (...) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+
+    // 4da3608a69f0: svd() accepted an SVDMode and read nothing -- every mode returned the thin
+    // factorization, so a caller who asked for Full got U sized m*min_dim instead of m*m, and
+    // Randomized was answered with the thin result. Thin and Full are implemented now, Full
+    // completes the left basis, and Randomized is refused by name rather than answered with a
+    // different factorization.
+    bool SvdHonoursItsModeArgument(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using namespace cuda::linalg;
+
+        const size_t m = gen.Uniform<size_t>(2, 5);
+        const size_t n = gen.Uniform<size_t>(2, 5);
+        const size_t min_dim = std::min(m, n);
+        std::vector<float> host(static_cast<size_t>(m * n));
+        for (float& value : host) {
+            value = gen.UniformFloat<float>(-2.0f, 2.0f);
+        }
+        cuda::memory::Buffer<float> device(host.size());
+        device.copy_from(host.data(), host.size());
+
+        SVDResult thin;
+        svd(device.data(), m, n, thin, SVDMode::Thin);
+        if (thin.U.size() != m * min_dim || thin.Vt.size() != min_dim * n || thin.S.size() != min_dim) {
+            return false;
+        }
+
+        SVDResult full;
+        svd(device.data(), m, n, full, SVDMode::Full);
+        if (full.U.size() != m * m || full.Vt.size() != min_dim * n || full.S.size() != min_dim) {
+            return false;
+        }
+
+        try {
+            SVDResult randomized;
+            svd(device.data(), m, n, randomized, SVDMode::Randomized);
+            return false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    // b15f46aa08f3: matches_pattern() special-cased Matmul and Conv with a rule that ignored the
+    // pattern, so a two-operation [Matmul, ElementWise] pair matched all four matmul-family
+    // patterns although three of them need an activation the input does not contain, and a
+    // [Conv, ElementWise] pair matched two conv patterns that need a third operation. A pattern is
+    // a sequence and is now matched op for op.
+    bool FusionAnalyzerMatchesTheWholePattern(RandomGenerator& gen) {
+        using namespace cuda::performance::fusion;
+
+        const auto make_op = [](const std::string& name, OpType type, uint64_t latency_ns) {
+            return Operation {name, type, latency_ns, 1024, 64, 1, 1, 1, 128, 1, 1, 0.75f, false};
+        };
+        const uint64_t first_latency = static_cast<uint64_t>(gen.Uniform<int>(1, 100000));
+        const uint64_t second_latency = static_cast<uint64_t>(gen.Uniform<int>(1, 100000));
+
+        KernelFusionAnalyzer matmul_pair;
+        matmul_pair.add_operation(make_op("matmul", OpType::Matmul, first_latency));
+        matmul_pair.add_operation(make_op("bias", OpType::ElementWise, second_latency));
+        const std::vector<FusionOpportunity> matmul_opportunities = matmul_pair.detect_opportunities();
+        if (matmul_opportunities.size() != 1 || matmul_opportunities[0].pattern().name != "matmul_bias") {
+            return false;
+        }
+
+        KernelFusionAnalyzer conv_pair;
+        conv_pair.add_operation(make_op("conv", OpType::Conv, first_latency));
+        conv_pair.add_operation(make_op("bias", OpType::ElementWise, second_latency));
+        return conv_pair.detect_opportunities().empty();
+    }
+
+    // 899bd6f30330: to_json() writes each metric name as a JSON KEY, and the name comes from
+    // add_sample(). It was streamed between quotes without escaping, so a quote in the name broke
+    // the key and the whole document. It now goes through the same escape helper as the values.
+    bool NvBloxEscapesMetricNamesInJsonKeys(RandomGenerator& gen) {
+        using cuda::performance::NVBloxMetricsCollector;
+
+        NVBloxMetricsCollector collector;
+        const std::string prefix = "metric" + std::to_string(gen.Uniform<int>(0, 9999));
+        const std::string name = prefix + "\"quoted";
+        collector.add_sample(name, gen.UniformFloat<double>(-10.0, 10.0));
+        const std::string json = collector.to_json();
+        if (json.empty()) {
+            return false;
+        }
+        if (json.find(prefix + "\\\"quoted") == std::string::npos) {
+            return false;
+        }
+        return json.find("\"" + name + "\"") == std::string::npos;
+    }
+
+    // ca9edb40fe0f: FromEdgeList() wrote edges.size() into every row offset, so each row claimed
+    // the whole edge array and no edge was bucketed by its source. The CSR is rebuilt with a
+    // counting sort. The property derives the expected structure from the input itself: row v
+    // holds v's out-edges in input order, with their own weights.
+    bool SparseFromEdgeListBuildsPerRowCsr(RandomGenerator& gen) {
+        const int num_vertices = gen.Uniform<int>(1, 8);
+        const int num_edges = gen.Uniform<int>(0, 16);
+        std::vector<std::pair<int, int>> edges(static_cast<size_t>(num_edges));
+        std::vector<float> weights(static_cast<size_t>(num_edges));
+        for (size_t i = 0; i < static_cast<size_t>(num_edges); ++i) {
+            edges[i] = {gen.Uniform<int>(0, num_vertices - 1), gen.Uniform<int>(0, num_vertices - 1)};
+            weights[i] = gen.UniformFloat<float>(-10.0f, 10.0f);
+        }
+
+        nova::sparse::SparseMatrix<float> matrix = nova::sparse::SparseMatrix<float>::FromEdgeList(edges, num_vertices, &weights);
+        std::vector<float> values;
+        std::vector<int> row_offsets;
+        std::vector<int> col_indices;
+        matrix.copy_to_host(values, row_offsets, col_indices);
+
+        std::vector<int> expected_offsets(static_cast<size_t>(num_vertices) + 1, 0);
+        for (const auto& edge : edges) {
+            ++expected_offsets[static_cast<size_t>(edge.first) + 1];
+        }
+        for (int v = 0; v < num_vertices; ++v) {
+            expected_offsets[static_cast<size_t>(v) + 1] += expected_offsets[static_cast<size_t>(v)];
+        }
+        std::vector<int> expected_columns;
+        std::vector<float> expected_values;
+        for (int v = 0; v < num_vertices; ++v) {
+            for (size_t e = 0; e < edges.size(); ++e) {
+                if (edges[e].first == v) {
+                    expected_columns.push_back(edges[e].second);
+                    expected_values.push_back(weights[e]);
+                }
+            }
+        }
+        if (matrix.rows() != num_vertices || matrix.cols() != num_vertices || matrix.nnz() != num_edges) {
+            return false;
+        }
+        if (row_offsets != expected_offsets || col_indices != expected_columns || values != expected_values) {
+            return false;
+        }
+
+        // The endpoints are validated rather than trusted: an out-of-range vertex would make spmv
+        // index past x/y, so it is refused by name.
+        if (num_edges > 0) {
+            std::vector<std::pair<int, int>> bad_edges = edges;
+            bad_edges.front().second = num_vertices;
+            try {
+                (void)nova::sparse::SparseMatrix<float>::FromEdgeList(bad_edges, num_vertices, &weights);
+                return false;
+            } catch (const std::invalid_argument&) {
+            } catch (...) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 3a7a7bbdb708: the flame-graph writers emitted kernel names straight between the quotes of a
+    // JSON value while the parser on the other side unescaped them, so a name with a quote
+    // produced a document the parser could only read back as an empty name. Both writers now
+    // escape name, cat and ph through the same helper the values use.
+    bool FlameGraphEscapesCallerSuppliedNames(RandomGenerator& gen) {
+        using namespace cuda::performance::dashboard;
+
+        const std::string name = "kernel" + std::to_string(gen.Uniform<int>(0, 9999)) + "\"quoted";
+        const auto escape = [](const std::string& text) {
+            std::string escaped;
+            escaped.reserve(text.size());
+            for (const char c : text) {
+                if (c == '"' || c == '\\') {
+                    escaped.push_back('\\');
+                }
+                escaped.push_back(c);
+            }
+            return escaped;
+        };
+        const std::string escaped_name = escape(name);
+
+        FlameGraphGenerator source;
+        ChromeTraceEvent event;
+        event.name = name;
+        event.category = "gpu";
+        event.ph = "X";
+        event.ts = gen.Uniform<uint64_t>(0, 100);
+        event.dur = gen.Uniform<uint64_t>(1, 1000);
+        source.add_event(event);
+
+        const std::string trace = source.to_chrome_trace();
+        if (trace.find(escaped_name) == std::string::npos) {
+            return false;
+        }
+        const FlameGraphGenerator recovered = FlameGraphGenerator::from_chrome_trace(trace);
+        if (recovered.event_count() != 1) {
+            return false;
+        }
+        const FlameGraphNode root = recovered.build_flame_graph();
+        bool found = false;
+        std::function<void(const FlameGraphNode&)> walk = [&](const FlameGraphNode& node) {
+            if (node.name == name) {
+                found = true;
+            }
+            for (const FlameGraphNode& child : node.children) {
+                walk(child);
+            }
+        };
+        walk(root);
+        if (!found) {
+            return false;
+        }
+
+        FlameGraphNode node;
+        node.name = name;
+        node.value = event.dur;
+        const std::string json = node.to_json();
+        return json.find(escaped_name) != std::string::npos;
+    }
+
+    // ebf4d1e9d702: validate_sdpa_dims() rejected non-positive dimensions but not a head_dim whose
+    // dynamic shared-memory requirement exceeds the device limit. The launch then failed with a
+    // generic "invalid argument" naming neither the parameter nor the limit. The check now
+    // computes the requirement and reports both numbers; the old body threw a generic CUDA error.
+    bool SdpaHeadDimNamesTheSharedMemoryLimit(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        int limit = 0;
+        if (cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlock, 0) != cudaSuccess || limit <= 0) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        const int head_dim = limit / static_cast<int>(sizeof(float)) + gen.Uniform<int>(16, 4096);
+        try {
+            cuda::neural::detail::sdpa_forward_device(nullptr, nullptr, nullptr, nullptr, 1, 1, head_dim, nullptr);
+            return false;
+        } catch (const std::invalid_argument& error) {
+            const std::string message = error.what();
+            (void)cudaGetLastError();
+            return message.find("head_dim") != std::string::npos && message.find("shared memory") != std::string::npos && message.find("exceed") != std::string::npos;
+        } catch (...) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+
+    // b19d57544419: NVBloxMetricsCollector's move assignment took its own mutex and then the
+    // other's with two lock_guards. Two threads moving into each other therefore acquired the same
+    // two mutexes in opposite orders and hung; std::scoped_lock orders the acquisitions. The case
+    // runs the two moves on worker threads under a deadline, because a regression hangs rather
+    // than fails and a plain call would take the whole suite with it.
+    bool NvBloxMoveAssignmentDoesNotDeadlock(RandomGenerator& gen) {
+        using cuda::performance::NVBloxMetricsCollector;
+
+        const int rounds = gen.Uniform<int>(100, 200);
+        std::shared_ptr<NVBloxMetricsCollector> first = std::make_shared<NVBloxMetricsCollector>();
+        std::shared_ptr<NVBloxMetricsCollector> second = std::make_shared<NVBloxMetricsCollector>();
+        first->add_sample("first", 1.0);
+        second->add_sample("second", 2.0);
+
+        std::atomic<int> arrivals {0};
+        std::atomic<int> finished {0};
+        const auto move_loop = [&arrivals, &finished, rounds](std::shared_ptr<NVBloxMetricsCollector> target, std::shared_ptr<NVBloxMetricsCollector> source) {
+            for (int round = 0; round < rounds; ++round) {
+                arrivals.fetch_add(1);
+                const int needed = 2 * (round + 1);
+                while (arrivals.load() < needed) {
+                    std::this_thread::yield();
+                }
+                *target = std::move(*source);
+            }
+            finished.fetch_add(1);
+        };
+        std::thread left([&] { move_loop(first, second); });
+        std::thread right([&] { move_loop(second, first); });
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (finished.load() < 2 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool completed = finished.load() == 2;
+        if (completed) {
+            left.join();
+            right.join();
+        } else {
+            // A deadlocked pair cannot be joined; leave it detached and leak the two collectors it
+            // is waiting on. The alternative is joining a thread that never returns.
+            left.detach();
+            right.detach();
+        }
+        return completed;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -5371,6 +6267,50 @@ namespace {
         {"PROP-SCHED-STATIC-BATCH-FORMS-COHORT", "static batching forms a cohort and waits for it to drain", SchedulerStaticBatchingFormsACohort, "7f300e6d1389", 8},
         {"PROP-DASHBOARD-RECORDED-KERNEL-COUNT", "a recorded kernel count reaches the exported data", DashboardExporterReportsTheRecordedKernelCount, "66ee84e8e874", 10},
         {"PROP-TIMEOUT-CONFIG-IS-A-SNAPSHOT", "the timeout config getter returns a snapshot, not one shared static", TimeoutConfigGetterReturnsASnapshot, "d3eb4cd10549", 30},
+        {"PROP-SELECT-TOPK-SCRATCH-UNWIND", "select_top_k releases its scratch when a copy fails", SelectTopKReleasesItsScratchWhenACopyFails, "1d552d7af0ab", 20},
+        {"PROP-CROSS-ENTROPY-DEVICE-SCRATCH-UNWIND",
+         "cross_entropy_loss_device releases its scratch on a CUDA error path",
+         CrossEntropyLossDeviceReleasesItsScratchOnFailure,
+         "39a5137fa0fe",
+         20},
+        {"PROP-FUSED-LAYERNORM-SOFTMAX-ZERO-EXTENT",
+         "FusedLayerNormSoftmax refuses a non-positive extent and leaves no scratch",
+         FusedLayerNormSoftmaxRefusesZeroExtent,
+         "3194909724c1",
+         20},
+        {"PROP-FP8-GEMM-BENCH-RESOURCE-UNWIND",
+         "benchmark_fp8_gemm_throughput releases buffers and events on failure",
+         Fp8GemmThroughputReleasesItsResourcesOnFailure,
+         "522ec7da6f82",
+         12},
+        {"PROP-NVBLOX-ADD-SAMPLE-EVENT-UNWIND", "add_sample releases the first event when the second cannot be created", NvBloxAddSampleReleasesTheFirstEvent, "687f7a9e5aa3", 20},
+        {"PROP-SCOPED-TIMER-EVENT-UNWIND", "ScopedTimer releases its first event when construction fails", ScopedTimerReleasesTheFirstEventWhenTheSecondFails, "7bce5489c827", 40},
+        {"PROP-SCOPED-KERNEL-TIMING-EVENT-UNWIND",
+         "ScopedKernelTiming releases its first event when construction fails",
+         ScopedKernelTimingReleasesTheFirstEventWhenTheSecondFails,
+         "0ce9b5a8e290",
+         40},
+        {"PROP-MEMPOOL-MOVE-PRESERVES-STATE", "moving a MemoryPool carries its counters and failure policy", MemoryPoolMoveCarriesItsCountersAndPolicy, "637c020e3d90", 20},
+        {"PROP-INT8-BENCH-RESOURCE-UNWIND",
+         "the INT8 quantization benchmark releases buffers taken before a failed allocation",
+         Int8QuantizationBenchmarkReleasesItsBuffers,
+         "29c3a90040d9",
+         20},
+        {"PROP-GRAPH-CONTAINERS-CLEAR-STATE", "BFSResult and CSRGraph clear their counts with their buffers", GraphContainersResetTheirCountsOnClear, "4aa14cbf1648", 20},
+        {"PROP-PAGERANK-CLEAR-STATE", "PageRankResult clear resets the vertex count", PageRankResultResetsItsCountOnClear, "187648161742", 20},
+        {"PROP-CSR-CTOR-HOST-UNWIND", "the CSRGraph constructor releases host arrays taken before a throw", CsrGraphConstructorReleasesItsHostArrays, "5ff1c13a9ca6", 20},
+        {"PROP-CSR-EDGES-SCRATCH-UNWIND", "create_csr_from_edges releases its counting scratch on failure", CsrFromEdgesReleasesItsScratchOnFailure, "4b7959807470", 20},
+        {"PROP-PINNED-RESET-KEEPS-OLD", "a failed PinnedMemory::reset keeps the previous buffer and size", PinnedMemoryResetKeepsTheOldBufferOnFailure, "7b36d3ee1d47", 10},
+        {"PROP-L2-MOVE-PRESERVES-SIZE", "moving an L2PersistenceManager carries its size", L2PersistenceMoveCarriesTheSize, "095407a9b026", 20},
+        {"PROP-COMPRESS-REFUSES-TRUNCATION", "compression refuses a buffer smaller than the input instead of truncating", CompressorRefusesToTruncate, "53b5ee287b4f", 20},
+        {"PROP-FLASH-ATTENTION-SIZE-CHECK", "FlashAttention names an undersized buffer instead of returning silently", FlashAttentionRejectsUndersizedBuffers, "c04aceae1fb3", 20},
+        {"PROP-SVD-HONOURS-MODE", "svd implements Thin and Full and refuses Randomized", SvdHonoursItsModeArgument, "4da3608a69f0", 8},
+        {"PROP-FUSION-MATCHES-WHOLE-SEQUENCE", "fusion patterns match their whole operation sequence", FusionAnalyzerMatchesTheWholePattern, "b15f46aa08f3", 20},
+        {"PROP-NVBLOX-JSON-KEY-ESCAPE", "nvblox metric names are escaped as JSON keys", NvBloxEscapesMetricNamesInJsonKeys, "899bd6f30330", 20},
+        {"PROP-EDGELIST-BUILDS-PER-ROW-CSR", "FromEdgeList buckets each edge under its source", SparseFromEdgeListBuildsPerRowCsr, "ca9edb40fe0f", 30},
+        {"PROP-FLAME-GRAPH-JSON-ESCAPE", "flame-graph writers escape caller names", FlameGraphEscapesCallerSuppliedNames, "3a7a7bbdb708", 20},
+        {"PROP-SDPA-HEAD-DIM-LIMIT", "an oversized SDPA head_dim names the shared-memory limit", SdpaHeadDimNamesTheSharedMemoryLimit, "ebf4d1e9d702", 20},
+        {"PROP-NVBLOX-MOVE-ASSIGN-NO-DEADLOCK", "two collectors moving into each other complete", NvBloxMoveAssignmentDoesNotDeadlock, "b19d57544419", 1},
     };
 
     struct ManifestRow {
