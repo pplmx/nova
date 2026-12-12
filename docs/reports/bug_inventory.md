@@ -112,7 +112,7 @@ NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
-50 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
+51 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
 (3), accounting (1) and input guards (2); the 16 added in the third batch cover state machines and
 lifecycle (timeout scoped operation, notify-once, degrade reset, registry reset), accounting and
 units (pool cap, compression stats, bandwidth peaks, trace metadata), numeric formulas (natural
@@ -595,7 +595,7 @@ ones need the same treatment after their grouped representatives are re-read.
 
 ## 9. Defects found after this inventory
 
-Four product defects were found by later work rather than by reading history. All are fixed and
+Five product defects were found by later work rather than by reading history. All are fixed and
 have executable properties; none has a fix commit in the enumerated history, so the manifest
 does not carry a row for them (the properties still appear in the coverage gate with a
 `found-...` fixed-by marker).
@@ -606,6 +606,7 @@ does not carry a row for them (the properties still appear in the coverage gate 
 | `KVCacheAllocator::merge_prefix_blocks()` forgot a fork's ownership   | the property's 81-seed sweep after fixing the two defects above                                         | source + f1 + f2, free(source), merge(f1) cleared `shared_by`; merge(f2) then left the block allocated with no holder (17 of 81 seeds failed)                                       | `PROP-KV-CACHE-ACCOUNTING`   |
 | `bitonicSort` padded floating-point arrays with zero                  | optimizing the sort path: the old per-stage launches hid the wrong result behind a correct integer path | `bitonicSort<float>` over 1000 values in [1, 37] returned 888 wrong entries, zeros where the positives belonged                                                                     | `PROP-BITONIC-FLOAT-PADDING` |
 | `MemoryPool::defragment()` never reclaimed anything                   | the bounded MemoryPool lifecycle model in `tools/formal/formal/pool_lifecycle.py`                       | every state the live-allocation guard allows had `offset == 0`, so the shrink loop never ran; the unreachable body also left `Block::size` at the old capacity                      | `PROP-MEMORY-POOL-DEFRAG`    |
+| FP8 E5M2 subnormal decode/encode did not follow the layout            | the bounded FP8 model in `tools/formal/formal/fp8.py` and its host probe                                | `from_bits(0x01)` decoded 3.8147e-05 instead of 1.5259e-05; `FP8E5M2(2^-16)` encoded 0x10 and decoded 32x too large                                                                 | `PROP-FP8-E5M2-SUBNORMAL`    |
 
 The KV fix makes `free()` erase the sequence unconditionally, decrement exactly one reference per
 holder, and return the block to the free list only for the last holder; `evict()` and
