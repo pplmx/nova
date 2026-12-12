@@ -242,13 +242,23 @@ namespace nova {
                 exp += EXP_BIAS - 1;
 
                 if (exp <= 0) {
-                    uint8_t sign_bit = sign ? 0x80 : 0;
-                    if (exp < -MANTISSA_BITS) {
-                        return sign_bit;
+                    // Subnormal: a multiple of 2^(1-BIAS-MANTISSA_BITS) with exponent field
+                    // 0. The old body folded the exponent into the top bits and masked with
+                    // 0x7F, so the result set exponent bits as well: measured with the real
+                    // header, FP8E5M2(2^-16) produced bits 0x10 and decoded to 2^-11, 32x
+                    // the input. The E4M3 path was fixed for the same mistake; this one was
+                    // found by the bounded model in tools/formal/formal/fp8.py and
+                    // reproduced by its host probe.
+                    const float step = std::ldexp(1.0f, 1 - EXP_BIAS - MANTISSA_BITS);
+                    const int field = static_cast<int>(std::lround(f / step));
+                    if (field <= 0) {
+                        return sign;
                     }
-                    int shift = -(exp - 1);
-                    uint32_t m = static_cast<uint32_t>(mantissa * 2.0f * (1 << (MANTISSA_BITS + shift)));
-                    return sign_bit | (m & 0x7F);
+                    if (field >= (1 << MANTISSA_BITS)) {
+                        // Rounding reached the smallest normal value.
+                        return sign | static_cast<uint8_t>(1 << MANTISSA_BITS);
+                    }
+                    return sign | static_cast<uint8_t>(field);
                 }
 
                 if (exp >= 31) {
@@ -293,6 +303,15 @@ namespace nova {
                 bool negative = (bits & 0x80) != 0;
                 int exp_bits = (bits >> MANTISSA_BITS) & 0x1F;
                 uint8_t mantissa_bits = bits & ((1 << MANTISSA_BITS) - 1);
+
+                // exp_bits == 0 is the subnormal form 0.<mantissa> * 2^(1-BIAS), not
+                // 1.<mantissa> * 2^(-BIAS). The decoder had no such branch, so 0x01 decoded
+                // to 3.81469727e-05 instead of 1.52587891e-05 and every subnormal pattern was
+                // 2x-2.5x too large. Found by the same FP8 model.
+                if (exp_bits == 0) {
+                    const float sub = static_cast<float>(mantissa_bits) * std::ldexp(1.0f, 1 - EXP_BIAS - MANTISSA_BITS);
+                    return negative ? -sub : sub;
+                }
 
                 int exp = exp_bits - EXP_BIAS;
                 float mantissa = 1.0f + static_cast<float>(mantissa_bits) / (1 << MANTISSA_BITS);

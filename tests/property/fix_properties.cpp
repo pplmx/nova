@@ -25,6 +25,7 @@
 #include <cuda/memory/buffer.h>
 #include <cuda/memory/kv_cache_allocator.h>
 #include <cuda/memory/memory_pool.h>
+#include <cuda/quantize/fp8_types.hpp>
 #include <cuda/memory_error/memory_error_handler.h>
 #include <cuda/memory_opt/memory_optimizer.h>
 #include <cuda/multinode/multi_node_context.h>
@@ -488,6 +489,50 @@ namespace {
         }
         for (void* pointer : again) {
             pool.deallocate(pointer, 0);
+        }
+        return true;
+    }
+
+    // Not from a fix commit: found by tools/formal/formal/fp8.py and reproduced against
+    // this header on 2026-12-13. E5M2 had two subnormal defects: the decoder had no
+    // exp_bits == 0 branch, so 0x01 decoded to 3.8147e-05 instead of 2^-16 = 1.5259e-05;
+    // the encoder folded the exponent into the top bits, so 2^-16 encoded as 0x10 and
+    // decoded 32x too large. The property walks every subnormal code, round-trips the
+    // corresponding value, and checks arbitrary values below MIN_NORMAL against the
+    // half-step rounding bound.
+    bool Fp8E5M2SubnormalsMatchIeeeLayout(RandomGenerator& gen) {
+        constexpr float kStep = 1.0f / 65536.0f;  // 2^(1-15-2)
+        for (int mantissa = 1; mantissa < 4; ++mantissa) {
+            const uint8_t bits = static_cast<uint8_t>(mantissa);
+            const float decoded = static_cast<float>(nova::quantize::FP8E5M2::from_bits(bits));
+            if (std::abs(decoded - static_cast<float>(mantissa) * kStep) > 1e-12f) {
+                return false;
+            }
+            const uint8_t negative = static_cast<uint8_t>(bits | 0x80);
+            const float decoded_negative = static_cast<float>(nova::quantize::FP8E5M2::from_bits(negative));
+            if (std::abs(decoded_negative + static_cast<float>(mantissa) * kStep) > 1e-12f) {
+                return false;
+            }
+            if (nova::quantize::FP8E5M2(static_cast<float>(mantissa) * kStep).to_bits() != bits
+                || nova::quantize::FP8E5M2(-static_cast<float>(mantissa) * kStep).to_bits() != negative) {
+                return false;
+            }
+        }
+
+        // MIN_NORMAL is 2^-14; anything below it must encode as a subnormal (field 0..3)
+        // or round up to the smallest normal (field 4), never to a larger exponent.
+        constexpr float kMinNormal = 1.0f / 16384.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float value = static_cast<float>(gen.UniformFloat<double>(0.0, static_cast<double>(kMinNormal)));
+            const nova::quantize::FP8E5M2 encoded(value);
+            const float decoded = static_cast<float>(encoded);
+            const uint8_t exponent = static_cast<uint8_t>((encoded.to_bits() >> 2) & 0x1F);
+            if (exponent > 1) {
+                return false;
+            }
+            if (std::abs(decoded - value) > kStep * 0.5f + 1e-12f) {
+                return false;
+            }
         }
         return true;
     }
@@ -2447,6 +2492,7 @@ namespace {
         {"PROP-BITONIC-FLOAT-PADDING", "floating-point padding sorts after the input", BitonicFloatPaddingSortsAfterInput, "found-2026-12-12", 8},
         {"PROP-KV-CACHE-ACCOUNTING", "KV cache block counters survive random lifecycles", KvCacheAccountingInvariantsHold, "found-2026-12-12-formal", 15},
         {"PROP-MEMORY-POOL-DEFRAG", "defragment reclaims the unused tail", MemoryPoolDefragmentReclaimsTail, "found-2026-12-12-formal", 20},
+        {"PROP-FP8-E5M2-SUBNORMAL", "E5M2 subnormals decode and encode per the layout", Fp8E5M2SubnormalsMatchIeeeLayout, "found-2026-12-13-formal", 50},
         {"PROP-PROFILER-BENCHMARK-JSON-ESCAPE", "profiler and benchmark JSON escape caller names", ProfilerAndBenchmarkJsonEscapeCallerNames, "5669671a6b", 100},
         {"PROP-NVBLOX-JSON-ESCAPE", "nvblox JSON escapes the kernel name", NvBloxJsonEscapesKernelName, "86bcd72d75", 100},
         {"PROP-NVBLOX-CSV-QUOTE", "nvblox CSV doubles quotes in the kernel name", NvBloxCsvQuotesKernelName, "8e0d035f8d", 100},
