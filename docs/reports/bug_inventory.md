@@ -104,15 +104,15 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **82 of 467** product defects (82 of the 565 fix commits):
+`executable_test` is currently filled for **102 of 467** product defects (102 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 82
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 385-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 102
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 365-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
-85 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
+105 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
 (3), accounting (1) and input guards (2); the 16 added in the third batch cover state machines and
 lifecycle (timeout scoped operation, notify-once, degrade reset, registry reset), accounting and
 units (pool cap, compression stats, bandwidth peaks, trace metadata), numeric formulas (natural
@@ -126,7 +126,7 @@ calibrator/SyncBatchNorm buffers, sampled/segmented sort, binary search, positio
 collective profiler) plus two fail-fast paths. The 18 added in the sixth batch cover retry/stream
 bounds, pool/KV accounting and resize failure, accumulator/degrade/quality guards,
 histogram/gaussian/morphology/FFT argument checks and the staged bitonic path above cooperative
-capacity. Each was
+capacity. The 20 added in the seventh batch cover no-silent-no-op, accounting, guard/bounds, algorithm and error-propagation fixes across Krylov, kernel stats, trace parsers, the graph executor, autotuner, roofline, CSR, MemoryPool, calibrator, interpolation, histogram and the CUDA error guard. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
 expression where a later refactor had rewritten it) and rebuilding, not only by passing on HEAD.
 
