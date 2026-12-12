@@ -1,0 +1,258 @@
+// Property tests derived from defects this tree has fixed.
+//
+// Each property below is tied to a commit that fixed the corresponding defect, and is
+// written so that the pre-fix implementation fails it. The manifest beside this file
+// (fix_manifest.tsv) records that mapping; main() refuses to pass when a row names a
+// property that is not registered here.
+//
+// These are properties rather than one-case regression tests: the generator varies the
+// inputs, so a future change that only handles the recorded example still fails.
+
+#include "property_test.hpp"
+
+#include <cuda/graph/csr_graph.h>
+#include <cuda/inference/speculative_decoding.h>
+#include <cuda/tools/bank_conflict_analyzer.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <numeric>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+    using nova::property::CheckProperty;
+    using nova::property::RandomGenerator;
+    using nova::property::TestResult;
+
+    // 915a3d6: analyze_bank_conflicts() returned elements_per_bank rounded down to a
+    // multiple of stride, which answered the same for the conflict-free stride 1 and the
+    // worst-case stride 32. The contract is now the conflict degree gcd(stride, 32).
+    bool BankConflictDegreeIsGcd(RandomGenerator& gen) {
+        cuda::tools::BankConflictConfig config;
+        config.block_size = static_cast<int>(gen.Uniform<int>(1, 1024));
+        config.num_threads = (gen.Uniform<int>(0, 3) == 0) ? static_cast<int>(gen.Uniform<int>(0, 256)) : 0;
+        config.check_padding = true;
+        const size_t data_size = gen.Uniform<size_t>(0, 16384);
+
+        const cuda::tools::BankConflictResult result = cuda::tools::analyze_bank_conflicts(nullptr, data_size, config);
+
+        const int stride = config.num_threads > 0 ? config.num_threads : config.block_size;
+        const int elements_per_bank = static_cast<int>(data_size / 4) / 32;
+        const int expected = (stride > 1 && elements_per_bank > 0) ? std::gcd(stride, 32) : 0;
+        if (result.potential_conflicts != expected) {
+            return false;
+        }
+
+        // The reported degree is either "analysis did not run" or a divisor of the 32
+        // banks; a value outside that set cannot describe any access pattern.
+        if (result.potential_conflicts != 0 && 32 % result.potential_conflicts != 0) {
+            return false;
+        }
+
+        // The suggested padding is a multiple of the 4-byte bank width, and never more
+        // than the 16-stride search bound the implementation documents.
+        if (result.suggested_padding < 4 || result.suggested_padding > 64 || result.suggested_padding % 4 != 0) {
+            return false;
+        }
+
+        // The rendered report must not disagree with the struct it reports.
+        return result.analysis.find(std::to_string(result.potential_conflicts)) != std::string::npos;
+    }
+
+    // 8ac7ef0: compute_average_kl_divergence() divided by history_.size(), but
+    // compute_total_kl_divergence() skips entries whose probability underflows to zero.
+    // The average must divide by the entries that actually contributed.
+    bool KlAverageDividesByContributingEntries(RandomGenerator& gen) {
+        cuda::inference::LogProbTracker tracker;
+        const int count = gen.Uniform<int>(0, 12);
+
+        size_t contributing = 0;
+        double expected_total = 0.0;
+        for (int i = 0; i < count; ++i) {
+            // exp(-1e30) underflows to 0 in float, which is the case the numerator skips.
+            const bool p_underflows = gen.Uniform<int>(0, 3) == 0;
+            const bool q_underflows = gen.Uniform<int>(0, 3) == 0;
+            const float log_p = p_underflows ? -1.0e30f : static_cast<float>(gen.UniformFloat<double>(-3.0, -0.01));
+            const float log_q = (p_underflows || q_underflows) ? -1.0e30f : static_cast<float>(gen.UniformFloat<double>(-3.0, -0.01));
+            tracker.record(i, log_p, log_q, true);
+
+            const float p = std::exp(log_p);
+            const float q = std::exp(log_q);
+            if (p > 0.0f && q > 0.0f) {
+                ++contributing;
+                expected_total += static_cast<double>(p) * std::log(static_cast<double>(p) / q);
+            }
+        }
+
+        const float total = tracker.compute_total_kl_divergence();
+        const float average = tracker.compute_average_kl_divergence();
+        if (!std::isfinite(total) || !std::isfinite(average)) {
+            return false;
+        }
+
+        const double tolerance = 1e-4 * std::max(1.0, std::abs(expected_total));
+        if (std::abs(static_cast<double>(total) - expected_total) > tolerance) {
+            return false;
+        }
+        if (contributing == 0) {
+            return average == 0.0f;
+        }
+        const double expected_average = expected_total / static_cast<double>(contributing);
+        return std::abs(static_cast<double>(average) - expected_average) <= tolerance;
+    }
+
+    // 9ae219a: CSRGraph cast its int dimensions straight to size_t, so -1 vertices
+    // allocated zero ints and -1 edges asked for 2^64-1. Negative dimensions must be
+    // refused as arguments; zero stays a legal empty graph.
+    bool CsrGraphRejectsNegativeDimensions(RandomGenerator& gen) {
+        const int vertices = (gen.Uniform<int>(0, 1) == 0) ? -static_cast<int>(gen.Uniform<int>(1, 1000)) : static_cast<int>(gen.Uniform<int>(0, 1000));
+        const int edges = (gen.Uniform<int>(0, 1) == 0) ? -static_cast<int>(gen.Uniform<int>(1, 1000)) : static_cast<int>(gen.Uniform<int>(0, 1000));
+
+        if (vertices < 0 || edges < 0) {
+            try {
+                cuda::graph::CSRGraph graph(vertices, edges);
+                (void)graph;
+            } catch (const std::invalid_argument&) {
+                return true;
+            } catch (...) {
+                // A bad_alloc or bad_array_new_length names the allocation, not the argument.
+                return false;
+            }
+            return false;
+        }
+
+        cuda::graph::CSRGraph graph(vertices, edges);
+        return graph.vertices() == vertices && graph.edges() == edges;
+    }
+
+    struct PropertyCase {
+        const char* id;
+        const char* description;
+        bool (*run)(RandomGenerator&);
+        const char* fixed_commit;
+    };
+
+    const PropertyCase kProperties[] = {
+        {"PROP-BANK-CONFLICT-GCD", "bank-conflict degree is gcd(stride, 32)", BankConflictDegreeIsGcd, "915a3d6"},
+        {"PROP-KL-AVERAGE-CONTRIBUTING", "average KL divides by contributing entries", KlAverageDividesByContributingEntries, "8ac7ef0"},
+        {"PROP-CSR-REJECT-NEGATIVE-DIMS", "CSRGraph rejects negative dimensions", CsrGraphRejectsNegativeDimensions, "9ae219a"},
+    };
+
+    struct ManifestRow {
+        std::string commit;
+        std::string property_id;
+    };
+
+    std::vector<ManifestRow> ReadManifest(const std::string& path) {
+        std::vector<ManifestRow> rows;
+        std::ifstream input(path);
+        if (!input) {
+            return rows;
+        }
+        std::string line;
+        bool header = true;
+        while (std::getline(input, line)) {
+            if (line.empty()) {
+                continue;
+            }
+            if (header) {
+                header = false;
+                continue;
+            }
+            std::vector<std::string> fields;
+            std::istringstream stream(line);
+            std::string field;
+            while (std::getline(stream, field, '\t')) {
+                fields.push_back(field);
+            }
+            if (fields.size() < 7) {
+                continue;
+            }
+            rows.push_back({fields[0], fields[6]});
+        }
+        return rows;
+    }
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::cout << "==============================================\n";
+    std::cout << "  Fixed-Defect Property Tests\n";
+    std::cout << "==============================================\n\n";
+
+    uint64_t seed = 0;
+    if (argc > 1) {
+        seed = std::stoull(argv[1]);
+    }
+
+    size_t passed = 0;
+    const size_t total = sizeof(kProperties) / sizeof(kProperties[0]);
+    for (const PropertyCase& property : kProperties) {
+        const TestResult result = CheckProperty(property.id, property.run, 200, seed);
+        std::cout << "[" << (result.passed ? "PASS" : "FAIL") << "] " << property.id << " - " << property.description << "\n";
+        std::cout << "  Seed: " << result.seed << " | Iterations: " << result.iterations << " | Fixed by: " << property.fixed_commit << "\n";
+        if (!result.passed) {
+            std::cout << "  Reason: " << result.failure_reason << "\n";
+        }
+        std::cout << "\n";
+        if (result.passed) {
+            ++passed;
+        }
+    }
+
+    // Coverage gate over the checked-in manifest. The default mode reports the gap and
+    // fails only on an inconsistent row; strict mode (used by the goal's verification
+    // script) additionally requires every product-behaviour row to name a registered
+    // property.
+    std::set<std::string> registered;
+    for (const PropertyCase& property : kProperties) {
+        registered.insert(property.id);
+    }
+
+    const char* manifest_path = std::getenv("NOVA_FIX_MANIFEST");
+#ifdef NOVA_FIX_MANIFEST_PATH
+    if (manifest_path == nullptr) {
+        manifest_path = NOVA_FIX_MANIFEST_PATH;
+    }
+#endif
+    bool manifest_consistent = true;
+    size_t manifest_rows = 0;
+    size_t mapped = 0;
+    if (manifest_path != nullptr) {
+        for (const ManifestRow& row : ReadManifest(manifest_path)) {
+            ++manifest_rows;
+            if (registered.count(row.property_id) != 0) {
+                ++mapped;
+            } else if (row.property_id.rfind("TODO:", 0) == 0) {
+                // Not covered yet; reported below.
+            } else {
+                std::cout << "[FAIL] manifest row " << row.commit << " names unknown property " << row.property_id << "\n";
+                manifest_consistent = false;
+            }
+        }
+    }
+
+    const bool require_full = std::getenv("NOVA_PROPERTY_REQUIRE_FULL") != nullptr;
+    std::cout << "Manifest: " << mapped << "/" << manifest_rows << " fix commits mapped to an executable property";
+    if (manifest_path == nullptr) {
+        std::cout << " (no manifest path set)";
+    }
+    std::cout << "\n";
+
+    const bool coverage_ok = !require_full || (manifest_rows > 0 && mapped == manifest_rows);
+    std::cout << "==============================================\n";
+    std::cout << "Results: " << passed << "/" << total << " properties passed\n";
+    std::cout << "Coverage gate: " << (coverage_ok ? "PASS" : "FAIL") << (require_full ? " (strict)" : " (reporting only)") << "\n";
+    std::cout << "==============================================\n";
+
+    return (passed == total && manifest_consistent && coverage_ok) ? 0 : 1;
+}

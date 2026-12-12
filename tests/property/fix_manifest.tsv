@@ -1,0 +1,4 @@
+commit	scope	class	defect	invariant	existing_test	property_id
+915a3d6	tools	product	bank-conflict metric returned the same value for the best and worst stride	conflict degree for a warp-wide strided access is gcd(stride, 32)	tests/tools/tools_test.cpp	PROP-BANK-CONFLICT-GCD
+8ac7ef0	inference	product	average KL divided by all entries while the total skipped underflowed ones	average = total / number of contributing entries	tests/inference/speculative_decoding_test.cpp	PROP-KL-AVERAGE-CONTRIBUTING
+9ae219a	graph	product	CSRGraph cast negative int dimensions to size_t and allocated from them	negative dimensions are rejected as arguments; zero is legal	tests/graph/csr_graph_test.cpp	PROP-CSR-REJECT-NEGATIVE-DIMS

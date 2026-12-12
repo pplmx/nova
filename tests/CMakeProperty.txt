@@ -60,4 +60,20 @@ add_custom_target(run_property_tests
     COMMENT "Running property tests with seed ${SEED}"
 )
 
+# Properties derived from fixed defects, plus the manifest coverage gate. Built with the
+# same custom-main convention as the three suites above.
+add_executable(property_fixes
+    ${PROPERTY_TESTS_DIR}/fix_properties.cpp
+)
+target_link_libraries(property_fixes PRIVATE cuda_impl CUDA::cudart)
+target_include_directories(property_fixes PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${PROPERTY_TESTS_DIR}
+)
+target_compile_options(property_fixes PRIVATE -std=c++23)
+target_compile_definitions(property_fixes PRIVATE
+    NOVA_FIX_MANIFEST_PATH="${PROPERTY_TESTS_DIR}/fix_manifest.tsv"
+)
+add_test(NAME property_fixes COMMAND property_fixes)
+
 message(STATUS "Property-based test targets configured")
