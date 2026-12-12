@@ -68,6 +68,37 @@ The first reduction still pays context setup and the one-time workspace allocati
 calls reuse the workspace. That is the intended cost model: one allocation per thread,
 not one per call.
 
+## Second result: the sort needed one launch, not O(n)
+
+`cuda::parallel::oddEvenSort` ran two synchronised kernels per phase, for `size` phases.
+That is correct and quadratic in launches: 23.9 ms for 1024 elements and 390.7 ms for
+16384. `bitonicSort` already exists as the production network, and for a padded array
+that fits in one block the whole network runs inside one kernel with `__syncthreads()`
+between stages instead of a device-wide launch per stage. `oddEvenSort` now routes
+through it; the public contract (a sorted output) is unchanged, the comparison network
+is an implementation detail documented in the header.
+
+The same A/B method, same machine, alternating rounds, median of three:
+
+| Benchmark               | Baseline    | After       | Ratio |
+| ----------------------- | ----------- | ----------- | ----- |
+| `BM_SortOddEven/1024`   | 23,887 us   | 48.2 us     | 496x  |
+| `BM_SortOddEven/16384`  | 390,728 us  | 1,169 us    | 334x  |
+| `BM_SortBitonic/1024`   | 664 us      | 43.8 us     | 15x   |
+| `BM_SortBitonic/16384`  | 1,260 us    | 1,169 us    | 1.08x |
+
+The 16384 bitonic case is unchanged in algorithm: 16384 elements pad to 16384 and do not
+fit one 1024-thread block, so that path still launches one kernel per stage. It is listed
+so the table does not imply a speedup it did not get.
+
+The one-block path also exposed a correctness defect that the old launch hid: the padding
+value for floating-point types was `T{}` (zero), which sorts before an all-positive input
+and was then copied into the result. `bitonicSort<float>` over 1000 values in [1, 37]
+returned 888 wrong entries before the fix; the padding is now `+infinity` for floating
+point and the maximum value for integers. A property test
+(`PROP-BITONIC-FLOAT-PADDING`) covers both sides of the 1024-element path boundary and was
+verified to fail when the old padding is restored.
+
 ## Reproduce
 
 Build the measurement binary:
@@ -127,10 +158,9 @@ done
 The same "one allocation or one synchronisation per call" pattern appears elsewhere and
 is the next thing to measure, not to assume:
 
-- `cuda::parallel::oddEvenSort` launches one kernel and one synchronisation per phase,
-  so its cost is linear in the element count: 25 ms for 1024 elements, 402 ms for 16384
-  on the same machine. This is the largest measured pathology left.
-- `bitonicSort` launches one synchronised kernel per comparison stage (about 100 for
-  16384 elements): 2.15 ms.
+- `bitonicSort` above 1024 elements still launches one synchronised kernel per comparison
+  stage: 253 launches for 16384 elements, about 1.17 ms. A single cooperative kernel with
+  grid-wide barriers would remove the launch cost, but the win is ~5x, not the 100x the
+  odd-even path needed.
 - Several neural/quantise entry points allocate a device buffer per call through
   `Buffer`. Those need their own before/after measurement before being changed.

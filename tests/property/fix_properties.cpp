@@ -259,6 +259,30 @@ namespace {
         return actual == input;
     }
 
+    // Not from a fix commit: found while optimizing the sort path on 2026-12-12.
+    // bitonicSort padded a floating-point array with T{} (zero) instead of an element
+    // that sorts after every input. For an all-positive input the zeros sort to the
+    // front and are copied into the result: 1000 values in [1, 37] produced 888 wrong
+    // entries. The property picks sizes on both sides of the 1024-element single-block
+    // boundary and strictly positive values.
+    bool BitonicFloatPaddingSortsAfterInput(RandomGenerator& gen) {
+        const size_t size = gen.Uniform<size_t>(2, 1100);
+        std::vector<float> input(size);
+        for (float& value : input) {
+            value = std::abs(static_cast<float>(gen.UniformFloat<double>(-37.0, 37.0))) + 0.5f;
+        }
+
+        cuda::memory::Buffer<float> device_input(size);
+        cuda::memory::Buffer<float> device_output(size);
+        device_input.copy_from(input.data(), size);
+        cuda::parallel::bitonicSort(device_input, device_output, size);
+
+        std::vector<float> actual(size);
+        device_output.copy_to(actual.data(), size);
+        std::sort(input.begin(), input.end());
+        return actual == input;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -275,6 +299,7 @@ namespace {
         {"PROP-ROOFLINE-UTILIZATION", "utilization is finite and uses its own direction", RooflineUtilizationUsesItsOwnPeakAndStaysFinite, "11c65c2f13", 200},
         {"PROP-BITONIC-SORT-PADDING", "padded bitonic sort matches std::sort", BitonicSortMatchesStdSort, "6e27cb7fad", 12},
         {"PROP-ODDEVEN-SORT-GRID", "odd-even sort matches std::sort above one block", OddEvenSortMatchesStdSort, "4d71c81dfd", 8},
+        {"PROP-BITONIC-FLOAT-PADDING", "floating-point padding sorts after the input", BitonicFloatPaddingSortsAfterInput, "found-2026-12-12", 8},
     };
 
     struct ManifestRow {
