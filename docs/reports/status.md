@@ -1,0 +1,79 @@
+# Goal status: speed, size, properties, proofs
+
+Snapshot after the second working round. Numbers are measured on this machine
+(8 x A100-SXM4-80GB, driver 595.45.04, CUDA 12.9) and each one links to the
+report that carries its reproduction command.
+
+| Goal                            | Current evidence                                                                                                                                | Gap                                                                                                                       |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| 100x faster                     | Sort: 334x-543x on two benchmarks, stable and algorithmic. Reduce: 11.5x steady state, 285x-827x when the driver allocator is on its slow path. | One more core path could exceed 100x; bitonic >1024 elements still uses 253 synchronised launches.                        |
+| Delete half the code            | 390 code/test lines removed across 11 files, no test target removed, build and affected suites green.                                           | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
+| Every fixed bug a property test | 20 properties; 19 of 467 product fixes are closed in the manifest, 448 remain; every property is mutation-verified against its pre-fix source.  | 448 defects, 13 property categories, about 8 harnesses.                                                                   |
+| Formal invariants               | 103/103 checks over five real components; 64 bounded proofs, 12 known counterexamples, 17 witnesses, 10 sanity mutants.                         | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
+
+## What the two performance results actually mean
+
+`docs/reports/performance.md` keeps both reduce measurements. The first A/B ran
+while the driver's `cudaMalloc`/`cudaFree` path was taking 25-100 ms; the second,
+hours later, measured a stable 331-340 us baseline and an 11.5x ratio. The
+structural change is the same in both: the per-call allocation and explicit
+device-wide synchronisation are gone. The sort result is algorithmic (O(n)
+synchronised launches became one launch) and held at 334x-543x across both
+conditions.
+
+`scripts/benchmark/ab_speedup_gate.sh` reproduces the comparison and enforces
+per-benchmark thresholds: 100x for odd-even sort at 1024 and 16384, 10x for the
+allocator-dependent reduce. It exits non-zero when a claim is absent.
+
+## Why 50% cannot be reached without deleting tests or API
+
+The baseline is 129,916 lines: 59,501 non-test and 70,415 test. Even deleting
+every non-test line leaves 54.19% of the baseline, so 50% requires removing at
+least 5,457 test lines. `docs/reports/dead_code.md` inventories every candidate:
+
+- 294 lines are dead in the strong sense (no behaviour and no executed-test
+  change); 390 have been removed including the unbuilt files and the internal
+  dead kernels/helpers.
+- The rest is public API with no in-tree consumer (Tier B, 3,125), duplicate
+  implementations that need a consolidation decision (Tier C, 1,721), or public
+  declarations with no definition (Tier D3, 151).
+- Deleting tests to reach a line target would lower coverage, not prove the
+  product still works. The report keeps that out of the safe number.
+
+The current tracked source tree is 130,725 lines, not below the baseline: the
+property suite and its manifest add more lines than the first deletion batch
+removed. A negative net number requires executing Tier B/C, which is an API
+decision rather than a cleanup.
+
+## How the property coverage grows
+
+`tests/property/fix_properties.cpp` holds 20 properties; `fix_manifest.tsv` maps
+all 565 historical fix commits and records which executable property closes each
+product-behaviour row. The default gate reports 19/467 and passes when every
+named property is registered. With `NOVA_PROPERTY_REQUIRE_FULL=1` the remaining
+448 rows fail the gate, so partial coverage cannot be mistaken for completion.
+
+Every property is checked the hard way: the fix commit (or the exact pre-fix
+expression, where a later refactor rewrote the lines) is restored, the target is
+rebuilt, the property must fail, and the restored source must pass.
+
+`PROP-KV-CACHE-ACCOUNTING` additionally runs an 81-seed sweep; it found the third
+KV release-path defect (`merge_prefix_blocks` losing a fork's ownership record)
+after the Z3 model had found the first two.
+
+## Proofs that found defects
+
+`tools/formal/` contains bounded Z3 models for shutdown budget, retry/backoff,
+timeout accounting, memory-pool allocation and KV-cache block counters. The
+models produced three counterexamples that were reproduced against the real
+classes and fixed:
+
+- repeated `free()` with prefix caching off drove `allocated_blocks` to -2 and
+  `free_blocks` to 6 on a 4-block pool;
+- freeing a forked sequence freed a block the source still held;
+- `merge_prefix_blocks()` dropped a remaining fork's ownership after the source
+  had been freed.
+
+The models are bounded (4-10 steps) and hand-transcribed. `tools/formal/README.md`
+states the abstraction limits per model; none of the results is an unbounded
+proof about the compiled binary.
