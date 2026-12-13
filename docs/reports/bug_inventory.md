@@ -104,11 +104,11 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **390 of 467** product defects (390 of the 565 fix commits):
+`executable_test` is currently filled for **391 of 467** product defects (391 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 390
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 77-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 391
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 76-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
@@ -165,7 +165,8 @@ last two add cudaGetDeviceCount (MPI device-id fallback) and two-device properti
 DistributedMemoryPool device attribution, and OccupancyAnalyzer restoring
 the caller after a failed device query, plus three P2P properties (peer copy destination, receive-size limit,
 constructor/repeat/dropped-send contracts, and the distributed pool's
-best-device ranking). The 2
+best-device ranking, and the NCCL-only PipelineCommunicators
+device-count check). The 2
 added in the twentieth batch cover the set-device and inner-occupancy-query
 failure halves. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
