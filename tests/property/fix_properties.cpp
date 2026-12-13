@@ -2632,6 +2632,7 @@ namespace {
     using FailSetDevice = InjectionArm<cuda_test::fail_set_device_after, cuda_test::stop_failing_set_device>;
     using FailOccupancyActiveBlocks = InjectionArm<cuda_test::fail_occupancy_active_blocks_after, cuda_test::stop_failing_occupancy_active_blocks>;
     using FailGetDeviceCount = InjectionArm<cuda_test::fail_get_device_count_after, cuda_test::stop_failing_get_device_count>;
+    using FailGetDevice = InjectionArm<cuda_test::fail_get_device_after, cuda_test::stop_failing_get_device>;
 
     std::unique_ptr<cuda::graph::CSRGraph> MakeRandomCsrGraph(RandomGenerator& gen, int* vertices) {
         const int num_vertices = gen.Uniform<int>(2, 12);
@@ -15440,6 +15441,55 @@ namespace {
         return ok;
     }
 
+    // 13aaf344eb: the OccupancyAnalyzer constructor declared `int old_device;`, called
+    // cudaGetDevice(&old_device) without checking it, and at the end passed old_device to
+    // cudaSetDevice unconditionally. When the query failed, the restore switched the calling
+    // thread to whatever the uninitialised variable held. The constructor now restores only
+    // when the query succeeded, so a caller whose query fails stays on the device it was on.
+    //
+    // The injected failure writes device 1, which is present here (the property requires two
+    // visible devices). That detail is the whole test: cudaSetDevice rejects an out-of-range id,
+    // and the pre-fix code ignores its return, so a poison like -1 would leave the caller on 0
+    // and the regression would pass.
+    bool OccupancyAnalyzerKeepsTheCallerDeviceWhenGetDeviceFails(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        int original = 0;
+        if (cudaGetDevice(&original) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (cudaSetDevice(0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            (void)cudaSetDevice(original);
+            return false;
+        }
+
+        int attempts = 0;
+        {
+            FailGetDevice arm(0);
+            cuda::observability::OccupancyAnalyzer analyzer(0);
+            (void)analyzer;
+            attempts = cuda_test::get_device_attempts();
+        }
+
+        int after = -1;
+        const bool query_works = cudaGetDevice(&after) == cudaSuccess;
+        (void)cudaGetLastError();
+        (void)cudaSetDevice(original);
+        // attempts >= 1 proves the failure seam fired rather than the property passing before
+        // the constructor's query; after == 0 is the contract. The pre-fix constructor would
+        // have restored the injected id 1 here.
+        return attempts >= 1 && query_works && after == 0;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -15982,6 +16032,11 @@ namespace {
          MpiContextFallsBackToDeviceZeroWhenTheCountFails,
          "3b0036dcf4",
          1},
+        {"PROP-OCCUPANCY-RESTORES-CALLER-AFTER-GET-FAILURE",
+         "a failed current-device query leaves the caller on its device after OccupancyAnalyzer construction",
+         OccupancyAnalyzerKeepsTheCallerDeviceWhenGetDeviceFails,
+         "13aaf344eb",
+         4},
     };
 
     struct ManifestRow {

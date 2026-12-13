@@ -58,6 +58,12 @@ add_test(NAME property.multigpu.pool
         NOVA_PROPERTY_FILTER=PROP-DISTRIBUTED-POOL-DEVICE-ATTRIBUTION
         $<TARGET_FILE:property_fixes>
 )
+add_test(NAME property.multigpu.occupancy
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-OCCUPANCY-RESTORES-CALLER-AFTER-GET-FAILURE
+        $<TARGET_FILE:property_fixes>
+)
 
 # Combined property test target
 add_custom_target(property_all
@@ -101,9 +107,9 @@ target_compile_definitions(property_fixes PRIVATE
 # this one also wraps the synchronous memset/memcpy and the query/synchronize calls, because the
 # guarded sites reached here include those (calibrator, TimelineVisualizer, sssp, bfs,
 # DeviceHealthMonitor, HealthMonitor), plus the device switch and the inner occupancy query of
-# OccupancyAnalyzer. The device-count query is wrapped in both binaries because
-# cuda_alloc_injection.cpp defines its wrapper for both and __real_cudaGetDeviceCount only exists
-# where the linker is told to wrap the call.
+# OccupancyAnalyzer. The device-count and current-device queries are wrapped in both binaries
+# because cuda_alloc_injection.cpp defines their wrappers for both and __real_cudaGetDeviceCount /
+# __real_cudaGetDevice only exist where the linker is told to wrap the call.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -122,6 +128,7 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaSetDevice"
     "LINKER:--wrap=cudaOccupancyMaxActiveBlocksPerMultiprocessor"
     "LINKER:--wrap=cudaGetDeviceCount"
+    "LINKER:--wrap=cudaGetDevice"
 )
 add_test(NAME property_fixes COMMAND property_fixes)
 

@@ -272,4 +272,27 @@ namespace cuda_test {
     /// cudaGetDeviceCount calls attempted since the last fail/stop, failures included.
     int get_device_count_attempts();
 
+    /// The device id a failed cudaGetDevice leaves in its output argument.
+    ///
+    /// It has to name a device that is actually present: the pre-fix OccupancyAnalyzer
+    /// constructor called cudaGetDevice(&old_device) without checking it and passed old_device
+    /// to cudaSetDevice afterwards. A value cudaSetDevice rejects would make that ignored
+    /// failure invisible and the regression would pass; a valid id makes the old code switch
+    /// the calling thread deterministically.
+    inline constexpr int injected_device_id = 1;
+
+    /// Fails every cudaGetDevice from the nth onward, with cudaErrorInvalidValue, after writing
+    /// injected_device_id into the output argument.
+    ///
+    /// The property only arms this with at least two visible devices, so the injected id is a
+    /// real device and the pre-fix unconditional cudaSetDevice(old_device) succeeds and moves
+    /// the caller to device 1. The wrapper does not touch the sticky error, like the arms above.
+    void fail_get_device_after(int n);
+
+    /// Returns to forwarding every cudaGetDevice.
+    void stop_failing_get_device();
+
+    /// cudaGetDevice calls attempted since the last fail/stop, failures included.
+    int get_device_attempts();
+
 }  // namespace cuda_test

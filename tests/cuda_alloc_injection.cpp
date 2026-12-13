@@ -24,6 +24,7 @@ extern "C" cudaError_t __real_cudaMemcpy(void* dst, const void* src, size_t coun
 extern "C" cudaError_t __real_cudaSetDevice(int device);
 extern "C" cudaError_t __real_cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* num_blocks, const void* func, int block_size, size_t dynamic_smem);
 extern "C" cudaError_t __real_cudaGetDeviceCount(int* count);
+extern "C" cudaError_t __real_cudaGetDevice(int* device);
 
 namespace {
 
@@ -97,6 +98,8 @@ namespace {
     std::atomic<int> g_occupancy_active_blocks_attempts {0};
     std::atomic<int> g_get_device_count_fail_from {-1};
     std::atomic<int> g_get_device_count_attempts {0};
+    std::atomic<int> g_get_device_fail_from {-1};
+    std::atomic<int> g_get_device_attempts {0};
 
 }  // namespace
 
@@ -304,6 +307,21 @@ extern "C" cudaError_t __wrap_cudaGetDeviceCount(int* count) {
         return cudaErrorInvalidValue;
     }
     return __real_cudaGetDeviceCount(count);
+}
+
+extern "C" cudaError_t __wrap_cudaGetDevice(int* device) {
+    const int attempt = g_get_device_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_get_device_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        // A failing query is not required to leave its output untouched. Writing a valid device
+        // id is what makes the pre-fix caller -- which passed the value to cudaSetDevice without
+        // checking the query -- switch devices deterministically; see fail_get_device_after().
+        if (device != nullptr) {
+            *device = cuda_test::injected_device_id;
+        }
+        return cudaErrorInvalidValue;
+    }
+    return __real_cudaGetDevice(device);
 }
 
 namespace cuda_test {
@@ -657,6 +675,20 @@ namespace cuda_test {
 
     int get_device_count_attempts() {
         return g_get_device_count_attempts.load(std::memory_order_relaxed);
+    }
+
+    void fail_get_device_after(int n) {
+        g_get_device_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_get_device_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_get_device() {
+        g_get_device_fail_from.store(-1, std::memory_order_relaxed);
+        g_get_device_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int get_device_attempts() {
+        return g_get_device_attempts.load(std::memory_order_relaxed);
     }
 
 }  // namespace cuda_test
