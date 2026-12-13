@@ -16,19 +16,16 @@ A production-ready CUDA library for sparse matrix operations, neural network inf
 ## Engineering results
 
 The measured results and their limits are consolidated in
-[docs/reports/final.md](docs/reports/final.md): odd-even sort runs 525-542x at 1024
-elements and 2070-2095x at 16384 over the original implementation across two
-pinned-GPU runs; 588 net lines were
-deleted with the 50% target shown to be unreachable while the test tree stays;
-400 of 467 historical product defects have executable properties; and the
-formal suite has 374 bounded checks over 34 modules, audited for whether each
-row actually proves what it claims. Each topic report states its measurement
-conditions, reproduction commands and explicit non-claims. Run the main gates with
-`CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh` (add
-`NOVA_FULL_SUITE=1` for the 2,863-entry serial suite). Each topic report states its measurement
-conditions, reproduction commands and explicit non-claims. Run the main gates with
-`CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh` (add
-`NOVA_FULL_SUITE=1` for the 2,863-entry serial suite).
+[docs/reports/final.md](docs/reports/final.md): odd-even sort runs 525-543x at
+1024 elements and 2070-2095x at 16384 over the original implementation across
+three pinned-GPU runs; 588 net lines were deleted with the 50% target shown to
+be unreachable while the test tree stays; 400 of 467 historical product defects
+have executable properties; and the formal suite has 374 bounded checks over 34
+modules, audited for whether each row actually proves what it claims. Each topic
+report states its measurement conditions, reproduction commands and explicit
+non-claims. Run the main gates with
+`CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh`; add
+`NOVA_FULL_SUITE=1` for the 2,880-entry serial suite.
 
 ## Quick Start
 
