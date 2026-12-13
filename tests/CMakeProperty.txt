@@ -164,6 +164,22 @@ add_test(NAME property.nccl.reset
         $<TARGET_FILE:property_fixes>
 )
 
+# 9ad34dd65f's end-of-run crash lived in NcclContext's static destructor after a CUDA context had
+# already been destroyed. The singleton is now heap-allocated and never destroyed, so teardown after
+# cudaDeviceReset() has no CUDA calls left to make. A build without NCCL has no communicator to
+# leave behind, so the property returns true there and the entry is registered unconditionally for
+# the NCCL build. The property forks and execs the binary's hidden --nccl-static-exit-probe mode,
+# which initialises the singleton, calls cudaDeviceReset() without reset_all_singletons(), returns 0
+# and lets static teardown run; the parent requires a normal exit with status 0 and no terminating
+# signal. The multi-GPU allowance is needed because the default property entry re-execs with a
+# single visible device, and the probe skips itself when fewer than two devices are visible.
+add_test(NAME property.nccl.exit
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-NCCL-STATIC-EXIT-AFTER-DEVICE-RESET
+        $<TARGET_FILE:property_fixes>
+)
+
 # NcclGroupHandle's start/end pairing also lives in a NOVA_NCCL_ENABLED branch, so the default
 # build returns true without exercising it and the entry is registered unconditionally for the
 # NCCL build. The property keeps two group handles alive, queues one all-reduce in each and reads

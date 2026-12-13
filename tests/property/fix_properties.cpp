@@ -14908,6 +14908,70 @@ namespace {
 #endif
     }
 
+    // 9ad34dd65f: NcclContext owns one CUDA stream and one NCCL communicator per device. Its
+    // singleton used to be a function-local static, so ~NcclContext() ran during static teardown,
+    // after anything that had already destroyed the CUDA context -- execute_isolated()'s
+    // cudaDeviceReset(), or a driver error -- left only dead handles. cudaStreamDestroy and
+    // ncclCommDestroy on those handles faulted inside the driver: an end-of-run SIGSEGV with no
+    // failing test nearby, discarding a 1GB core. The singleton is heap-allocated and never
+    // destroyed now, so teardown has no CUDA work left to do.
+    //
+    // The probe is a child process that performs the pre-fix sequence and then returns from main():
+    // initialise the singleton, call cudaDeviceReset() without reset_all_singletons(), return 0,
+    // and let the static destructors run. Only an exit status can observe that final window -- by
+    // the time teardown faults the process is no longer running test code -- so the parent forks
+    // and execs this binary's hidden --nccl-static-exit-probe mode instead of running a probe
+    // in-process. It requires a normal exit with status 0 and no terminating signal.
+    //
+    // A build without NCCL has no communicator whose post-reset destruction could fault, so the
+    // guard skips there.
+    bool NcclStaticExitAfterDeviceReset(RandomGenerator& gen) {
+        (void)gen;
+#if NOVA_NCCL_ENABLED && defined(__linux__)
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            const int null_fd = open("/dev/null", O_WRONLY);
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDOUT_FILENO);
+                (void)dup2(null_fd, STDERR_FILENO);
+                (void)close(null_fd);
+            }
+            execl("/proc/self/exe", "/proc/self/exe", "--nccl-static-exit-probe", static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        // The probe initialises NCCL communicators, which is a collective and can block, so the
+        // wait is bounded; the probe's own work is otherwise a reset and a return from main.
+        int status = 0;
+        for (int waits = 0; waits < 1200; ++waits) {
+            const pid_t done = waitpid(child, &status, WNOHANG);
+            if (done == child) {
+                const bool exited = WIFEXITED(status);
+                const bool signaled = WIFSIGNALED(status);
+                const int exit_code = exited ? WEXITSTATUS(status) : -1;
+                if (!exited || exit_code != 0 || signaled) {
+                    std::cout << "[PROP-NCCL-STATIC-EXIT-AFTER-DEVICE-RESET] child exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                              << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
+                    return false;
+                }
+                return true;
+            }
+            if (done < 0) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+        return false;
+#else
+        return true;
+#endif
+    }
+
     // 5ff1e457ef: HierarchicalAllReduce::all_reduce issued the intra-node collective, waited for it
     // with an unchecked cudaStreamSynchronize, and went straight on to the inter-node all-reduce. A
     // failed wait therefore returned normally: the caller read the receive buffer and assumed the
@@ -18075,6 +18139,11 @@ namespace {
          NcclContextResetReportsUninitialised,
          "5f228c3abf",
          1},
+        {"PROP-NCCL-STATIC-EXIT-AFTER-DEVICE-RESET",
+         "exiting after cudaDeviceReset does not crash in NcclContext's static teardown",
+         NcclStaticExitAfterDeviceReset,
+         "9ad34dd65f",
+         1},
         {"PROP-CHECKPOINT-EMPTY-MANIFEST-NO-NULL-MEMCPY", "saving an empty manifest never copies from a null pointer", EmptyManifestSaveNeverCopiesFromNull, "35555f0be3", 10},
         {"PROP-BENCHMARK-NO-DEVICE-EXITS-WITH-STATUS",
          "the benchmark main reports a missing device and exits 1 instead of aborting",
@@ -18224,9 +18293,55 @@ namespace {
         // report the NCCL error rather than silently passing.
 #endif
     }
+
+    // Hidden mode for PROP-NCCL-STATIC-EXIT-AFTER-DEVICE-RESET. Reproduces the pre-fix teardown
+    // sequence in a process of its own: initialise the singleton NcclContext, destroy the CUDA
+    // context directly (no reset_all_singletons()), then return from main() and let the static
+    // destructors run. Exit status is the entire observation, so failures are reported as a
+    // non-zero return instead of a printed message.
+    int NcclStaticExitProbeMain() {
+#if NOVA_NCCL_ENABLED
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        cuda::nccl::NcclContext& context = cuda::nccl::NcclContext::instance();
+        context.initialize();
+        if (!context.initialized() || !context.has_nccl() || context.device_count() < 2) {
+            std::fprintf(stderr,
+                         "[PROP-NCCL-STATIC-EXIT-AFTER-DEVICE-RESET] initialize() produced no usable context: initialized=%d has_nccl=%d "
+                         "device_count=%d\n",
+                         static_cast<int>(context.initialized()),
+                         static_cast<int>(context.has_nccl()),
+                         context.device_count());
+            (void)cudaGetLastError();
+            return 1;
+        }
+        // Deliberately no reset_all_singletons(): the context keeps streams and communicators built
+        // on the context this reset destroys, so any teardown that runs afterwards touches dead
+        // handles -- the pre-fix state the property pins.
+        const cudaError_t reset_status = cudaDeviceReset();
+        if (reset_status != cudaSuccess) {
+            std::fprintf(stderr, "[PROP-NCCL-STATIC-EXIT-AFTER-DEVICE-RESET] cudaDeviceReset failed: %s\n", cudaGetErrorString(reset_status));
+            return 1;
+        }
+        return 0;
+#else
+        // Without NCCL there is no communicator to leave behind, so this mode has nothing to
+        // observe and reports the skip.
+        return 0;
+#endif
+    }
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The static-exit probe is started by its own property, which observes only the exit status;
+    // it must not re-exec or run the property list. It also has to keep every visible device: the
+    // re-exec below would leave it one and turn the property into a silent skip.
+    if (argc > 1 && std::strcmp(argv[1], "--nccl-static-exit-probe") == 0) {
+        return NcclStaticExitProbeMain();
+    }
     UseOneVisibleDeviceForSingleDeviceProperties(argv);
     std::cout << "==============================================\n";
     std::cout << "  Fixed-Defect Property Tests\n";

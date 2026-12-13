@@ -19,13 +19,13 @@ The measured results and their limits are consolidated in
 [docs/reports/final.md](docs/reports/final.md): odd-even sort runs 525-543x at
 1024 elements and 2013-2095x at 16384 over the original implementation across
 four pinned-GPU runs; 588 net lines were deleted with the 50% target shown to
-be unreachable while the test tree stays; 407 of 467 historical product defects
+be unreachable while the test tree stays; 408 of 467 historical product defects
 have executable properties; and the formal suite has 374 bounded checks over 34
 modules, audited for whether each row actually proves what it claims. Each topic
 report states its measurement conditions, reproduction commands and explicit
 non-claims. Run the main gates with
 `CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh`; add
-`NOVA_FULL_SUITE=1` for the 2,888-entry serial suite.
+`NOVA_FULL_SUITE=1` for the 2,889-entry serial suite.
 
 ## Quick Start
 
@@ -309,7 +309,7 @@ The v2.x release adds production features for inference and scientific computing
 
 ## Testing
 
-**2888 registered tests across multiple test suites:**
+**2889 registered tests across multiple test suites:**
 
 ```sh
 # Full test suite
