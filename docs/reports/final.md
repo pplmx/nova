@@ -125,8 +125,8 @@ graph sizes, and the README states the limits per module.
 ## Verification state
 
 - Debug full suite: **zero failures** over 2,863 ctest entries, run serially with
-  `CUDA_VISIBLE_DEVICES=4,5,6,7` while other tenants held GPUs 0-3 (latest run
-  ended 2026-12-13 12:49 CST).
+  `CUDA_VISIBLE_DEVICES=6,7` while other tenants held GPUs 0-3 (latest run ended
+  2026-12-13 14:35 CST).
 - Property suites: 377/377 in Debug and in the NCCL-enabled Release build;
   `ctest -R property` 4/4 in both.
 - Release targeted tests (sort/reduce/pool/FP8/INT8/error): 235 passed, 13
@@ -144,9 +144,9 @@ graph sizes, and the README states the limits per module.
   missing hardware/compiler modes (multi-GPU, sanitizers), by code that no longer
   exists at HEAD, by compile-time-only contracts, or by missing observables.
 - Formal results are bounded and hand-transcribed, not unbounded proofs about the
-  compiled binary. An independent audit (tools/formal/AUDIT.md) found and the
-  remediation removed tautological checks, stale historical-as-current labels and
-  a model that had masked the GraphExecutor defect; the suite is now smaller and
-  stricter, not larger and looser.
+  compiled binary. Two independent audits (tools/formal/AUDIT.md and AUDIT_SIGNOFF.md)
+  found and the remediation removed tautological checks, stale historical-as-current
+  labels and a model that had masked the GraphExecutor defect; the suite is now
+  smaller and stricter, not larger and looser.
 - The machine is shared; device-memory observation tests can flake under another
   tenant. The serial run and the pinned-GPU gate are the authoritative results.

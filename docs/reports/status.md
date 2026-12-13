@@ -95,7 +95,7 @@ proof about the compiled binary.
 
 Full Debug suite (`ctest -j1`, 2,863 entries): **zero failures**, most recently
 with `CUDA_VISIBLE_DEVICES=4,5,6,7` while other tenants held 72-79 GB on GPUs 0-3
-(latest run ended 2026-12-13 12:49 CST).
+(latest run ended 2026-12-13 14:35 CST, with `CUDA_VISIBLE_DEVICES=6,7`).
 The same was true of the earlier 2,866-entry list before three duplicate property
 registrations were removed. The serial run is the authoritative result; it covers
 the cooperative sort, the defragment/FP8/ErrorInjector fixes and the property
