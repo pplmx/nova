@@ -25,6 +25,9 @@ extern "C" cudaError_t __real_cudaSetDevice(int device);
 extern "C" cudaError_t __real_cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* num_blocks, const void* func, int block_size, size_t dynamic_smem);
 extern "C" cudaError_t __real_cudaGetDeviceCount(int* count);
 extern "C" cudaError_t __real_cudaGetDevice(int* device);
+// Weak because only property_fixes passes --wrap=cudaGraphDestroy; nova-tests links this same
+// translation unit without that flag and must not need a __real definition it cannot get.
+extern "C" cudaError_t __real_cudaGraphDestroy(cudaGraph_t graph) __attribute__((weak));
 
 namespace {
 
@@ -100,6 +103,7 @@ namespace {
     std::atomic<int> g_get_device_count_attempts {0};
     std::atomic<int> g_get_device_fail_from {-1};
     std::atomic<int> g_get_device_attempts {0};
+    std::atomic<int> g_graph_destroy_attempts {0};
 
 }  // namespace
 
@@ -322,6 +326,11 @@ extern "C" cudaError_t __wrap_cudaGetDevice(int* device) {
         return cudaErrorInvalidValue;
     }
     return __real_cudaGetDevice(device);
+}
+
+extern "C" cudaError_t __wrap_cudaGraphDestroy(cudaGraph_t graph) {
+    g_graph_destroy_attempts.fetch_add(1, std::memory_order_relaxed);
+    return __real_cudaGraphDestroy(graph);
 }
 
 namespace cuda_test {
@@ -689,6 +698,14 @@ namespace cuda_test {
 
     int get_device_attempts() {
         return g_get_device_attempts.load(std::memory_order_relaxed);
+    }
+
+    int graph_destroy_attempts() {
+        return g_graph_destroy_attempts.load(std::memory_order_relaxed);
+    }
+
+    void reset_graph_destroy_attempts() {
+        g_graph_destroy_attempts.store(0, std::memory_order_relaxed);
     }
 
 }  // namespace cuda_test

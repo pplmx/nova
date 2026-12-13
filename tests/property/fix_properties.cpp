@@ -4018,6 +4018,41 @@ namespace {
         return false;
     }
 
+    // 43e730de08: end_capture() overwrote graph_ with the newly captured graph without destroying
+    // the graph it replaced, so every capture after the first leaked the previous one. The old
+    // code differed from the current one only in that it omitted cleanup_graph(); no public API
+    // reports a graph handle's liveness, and a graph is a driver object, so the dropped handle is
+    // invisible to ASan and LSan except as a process-exit leak report. The property therefore
+    // counts cudaGraphDestroy through the injection seam and requires the second capture on one
+    // executor to destroy the graph the first end_capture() handed out.
+    bool GraphExecutorRecaptureDestroysTheReplacedGraph(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::memory::Buffer<unsigned char> buffer(static_cast<size_t>(gen.Uniform<int>(1, 64)));
+        cuda::stream::Stream stream;
+        cuda::production::GraphExecutor executor;
+
+        executor.begin_capture(stream);
+        CUDA_CHECK(cudaMemsetAsync(buffer.data(), 0, buffer.size(), stream.get()));
+        const cudaGraph_t first = executor.end_capture();
+
+        // The first end_capture() legitimately destroys the empty graph the constructor created,
+        // and that release is not what this property is about, so counting starts after it.
+        cuda_test::reset_graph_destroy_attempts();
+
+        executor.begin_capture(stream);
+        CUDA_CHECK(cudaMemsetAsync(buffer.data(), 1, buffer.size(), stream.get()));
+        const cudaGraph_t second = executor.end_capture();
+
+        if (first == second) {
+            return false;
+        }
+        // The current code releases the replaced graph inside end_capture(); the pre-fix code
+        // dropped the handle there, which leaves the count at zero.
+        return cuda_test::graph_destroy_attempts() >= 1;
+    }
+
     // dd1ab8b2a26b: the autotuner kept its FLT_MAX sentinel as the answer when the search space
     // was empty or measure_iterations was zero (0/0 = NaN compares false against the sentinel).
     // Both are refused with invalid_argument now, and the cache is pointed at a temporary path
@@ -17163,6 +17198,7 @@ namespace {
         {"PROP-CHROME-TRACE-PARSERS-ROUNDTRIP", "the Chrome-trace parsers return the events they read", ChromeTraceParsersRoundTripEvents, "7797fe2d7cc8", 30},
         {"PROP-GRAPH-EXECUTOR-PARAM-BOUND", "a parameter slot past MAX_PARAMS is refused", GraphExecutorRejectsParameterBeyondBound, "bc63bda69ec3", 20},
         {"PROP-GRAPH-EXECUTOR-RECAPTURE-CLEARS", "a recapture clears the instantiated flag", GraphExecutorRecaptureClearsInstantiated, "found-2026-12-13-audit", 10},
+        {"PROP-GRAPH-END-CAPTURE-RELEASES-REPLACED-GRAPH", "a recapture destroys the graph it replaces", GraphExecutorRecaptureDestroysTheReplacedGraph, "43e730de08", 10},
         {"PROP-AUTOTUNER-REJECTS-EMPTY-SEARCH", "an empty search space is refused, not answered with FLT_MAX", AutotunerRejectsEmptySearchSpace, "dd1ab8b2a26b", 20},
         {"PROP-SPARSE-ROOFLINE-FP64-PEAK", "the sparse roofline FP64 peak is half the FP32 one", SparseRooflineFp64PeakIsHalfFp32, "02fbc4bacc0b", 5},
         {"PROP-ROOFLINE-CONFIDENCE-IN-RANGE", "roofline confidence_percent stays inside [0, 100]", RooflineConfidenceStaysInPercentRange, "c2cf9a589c0f", 100},

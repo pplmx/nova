@@ -260,6 +260,17 @@ add_test(NAME property.nccl.ring
         $<TARGET_FILE:property_fixes>
 )
 
+# GraphExecutor::end_capture() replaces graph_ with the newly captured graph. The property counts
+# cudaGraphDestroy through the injection seam and requires the second capture on one executor to
+# destroy the graph the first one handed out; the pre-fix code overwrote the handle without
+# destroying it, so the count stayed zero and only LeakSanitizer noticed the leak. No multi-GPU
+# allowance is needed, and the entry skips itself (returns true) when no device is present.
+add_test(NAME property.graph.replaced
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-GRAPH-END-CAPTURE-RELEASES-REPLACED-GRAPH
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
@@ -305,7 +316,9 @@ target_compile_definitions(property_fixes PRIVATE
 # DeviceHealthMonitor, HealthMonitor), plus the device switch and the inner occupancy query of
 # OccupancyAnalyzer. The device-count and current-device queries are wrapped in both binaries
 # because cuda_alloc_injection.cpp defines their wrappers for both and __real_cudaGetDeviceCount /
-# __real_cudaGetDevice only exist where the linker is told to wrap the call.
+# __real_cudaGetDevice only exist where the linker is told to wrap the call. cudaGraphDestroy is
+# wrapped here only: it is the one observable release of a captured graph, so the property that a
+# recapture frees the graph it replaces counts its calls.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -325,6 +338,7 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaOccupancyMaxActiveBlocksPerMultiprocessor"
     "LINKER:--wrap=cudaGetDeviceCount"
     "LINKER:--wrap=cudaGetDevice"
+    "LINKER:--wrap=cudaGraphDestroy"
 )
 add_test(NAME property_fixes COMMAND property_fixes)
 

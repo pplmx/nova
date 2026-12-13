@@ -295,4 +295,17 @@ namespace cuda_test {
     /// cudaGetDevice calls attempted since the last fail/stop, failures included.
     int get_device_attempts();
 
+    /// cudaGraphDestroy calls attempted since the last reset.
+    ///
+    /// A captured graph has no public liveness query: unlike an event or a stream, no caller-side
+    /// status reports whether a handle was released, and a graph is a driver object rather than a
+    /// heap allocation, so a dropped one is invisible to ASan and LSan alone. Counting the destroy
+    /// attempts is what lets a property observe that the release happened. The wrapper is only
+    /// routed by property_fixes (--wrap=cudaGraphDestroy is not in nova-tests' list), so its
+    /// __real reference is declared weak: nova-tests still links this translation unit.
+    int graph_destroy_attempts();
+
+    /// Zeroes the graph-destroy counter. Call after the setup whose destroys are not under test.
+    void reset_graph_destroy_attempts();
+
 }  // namespace cuda_test
