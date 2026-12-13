@@ -3973,6 +3973,42 @@ namespace {
         return threw && executor.param_count() == 0;
     }
 
+    bool CudaDeviceIsPresent();
+
+    // found-2026-12-13-audit: end_capture() released the graph executable but left instantiated_
+    // true, so is_instantiated() reported a live executable that did not exist and launch() skipped
+    // its explicit not-instantiated guard and called cudaGraphLaunch(nullptr). Recapturing must
+    // clear the flag, and launch() must then refuse through its own guard.
+    bool GraphExecutorRecaptureClearsInstantiated(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::memory::Buffer<unsigned char> buffer(static_cast<size_t>(gen.Uniform<int>(1, 16)));
+        cuda::stream::Stream stream;
+        cuda::production::GraphExecutor executor;
+
+        executor.begin_capture(stream);
+        CUDA_CHECK(cudaMemsetAsync(buffer.data(), 0, buffer.size(), stream.get()));
+        executor.end_capture();
+        executor.instantiate();
+        if (!executor.is_instantiated()) {
+            return false;
+        }
+
+        executor.begin_capture(stream);
+        CUDA_CHECK(cudaMemsetAsync(buffer.data(), 1, buffer.size(), stream.get()));
+        executor.end_capture();
+        if (executor.is_instantiated()) {
+            return false;
+        }
+        try {
+            executor.launch(stream);
+        } catch (const cuda::device::CudaException&) {
+            return true;
+        }
+        return false;
+    }
+
     // dd1ab8b2a26b: the autotuner kept its FLT_MAX sentinel as the answer when the search space
     // was empty or measure_iterations was zero (0/0 = NaN compares false against the sentinel).
     // Both are refused with invalid_argument now, and the cache is pointed at a temporary path
@@ -15413,6 +15449,7 @@ namespace {
         {"PROP-PADDING-HINTS-GATE-SUGGESTION", "disabling padding hints actually stops the suggestion", PaddingHintSwitchGatesSuggestion, "5fafb7bae37b", 40},
         {"PROP-CHROME-TRACE-PARSERS-ROUNDTRIP", "the Chrome-trace parsers return the events they read", ChromeTraceParsersRoundTripEvents, "7797fe2d7cc8", 30},
         {"PROP-GRAPH-EXECUTOR-PARAM-BOUND", "a parameter slot past MAX_PARAMS is refused", GraphExecutorRejectsParameterBeyondBound, "bc63bda69ec3", 20},
+        {"PROP-GRAPH-EXECUTOR-RECAPTURE-CLEARS", "a recapture clears the instantiated flag", GraphExecutorRecaptureClearsInstantiated, "found-2026-12-13-audit", 10},
         {"PROP-AUTOTUNER-REJECTS-EMPTY-SEARCH", "an empty search space is refused, not answered with FLT_MAX", AutotunerRejectsEmptySearchSpace, "dd1ab8b2a26b", 20},
         {"PROP-SPARSE-ROOFLINE-FP64-PEAK", "the sparse roofline FP64 peak is half the FP32 one", SparseRooflineFp64PeakIsHalfFp32, "02fbc4bacc0b", 5},
         {"PROP-ROOFLINE-CONFIDENCE-IN-RANGE", "roofline confidence_percent stays inside [0, 100]", RooflineConfidenceStaysInPercentRange, "c2cf9a589c0f", 100},

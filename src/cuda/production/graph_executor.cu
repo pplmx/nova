@@ -179,6 +179,12 @@ namespace cuda::production {
             cudaGraphExecDestroy(exec_);
             exec_ = nullptr;
         }
+        // end_capture() releases the old executable before storing the new graph, but the flag
+        // stayed true: is_instantiated() then reported a live executable that did not exist, and
+        // launch() skipped its explicit not-instantiated guard and called cudaGraphLaunch with
+        // nullptr. Keep the flag equal to the pointer's liveness here, where the pointer is
+        // released, so every caller gets the same invariant.
+        instantiated_ = false;
     }
 
     ScopedCapture::ScopedCapture(GraphExecutor& executor, cudaStream_t stream)
