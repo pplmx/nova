@@ -8018,11 +8018,17 @@ namespace {
             return true;
         }
         cuda::observability::OccupancyAnalyzer analyzer(0);
-        int not_a_kernel = gen.Uniform<int>(0, 1000);
-        const void* kernel_pointer = static_cast<const void*>(&not_a_kernel);
+        // A real kernel with a non-positive block size: the driver rejects the query and raises
+        // its error state, without dereferencing a stack address. The previous version passed
+        // &not_a_kernel, which the driver usually rejects but occasionally crashes on (measured
+        // 1/40 random seeds), intermittently reddening the unfiltered ctest entry. Zero and
+        // negative block sizes were measured to return cudaErrorInvalidValue and set the
+        // thread's last-error, so the property still exercises the consume-the-error contract.
+        const void* kernel_pointer = reinterpret_cast<const void*>(&cuda::fft::magnitude_kernel);
+        const int impossible_block_size = gen.Uniform<int>(-4, 0);
         (void)cudaGetLastError();
 
-        const cuda::observability::OccupancyAnalysis analysis = analyzer.analyze(kernel_pointer, gen.Uniform<int>(32, 512));
+        const cuda::observability::OccupancyAnalysis analysis = analyzer.analyze(kernel_pointer, impossible_block_size);
         if (analysis.active_blocks_per_sm != 0) {
             return false;
         }
@@ -8031,7 +8037,7 @@ namespace {
             return false;
         }
 
-        (void)analyzer.recommend(kernel_pointer);
+        (void)analyzer.recommend(kernel_pointer, static_cast<size_t>(1) << 40);
         if (cudaGetLastError() != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
