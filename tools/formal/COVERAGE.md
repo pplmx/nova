@@ -1,6 +1,6 @@
 # Formal coverage map
 
-Generated from HEAD b7d2adf on 2026-12-13. This is an inventory of **candidate stateful definitions**, not a claim that every invariant is proved. "Modelled" means a bounded Z3 model exists in the listed `tools/formal` module; it never means unbounded verification or full behavioural equivalence.
+Generated from HEAD 0f1cc41 plus the task-48 model fixes on 2026-12-13. This is an inventory of **candidate stateful definitions**, not a claim that every invariant is proved. "Modelled" means a bounded Z3 model exists in the listed `tools/formal` module; it never means unbounded verification or full behavioural equivalence.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | not modelled                                         | 352   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 35 modules, **463/463 checks** — 275 bounded proofs, 83 known counterexamples, 72 witnesses/reachability checks, 33 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 35 modules, **465/465 checks** — 273 bounded proofs, 83 known counterexamples, 76 witnesses/reachability checks, 33 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
@@ -56,8 +56,8 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `graph_executor`      | `formal/graph_executor.py`      | 12    | 5      | 3               | 1                      | 3      |
 | `memory_defrag_mesh`  | `formal/memory_defrag_mesh.py`  | 8     | 6      | 1               | 1                      | 0      |
 | `memory_error`        | `formal/memory_error.py`        | 10    | 6      | 3               | 1                      | 0      |
-| `memory_opt`          | `formal/memory_opt.py`          | 9     | 6      | 1               | 2                      | 0      |
-| `metrics_health`      | `formal/metrics_health.py`      | 8     | 6      | 1               | 1                      | 0      |
+| `memory_opt`          | `formal/memory_opt.py`          | 11    | 6      | 1               | 4                      | 0      |
+| `metrics_health`      | `formal/metrics_health.py`      | 8     | 4      | 1               | 3                      | 0      |
 | `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0      |
 | `mesh_timeline`       | `formal/mesh_timeline.py`       | 9     | 8      | 0               | 1                      | 0      |
 | `optimizer`           | `formal/optimizer.py`           | 10    | 5      | 4               | 1                      | 0      |
@@ -661,6 +661,16 @@ The independent audit in `AUDIT.md` found these model-level issues; all are addr
 - `pipeline`: StageBalance old mean corrected to 6.667 ms for the three-slot scenario; the literal negative-stage counterexample was removed.
 - `memory_pool`: caller-size result is explicitly labelled Int -8 vs C++ `size_t` wrap.
 - README counts/table now match `verify.py`.
+
+## Round 27 follow-up audit remediation
+
+`AUDIT_FOLLOWUP.md` N-01..N-09 are addressed:
+
+- memory_opt: reset step is 0; signed values/steps are accepted; readiness runs `check_ready` at max_steps=2; codec has no `compressed<=input` bound; refusal leaves the ratio unchanged and is witnessed; constructor failure is an explicit error transition, not a guard query.
+- metrics_health: defaults 0.9/0.95; failed get_metrics is a throwing/error transition with no snapshot return; invalid thresholds are an error transition keeping the prior defaults, not a guard query.
+- pipeline: ActivationBuffer has allocation-success and pong-failure transitions; the old_leak failure is a transition, not an initial state.
+- fp8: docstring/README describe current E5M2 branches; unmodelled E4M3 carry/subnormal encoder history is no longer claimed.
+- README/COVERAGE counts regenerated to 465/273/83/76/33.
 
 ## Highest-value next candidates
 

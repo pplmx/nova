@@ -1,31 +1,23 @@
 """Z3 models of the FP8 E4M3 / E5M2 encoding in ``fp8_types.hpp``.
 
-Source of truth (line numbers from the tree at verification time, HEAD 7a8f2bd):
+Source of truth at HEAD e0ec26b:
 
-* ``include/cuda/quantize/fp8_types.hpp:61-89`` -- the file's E4M3 is not the
-  OCP layout: ``0x7C`` is infinity, ``0x7D`` NaN, the largest finite value is
-  240, and 256..448 saturate to infinity.
-* ``include/cuda/quantize/fp8_types.hpp:92-154`` -- E4M3 ``float_to_fp8``.
-* ``include/cuda/quantize/fp8_types.hpp:156-190`` -- E4M3 ``fp8_to_float``,
-  including the subnormal branch for ``exp_bits == 0``.
-* ``include/cuda/quantize/fp8_types.hpp:224-274`` -- E5M2 ``float_to_fp8``.
-  Its ``exp <= 0`` branch is still the pre-``c7dc74f`` formula that folds the
-  exponent into the mantissa bits.
-* ``include/cuda/quantize/fp8_types.hpp:276-302`` -- E5M2 ``fp8_to_float``.
-  Unlike E4M3, it has no subnormal branch: ``exp_bits == 0`` is decoded with the
-  normal ``1.fraction * 2^(field-bias)`` formula.
-* commit ``c7dc74f`` -- fixed subnormals and the rounding carry for E4M3; the
-  E5M2 branches were not changed.  Commit ``786b978`` fixed the E4M3 carry.
+* ``include/cuda/quantize/fp8_types.hpp:61-190`` -- E4M3 layout/encode/decode,
+  including the current ``exp_bits == 0`` subnormal branch.
+* ``include/cuda/quantize/fp8_types.hpp:224-314`` -- E5M2 encode/decode; commit
+  ``a9999f2`` added the current ``exp <= 0`` encoder branch and the matching
+  ``exp_bits == 0`` decoder branch.
+* commits ``c7dc74f``/``786b978`` -- E4M3 subnormal/carry history. The E4M3
+  encoder history is **not** modelled here (it would require a separately
+  validated pre-fix encoder); only the current E4M3 decoder and the E5M2
+  historical decode/encode variants are retained.
 
-The decoder expressions below reproduce the C++ field extraction and arithmetic
-exactly, with exact rational values in Z3's Real theory (all FP8 values are
-dyadic).  The E4M3 decoder is modelled with its subnormal branch; the E5M2
-decoder is modelled with the code as written, so the missing subnormal branch is
-part of the model rather than an assumption.  Encoder properties that need
-``frexp`` are modelled only where the branch arithmetic can be expressed
-exactly: the E5M2 subnormal encoder is modelled with symbolic
-``mantissa in [0.5, 1)`` and a symbolic subnormal exponent, which is the branch
-that produces the counterexample below.
+The decoder expressions reproduce the C++ field extraction and arithmetic
+exactly, with exact rational values in Z3's Real theory. The current E5M2
+decoder is modelled with the fixed subnormal branch. The historical
+pre-``a9999f2`` decoder/encoder are explicit ``old_*`` functions used only for
+the relabelled replays. Specials are checked as FP +/-infinity/NaN and signed
+zero, not by comparing a tag table with itself.
 """
 
 from __future__ import annotations

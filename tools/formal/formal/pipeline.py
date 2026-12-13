@@ -52,6 +52,8 @@ DESCRIPTION = "pipeline/PipelineScheduler"
 LAST_NONE = 0
 LAST_SWAP = 1
 LAST_DESTROY = 2
+LAST_ALLOCATE = 3
+LAST_ALLOC_FAIL = 4
 
 
 def bubble_percent(k: z3.ArithRef, m: z3.ArithRef) -> z3.ArithRef:
@@ -346,19 +348,45 @@ def _schedule_checks() -> list[Check]:
 
 def build_activation_system(variant: Literal["fixed", "old_leak"] = "fixed") -> TransitionSystem:
     capacity = z3.Int("activation_capacity")
-    init_ping = z3.BoolVal(True)
-    init_pong = z3.BoolVal(True) if variant == "fixed" else z3.BoolVal(False)
     system = TransitionSystem(
         name=f"activation_buffer[{variant}]",
         init={
             "capacity": capacity,
-            "ping_alloc": init_ping,
-            "pong_alloc": init_pong,
-            "ping_active": z3.BoolVal(True),
+            "ping_alloc": z3.BoolVal(False),
+            "pong_alloc": z3.BoolVal(False),
+            "ping_active": z3.BoolVal(False),
             "last": z3.IntVal(LAST_NONE),
         },
         assumptions=(capacity > 0,),
     )
+
+    def allocate(state: State, _params: dict[str, Any]) -> dict[str, Any]:
+        return system.updated(
+            state,
+            ping_alloc=z3.BoolVal(True),
+            pong_alloc=z3.BoolVal(True),
+            ping_active=z3.BoolVal(True),
+            last=z3.IntVal(LAST_ALLOCATE),
+        )
+
+    def alloc_fail(state: State, _params: dict[str, Any]) -> dict[str, Any]:
+        # Source constructor allocates ping then pong. On pong failure the fixed
+        # cleanup frees ping; the historical pre-cef01b8 body left it allocated.
+        if variant == "fixed":
+            return system.updated(
+                state,
+                ping_alloc=z3.BoolVal(False),
+                pong_alloc=z3.BoolVal(False),
+                ping_active=z3.BoolVal(False),
+                last=z3.IntVal(LAST_ALLOC_FAIL),
+            )
+        return system.updated(
+            state,
+            ping_alloc=z3.BoolVal(True),
+            pong_alloc=z3.BoolVal(False),
+            ping_active=z3.BoolVal(False),
+            last=z3.IntVal(LAST_ALLOC_FAIL),
+        )
 
     def swap(state: State, _params: dict[str, Any]) -> dict[str, Any]:
         return system.updated(
@@ -376,6 +404,16 @@ def build_activation_system(variant: Literal["fixed", "old_leak"] = "fixed") -> 
             last=z3.IntVal(LAST_DESTROY),
         )
 
+    system.add_action(
+        "allocate",
+        allocate,
+        guard=lambda state, _params: z3.And(z3.Not(state["ping_alloc"]), z3.Not(state["pong_alloc"])),
+    )
+    system.add_action(
+        "allocate_pong_failure",
+        alloc_fail,
+        guard=lambda state, _params: z3.And(z3.Not(state["ping_alloc"]), z3.Not(state["pong_alloc"])),
+    )
     system.add_action(
         "swap",
         swap,
@@ -425,7 +463,7 @@ def _activation_checks() -> list[Check]:
     )
     witness = concrete_path(
         build_activation_system("fixed"),
-        [("swap", {}), ("swap", {}), ("destructor", {})],
+        [("allocate", {}), ("swap", {}), ("swap", {}), ("destructor", {})],
         extra=(z3.Int("activation_capacity") == 1024,),
     )
     results.append(
@@ -436,7 +474,7 @@ def _activation_checks() -> list[Check]:
             kind="witness",
             expected="sat",
             query=z3.And(
-                witness.states[2]["ping_active"] == z3.BoolVal(True),
+                witness.states[3]["ping_active"] == z3.BoolVal(True),
                 witness.states[-1]["ping_alloc"] == z3.BoolVal(False),
                 witness.states[-1]["pong_alloc"] == z3.BoolVal(False),
             ),
@@ -445,20 +483,20 @@ def _activation_checks() -> list[Check]:
             evidence=lambda _model: "after two swaps ping is active again; destructor releases both",
         )
     )
-    # Historical cef01b8: a failed second cudaMalloc leaked the first buffer.
-    old_path = symbolic_path(build_activation_system("old_leak"), 1)
+    # Historical cef01b8: a failed pong cudaMalloc left ping allocated.
+    old_path = symbolic_path(build_activation_system("old_leak"), 2)
     results.append(
         run_check(
             old_path,
             component=DESCRIPTION,
-            name="historical cef01b8: failed second allocation leaked ping",
+            name="historical cef01b8: failed pong allocation leaks ping (transition)",
             kind="counterexample",
             expected="sat",
             query=negated_invariant(old_path, _inv_activation_buffers),
-            detail="activation_buffer.cpp:32-50; old constructor had no cleanup on pong failure",
+            detail="activation_buffer.cpp:32-50; old ctor took no cleanup after pong cudaMalloc failed",
             display=activation_display,
             evidence=lambda _model: (
-                "old state (ping=true, pong=false) violates the both-or-none invariant; fixed cleanup frees ping"
+                "old allocation-failure transition reaches ping=true,pong=false; fixed cleanup reaches both=false"
             ),
         )
     )

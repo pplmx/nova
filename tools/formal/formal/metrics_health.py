@@ -7,11 +7,12 @@ HEAD e0ec26b sources:
   require 0<=warning<critical<=1; status is Critical if u>=critical, Warning
   if u>=warning, else Healthy; is_healthy = u<critical.
 
-Both components are TransitionSystems. The metrics proof observes one sample
-and one failed sample (preserving the previous snapshot); the health system
-configures thresholds and observes utilizations, with a historical variant that
-accepts inverted thresholds. Zero-total division is documented as an unmodelled
-arithmetic boundary in README, not counted as a proof.
+Both components are TransitionSystems. The metrics system models a successful
+sample and a throwing failure (error state, no returned snapshot; the source has
+no previous-snapshot return); the health system configures thresholds and
+observes utilizations, with a historical variant that accepted inverted
+thresholds. Zero-total division is documented as an unmodelled arithmetic
+boundary in README, not counted as a proof.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ M_LAST_FAIL = 2
 H_LAST_NONE = 0
 H_LAST_CONFIG = 1
 H_LAST_OBSERVE = 2
+H_LAST_CONFIG_ERROR = 3
 
 HEALTHY = 0
 WARNING = 1
@@ -59,6 +61,7 @@ def build_metrics() -> TransitionSystem:
             "used": z3.IntVal(0),
             "util": z3.RealVal(0),
             "measured": z3.BoolVal(False),
+            "error": z3.BoolVal(False),
             "last": z3.IntVal(M_LAST_NONE),
             "prev_total": z3.IntVal(0),
             "prev_avail": z3.IntVal(0),
@@ -89,11 +92,18 @@ def build_metrics() -> TransitionSystem:
             used=used,
             util=z3.ToReal(used) / z3.ToReal(total) * z3.RealVal(100),
             measured=z3.BoolVal(True),
+            error=z3.BoolVal(False),
             last=z3.IntVal(M_LAST_SAMPLE),
         )
 
     def fail(state: State, _params: dict[str, Any]) -> dict[str, Any]:
-        return successor(state, last=z3.IntVal(M_LAST_FAIL))
+        # get_metrics() throws on cudaMemGetInfo failure; no result exists.
+        return successor(
+            state,
+            measured=z3.BoolVal(False),
+            error=z3.BoolVal(True),
+            last=z3.IntVal(M_LAST_FAIL),
+        )
 
     system.add_action(
         "sample_success",
@@ -105,7 +115,7 @@ def build_metrics() -> TransitionSystem:
         ),
         params=(("total", z3.IntSort()), ("avail", z3.IntSort())),
     )
-    system.add_action("sample_failure", fail)
+    system.add_action("sample_throw", fail)
     return system
 
 
@@ -130,37 +140,37 @@ def _inv_sample_util(state: State, _step: int) -> Any:
     )
 
 
-def _inv_failure_preserves(state: State, _step: int) -> Any:
-    return z3.Implies(
-        state["last"] == M_LAST_FAIL,
-        z3.And(
-            state["total"] == state["prev_total"],
-            state["avail"] == state["prev_avail"],
-            state["used"] == state["prev_used"],
-            state["util"] == state["prev_util"],
-            state["measured"] == state["prev_measured"],
-        ),
-    )
-
-
 def build_health(variant: Literal["fixed", "old_inverted"] = "fixed") -> TransitionSystem:
     system = TransitionSystem(
         f"health_thresholds[{variant}]",
         {
-            "warning": z3.RealVal("0.7"),
-            "critical": z3.RealVal("0.9"),
+            "warning": z3.RealVal("0.9"),
+            "critical": z3.RealVal("0.95"),
             "util": z3.RealVal(0),
             "healthy": z3.BoolVal(True),
             "status": z3.IntVal(HEALTHY),
+            "error": z3.BoolVal(False),
             "last": z3.IntVal(H_LAST_NONE),
         },
     )
 
     def configure(state: State, params: dict[str, Any]) -> dict[str, Any]:
+        warning = params["warning"]
+        critical = params["critical"]
+        if variant == "fixed":
+            valid = z3.And(warning >= 0, critical <= 1, warning < critical)
+            return system.updated(
+                state,
+                warning=z3.If(valid, warning, state["warning"]),
+                critical=z3.If(valid, critical, state["critical"]),
+                error=z3.Not(valid),
+                last=z3.If(valid, z3.IntVal(H_LAST_CONFIG), z3.IntVal(H_LAST_CONFIG_ERROR)),
+            )
         return system.updated(
             state,
-            warning=params["warning"],
-            critical=params["critical"],
+            warning=warning,
+            critical=critical,
+            error=z3.BoolVal(False),
             last=z3.IntVal(H_LAST_CONFIG),
         )
 
@@ -178,27 +188,11 @@ def build_health(variant: Literal["fixed", "old_inverted"] = "fixed") -> Transit
             last=z3.IntVal(H_LAST_OBSERVE),
         )
 
-    if variant == "fixed":
-        system.add_action(
-            "configure",
-            configure,
-            guard=lambda _state, params: z3.And(
-                params["warning"] >= 0,
-                params["critical"] <= 1,
-                params["warning"] < params["critical"],
-            ),
-            params=(("warning", z3.RealSort()), ("critical", z3.RealSort())),
-        )
-    else:
-        system.add_action(
-            "configure",
-            configure,
-            guard=lambda _state, params: z3.And(
-                params["warning"] >= 0,
-                params["critical"] <= 1,
-            ),
-            params=(("warning", z3.RealSort()), ("critical", z3.RealSort())),
-        )
+    system.add_action(
+        "configure",
+        configure,
+        params=(("warning", z3.RealSort()), ("critical", z3.RealSort())),
+    )
     system.add_action(
         "observe",
         observe,
@@ -260,13 +254,6 @@ def _proof(
     )
 
 
-def _invalid_config_path() -> Path:
-    return concrete_path(
-        build_health("fixed"),
-        [("configure", {"warning": 0.9, "critical": 0.2})],
-    )
-
-
 def checks() -> list[Check]:
     results: list[Check] = []
     metrics = symbolic_path(build_metrics(), MET_DEPTH)
@@ -290,27 +277,43 @@ def checks() -> list[Check]:
             display=metrics_display,
         )
     )
-    results.append(
-        _proof(
-            metrics,
-            component=D1,
-            name="failed sample preserves the previous snapshot",
-            invariant=_inv_failure_preserves,
-            detail="memory_metrics.h:44-50 CUDA_CHECK leaves fields on failure",
-            display=metrics_display,
-        )
-    )
-    # Guard refusal exercised through a transition path.
+    throw_run = concrete_path(build_metrics(), [("sample_throw", {})])
     results.append(
         run_check(
-            _invalid_config_path(),
+            throw_run,
+            component=D1,
+            name="failed get_metrics throws and returns no snapshot",
+            kind="witness",
+            expected="sat",
+            query=z3.And(
+                throw_run.states[-1]["error"] == z3.BoolVal(True),
+                throw_run.states[-1]["measured"] == z3.BoolVal(False),
+            ),
+            detail="memory_metrics.h:44-50 CUDA_CHECK throws CudaException; no previous snapshot is returned",
+            display=metrics_display,
+            evidence=lambda _model: "sample_throw -> error=true, measured=false",
+        )
+    )
+    # Invalid thresholds follow the setter's throw branch: previous defaults remain.
+    invalid = concrete_path(
+        build_health("fixed"),
+        [("configure", {"warning": 0.9, "critical": 0.2})],
+    )
+    results.append(
+        run_check(
+            invalid,
             component=D2,
-            name="threshold guard refuses warning=0.9/critical=0.2 (path UNSAT)",
-            kind="proof",
-            expected="unsat",
-            query=z3.BoolVal(True),
-            detail="memory_error_handler.cpp:189-209 requires warning<critical",
+            name="invalid threshold path sets error and keeps source defaults",
+            kind="witness",
+            expected="sat",
+            query=z3.And(
+                invalid.states[-1]["error"] == z3.BoolVal(True),
+                invalid.states[-1]["warning"] == z3.RealVal("0.9"),
+                invalid.states[-1]["critical"] == z3.RealVal("0.95"),
+            ),
+            detail="memory_error_handler.cpp:189-209 throws before storing warning>=critical",
             display=health_display,
+            evidence=lambda _model: "configure(0.9,0.2) -> error=true, defaults 0.9/0.95 remain",
         )
     )
     health = symbolic_path(build_health("fixed"), HEALTH_DEPTH)

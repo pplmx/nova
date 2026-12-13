@@ -30,14 +30,14 @@ uv run python verify.py
 `verify.py` prints the result table, counterexample traces, witness evidence and
 a summary. It exits 0 only when every intended bounded proof is UNSAT, every
 known counterexample/witness is SAT, and every deliberately broken sanity model
-is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
+is reported SAT. The last recorded run (2026-12-13, Linux x86_64):
 
 ```text
-275/275 bounded proofs passed
+273/273 bounded proofs passed
 83/83 known counterexamples reproduced
-72/72 reachability/witness checks passed
+76/76 reachability/witness checks passed
 33/33 sanity mutants reported SAT
-463/463 total checks, Result: PASS, exit 0
+465/465 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -72,7 +72,7 @@ Proven within 8 steps (see the table for the exact query names):
 - no state change other than initialize/effective request/extend touches the
   stored budget; `tick`, `worker_step`, ignored `request_shutdown` and both
   `shutdown()` outcomes leave it alone;
-- budget, config and observable remaining time are non-negative;
+- budget, config and observable remaining time are non-negative (given the initial `cfg >= 0` assumption disclosed in limitations);
 - elapsed time can only decrease remaining time;
 - an effective `request_shutdown` resets budget to config and elapsed to zero;
 - a `request_shutdown` or `shutdown()` issued during a live round is a no-op;
@@ -514,9 +514,9 @@ special codes are checked as FP `+inf`, `-inf`, `NaN` (and signed zero) rather
 than by comparing a lookup table with itself; decoded finite magnitudes stay
 below 480 (E4M3) and 114688 (E5M2); E4M3 exp-field-15 codes are finite values
 above `MAX_NORMAL`; the historical pre-`c7dc74f` E4M3 decoder and pre-`a9999f2`
-E5M2 decoder are rejected by the same subnormal queries. Encoder history is
-modelled with the old branch: carry (`1.9545` -> 1.0), E4M3 subnormal
-(`0.01` -> 0.046875), and E5M2 subnormal (`2^-16` -> bits 0x10).
+E5M2 decoder are rejected by the same subnormal queries. Only the E5M2
+historical encoder (`2^-16` -> bits 0x10) is modelled; the E4M3 carry/subnormal
+encoder history is not modelled and is not counted as a check.
 
 Historical findings, explicitly pre-`a9999f2` (not current behaviour):
 
@@ -538,8 +538,9 @@ The host probe is `probes/fp8_probe.cpp`; build and run from `tools/formal`:
 g++ -std=c++17 -I ../../include probes/fp8_probe.cpp -o /tmp/fp8_probe && /tmp/fp8_probe
 ```
 
-Its recorded output includes the two E5M2 subnormal lines above and
-`E5M2 encode 1.52587891e-05 -> bits 0x10 -> 0.00048828125`.
+Its recorded output is the historical pre-`a9999f2` E5M2 line
+`bits 0x10 -> 0.00048828125`; it was not regenerated against current headers,
+so it is not presented as a current-source measurement.
 
 ### 13. `nova::quantize` INT8 encode-decode
 
@@ -592,8 +593,9 @@ transition.
 
 Limitations: the 1F1B/interleaved loop bodies are represented as a K=2,M=2
 transcript rather than a symbolic `K,M` loop; the interleaved order is not
-modelled. ActivationBuffer does not model CUDA allocation failure transitions,
-device restore or pointer identity (only the live/released ping/pong state).
+modelled. ActivationBuffer models allocation success and pong-allocation failure
+as transitions, but not device restore or pointer identity; the fixed cleanup and
+the old leaked-ping transition are both represented.
 StageBalance uses integer/real values, not float NaN/Inf or the exact variance
 formula. The negative-index memory-safety effect is documented history, not a
 modelled transition or counterexample; the 6.667 ms figure is the three-slot
@@ -952,11 +954,11 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 ### 39. memory metrics snapshots
 
-[memory_metrics.h](/workspace/nova/include/cuda/performance/memory_metrics.h). A transition system: a successful sample sets `used=total-available` and utilization from `used/total`; a failed sample preserves the previous snapshot. Zero total is **not** counted as a proof: the C++ has no zero guard, but Z3 real division by zero is not a C++ NaN model, so it is listed only as an arithmetic limitation. Limits: integer/real snapshots, not cudaMemGetInfo.
+[memory_metrics.h](/workspace/nova/include/cuda/performance/memory_metrics.h). A transition system: a successful sample sets `used=total-available` and utilization from `used/total`; a failed `cudaMemGetInfo` sets an error state and returns no snapshot (the source throws via `CUDA_CHECK`; there is no previous-snapshot return). Zero total is **not** counted as a proof: the C++ has no zero guard, but Z3 real division by zero is not a C++ NaN model, so it is listed only as an arithmetic limitation. Limits: integer/real snapshots, not cudaMemGetInfo.
 
 ### 40. DeviceHealthMonitor threshold states
 
-[memory_error_handler.cpp](/workspace/nova/src/cuda/memory_error/memory_error_handler.cpp#L91-L107). A transition system: configure keeps 0<=warning<critical<=1 (invalid pair path is UNSAT), an observed utilization sets Healthy/Warning/Critical and `healthy = u<critical`; a warning witness covers 0.8, and a historical inverted-threshold trace covers pre-`f41524d`. Limits: threshold state, not monitor threads or health-cache timing.
+[memory_error_handler.cpp](/workspace/nova/src/cuda/memory_error/memory_error_handler.cpp#L91-L107). A transition system with source defaults 0.9/0.95: a valid configure stores 0<=warning<critical<=1, an invalid pair follows the setter throw branch (error state, previous defaults kept; witness, not a guard UNSAT), an observed utilization sets Healthy/Warning/Critical and `healthy = u<critical`; a warning witness covers 0.8 with 0.7/0.9, and a historical inverted-threshold trace covers pre-`f41524d`. Limits: threshold state, not monitor threads or health-cache timing.
 
 ### 41. MultiNodeContext config/failure cleanup
 
@@ -968,11 +970,11 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 ### 43. MemoryOptimizer gradient accumulation
 
-[memory_optimizer.cpp](/workspace/nova/src/cuda/memory_opt/memory_optimizer.cpp#L134-L207). A real transition system: constructor guard refused through a transition path; every add increments count/sum; changing step does not reset; reset clears; readiness is witnessed after two adds at max_steps=2. Historical old-reset variant is a concrete 4-add trace (sum 4, fixed 10). Limits: scalar integer sum, not float buffers or CUDA kernels.
+[memory_optimizer.cpp](/workspace/nova/src/cuda/memory_opt/memory_optimizer.cpp#L134-L207). A real transition system: `max_steps=0` is a modelled throw/error transition with no constructed object (witness, not a guard tautology); every add increments count/sum; changing step does not reset; reset clears and restores step 0; `check_ready` runs the source readiness predicate at max_steps=2. Historical old-reset variant is a concrete 4-add trace (sum 4, fixed 10). Limits: scalar integer sum, not float buffers or CUDA kernels.
 
 ### 44. CheckpointCompressor copy/ratio
 
-[memory_optimizer.cpp](/workspace/nova/src/cuda/memory_opt/memory_optimizer.cpp#L39-L131). A transition system over original/compressed totals: copy/codec update written bytes and cumulative totals; refusal writes 0 but counts original bytes; a concrete copy+codec trace witnesses cumulative ratio 8/6 = 4/3. Limits: counts only, not zstd codec, checkpoint IO or float buffers; a build without a backend has ratio 1.0.
+[memory_optimizer.cpp](/workspace/nova/src/cuda/memory_opt/memory_optimizer.cpp#L39-L131). A transition system over original/compressed totals: copy writes exactly input, codec writes its reported compressed size (no `compressed <= input` assumption), refusal writes 0 and counts original bytes but leaves the previous ratio unchanged because `record()` is not called; witnesses cover both success ratio 8/6 = 4/3 and refusal keeping ratio 1. Limits: counts only, not zstd codec error fallback, checkpoint IO or float buffers; a build without a backend has ratio 1.0.
 
 ### 45. BeamSearch config/stopping
 
@@ -1042,11 +1044,11 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result            |
 | -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 275/275 | all unsat         |
+| bounded safety proofs (UNSAT expected) | 273/273 | all unsat         |
 | known counterexamples (SAT expected)   | 83/83   | all sat           |
-| reachability / witness checks          | 72/72   | expected verdicts |
+| reachability / witness checks          | 76/76   | expected verdicts |
 | sanity mutants (SAT expected)          | 33/33   | all sat           |
-| total                                  | 463/463 | exit 0            |
+| total                                  | 465/465 | exit 0            |
 
 Known counterexamples and their actual numbers:
 
@@ -1384,7 +1386,7 @@ Full result table (the same rows printed by `verify.py`):
 | pipeline                   | fixed 1F1B witness: 4 forward and 4 backward pairs                                               | witness        | sat      | sat    | PASS   |
 | pipeline                   | ping/pong buffers are both live or both released                                                 | proof          | unsat    | unsat  | PASS   |
 | pipeline                   | double swap returns to ping and destructor frees both                                            | witness        | sat      | sat    | PASS   |
-| pipeline                   | historical cef01b8: failed second allocation leaked ping                                         | counterexample | sat      | sat    | PASS   |
+| pipeline                   | historical cef01b8: failed pong allocation leaks ping (transition)                               | counterexample | sat      | sat    | PASS   |
 | pipeline                   | historical 8ae64c7: unprofiled gaps were averaged as zero                                        | counterexample | sat      | sat    | PASS   |
 | nccl/topology              | allreduce selects CollNet exactly for IB/RDMA >= 64 MiB                                          | proof          | unsat    | unsat  | PASS   |
 | nccl/topology              | allreduce selects Tree exactly for >= 32 MiB below CollNet                                       | proof          | unsat    | unsat  | PASS   |
@@ -1516,19 +1518,21 @@ Full result table (the same rows printed by `verify.py`):
 | memory_error               | historical f41524d: zero check interval was accepted                                             | counterexample | sat      | sat    | PASS   |
 | memory_error               | unmeasured device is not healthy                                                                 | proof          | unsat    | unsat  | PASS   |
 | memory_error               | historical 4bae3e2: unmeasured device reported healthy                                           | counterexample | sat      | sat    | PASS   |
-| memory_opt/accum           | constructor guard refuses max_steps=0 (transition path is UNSAT)                                 | proof          | unsat    | unsat  | PASS   |
+| memory_opt/accum           | constructor throw path: max_steps=0 sets error and constructs no object                          | witness        | sat      | sat    | PASS   |
 | memory_opt/accum           | every add increments count and adds its value to the sum                                         | proof          | unsat    | unsat  | PASS   |
 | memory_opt/accum           | changing step does not reset the accumulated sum                                                 | proof          | unsat    | unsat  | PASS   |
 | memory_opt/accum           | reset clears step/count/sum/has_gradients                                                        | proof          | unsat    | unsat  | PASS   |
 | memory_opt/accum           | historical: step-change reset kept only the last gradient                                        | counterexample | sat      | sat    | PASS   |
 | memory_opt/accum           | readiness witness: two adds at max_steps=2 are ready                                             | witness        | sat      | sat    | PASS   |
-| memory_opt/compression     | copy/codec write at most input and update cumulative original bytes                              | proof          | unsat    | unsat  | PASS   |
+| memory_opt/compression     | copy writes exactly input bytes and updates cumulative original bytes                            | proof          | unsat    | unsat  | PASS   |
+| memory_opt/compression     | codec writes its reported size and updates cumulative original bytes                             | proof          | unsat    | unsat  | PASS   |
 | memory_opt/compression     | refused compression writes nothing and still counts original bytes                               | proof          | unsat    | unsat  | PASS   |
 | memory_opt/compression     | ratio witness: cumulative 8 original / 6 compressed = 4/3                                        | witness        | sat      | sat    | PASS   |
+| memory_opt/compression     | refusal keeps the previous ratio (source does not call record)                                   | witness        | sat      | sat    | PASS   |
 | memory/metrics             | successful sample sets used=total-available                                                      | proof          | unsat    | unsat  | PASS   |
 | memory/metrics             | successful sample computes utilization from used/total                                           | proof          | unsat    | unsat  | PASS   |
-| memory/metrics             | failed sample preserves the previous snapshot                                                    | proof          | unsat    | unsat  | PASS   |
-| memory/health-thresholds   | threshold guard refuses warning=0.9/critical=0.2 (path UNSAT)                                    | proof          | unsat    | unsat  | PASS   |
+| memory/metrics             | failed get_metrics throws and returns no snapshot                                                | witness        | sat      | sat    | PASS   |
+| memory/health-thresholds   | invalid threshold path sets error and keeps source defaults                                      | witness        | sat      | sat    | PASS   |
 | memory/health-thresholds   | configured thresholds stay inside the warning band                                               | proof          | unsat    | unsat  | PASS   |
 | memory/health-thresholds   | observed utilization maps to Healthy/Warning/Critical                                            | proof          | unsat    | unsat  | PASS   |
 | memory/health-thresholds   | warning witness: 0.8 maps to Warning, still healthy                                              | witness        | sat      | sat    | PASS   |
@@ -1719,14 +1723,14 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   `StreamingCacheManager` exposes a `reset()`. The models prove the equivalent
   empty/all-freed recovery instead (counters zero, KV and slot pools restored,
   queue drained); they do not invent a reset transition that the code lacks.
-- **FP8 scope.** The decoder is modelled exactly for all 256 bit patterns with
-  rational arithmetic; special values are represented by a finite kind
-  (`zero/inf/nan/finite`) rather than IEEE NaN payloads. Encoder properties are
-  modelled only for branches whose arithmetic can be stated exactly (the
-  E4M3 carry/subnormal history and the E5M2 subnormal branch); `frexp`,
-  floating-point rounding inside `lround`, and signaling/quiet NaN distinctions
-  are not modelled. The E5M2 subnormal findings were reproduced by compiling the
-  real header with g++ 13.3 (no GPU), but not by a GPU test.
+- **FP8 scope.** The finite decoder is modelled with rational arithmetic for all
+  256 bit patterns; special values are checked as Z3 floating-point
+  `+inf/-inf/NaN/signed zero`. Only the E5M2 historical encoder is modelled
+  (`2^-16 -> 0x10`); the E4M3 carry/subnormal encoder history is **not**
+  modelled and is not counted as a check. `frexp`, rounding inside `lround`,
+  and signaling/quiet NaN payload distinctions are not modelled. The historical
+  E5M2 probe output is pre-`a9999f2` and was not rebuilt against current
+  headers; it makes no current-source claim.
 - **INT8 scope.** The model uses the quantization ratio and exact
   `Real`/`Int` arithmetic; it assumes `scale > 0` (the calibrator's contract) and
   does not model zero/negative scales, float last-bit rounding at a tie,

@@ -41,6 +41,7 @@ MAX_STEPS = 2
 LAST_NONE = 0
 LAST_ADD = 1
 LAST_RESET = 2
+LAST_READY = 3
 
 C_LAST_NONE = 0
 C_LAST_COPY = 1
@@ -58,6 +59,8 @@ def build_accumulator(variant: Variant = "fixed") -> TransitionSystem:
             "count": z3.IntVal(0),
             "sum": z3.IntVal(0),
             "has": z3.BoolVal(False),
+            "max_steps": z3.IntVal(MAX_STEPS),
+            "ready": z3.BoolVal(False),
             "last_value": z3.IntVal(0),
             "last": z3.IntVal(LAST_NONE),
             "prev_step": z3.IntVal(-1),
@@ -90,13 +93,21 @@ def build_accumulator(variant: Variant = "fixed") -> TransitionSystem:
             last=z3.IntVal(LAST_ADD),
         )
 
+    def check_ready(state: State, _params: dict[str, Any]) -> dict[str, Any]:
+        return system.updated(
+            state,
+            ready=z3.And(state["has"], state["step"] >= state["max_steps"] - 1),
+            last=z3.IntVal(LAST_READY),
+        )
+
     def reset(state: State, _params: dict[str, Any]) -> dict[str, Any]:
         return successor(
             state,
-            step=z3.IntVal(-1),
+            step=z3.IntVal(0),
             count=z3.IntVal(0),
             sum=z3.IntVal(0),
             has=z3.BoolVal(False),
+            ready=z3.BoolVal(False),
             last_value=z3.IntVal(0),
             last=z3.IntVal(LAST_RESET),
         )
@@ -104,9 +115,9 @@ def build_accumulator(variant: Variant = "fixed") -> TransitionSystem:
     system.add_action(
         "add_gradient",
         add,
-        guard=lambda _state, params: z3.And(params["value"] >= 0, params["step"] >= 0),
         params=(("step", z3.IntSort()), ("value", z3.IntSort())),
     )
+    system.add_action("check_ready", check_ready)
     system.add_action("reset", reset)
     return system
 
@@ -137,10 +148,11 @@ def _inv_reset_clears(state: State, _step: int) -> Any:
     return z3.Implies(
         state["last"] == LAST_RESET,
         z3.And(
-            state["step"] == -1,
+            state["step"] == 0,
             state["count"] == 0,
             state["sum"] == 0,
             state["has"] == z3.BoolVal(False),
+            state["ready"] == z3.BoolVal(False),
         ),
     )
 
@@ -157,35 +169,47 @@ def build_compressor() -> TransitionSystem:
             "last": z3.IntVal(C_LAST_NONE),
             "prev_orig": z3.IntVal(0),
             "prev_comp": z3.IntVal(0),
+            "prev_ratio": z3.RealVal(1),
+            "last_compressed": z3.IntVal(0),
         },
     )
 
     def successor(state: State, **updates: Any) -> dict[str, Any]:
-        ghosts = {"prev_orig": state["orig"], "prev_comp": state["comp"]}
+        ghosts = {
+            "prev_orig": state["orig"],
+            "prev_comp": state["comp"],
+            "prev_ratio": state["ratio"],
+        }
         return system.updated(state, **{**ghosts, **updates})
 
-    def finish(state: State, orig: Any, comp: Any, written: Any, last: int) -> dict[str, Any]:
+    def finish(state: State, orig: Any, comp: Any, written: Any, last: int, record: bool) -> dict[str, Any]:
         new_orig = state["orig"] + orig
         new_comp = state["comp"] + comp
         return successor(
             state,
             orig=new_orig,
             comp=new_comp,
-            ratio=z3.If(new_comp > 0, z3.ToReal(new_orig) / z3.ToReal(new_comp), z3.RealVal(1)),
+            ratio=z3.If(
+                record,
+                z3.If(new_comp > 0, z3.ToReal(new_orig) / z3.ToReal(new_comp), z3.RealVal(1)),
+                state["ratio"],
+            ),
             written=written,
             last_size=orig,
+            last_compressed=comp,
             last=z3.IntVal(last),
         )
 
     def copy(state: State, params: dict[str, Any]) -> dict[str, Any]:
-        return finish(state, params["size"], params["size"], params["size"], C_LAST_COPY)
+        return finish(state, params["size"], params["size"], params["size"], C_LAST_COPY, True)
 
     def codec(state: State, params: dict[str, Any]) -> dict[str, Any]:
-        return finish(state, params["size"], params["compressed"], params["compressed"], C_LAST_CODEC)
+        return finish(state, params["size"], params["compressed"], params["compressed"], C_LAST_CODEC, True)
 
     def refuse(state: State, params: dict[str, Any]) -> dict[str, Any]:
-        # Source increments total_original_bytes before the capacity test.
-        return finish(state, params["size"], z3.IntVal(0), z3.IntVal(0), C_LAST_REFUSE)
+        # Source increments total_original_bytes before the capacity test but
+        # returns before record(), so the cumulative ratio is unchanged.
+        return finish(state, params["size"], z3.IntVal(0), z3.IntVal(0), C_LAST_REFUSE, False)
 
     system.add_action(
         "compress_copy",
@@ -200,7 +224,6 @@ def build_compressor() -> TransitionSystem:
             params["size"] >= 0,
             params["compressed"] >= 0,
             params["compressed"] <= params["capacity"],
-            params["compressed"] <= params["size"],
         ),
         params=(("size", z3.IntSort()), ("compressed", z3.IntSort()), ("capacity", z3.IntSort())),
     )
@@ -219,9 +242,16 @@ def comp_display(state: State) -> dict[str, Any]:
 
 def _inv_copy_written(state: State, _step: int) -> Any:
     return z3.Implies(
-        z3.Or(state["last"] == C_LAST_COPY, state["last"] == C_LAST_CODEC),
+        state["last"] == C_LAST_COPY,
+        z3.And(state["written"] == state["last_size"], state["orig"] == state["prev_orig"] + state["last_size"]),
+    )
+
+
+def _inv_codec_written(state: State, _step: int) -> Any:
+    return z3.Implies(
+        state["last"] == C_LAST_CODEC,
         z3.And(
-            state["written"] <= state["last_size"],
+            state["written"] == state["last_compressed"],
             state["orig"] == state["prev_orig"] + state["last_size"],
         ),
     )
@@ -230,40 +260,47 @@ def _inv_copy_written(state: State, _step: int) -> Any:
 def _inv_refuse(state: State, _step: int) -> Any:
     return z3.Implies(
         state["last"] == C_LAST_REFUSE,
-        z3.And(state["written"] == 0, state["orig"] == state["prev_orig"] + state["last_size"]),
+        z3.And(
+            state["written"] == 0,
+            state["orig"] == state["prev_orig"] + state["last_size"],
+            state["comp"] == state["prev_comp"],
+            state["ratio"] == state["prev_ratio"],
+        ),
     )
 
 
-def _guard_refusal_check() -> Check:
-    """Constructor guard is exercised through a transition, not a raw contradiction."""
+def _constructor_failure_check() -> Check:
+    """Model the C++ throw as an explicit error transition, not a guard query."""
     system = TransitionSystem(
         "gradient_constructor",
-        {"constructed": z3.BoolVal(False), "max_steps": z3.IntVal(0), "last": z3.IntVal(0)},
+        {
+            "constructed": z3.BoolVal(False),
+            "error": z3.BoolVal(False),
+            "max_steps": z3.IntVal(0),
+            "last": z3.IntVal(0),
+        },
     )
 
     def construct(state: State, params: dict[str, Any]) -> dict[str, Any]:
+        valid = params["max_steps"] >= 1
         return system.updated(
             state,
-            constructed=z3.BoolVal(True),
+            constructed=valid,
+            error=z3.Not(valid),
             max_steps=params["max_steps"],
-            last=z3.IntVal(1),
+            last=z3.If(valid, z3.IntVal(1), z3.IntVal(2)),
         )
 
-    system.add_action(
-        "construct",
-        construct,
-        guard=lambda _state, params: params["max_steps"] >= 1,
-        params=(("max_steps", z3.IntSort()),),
-    )
+    system.add_action("construct", construct, params=(("max_steps", z3.IntSort()),))
     path = concrete_path(system, [("construct", {"max_steps": 0})])
     return run_check(
         path,
         component=D1,
-        name="constructor guard refuses max_steps=0 (transition path is UNSAT)",
-        kind="proof",
-        expected="unsat",
-        query=z3.BoolVal(True),
-        detail="memory_optimizer.cpp:137-146 rejects max_accumulation_steps < 1",
+        name="constructor throw path: max_steps=0 sets error and constructs no object",
+        kind="witness",
+        expected="sat",
+        query=z3.And(path.states[-1]["error"] == z3.BoolVal(True), path.states[-1]["constructed"] == z3.BoolVal(False)),
+        detail="memory_optimizer.cpp:144-146 throws before an accumulator exists",
     )
 
 
@@ -300,7 +337,7 @@ def checks() -> list[Check]:
             ("add_gradient", {"step": 3, "value": 4}),
         ],
     )
-    results.append(_guard_refusal_check())
+    results.append(_constructor_failure_check())
     results.append(
         _proof(
             fixed,
@@ -349,6 +386,7 @@ def checks() -> list[Check]:
         [
             ("add_gradient", {"step": 0, "value": 1}),
             ("add_gradient", {"step": 1, "value": 2}),
+            ("check_ready", {}),
         ],
     )
     results.append(
@@ -359,13 +397,13 @@ def checks() -> list[Check]:
             kind="witness",
             expected="sat",
             query=z3.And(
-                ready_run.states[-1]["has"] == z3.BoolVal(True),
-                ready_run.states[-1]["step"] >= MAX_STEPS - 1,
+                ready_run.states[-1]["ready"] == z3.BoolVal(True),
+                ready_run.states[-1]["max_steps"] == MAX_STEPS,
                 ready_run.states[-1]["sum"] == 3,
             ),
-            detail="memory_optimizer.cpp:199-201 has_gradients && current_step >= max-1",
+            detail="memory_optimizer.cpp:199-201 is_ready_to_apply() after two adds",
             display=acc_display,
-            evidence=lambda _model: "has=true, step=1=max_steps-1, sum=3",
+            evidence=lambda _model: "check_ready returned true at max_steps=2 after two adds",
         )
     )
 
@@ -374,9 +412,19 @@ def checks() -> list[Check]:
         _proof(
             compressor,
             component=D2,
-            name="copy/codec write at most input and update cumulative original bytes",
+            name="copy writes exactly input bytes and updates cumulative original bytes",
             invariant=_inv_copy_written,
-            detail="memory_optimizer.cpp:39-131 compress and :46 cumulative ratio",
+            detail="memory_optimizer.cpp:54-60 verbatim copy path",
+            display=comp_display,
+        )
+    )
+    results.append(
+        _proof(
+            compressor,
+            component=D2,
+            name="codec writes its reported size and updates cumulative original bytes",
+            invariant=_inv_codec_written,
+            detail="memory_optimizer.cpp:66-105 codec path (no compressed<=input bound)",
             display=comp_display,
         )
     )
@@ -412,6 +460,30 @@ def checks() -> list[Check]:
             detail="memory_optimizer.cpp:46 cumulative total_original/total_compressed",
             display=comp_display,
             evidence=lambda _model: "orig=8, comp=6, ratio=4/3",
+        )
+    )
+    refusal_ratio_run = concrete_path(
+        build_compressor(),
+        [
+            ("compress_copy", {"size": 4, "capacity": 8}),
+            ("compress_refuse", {"size": 6, "capacity": 5}),
+        ],
+    )
+    results.append(
+        run_check(
+            refusal_ratio_run,
+            component=D2,
+            name="refusal keeps the previous ratio (source does not call record)",
+            kind="witness",
+            expected="sat",
+            query=z3.And(
+                refusal_ratio_run.states[-1]["ratio"] == z3.RealVal(1),
+                refusal_ratio_run.states[-1]["comp"] == 4,
+                refusal_ratio_run.states[-1]["orig"] == 10,
+            ),
+            detail="memory_optimizer.cpp:43-47 record() is the only ratio writer; refusal returns before it",
+            display=comp_display,
+            evidence=lambda _model: "copy(4) then refuse(6): orig=10, comp=4, ratio stays 1",
         )
     )
     return results
