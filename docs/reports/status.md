@@ -125,11 +125,11 @@ Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
 The property suite (`property_fixes`) runs 406/406 with "Manifest: 410/565 fix
 commits and 410/467 product defects mapped". The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
 class/struct candidates (31 modelled, 122 partial, 360 not modelled with reasons).
-Release full suite (`ctest -j1`): **zero failures** on the 2,893-entry list,
-finished 2026-12-13 22:41 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL enabled.
-Two earlier attempts on GPU 2/3 hit CUDA OOM in unrelated tests while another
-tenant held most of that pair's memory; those tests passed alone, and the clean
-run used the idle pair. The speedup gate passes on pinned free GPUs with
+Release full suite (`ctest -j1`): **zero failures** on the current 2,904-entry
+list, finished 2026-12-14 05:52 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL
+enabled. Earlier attempts on GPU 2/3 hit CUDA OOM in unrelated tests while
+another tenant held most of that pair's memory; those tests passed alone, and
+the clean runs used the idle pair. The speedup gate passes on pinned free GPUs with
 11.5-55.9x for reduce (threshold 10x) and 525-543x / 2013-2095x for odd-even
 sort at 1024 / 16384
 (threshold 100x). The spread is the shared machine; both runs are in
