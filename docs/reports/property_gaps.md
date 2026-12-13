@@ -38,6 +38,15 @@ The manifest carries **565 data rows** (566 lines including the header), of whic
 
 Category counts: 23 + 10 + 7 + 4 + 11 + 16 + 8 + 2 + 11 + 8 + 10 + 2 + 1 = **113**.
 
+**Row 041 negative result (2026-12-14).** A child-process probe called
+`CusparseContext::get()`, then `cudaDeviceReset()`, then returned so static
+teardown ran. With the singleton mutated back to `static CusparseContext
+instance;`, the destructor did run (stderr marker) and `cusparseDestroy` returned
+`CUSPARSE_STATUS_SUCCESS`; the process exited 0 on all seeds. The failure path
+was self-checked by forcing `std::abort()` after destroy, which the property did
+catch. This matches the commit's "no observed crash yet" note: the row stays
+unmapped and U2/structural, and the probe was reverted.
+
 **Row 040 negative result (2026-12-14).** A child-process exit-status probe was
 built for the MeshStreams static-destructor crash and run against both the fixed
 heap singleton and a temporary `static MeshStreams instance;` mutation. On this
