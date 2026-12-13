@@ -142,6 +142,23 @@ add_test(NAME property.nccl.group
         $<TARGET_FILE:property_fixes>
 )
 
+# The checked synchronize in HierarchicalAllReduce::all_reduce also lives in a
+# NOVA_NCCL_ENABLED branch, so the default build returns true without exercising it and
+# the entry is registered unconditionally for the NCCL build. The property initializes a
+# default mesh NcclContext, runs one rank per visible device in its own thread, and arms
+# the wrapped cudaStreamSynchronize failure for each rank's all-reduce, which then has to
+# surface as a CudaException. The multi-GPU allowance is needed because the default
+# property entry re-execs with one visible device, and it skips itself when fewer than two
+# devices are visible. Its default path runs the probe in a forked child because NCCL
+# communicator initialization is itself a collective that can block; this filtered entry
+# runs it in-process and fails when the failed synchronize is not reported.
+add_test(NAME property.nccl.hierarchical
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-HIERARCHICAL-ALLREDUCE-REPORTS-SYNC-FAILURE
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical

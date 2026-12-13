@@ -14430,6 +14430,100 @@ namespace {
 #endif
     }
 
+    // 5ff1e457ef: HierarchicalAllReduce::all_reduce issued the intra-node collective, waited for it
+    // with an unchecked cudaStreamSynchronize, and went straight on to the inter-node all-reduce. A
+    // failed wait therefore returned normally: the caller read the receive buffer and assumed the
+    // hierarchy had completed, while the first collective's failure stayed pending for the next
+    // caller. The wait is checked now and must surface as a CudaException.
+    //
+    // The probe drives the real collective path. A default mesh NcclContext gives every rank its
+    // own communicator and run_per_rank runs one host thread pinned to each visible device. The
+    // same communicator is passed as both local and global on purpose: with a null comm,
+    // all_reduce takes the identity-copy fallback and never reaches the synchronize under test.
+    //
+    // Each rank arms the synchronize failure immediately before its all-reduce and only disarms at
+    // the end of its lambda, after the barrier below. The arm is process-global, so a rank that
+    // disarmed on the way out once it had caught its exception would let a slower rank's
+    // synchronize forward to the driver and return success, making the property pass without
+    // exercising the failure on that rank. Holding every arm until all ranks have attempted their
+    // synchronize is what makes the failure deterministic.
+    //
+    // NCCL communicator initialization is itself a collective that can block, so the default path
+    // runs the probe in a forked child; the filtered ctest entry runs it in-process and fails on a
+    // missing exception or a crash.
+#if NOVA_NCCL_ENABLED
+
+    bool HierarchicalAllReduceReportsAFailedSynchronizeProbe(RandomGenerator& gen) {
+        (void)gen;
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda::mesh::DeviceMesh& mesh = cuda::mesh::DeviceMesh::instance();
+        mesh.initialize();
+        cuda::nccl::NcclContext context;
+        context.initialize();
+        if (!context.initialized() || !context.has_nccl() || context.device_count() < 2) {
+            context.destroy();
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        const int device_count = context.device_count();
+        constexpr size_t kCount = 64;
+        std::atomic<bool> reported_by_every_rank {true};
+        cuda::distributed::test::RankBarrier caught(device_count);
+
+        cuda::distributed::test::run_per_rank(device_count, [&](int device) {
+            const ncclComm_t comm = context.get_comm(device);
+            cuda::stream::Stream stream;
+            cuda::memory::Buffer<float> send(kCount);
+            cuda::memory::Buffer<float> receive(kCount);
+            const std::vector<float> host_send(kCount, static_cast<float>(device + 1));
+            send.copy_from(host_send.data(), kCount);
+            cuda::multinode::HierarchicalAllReduce reduction(comm, comm, stream.get(), stream.get());
+
+            FailSynchronizations arm(0);
+            bool reported = false;
+            try {
+                reduction.all_reduce(send.data(), receive.data(), kCount, ncclFloat32, ncclSum);
+            } catch (const cuda::device::CudaException&) {
+                reported = true;
+            } catch (...) {
+                // An NcclException here means the collective failed before the checked wait, which
+                // is a different defect and not evidence that the failed synchronize was reported.
+            }
+            // The wait must run on every rank even when this rank did not report, otherwise the
+            // other ranks block on a barrier partner that has already left the collective.
+            const bool everyone_arrived = caught.wait();
+            if (!reported || !everyone_arrived) {
+                reported_by_every_rank.store(false, std::memory_order_release);
+            }
+        });
+
+        context.destroy();
+        (void)cudaGetLastError();
+        return reported_by_every_rank.load(std::memory_order_acquire);
+    }
+
+#endif
+
+    bool HierarchicalAllReduceReportsAFailedSynchronize(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return HierarchicalAllReduceReportsAFailedSynchronizeProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-HIERARCHICAL-ALLREDUCE-REPORTS-SYNC-FAILURE");
+#else
+        // The collective branch and the synchronize it checks both live inside
+        // NOVA_NCCL_ENABLED. Without NCCL, all_reduce only has the null-comm identity fallback,
+        // which never synchronizes, so there is no wait to report.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
     // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
     // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
@@ -16764,6 +16858,11 @@ namespace {
          "concurrently live group handles execute their own all-reduce before execute() returns",
          NcclGroupHandlesExecuteIndependently,
          "6cd71f53fc",
+         1},
+        {"PROP-HIERARCHICAL-ALLREDUCE-REPORTS-SYNC-FAILURE",
+         "HierarchicalAllReduce reports a failed cudaStreamSynchronize",
+         HierarchicalAllReduceReportsAFailedSynchronize,
+         "5ff1e457ef",
          1},
     };
 
