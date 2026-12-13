@@ -191,6 +191,23 @@ add_test(NAME property.nccl.tp
         $<TARGET_FILE:property_fixes>
 )
 
+# TensorParallelMatmul's rank resolution also lives in a NOVA_NCCL_ENABLED branch, so the
+# default build returns true without exercising it and the entry is registered unconditionally
+# for the NCCL build. The property initializes an NcclContext over the explicit non-contiguous
+# group {0,2}, computes a single-GPU reference on device 0, then runs rank 0 on device 0 and
+# rank 1 on device 2 and compares every rank's full-width output against that reference. The
+# multi-GPU allowance is needed because the default property entry re-execs with a single
+# visible device, and it skips itself when fewer than three devices are visible. Its default
+# path runs the probe in a forked child because NCCL communicator initialization is itself a
+# collective that can block; this filtered entry runs it in-process and fails when the raw
+# device index is used as the rank (wrong block / out-of-bounds) or a rank deviates.
+add_test(NAME property.nccl.tp.rank
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-TENSOR-PARALLEL-RANK-OF-DEVICE
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
