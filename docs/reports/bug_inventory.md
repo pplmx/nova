@@ -104,15 +104,15 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **365 of 467** product defects (365 of the 565 fix commits):
+`executable_test` is currently filled for **375 of 467** product defects (375 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 365
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 102-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 375
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 92-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
-358 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
+368 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
 (3), accounting (1) and input guards (2); the 16 added in the third batch cover state machines and
 lifecycle (timeout scoped operation, notify-once, degrade reset, registry reset), accounting and
 units (pool cap, compression stats, bandwidth peaks, trace metadata), numeric formulas (natural
@@ -154,7 +154,11 @@ round-trips, memory-pressure/occupancy accounting, and guard/crash paths that ru
 in an isolated child process. The 21 added in the seventeenth batch cover FP8
 GEMM shape/backward, solver algorithms, ownership/state and logging/guard paths.
 Eleven more rows were then mapped to properties that already cover the same
-invariant (docs/reports/property_gaps.md records the evidence). Each was
+invariant (docs/reports/property_gaps.md records the evidence). The 10 added in the
+eighteenth batch implement the report's feasible-now candidates (scan bound, KV
+prefix deadlock, minmax allocation, injector destructor, SyncBN references,
+checkpoint prefix, defrag live pointers, pipeline accessor, TransformerBlock
+overflow). Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
 expression where a later refactor had rewritten it) and rebuilding, not only by passing on HEAD.
 

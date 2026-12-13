@@ -1,6 +1,6 @@
 # Property Coverage Gaps: Classifying the 113 Unmapped Product-Behavior Rows
 
-Analysis of `tests/property/fix_manifest.tsv` at HEAD `391a016`. This report is read-only with respect to the tree: it did not build, run ctest, modify product code or modify `tests/property`. The only file written is this report.
+Analysis of `tests/property/fix_manifest.tsv` at HEAD `391a016`. The 113-row classification below is the historical state; as of `fbf6bf4` the manifest maps 375/467, so 19 of these rows have since been mapped (11 invariant-level mappings in `acc8d3a`, 9 new properties plus row 108 in `fbf6bf4`). This report is read-only with respect to the tree: it did not build, run ctest, modify product code or modify `tests/property`. The only file written is this report.
 
 ## 1. Summary
 
