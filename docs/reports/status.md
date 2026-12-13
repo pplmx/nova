@@ -106,11 +106,11 @@ four passed when rerun alone; that concurrency class is environmental, not a
 product regression. A one-visible-device run also fails
 MultiNodeContextTest.ValidMultiNodeConfigurationIsAccepted because that test
 requires local_size 2; that is an environment requirement, not a product bug.
-A later attempt on the 2,883-entry list was contaminated: another tenant grew to
-60 GB on the chosen pair during the run, and three cases (one fused layer-norm test
-and two properties) failed; each passed when rerun alone. The clean 2,880-entry
-run remains the authoritative serial result, and the entries added since then are
-covered by the 24/24 property ctest run.
+Later attempts on the 2,883- and 2,889-entry lists were contaminated by the same
+tenant growth: the 2,883 attempt had three failures and the 2,889 attempt one
+(HierarchicalAllReduceTest with a CUDA OOM); every failure passed when rerun
+alone. The clean 2,880-entry run remains the authoritative serial result, and the
+entries added since then are covered by the 30/30 property ctest run.
 
 Even the property suite needs headroom: with other tenants holding all eight GPUs
 down to about 10 GB free, a full `ctest -R property` run can OOM in
