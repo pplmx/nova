@@ -108,7 +108,7 @@ all seven are fixed and property-covered:
 cd tools/formal && uv run python verify.py
 ```
 
-Result: **463/463** (275 UNSAT proofs, 83 SAT counterexamples, 72 witness/
+Result: **465/465** (273 UNSAT proofs, 83 SAT counterexamples, 76 witness/
 reachability checks, 33 sanity mutants) over 35 modules, exit 0. The checks cover
 shutdown budgets, retry/backoff, timeout accounting, pool and KV-cache
 lifecycles, ownership, scheduling and block tables, streaming cache, FP8/INT8,
