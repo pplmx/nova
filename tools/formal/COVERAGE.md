@@ -16,12 +16,12 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 
 | status                                               | count | meaning                                                                                    |
 | ---------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------ |
-| modelled (bounded subset)                            | 34    | exact class has a bounded model below                                                      |
+| modelled (bounded subset)                            | 36    | exact class has a bounded model below                                                      |
 | partial (same module, class not separately modelled) | 122   | same translation unit/module has a bounded model, this definition is not separately proved |
-| not modelled                                         | 357   | no bounded model; concrete reason in table                                                 |
+| not modelled                                         | 355   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 33 modules, **444/444 checks** — 259 bounded proofs, 84 known counterexamples, 69 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 34 modules, **453/453 checks** — 266 bounded proofs, 86 known counterexamples, 69 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
@@ -62,6 +62,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0      |
 | `metrics_health`      | `formal/metrics_health.py`      | 8     | 5      | 3               | 0                      | 0      |
 | `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0      |
+| `memory_opt`          | `formal/memory_opt.py`          | 9     | 7      | 2               | 0                      | 0      |
 
 ## Singleton declarations
 
@@ -259,8 +260,8 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/memory_error/memory_error_handler.h:136`        | `CudaErrorDetector`                | partial (same module, class not separately modelled) | memory_error                                                        |
 | `include/cuda/memory_error/memory_error_handler.h:158`        | `DegradationManager`               | partial (same module, class not separately modelled) | memory_error                                                        |
 | `include/cuda/memory_opt/memory_optimizer.h:12`               | `CompressionConfig`                | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
-| `include/cuda/memory_opt/memory_optimizer.h:42`               | `CheckpointCompressor`             | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
-| `include/cuda/memory_opt/memory_optimizer.h:94`               | `GradientAccumulator`              | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
+| `include/cuda/memory_opt/memory_optimizer.h:42`               | `CheckpointCompressor`             | modelled (bounded subset)                            | memory_opt/compression (bounded model)                              |
+| `include/cuda/memory_opt/memory_optimizer.h:94`               | `GradientAccumulator`              | modelled (bounded subset)                            | memory_opt/accum (bounded model)                                    |
 | `include/cuda/memory_opt/memory_optimizer.h:114`              | `MemoryBlock`                      | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
 | `include/cuda/memory_opt/memory_optimizer.h:121`              | `MemoryDefragmenter`               | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
 | `include/cuda/memory_opt/memory_optimizer.h:165`              | `MemoryOptimizationStats`          | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
@@ -622,6 +623,10 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `src/testing/integration.cpp:127`                             | `AlgorithmValidation`              | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:49`                           | `CUDATestIsolationContext`         | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:104`                          | `SingletonRegistrations`           | not modelled                                         | test scaffolding, not a product invariant                           |
+
+## Round 24 additions
+
+MemoryOptimizer GradientAccumulator and CheckpointCompressor now have bounded models in `memory_opt.py` (9 checks). Historical max_steps=0 first-microbatch readiness and step-change reset keeping only the last gradient are replayed; no data-loader/tokenizer source exists in this tree.
 
 ## Round 23 additions
 

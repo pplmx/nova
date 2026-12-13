@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-259/259 bounded proofs passed
-84/84 known counterexamples reproduced
+266/266 bounded proofs passed
+86/86 known counterexamples reproduced
 69/69 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-444/444 total checks, Result: PASS, exit 0
+453/453 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -959,6 +959,14 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [streaming_cache_manager.cpp](/workspace/nova/src/cuda/memory/streaming_cache_manager.cpp#L23-L70). Proved prefetch clamps to 1..prefetch_ahead_blocks, sync drains queued requests, and async eviction triggers below a 10% free ratio. Model-level finding: duplicate sequence-id prefetches are not coalesced, and the pending queue is unbounded. Limits: queue counts, not allocation timing or allocator side effects.
 
+### 43. MemoryOptimizer gradient accumulation
+
+[memory_optimizer.cpp](/workspace/nova/src/cuda/memory_opt/memory_optimizer.cpp#L134-L199). Proved max_steps>=1, accumulation sums microbatches, readiness is `current_step >= max-1`, and reset clears. Historical: max_steps=0 marked the first microbatch ready; changing step reset and kept only the last gradient (1+2+3+4 returned 4, fixed 10). Limits: counter/arithmetic, not float buffers or CUDA kernels.
+
+### 44. CheckpointCompressor copy/ratio
+
+[memory_optimizer.cpp](/workspace/nova/src/cuda/memory_opt/memory_optimizer.cpp#L39-L131). Proved too-small output returns 0 rather than truncating, disabled/below-threshold compression copies exactly input size, and ratio=original/compressed with 1.0 when no bytes. Limits: arithmetic, not zstd codec or checkpoint IO; a build without a backend has ratio 1.0.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -1551,6 +1559,15 @@ Full result table (the same rows printed by `verify.py`):
 | memory/prefetch            | model-level: duplicate prefetch ids are not coalesced                                            | counterexample | sat      | sat    | PASS   |
 | memory/prefetch            | sync removes every queued prefetch                                                               | proof          | unsat    | unsat  | PASS   |
 | memory/prefetch            | async eviction triggers below a 10% free ratio                                                   | proof          | unsat    | unsat  | PASS   |
+| memory_opt/accum           | non-positive accumulation steps are rejected                                                     | proof          | unsat    | unsat  | PASS   |
+| memory_opt/accum           | historical max_steps=0 marked the first microbatch ready                                         | counterexample | sat      | sat    | PASS   |
+| memory_opt/accum           | historical step-change reset kept only the last gradient                                         | counterexample | sat      | sat    | PASS   |
+| memory_opt/accum           | accumulation sums all microbatches                                                               | proof          | unsat    | unsat  | PASS   |
+| memory_opt/accum           | ready exactly at current_step >= max-1                                                           | proof          | unsat    | unsat  | PASS   |
+| memory_opt/accum           | reset clears readiness and accumulated size                                                      | proof          | unsat    | unsat  | PASS   |
+| memory_opt/compression     | verbatim path refuses rather than truncating a too-small output                                  | proof          | unsat    | unsat  | PASS   |
+| memory_opt/compression     | disabled compression copies exactly input_size bytes                                             | proof          | unsat    | unsat  | PASS   |
+| memory_opt/compression     | compression ratio is original/compressed, 1.0 when no bytes                                      | proof          | unsat    | unsat  | PASS   |
 
 ## Coverage map
 

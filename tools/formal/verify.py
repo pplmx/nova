@@ -33,6 +33,7 @@ from formal import (
     kv_cache,
     memory_defrag_mesh,
     memory_error,
+    memory_opt,
     memory_pool,
     mesh_timeline,
     metrics_health,
@@ -81,6 +82,7 @@ MODULES = (
     graph_executor,
     memory_defrag_mesh,
     memory_error,
+    memory_opt,
     metrics_health,
     multinode_cache,
     mesh_timeline,
@@ -134,6 +136,8 @@ SHORT_COMPONENT = {
     "memory/health-thresholds": "memory/health-thresholds",
     "multinode/config-lifecycle": "multinode/config",
     "memory/prefetch-queue": "memory/prefetch",
+    "memory_opt/GradientAccumulator": "memory_opt/accum",
+    "memory_opt/CheckpointCompressor": "memory_opt/compression",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
