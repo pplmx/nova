@@ -2628,6 +2628,8 @@ namespace {
     using FailMemGetInfo = InjectionArm<cuda_test::fail_mem_get_info_after, cuda_test::stop_failing_mem_get_info>;
     using FailSyncMemsets = InjectionArm<cuda_test::fail_sync_memset_after, cuda_test::stop_failing_sync_memsets>;
     using FailSyncCopies = InjectionArm<cuda_test::fail_sync_memcpy_after, cuda_test::stop_failing_sync_memcpys>;
+    using FailSetDevice = InjectionArm<cuda_test::fail_set_device_after, cuda_test::stop_failing_set_device>;
+    using FailOccupancyActiveBlocks = InjectionArm<cuda_test::fail_occupancy_active_blocks_after, cuda_test::stop_failing_occupancy_active_blocks>;
 
     std::unique_ptr<cuda::graph::CSRGraph> MakeRandomCsrGraph(RandomGenerator& gen, int* vertices) {
         const int num_vertices = gen.Uniform<int>(2, 12);
@@ -7998,6 +8000,62 @@ namespace {
         }
         (void)cudaFree(probe);
         return true;
+    }
+
+    /// Overwrites the stack region the next call's frame reuses with a recognisable nonzero
+    /// pattern. A property that proves the fixed code no longer reads a stack slot the pre-fix
+    /// code left uninitialised needs the slot to hold something the fixed code would not produce:
+    /// zero, or a stale small integer, could make an uninitialised read look correct.
+    void PoisonReusableStackFrames() {
+        volatile unsigned char poison[64 * 1024];
+        for (size_t i = 0; i < sizeof(poison); ++i) {
+            poison[i] = 0x7f;
+        }
+    }
+
+    // b96b2ed1d9: OccupancyAnalyzer::recommend() called
+    // cudaOccupancyMaxActiveBlocksPerMultiprocessor() for its inner query and never checked the
+    // status; on failure active_blocks stayed uninitialised and was converted into
+    // expected_occupancy. The outer cudaOccupancyMaxPotentialBlockSize() query is a different entry
+    // point and still succeeds here, so this case reaches exactly the state the report describes.
+    // The slot the pre-fix body read is primed first with a successful query's real active-block
+    // count and then with a nonzero stack pattern, so an uninitialised read cannot come out
+    // looking like the fixed code's zero.
+    bool OccupancyRecommendDoesNotUseAFailedInnerQuery(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const void* kernel = reinterpret_cast<const void*>(&cuda::fft::magnitude_kernel);
+        cuda::observability::OccupancyAnalyzer analyzer(0);
+        const size_t dynamic_smem = static_cast<size_t>(gen.Uniform<int>(0, 4096));
+        const int preferred_block_size = gen.Uniform<int>(0, 512);
+        (void)cudaGetLastError();
+
+        // An unarmed call proves the environment can answer both queries, and leaves the frame
+        // slot a pre-fix second call would read holding a real active-block value.
+        const cuda::observability::OccupancyRecommendation reference = analyzer.recommend(kernel, dynamic_smem, preferred_block_size);
+        if (reference.recommended_grid_size <= 0 || !(reference.expected_occupancy > 0.0)) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        int attempts = 0;
+        cuda::observability::OccupancyRecommendation failed {};
+        {
+            FailOccupancyActiveBlocks arm(0);
+            PoisonReusableStackFrames();
+            failed = analyzer.recommend(kernel, dynamic_smem, preferred_block_size);
+            attempts = cuda_test::occupancy_active_blocks_attempts();
+        }
+        (void)cudaGetLastError();
+
+        // recommended_grid_size is set only by the outer query, which was not armed: a positive
+        // value proves the injected failure happened in the inner call rather than before it.
+        const bool outer_query_succeeded = failed.recommended_grid_size > 0;
+        // A failed inner query must leave the documented default (0.0): anything else was produced
+        // from a block count nobody initialised. [0, 1] is the range the field is documented for.
+        const bool occupancy_is_the_default_ratio = failed.expected_occupancy == 0.0 && failed.expected_occupancy >= 0.0 && failed.expected_occupancy <= 1.0;
+        return attempts >= 1 && outer_query_succeeded && occupancy_is_the_default_ratio;
     }
 
     // 7a5d39a4: FusedMatmulBiasAct's constructor called cudaMalloc for its workspace without
@@ -15133,6 +15191,60 @@ namespace {
         return attempts >= 3 && callbacks.load(std::memory_order_relaxed) == 0 && health.status_message == "Unknown" && health.memory_total == 0 && health.memory_used == 0;
     }
 
+    // 61db97a777 (set-device half): the sampling thread's cudaSetDevice(i) status was ignored, so a
+    // pass that could not switch to device i carried on and recorded whatever device the thread was
+    // still on, as if it had measured i. The switch is checked now and the device is skipped. The
+    // failure is injected on the monitor's own thread, and the probe runs in a child process: the
+    // singleton's health cache cannot be cleared, so a record another property left behind would
+    // hide the skip.
+    bool HealthMonitorSkipsADeviceWhoseSetDeviceFailedProbe(RandomGenerator& gen) {
+        using nova::memory::DeviceHealthMonitor;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int interval_ms = gen.Uniform<int>(1, 5);
+        DeviceHealthMonitor& monitor = DeviceHealthMonitor::instance();
+        monitor.stop_monitoring();
+        monitor.set_check_interval(std::chrono::milliseconds(interval_ms));
+        std::atomic<int> callbacks {0};
+        monitor.set_health_callback([&callbacks](const DeviceHealthMonitor::DeviceHealth&) { callbacks.fetch_add(1, std::memory_order_relaxed); });
+
+        int attempts = 0;
+        {
+            FailSetDevice arm(0);
+            // Declared after the arm so it stops the thread (and clears the callback that reads a
+            // local above) before the arm's destructor disarms the device switch.
+            struct StopMonitor {
+                DeviceHealthMonitor& monitor;
+                ~StopMonitor() {
+                    monitor.stop_monitoring();
+                    monitor.set_health_callback(nullptr);
+                }
+            } stop_monitor {monitor};
+            monitor.start_monitoring();
+            // Each skipped pass sleeps for the interval, so three attempts put several passes behind
+            // us. Waiting on the counter rather than on a sleep also proves the loop reached the
+            // injected switch instead of stopping at cudaGetDeviceCount.
+            for (int waited = 0; waited < 500 && attempts < 3; ++waited) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+                attempts = cuda_test::set_device_attempts();
+            }
+        }
+        monitor.set_check_interval(std::chrono::milliseconds(5000));
+
+        const DeviceHealthMonitor::DeviceHealth health = monitor.get_health(0);
+        const bool device_was_skipped = callbacks.load(std::memory_order_relaxed) == 0 && health.status_message == "Unknown" && health.memory_total == 0 && health.memory_used == 0
+                                        && !health.is_healthy && !monitor.is_device_healthy(0);
+        return attempts >= 3 && device_was_skipped;
+    }
+
+    bool HealthMonitorSkipsADeviceWhoseSetDeviceFailed(RandomGenerator& gen) {
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return HealthMonitorSkipsADeviceWhoseSetDeviceFailedProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-HEALTH-MONITOR-SKIPS-FAILED-SET-DEVICE");
+    }
+
     // 737f62285d: get_health_snapshot() and get_memory_snapshot() used the result of an unchecked
     // cudaMemGetInfo, so a failed query became a reported memory reading instead of "unavailable".
     // Both now fill their memory fields only when the query succeeded, leaving the zero-initialised
@@ -15697,6 +15809,16 @@ namespace {
          HealthSnapshotsIgnoreAFailedMemoryQuery,
          "737f62285d",
          8},
+        {"PROP-OCCUPANCY-RECOMMEND-INNER-QUERY-FAILURE",
+         "a failed inner occupancy query leaves the default expected occupancy",
+         OccupancyRecommendDoesNotUseAFailedInnerQuery,
+         "b96b2ed1d9",
+         8},
+        {"PROP-HEALTH-MONITOR-SKIPS-FAILED-SET-DEVICE",
+         "the device health monitor skips a device it failed to switch to",
+         HealthMonitorSkipsADeviceWhoseSetDeviceFailed,
+         "61db97a777",
+         2},
     };
 
     struct ManifestRow {

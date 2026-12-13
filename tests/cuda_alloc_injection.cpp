@@ -21,6 +21,8 @@ extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t stream);
 extern "C" cudaError_t __real_cudaMemGetInfo(size_t* free_mem, size_t* total_mem);
 extern "C" cudaError_t __real_cudaMemset(void* ptr, int value, size_t count);
 extern "C" cudaError_t __real_cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind);
+extern "C" cudaError_t __real_cudaSetDevice(int device);
+extern "C" cudaError_t __real_cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* num_blocks, const void* func, int block_size, size_t dynamic_smem);
 
 namespace {
 
@@ -88,6 +90,10 @@ namespace {
     std::atomic<int> g_sync_memset_attempts {0};
     std::atomic<int> g_sync_memcpy_fail_from {-1};
     std::atomic<int> g_sync_memcpy_attempts {0};
+    std::atomic<int> g_set_device_fail_from {-1};
+    std::atomic<int> g_set_device_attempts {0};
+    std::atomic<int> g_occupancy_active_blocks_fail_from {-1};
+    std::atomic<int> g_occupancy_active_blocks_attempts {0};
 
 }  // namespace
 
@@ -257,6 +263,28 @@ extern "C" cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t coun
         return cudaErrorInvalidValue;
     }
     return __real_cudaMemcpy(dst, src, count, kind);
+}
+
+extern "C" cudaError_t __wrap_cudaSetDevice(int device) {
+    const int attempt = g_set_device_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_set_device_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        // No device change happens; the caller must notice the status. The real call would also
+        // set the thread's error state, which is deliberately not emulated: the guarded call
+        // sites check the return value, and a sticky error would poison later properties.
+        return cudaErrorInvalidDevice;
+    }
+    return __real_cudaSetDevice(device);
+}
+
+extern "C" cudaError_t __wrap_cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* num_blocks, const void* func, int block_size, size_t dynamic_smem) {
+    const int attempt = g_occupancy_active_blocks_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_occupancy_active_blocks_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        // *num_blocks is intentionally not written: the defect below reads it anyway.
+        return cudaErrorInvalidValue;
+    }
+    return __real_cudaOccupancyMaxActiveBlocksPerMultiprocessor(num_blocks, func, block_size, dynamic_smem);
 }
 
 namespace cuda_test {
@@ -568,6 +596,34 @@ namespace cuda_test {
 
     int sync_memcpy_attempts() {
         return g_sync_memcpy_attempts.load(std::memory_order_relaxed);
+    }
+
+    void fail_set_device_after(int n) {
+        g_set_device_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_set_device_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_set_device() {
+        g_set_device_fail_from.store(-1, std::memory_order_relaxed);
+        g_set_device_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int set_device_attempts() {
+        return g_set_device_attempts.load(std::memory_order_relaxed);
+    }
+
+    void fail_occupancy_active_blocks_after(int n) {
+        g_occupancy_active_blocks_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_occupancy_active_blocks_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_occupancy_active_blocks() {
+        g_occupancy_active_blocks_fail_from.store(-1, std::memory_order_relaxed);
+        g_occupancy_active_blocks_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int occupancy_active_blocks_attempts() {
+        return g_occupancy_active_blocks_attempts.load(std::memory_order_relaxed);
     }
 
 }  // namespace cuda_test

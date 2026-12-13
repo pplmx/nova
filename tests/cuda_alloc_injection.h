@@ -222,4 +222,37 @@ namespace cuda_test {
     /// Synchronous cudaMemcpy calls attempted since the last fail/stop, failures included.
     int sync_memcpy_attempts();
 
+    /// Fails every cudaSetDevice from the nth onward, with cudaErrorInvalidDevice.
+    ///
+    /// The process-global scope matters here for the same reason as the arms above:
+    /// DeviceHealthMonitor switches devices from the thread start_monitoring() creates, not from
+    /// the thread that armed this, so a thread_local arm would never be seen there.
+    void fail_set_device_after(int n);
+
+    /// Returns to forwarding every cudaSetDevice.
+    void stop_failing_set_device();
+
+    /// cudaSetDevice calls attempted since the last fail/stop, failures included.
+    int set_device_attempts();
+
+    /// Fails every cudaOccupancyMaxActiveBlocksPerMultiprocessor from the nth onward, with
+    /// cudaErrorInvalidValue, leaving *num_blocks untouched.
+    ///
+    /// The pre-fix defect this exists for is OccupancyAnalyzer::recommend() reading its output
+    /// when the call failed, so the failure deliberately writes nothing: a caller that leaves the
+    /// variable uninitialised sees whatever its stack frame held.
+    ///
+    /// The library's const-void* call reaches the runtime-API symbol of this name (the C++
+    /// overload in the header is a template that forwards to the WithFlags entry point, but the
+    /// non-template extern declaration wins for the pointer type the library passes), so --wrap
+    /// intercepts it. cudaOccupancyMaxPotentialBlockSize is a different path and keeps
+    /// succeeding, which is what lets a case fail only the inner query of recommend().
+    void fail_occupancy_active_blocks_after(int n);
+
+    /// Returns to forwarding every cudaOccupancyMaxActiveBlocksPerMultiprocessor.
+    void stop_failing_occupancy_active_blocks();
+
+    /// cudaOccupancyMaxActiveBlocksPerMultiprocessor calls attempted since the last fail/stop.
+    int occupancy_active_blocks_attempts();
+
 }  // namespace cuda_test
