@@ -77,10 +77,13 @@ target_compile_definitions(property_fixes PRIVATE
     NOVA_FIX_MANIFEST_PATH="${PROPERTY_TESTS_DIR}/fix_manifest.tsv"
 )
 
-# The ownership and error-propagation properties need to make a specific CUDA allocation, event
-# or copy fail; tests/cuda_alloc_injection.h provides that through --wrap, same as nova-tests.
-# The wrapper is inert until a property calls one of its fail_* functions, and the shipped
-# libraries are built without these flags.
+# The ownership and error-propagation properties need to make a specific CUDA allocation, event,
+# copy, synchronize or device-memory query fail; tests/cuda_alloc_injection.h provides that through
+# --wrap, same as nova-tests. The wrapper is inert until a property calls one of its fail_*
+# functions, and the shipped libraries are built without these flags. Unlike the nova-tests list
+# this one also wraps the synchronous memset/memcpy and the query/synchronize calls, because the
+# guarded sites reached here include those (calibrator, TimelineVisualizer, sssp, bfs,
+# DeviceHealthMonitor, HealthMonitor); none of that changes the nova-tests seam set.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -92,6 +95,10 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaFreeAsync"
     "LINKER:--wrap=cudaMemsetAsync"
     "LINKER:--wrap=cudaMemcpyAsync"
+    "LINKER:--wrap=cudaStreamSynchronize"
+    "LINKER:--wrap=cudaMemGetInfo"
+    "LINKER:--wrap=cudaMemset"
+    "LINKER:--wrap=cudaMemcpy"
 )
 add_test(NAME property_fixes COMMAND property_fixes)
 

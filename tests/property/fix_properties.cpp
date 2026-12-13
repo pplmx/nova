@@ -2623,6 +2623,11 @@ namespace {
     using FailAsyncFills = InjectionArm<cuda_test::fail_memset_after, cuda_test::stop_failing_memsets>;
     using FailHostAllocations = InjectionArm<cuda_test::fail_host_allocation_after, cuda_test::stop_failing_host_allocations>;
     using FailFrees = InjectionArm<cuda_test::fail_free_after, cuda_test::stop_failing_frees>;
+    using FailSynchronizations = InjectionArm<cuda_test::fail_synchronization_after, cuda_test::stop_failing_synchronizations>;
+    using FailEventDestroys = InjectionArm<cuda_test::fail_event_destroy_after, cuda_test::stop_failing_event_destroys>;
+    using FailMemGetInfo = InjectionArm<cuda_test::fail_mem_get_info_after, cuda_test::stop_failing_mem_get_info>;
+    using FailSyncMemsets = InjectionArm<cuda_test::fail_sync_memset_after, cuda_test::stop_failing_sync_memsets>;
+    using FailSyncCopies = InjectionArm<cuda_test::fail_sync_memcpy_after, cuda_test::stop_failing_sync_memcpys>;
 
     std::unique_ptr<cuda::graph::CSRGraph> MakeRandomCsrGraph(RandomGenerator& gen, int* vertices) {
         const int num_vertices = gen.Uniform<int>(2, 12);
@@ -14892,6 +14897,286 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-ERROR-INJECTION-DTOR-NO-THROW");
     }
 
+    // 39158f7ead: the calibrators synchronized after compute_minmax with unchecked
+    // cudaStreamSynchronize calls, and HistogramCalibrator cleared its histogram with an unchecked
+    // cudaMemset. A failed call produced a calibration from whatever the failed call had left
+    // behind and returned it as success. All six sites are checked now: every calibrator must
+    // surface a failed synchronize, and HistogramCalibrator must surface both its memset and the
+    // synchronize after build_histogram. The trigger skips compute_minmax's own staged
+    // synchronize, which is the first wrapped call on this path, so the failure lands on the
+    // calibrator's call and not on a helper's.
+    bool CalibratorsReportSyncAndMemsetFailures(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const size_t count = gen.Uniform<size_t>(8, 256);
+        std::vector<float> host(count);
+        for (float& value : host) {
+            value = gen.UniformFloat<float>(-8.0f, 8.0f);
+        }
+        const bool symmetric = gen.Uniform<int>(0, 1) != 0;
+
+        // Host samples are deliberate. compute_minmax stages unregistered host input through a
+        // temporary device buffer and ends with its own checked synchronize (attempt 0), so the
+        // trigger counts from there; a reverted calibrator guard then reaches the calibrator's
+        // host-side arithmetic on valid host memory instead of dereferencing a device pointer.
+        const auto throws_on_sync = [&host, count](nova::quantize::Calibrator& calibrator, int trigger) {
+            bool threw = false;
+            int attempts = 0;
+            {
+                FailSynchronizations arm(trigger);
+                try {
+                    (void)calibrator.calibrate(host.data(), count);
+                } catch (const cuda::device::CudaException&) {
+                    threw = true;
+                } catch (...) {}
+                attempts = cuda_test::synchronize_attempts();
+            }
+            (void)cudaGetLastError();
+            // Exactly the (trigger+1)th call has to be the one that threw. If an earlier checked
+            // site were reverted, the call count before the throw would be larger, and a difference
+            // there is what makes this property cover every synchronize site instead of only the
+            // first one the code happens to reach.
+            return threw && attempts == trigger + 1;
+        };
+
+        {
+            nova::quantize::MinMaxCalibrator calibrator(symmetric);
+            if (!throws_on_sync(calibrator, 1)) {
+                return false;
+            }
+        }
+        {
+            nova::quantize::MSECalibrator calibrator(symmetric);
+            if (!throws_on_sync(calibrator, 1)) {
+                return false;
+            }
+        }
+        {
+            nova::quantize::PerChannelCalibrator calibrator(gen.Uniform<int>(0, 3), symmetric);
+            if (!throws_on_sync(calibrator, 1)) {
+                return false;
+            }
+        }
+        const int num_bins = gen.Uniform<int>(8, 64);
+        const float percentile = gen.UniformFloat<float>(50.0f, 99.99f);
+        {
+            nova::quantize::HistogramCalibrator calibrator(num_bins, percentile, symmetric);
+            if (!throws_on_sync(calibrator, 1)) {
+                return false;
+            }
+        }
+        {
+            nova::quantize::HistogramCalibrator calibrator(num_bins, percentile, symmetric);
+            if (!throws_on_sync(calibrator, 2)) {
+                return false;
+            }
+        }
+
+        bool threw = false;
+        int attempts = 0;
+        {
+            FailSyncMemsets arm(0);
+            try {
+                nova::quantize::HistogramCalibrator calibrator(num_bins, percentile, symmetric);
+                (void)calibrator.calibrate(host.data(), count);
+            } catch (const cuda::device::CudaException&) {
+                threw = true;
+            } catch (...) {}
+            attempts = cuda_test::sync_memset_attempts();
+        }
+        (void)cudaGetLastError();
+        // The calibrator's own memset is the first one; build_histogram performs the next. A guard
+        // reverted at the calibrator makes that later, checked memset throw, which the count
+        // distinguishes from the calibrator's failure.
+        return threw && attempts == 1;
+    }
+
+    // abcf498521: TimelineVisualizer::clear() destroyed the events begin_event() had left in its
+    // two maps with unchecked cudaEventDestroy calls, then cleared the maps. A failed destroy
+    // therefore dropped the handle: clear() reported success and the event leaked. The destroys are
+    // checked now, so the failure must surface and the remaining handles must stay in the maps where
+    // a later clear() can still release them.
+    bool TimelineClearReportsAFailedEventDestroy(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::tools::TimelineVisualizer& timeline = cuda::tools::TimelineVisualizer::instance();
+        timeline.clear();
+        cuda_test::reset_event_count();
+        const std::string name = "property_clear_" + std::to_string(gen.Uniform<int>(0, 1000000));
+        timeline.begin_event(name);
+
+        bool threw = false;
+        int attempts = 0;
+        {
+            FailEventDestroys arm(0);
+            try {
+                timeline.clear();
+            } catch (const cuda::device::CudaException&) {
+                threw = true;
+            } catch (...) {}
+            attempts = cuda_test::event_destroy_attempts();
+        }
+        // The failed destroy left both events owned by the timeline; a later, unarmed clear() must
+        // release them. A clear() that had already emptied the maps would leak them instead.
+        timeline.clear();
+        const int live_events = cuda_test::live_event_count();
+        cuda_test::reset_event_count();
+        return threw && attempts >= 1 && live_events == 0 && timeline.get_event_count() == 0;
+    }
+
+    // 20c37f92e0: bfs() waited for each level's kernels with an unchecked cudaStreamSynchronize
+    // before reading the changed flag back, so a failed wait consumed stale data and reported the
+    // traversal as complete. The synchronize is checked now and must surface a failure instead of
+    // returning a result computed from work that was never confirmed finished.
+    bool BfsReportsAFailedSynchronize(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        int vertices = 0;
+        const std::unique_ptr<cuda::graph::CSRGraph> graph = MakeRandomCsrGraph(gen, &vertices);
+        const int source = gen.Uniform<int>(0, vertices - 1);
+        cudaStream_t stream = nullptr;
+        if (cudaStreamCreate(&stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        bool threw = false;
+        int attempts = 0;
+        {
+            FailSynchronizations arm(0);
+            try {
+                (void)cuda::graph::bfs(*graph, source, stream);
+            } catch (const cuda::device::CudaException&) {
+                threw = true;
+            } catch (...) {}
+            attempts = cuda_test::synchronize_attempts();
+        }
+        (void)cudaStreamDestroy(stream);
+        (void)cudaGetLastError();
+        return threw && attempts >= 1;
+    }
+
+    // 4303fb04b6: delta_stepping synchronized after each relaxation pass with an unchecked
+    // cudaStreamSynchronize; a failed wait let the loop advance on stale frontier state and report
+    // a run as finished. The current implementation delegates to bellman_ford, whose checked
+    // synchronize confirms the distance buffer was published; failing it must surface instead of
+    // handing the caller a buffer whose completion was never observed.
+    bool SsspReportsAFailedSynchronize(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        int vertices = 0;
+        const std::unique_ptr<cuda::graph::CSRGraph> graph = MakeRandomCsrGraph(gen, &vertices);
+        const int source = gen.Uniform<int>(0, vertices - 1);
+        cuda::memory::Buffer<float> distances(static_cast<size_t>(vertices));
+
+        bool threw = false;
+        int attempts = 0;
+        {
+            FailSynchronizations arm(0);
+            try {
+                (void)cuda::algo::sssp::delta_stepping<float>(*graph, source, distances.data(), 1.0f);
+            } catch (const cuda::device::CudaException&) {
+                threw = true;
+            } catch (...) {}
+            attempts = cuda_test::synchronize_attempts();
+        }
+        (void)cudaGetLastError();
+        return threw && attempts >= 1;
+    }
+
+    // 61db97a777: DeviceHealthMonitor's sampling thread called cudaSetDevice and cudaMemGetInfo and
+    // ignored both statuses. A failed memory query left the device recorded from whatever the call
+    // had written -- a device that was never measured then reported "Healthy" -- instead of being
+    // skipped. Both calls are checked now. The query runs on the monitor's own thread, which is why
+    // this seam is process-global; the arm is armed before monitoring starts and the monitor is
+    // stopped before the arm is disarmed.
+    bool HealthMonitorSkipsADeviceWhoseQueryFailed(RandomGenerator& gen) {
+        using nova::memory::DeviceHealthMonitor;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int interval_ms = gen.Uniform<int>(1, 5);
+        DeviceHealthMonitor& monitor = DeviceHealthMonitor::instance();
+        monitor.stop_monitoring();
+        monitor.set_check_interval(std::chrono::milliseconds(interval_ms));
+        std::atomic<int> callbacks {0};
+        monitor.set_health_callback([&callbacks](const DeviceHealthMonitor::DeviceHealth&) { callbacks.fetch_add(1, std::memory_order_relaxed); });
+
+        int attempts = 0;
+        {
+            FailMemGetInfo arm(0);
+            // Declared after the arm so it stops the thread (and clears the callback that reads a
+            // local above) before the arm's destructor disarms the query.
+            struct StopMonitor {
+                DeviceHealthMonitor& monitor;
+                ~StopMonitor() {
+                    monitor.stop_monitoring();
+                    monitor.set_health_callback(nullptr);
+                }
+            } stop_monitor {monitor};
+            monitor.start_monitoring();
+            // The monitor starts, queries, skips and sleeps; three attempts put several passes
+            // behind us. Waiting on the counter rather than on a sleep also proves the loop reached
+            // the injected query instead of stopping at cudaGetDeviceCount.
+            for (int waited = 0; waited < 500 && attempts < 3; ++waited) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+                attempts = cuda_test::mem_get_info_attempts();
+            }
+        }
+        monitor.set_check_interval(std::chrono::milliseconds(5000));
+
+        const DeviceHealthMonitor::DeviceHealth health = monitor.get_health(0);
+        return attempts >= 3 && callbacks.load(std::memory_order_relaxed) == 0 && health.status_message == "Unknown" && health.memory_total == 0 && health.memory_used == 0;
+    }
+
+    // 737f62285d: get_health_snapshot() and get_memory_snapshot() used the result of an unchecked
+    // cudaMemGetInfo, so a failed query became a reported memory reading instead of "unavailable".
+    // Both now fill their memory fields only when the query succeeded, leaving the zero-initialised
+    // defaults when it failed. The injected failure writes a recognisable pair first: code that
+    // ignores the status reports that pair as measurements.
+    bool HealthSnapshotsIgnoreAFailedMemoryQuery(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const bool health_first = gen.Uniform<int>(0, 1) != 0;
+        cuda::production::HealthMonitor monitor;
+        cuda::production::HealthMetrics failed_metrics {};
+        cuda::production::MemorySnapshot failed_memory {};
+        int attempts = 0;
+        {
+            FailMemGetInfo arm(0);
+            // Order is randomised: both entry points query the same failing call and neither may
+            // publish its values, regardless of which snapshot is asked for first.
+            if (health_first) {
+                failed_metrics = monitor.get_health_snapshot();
+                failed_memory = monitor.get_memory_snapshot();
+            } else {
+                failed_memory = monitor.get_memory_snapshot();
+                failed_metrics = monitor.get_health_snapshot();
+            }
+            attempts = cuda_test::mem_get_info_attempts();
+        }
+        (void)cudaGetLastError();
+        if (attempts < 2) {
+            return false;
+        }
+        const bool failed_query_is_not_reported =
+            failed_metrics.memory_total_mb == 0.0f && failed_metrics.memory_used_mb == 0.0f && failed_memory.reserved_bytes == 0 && failed_memory.allocated_bytes == 0;
+
+        // And the same object must still report a real reading once the query works, so the
+        // property cannot pass by taking both snapshots before any query.
+        const cuda::production::HealthMetrics healthy_metrics = monitor.get_health_snapshot();
+        const cuda::production::MemorySnapshot healthy_memory = monitor.get_memory_snapshot();
+        const bool query_works = healthy_metrics.memory_total_mb > 0.0f && healthy_metrics.memory_total_mb >= healthy_metrics.memory_used_mb && healthy_memory.reserved_bytes > 0
+                                 && healthy_memory.allocated_bytes <= healthy_memory.reserved_bytes;
+        (void)cudaGetLastError();
+        return failed_query_is_not_reported && query_works;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -15398,6 +15683,20 @@ namespace {
          ScopedErrorInjectionReportsWithoutThrowing,
          "36884ce58a",
          1},
+        {"PROP-CALIBRATOR-SYNC-FAILURE-REPORT", "calibrators report a failed synchronize or histogram memset", CalibratorsReportSyncAndMemsetFailures, "39158f7ead", 12},
+        {"PROP-TIMELINE-CLEAR-DESTROY-FAILURE", "clear reports a failed event destroy and keeps the handle releasable", TimelineClearReportsAFailedEventDestroy, "abcf498521", 20},
+        {"PROP-BFS-SYNC-FAILURE-REPORT", "bfs reports a failed stream synchronize", BfsReportsAFailedSynchronize, "20c37f92e0", 12},
+        {"PROP-SSSP-SYNC-FAILURE-REPORT", "delta_stepping reports a failed synchronization", SsspReportsAFailedSynchronize, "4303fb04b6", 12},
+        {"PROP-HEALTH-MONITOR-SKIPS-FAILED-QUERY",
+         "the device health monitor skips a device whose memory query failed",
+         HealthMonitorSkipsADeviceWhoseQueryFailed,
+         "61db97a777",
+         4},
+        {"PROP-HEALTH-SNAPSHOT-IGNORES-FAILED-QUERY",
+         "a failed memory query contributes nothing to the health snapshots",
+         HealthSnapshotsIgnoreAFailedMemoryQuery,
+         "737f62285d",
+         8},
     };
 
     struct ManifestRow {

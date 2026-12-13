@@ -17,6 +17,10 @@ extern "C" cudaError_t __real_cudaMallocAsync(void** ptr, size_t size, cudaStrea
 extern "C" cudaError_t __real_cudaFreeAsync(void* ptr, cudaStream_t stream);
 extern "C" cudaError_t __real_cudaMemsetAsync(void* ptr, int value, size_t count, cudaStream_t stream);
 extern "C" cudaError_t __real_cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpyKind kind, cudaStream_t stream);
+extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t stream);
+extern "C" cudaError_t __real_cudaMemGetInfo(size_t* free_mem, size_t* total_mem);
+extern "C" cudaError_t __real_cudaMemset(void* ptr, int value, size_t count);
+extern "C" cudaError_t __real_cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind);
 
 namespace {
 
@@ -68,6 +72,23 @@ namespace {
     /// Allocations from the wrapper that have not been released.
     thread_local int g_live_allocations = 0;
 
+    /// The arms below are process-global rather than thread_local: the guarded call can run on a
+    /// thread the library owns. DeviceHealthMonitor samples devices from its own thread in
+    /// memory_error_handler.cpp, and an arm set on the test thread would never be seen there. The
+    /// property suite runs one property at a time and every property disarms through RAII, so the
+    /// wider scope does not leak between cases; each counter/failure switch still covers exactly
+    /// one entry point.
+    std::atomic<int> g_synchronize_fail_from {-1};
+    std::atomic<int> g_synchronize_attempts {0};
+    std::atomic<int> g_event_destroy_fail_from {-1};
+    std::atomic<int> g_event_destroy_attempts {0};
+    std::atomic<int> g_mem_get_info_fail_from {-1};
+    std::atomic<int> g_mem_get_info_attempts {0};
+    std::atomic<int> g_sync_memset_fail_from {-1};
+    std::atomic<int> g_sync_memset_attempts {0};
+    std::atomic<int> g_sync_memcpy_fail_from {-1};
+    std::atomic<int> g_sync_memcpy_attempts {0};
+
 }  // namespace
 
 extern "C" cudaError_t __wrap_cudaMalloc(void** ptr, size_t size) {
@@ -117,6 +138,13 @@ extern "C" cudaError_t __wrap_cudaEventCreate(cudaEvent_t* event) {
 }
 
 extern "C" cudaError_t __wrap_cudaEventDestroy(cudaEvent_t event) {
+    const int attempt = g_event_destroy_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_event_destroy_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        // Report the failure without touching the driver: the event is still alive, which is what
+        // lets live_event_count() show a caller that discarded a failed destroy.
+        return cudaErrorInvalidResourceHandle;
+    }
     const cudaError_t status = __real_cudaEventDestroy(event);
     if (status == cudaSuccess) {
         --g_live_events;
@@ -184,6 +212,51 @@ extern "C" cudaError_t __wrap_cudaFreeAsync(void* ptr, cudaStream_t stream) {
         --g_live_async;
     }
     return status;
+}
+
+extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
+    const int attempt = g_synchronize_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_synchronize_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        return cudaErrorInvalidResourceHandle;
+    }
+    return __real_cudaStreamSynchronize(stream);
+}
+
+extern "C" cudaError_t __wrap_cudaMemGetInfo(size_t* free_mem, size_t* total_mem) {
+    const int attempt = g_mem_get_info_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_mem_get_info_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        // A failing query is not required to leave its outputs untouched. Writing a recognisable
+        // pair models that and makes the status check observable: a caller that ignores the return
+        // value reports these as a measurement.
+        if (free_mem != nullptr) {
+            *free_mem = cuda_test::injected_free_bytes;
+        }
+        if (total_mem != nullptr) {
+            *total_mem = cuda_test::injected_total_bytes;
+        }
+        return cudaErrorInvalidValue;
+    }
+    return __real_cudaMemGetInfo(free_mem, total_mem);
+}
+
+extern "C" cudaError_t __wrap_cudaMemset(void* ptr, int value, size_t count) {
+    const int attempt = g_sync_memset_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_sync_memset_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        return cudaErrorInvalidValue;
+    }
+    return __real_cudaMemset(ptr, value, count);
+}
+
+extern "C" cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
+    const int attempt = g_sync_memcpy_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_sync_memcpy_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        return cudaErrorInvalidValue;
+    }
+    return __real_cudaMemcpy(dst, src, count, kind);
 }
 
 namespace cuda_test {
@@ -416,6 +489,85 @@ namespace cuda_test {
 
     void reset_live_host_allocation_count() {
         g_live_host = 0;
+    }
+
+}  // namespace cuda_test
+
+// ---------------------------------------------------------------------------------------------
+// Arms for the non-allocation CUDA entry points. See the header for why these five are
+// process-global instead of thread_local.
+// ---------------------------------------------------------------------------------------------
+
+namespace cuda_test {
+
+    void fail_synchronization_after(int n) {
+        g_synchronize_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_synchronize_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_synchronizations() {
+        g_synchronize_fail_from.store(-1, std::memory_order_relaxed);
+        g_synchronize_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int synchronize_attempts() {
+        return g_synchronize_attempts.load(std::memory_order_relaxed);
+    }
+
+    void fail_event_destroy_after(int n) {
+        g_event_destroy_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_event_destroy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_event_destroys() {
+        g_event_destroy_fail_from.store(-1, std::memory_order_relaxed);
+        g_event_destroy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int event_destroy_attempts() {
+        return g_event_destroy_attempts.load(std::memory_order_relaxed);
+    }
+
+    void fail_mem_get_info_after(int n) {
+        g_mem_get_info_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_mem_get_info_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_mem_get_info() {
+        g_mem_get_info_fail_from.store(-1, std::memory_order_relaxed);
+        g_mem_get_info_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int mem_get_info_attempts() {
+        return g_mem_get_info_attempts.load(std::memory_order_relaxed);
+    }
+
+    void fail_sync_memset_after(int n) {
+        g_sync_memset_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_sync_memset_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_sync_memsets() {
+        g_sync_memset_fail_from.store(-1, std::memory_order_relaxed);
+        g_sync_memset_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int sync_memset_attempts() {
+        return g_sync_memset_attempts.load(std::memory_order_relaxed);
+    }
+
+    void fail_sync_memcpy_after(int n) {
+        g_sync_memcpy_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_sync_memcpy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_sync_memcpys() {
+        g_sync_memcpy_fail_from.store(-1, std::memory_order_relaxed);
+        g_sync_memcpy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int sync_memcpy_attempts() {
+        return g_sync_memcpy_attempts.load(std::memory_order_relaxed);
     }
 
 }  // namespace cuda_test

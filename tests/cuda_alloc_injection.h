@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 /**
  * @file cuda_alloc_injection.h
  * @brief Make the next matching CUDA allocation fail, from a test.
@@ -147,5 +149,77 @@ namespace cuda_test {
 
     /// Zeroes the live host allocation count. Call right before the code under test.
     void reset_live_host_allocation_count();
+
+    // ---------------------------------------------------------------------------------------------
+    // Arms for the CUDA calls that are not allocations. These five are process-global rather than
+    // per-thread (the arms above are thread_local): the call a case has to make fail can run on a
+    // thread the library owns. DeviceHealthMonitor samples devices from its own background thread,
+    // and an arm set on the test thread would never be seen there. The suite runs one property at
+    // a time and every property disarms through RAII, so the wider scope cannot leak into a
+    // neighbouring case. Each arm still covers exactly one entry point: arming a synchronize leaves
+    // the memsets, copies, events and allocations forwarding.
+    // ---------------------------------------------------------------------------------------------
+
+    /// Fails every cudaStreamSynchronize from the nth onward, with cudaErrorInvalidResourceHandle.
+    void fail_synchronization_after(int n);
+
+    /// Returns to forwarding every cudaStreamSynchronize.
+    void stop_failing_synchronizations();
+
+    /// cudaStreamSynchronize calls attempted since the last fail/stop, failures included.
+    int synchronize_attempts();
+
+    /// Fails every cudaEventDestroy from the nth onward, with cudaErrorInvalidResourceHandle.
+    ///
+    /// The wrapper already counts destroys for live_event_count(); this additionally makes one
+    /// fail, which is what code that guards the destroy has to report instead of dropping the
+    /// handle. The event is left alive when the destroy is injected, so live_event_count() can
+    /// tell a case that leaked it from one that released it after the failure.
+    void fail_event_destroy_after(int n);
+
+    /// Returns to forwarding every cudaEventDestroy.
+    void stop_failing_event_destroys();
+
+    /// cudaEventDestroy calls attempted since the last fail/stop, failures included.
+    int event_destroy_attempts();
+
+    /// The (free, total) pair an injected cudaMemGetInfo failure leaves in its output arguments.
+    ///
+    /// A failing query is not required to leave those arguments untouched, and code that ignores
+    /// the status reports whatever it finds as a real measurement. The arm writes a recognisable
+    /// pair so a case can tell "the failed query's values were ignored" from "they were used".
+    inline constexpr size_t injected_free_bytes = size_t {1} << 30;
+    inline constexpr size_t injected_total_bytes = size_t {2} << 30;
+
+    /// Fails every cudaMemGetInfo from the nth onward, with cudaErrorInvalidValue, after writing
+    /// injected_free_bytes/injected_total_bytes into the output arguments.
+    void fail_mem_get_info_after(int n);
+
+    /// Returns to forwarding every cudaMemGetInfo.
+    void stop_failing_mem_get_info();
+
+    /// cudaMemGetInfo calls attempted since the last fail/stop, failures included.
+    int mem_get_info_attempts();
+
+    /// Fails every synchronous cudaMemset from the nth onward, with cudaErrorInvalidValue.
+    ///
+    /// The asynchronous arm above covers cudaMemsetAsync; a buffer filled on the legacy default
+    /// stream (or as a one-shot initialisation before a synchronous copy) goes through this one.
+    void fail_sync_memset_after(int n);
+
+    /// Returns to forwarding every synchronous cudaMemset.
+    void stop_failing_sync_memsets();
+
+    /// Synchronous cudaMemset calls attempted since the last fail/stop, failures included.
+    int sync_memset_attempts();
+
+    /// Fails every synchronous cudaMemcpy from the nth onward, with cudaErrorInvalidValue.
+    void fail_sync_memcpy_after(int n);
+
+    /// Returns to forwarding every synchronous cudaMemcpy.
+    void stop_failing_sync_memcpys();
+
+    /// Synchronous cudaMemcpy calls attempted since the last fail/stop, failures included.
+    int sync_memcpy_attempts();
 
 }  // namespace cuda_test
