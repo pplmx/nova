@@ -104,11 +104,11 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **405 of 467** product defects (405 of the 565 fix commits):
+`executable_test` is currently filled for **406 of 467** product defects (406 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 405
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 62-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 406
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 61-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
@@ -175,7 +175,8 @@ non-contiguous NCCL group, and NCCL collectives returning an error
 result instead of throwing, and TP attention enforcing head divisibility, and ring attention surfacing an
 aborted communicator on every rank, and end_capture releasing the graph it
 replaces, and empty-manifest saves never copying from a null source, and the cuBLAS handle cache released on reset, and the benchmark exiting with a status when no device is
-visible). The 2
+visible, plus a priority-stream create-failure property and an
+unmapped release-validity audit invariant). The 2
 added in the twentieth batch cover the set-device and inner-occupancy-query
 failure halves. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
