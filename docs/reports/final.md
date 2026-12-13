@@ -26,9 +26,9 @@ CUDA_VISIBLE_DEVICES=4 scripts/benchmark/ab_speedup_gate.sh \
     /tmp/nova_baseline/nova_benchmarks ./build-release/bin/nova_benchmarks 100
 ```
 
-Latest run against the original baseline binary, pinned to a free GPU (an
-earlier pinned run measured 15.2x / 542.5x / 2094.5x; the range is the shared
-machine, not a code change):
+Latest run through `scripts/verify_engineering.sh`, pinned to a free GPU (earlier
+pinned runs measured 11.5x/524.9x/2069.7x and 15.2x/542.5x/2094.5x; the range is
+the shared machine, not a code change):
 
 | benchmark                  | baseline us | current us |   ratio | threshold |
 | -------------------------- | ----------: | ---------: | ------: | --------: |

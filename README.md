@@ -23,8 +23,12 @@ deleted with the 50% target shown to be unreachable while the test tree stays;
 382 of 467 historical product defects have executable properties; and the
 formal suite has 374 bounded checks over 34 modules, audited for whether each
 row actually proves what it claims. Each topic report states its measurement
-conditions, reproduction commands and explicit non-claims. Each topic report states its measurement
-conditions, reproduction commands and explicit non-claims.
+conditions, reproduction commands and explicit non-claims. Run the main gates with
+`CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh` (add
+`NOVA_FULL_SUITE=1` for the 2,863-entry serial suite). Each topic report states its measurement
+conditions, reproduction commands and explicit non-claims. Run the main gates with
+`CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh` (add
+`NOVA_FULL_SUITE=1` for the 2,863-entry serial suite).
 
 ## Quick Start
 

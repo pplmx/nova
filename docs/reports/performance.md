@@ -218,11 +218,11 @@ CUDA_VISIBLE_DEVICES=2 scripts/benchmark/ab_speedup_gate.sh \
 ```
 
 Last run on this machine, against the original baseline binary and with the cooperative
-sort in place, pinned to `CUDA_VISIBLE_DEVICES=3`: reduce 11.5x (PASS at 10x),
-odd-even 1024 524.9x, odd-even 16384 2069.7x (both PASS at 100x). An earlier pinned
-run on GPU 4 measured 15.2x / 542.5x / 2094.5x; both sets are consistent and the
-variation is the shared machine, so the report keeps the range rather than one
-run. The run used `CUDA_VISIBLE_DEVICES=4` while other tenants held
+sort in place, through `scripts/verify_engineering.sh` on GPU 2: reduce 11.8x (PASS at 10x),
+odd-even 1024 543.0x, odd-even 16384 2079.5x (both PASS at 100x). Earlier pinned
+runs measured 11.5x/524.9x/2069.7x and 15.2x/542.5x/2094.5x; the sets are
+consistent and the variation is the shared machine, so the report keeps the range
+rather than one run. The run used `CUDA_VISIBLE_DEVICES=4` while other tenants held
 72-79 GB on GPUs 0-3; an unpinned run can make the reduce case look like 1x because
 both binaries pay the contended allocator, so pin a free GPU before judging it.
 
