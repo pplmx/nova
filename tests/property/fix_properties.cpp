@@ -2534,6 +2534,39 @@ namespace {
         return loaded_model == model && loaded_optimizer == optimizer;
     }
 
+    // 35555f0be3: save_checkpoint() serialises each section as [size_t length][tensor stream], and
+    // an empty model or optimizer map leaves the stream empty. The code then called
+    //
+    //     std::memcpy(model_blob.data() + sizeof(size_t), model_file.data(), model_file.size());
+    //
+    // with a zero count and model_file.data() == nullptr, which an empty vector is allowed to
+    // return. memcpy's pointer parameters are declared nonnull even for a zero count, so that copy
+    // copies nothing and is still undefined behaviour: no crash, no wrong byte, and only UBSan
+    // reported it. The property saves an empty manifest through the manager and requires the
+    // null-memcpy counter to stay at zero; the pre-fix code, which had no empty guards, raises it.
+    // The in-memory backend keeps the save off the filesystem and does not dereference the blob.
+    bool EmptyManifestSaveNeverCopiesFromNull(RandomGenerator& gen) {
+        auto backend = std::make_shared<InMemoryBackend>();
+        nova::checkpoint::CheckpointManager& manager = nova::checkpoint::CheckpointManager::instance();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(8);
+
+        const int step = gen.Uniform<int>(1, 100000);
+        const std::map<std::string, std::vector<float>> nothing;
+
+        cuda_test::reset_null_memcpy_attempts();
+        manager.save_checkpoint(step, nothing, nothing);
+        const int null_copies = cuda_test::null_memcpy_attempts();
+
+        // The save must still produce both blobs, each one just its length prefix: the property is
+        // about how the empty stream was copied, not about whether the files exist.
+        const std::string directory = "ckpt_" + std::to_string(step);
+        if (!backend->exists(directory + "/model.bin") || !backend->exists(directory + "/optimizer.bin")) {
+            return false;
+        }
+        return null_copies == 0;
+    }
+
     // 52878cb316: checkpoint_coordinated() printed "Saving checkpoint before shutdown" and
     // saved nothing. It now reports the misconfiguration instead of claiming success: false
     // when checkpointing is requested without a callback or the callback fails, true when it
@@ -17703,6 +17736,7 @@ namespace {
          RingAttentionThrowsOnAnAbortedComm,
          "729208bb48",
          1},
+        {"PROP-CHECKPOINT-EMPTY-MANIFEST-NO-NULL-MEMCPY", "saving an empty manifest never copies from a null pointer", EmptyManifestSaveNeverCopiesFromNull, "35555f0be3", 10},
     };
 
     struct ManifestRow {

@@ -308,4 +308,22 @@ namespace cuda_test {
     /// Zeroes the graph-destroy counter. Call after the setup whose destroys are not under test.
     void reset_graph_destroy_attempts();
 
+    /// std::memcpy calls seen with a null source or destination and a zero count, since the last
+    /// reset.
+    ///
+    /// memcpy's pointer parameters are declared nonnull even when the count is zero, and an empty
+    /// std::vector's data() is allowed to be null. Serialising an empty container therefore reached
+    /// `std::memcpy(dst, empty.data(), 0)`, which copies nothing and changes no byte -- and is
+    /// still undefined behaviour. Nothing crashes and nothing observes it except UBSan, so a
+    /// counter in this shim is the only way a normal property can require its absence.
+    ///
+    /// The wrapper counts exactly that case and returns dst without calling libc; every other call
+    /// goes to __real_memcpy unchanged. Only property_fixes passes --wrap=memcpy, so the __real
+    /// reference is declared weak and nova-tests, which links this translation unit without that
+    /// flag, still links.
+    int null_memcpy_attempts();
+
+    /// Zeroes the null-memcpy counter. Call immediately before the code under test.
+    void reset_null_memcpy_attempts();
+
 }  // namespace cuda_test

@@ -28,6 +28,9 @@ extern "C" cudaError_t __real_cudaGetDevice(int* device);
 // Weak because only property_fixes passes --wrap=cudaGraphDestroy; nova-tests links this same
 // translation unit without that flag and must not need a __real definition it cannot get.
 extern "C" cudaError_t __real_cudaGraphDestroy(cudaGraph_t graph) __attribute__((weak));
+// Same reason: --wrap=memcpy is in property_fixes' link options only. The wrapper is inert unless
+// the linker routes memcpy through it, and nova-tests never calls __wrap_memcpy.
+extern "C" void* __real_memcpy(void* dst, const void* src, size_t size) __attribute__((weak));
 
 namespace {
 
@@ -104,6 +107,7 @@ namespace {
     std::atomic<int> g_get_device_fail_from {-1};
     std::atomic<int> g_get_device_attempts {0};
     std::atomic<int> g_graph_destroy_attempts {0};
+    std::atomic<int> g_null_memcpy_attempts {0};
 
 }  // namespace
 
@@ -331,6 +335,16 @@ extern "C" cudaError_t __wrap_cudaGetDevice(int* device) {
 extern "C" cudaError_t __wrap_cudaGraphDestroy(cudaGraph_t graph) {
     g_graph_destroy_attempts.fetch_add(1, std::memory_order_relaxed);
     return __real_cudaGraphDestroy(graph);
+}
+
+extern "C" void* __wrap_memcpy(void* dst, const void* src, size_t size) {
+    if (size == 0 && (dst == nullptr || src == nullptr)) {
+        // The libc call would be undefined behaviour on the null argument even though it copies
+        // nothing, so count the attempt and answer without it. memcpy returns dst.
+        g_null_memcpy_attempts.fetch_add(1, std::memory_order_relaxed);
+        return dst;
+    }
+    return __real_memcpy(dst, src, size);
 }
 
 namespace cuda_test {
@@ -706,6 +720,14 @@ namespace cuda_test {
 
     void reset_graph_destroy_attempts() {
         g_graph_destroy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int null_memcpy_attempts() {
+        return g_null_memcpy_attempts.load(std::memory_order_relaxed);
+    }
+
+    void reset_null_memcpy_attempts() {
+        g_null_memcpy_attempts.store(0, std::memory_order_relaxed);
     }
 
 }  // namespace cuda_test

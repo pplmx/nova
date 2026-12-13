@@ -271,6 +271,19 @@ add_test(NAME property.graph.replaced
         $<TARGET_FILE:property_fixes>
 )
 
+# save_checkpoint() serialises each section as [size_t length][tensor stream]. With an empty
+# model or optimizer map the stream is empty, and the pre-fix code passed that empty vector's
+# data() -- allowed to be null -- to std::memcpy with a zero count. The pointer parameters of
+# memcpy are declared nonnull even for a zero count, so it copies nothing and is still undefined
+# behaviour: no crash, no wrong byte, and only UBSan reported it. The property counts null/zero
+# memcpy calls through the injection seam and requires the counter to stay at zero. No GPU is
+# involved: the manager saves through an in-memory backend.
+add_test(NAME property.checkpoint.empty
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-CHECKPOINT-EMPTY-MANIFEST-NO-NULL-MEMCPY
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
@@ -318,7 +331,9 @@ target_compile_definitions(property_fixes PRIVATE
 # because cuda_alloc_injection.cpp defines their wrappers for both and __real_cudaGetDeviceCount /
 # __real_cudaGetDevice only exist where the linker is told to wrap the call. cudaGraphDestroy is
 # wrapped here only: it is the one observable release of a captured graph, so the property that a
-# recapture frees the graph it replaces counts its calls.
+# recapture frees the graph it replaces counts its calls. memcpy is wrapped here only as well: the
+# empty-manifest property counts the null-and-zero argument pair that UBSan reports but nothing in
+# the program observes.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -339,6 +354,7 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaGetDeviceCount"
     "LINKER:--wrap=cudaGetDevice"
     "LINKER:--wrap=cudaGraphDestroy"
+    "LINKER:--wrap=memcpy"
 )
 add_test(NAME property_fixes COMMAND property_fixes)
 
