@@ -624,9 +624,12 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `src/testing/test_isolation.cpp:49`                           | `CUDATestIsolationContext`         | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:104`                          | `SingletonRegistrations`           | not modelled                                         | test scaffolding, not a product invariant                           |
 
-## Round 26 additions
+## Round 26 additions (removed in Round 30)
 
-BeamSearch stopping/counts and TopK/TopP bounds now have bounded models in `beam_sampling.py` (8 checks). Historical max_beams=0 empty-search and temperature=0 NaN are replayed. Limits: counts/arithmetic, not logits, RNG, ties or block-manager side effects.
+BeamSearch stopping/counts and TopK/TopP bounds briefly had bounded models in
+`beam_sampling.py` (8 checks). The Round 30 audit found every row was
+definitional, so the module was deleted rather than relabelled; BeamSearchManager,
+TopKSampler and TopPSampler are back to not modelled.
 
 ## Round 24 additions
 
@@ -681,7 +684,7 @@ High-risk fake-proof rows were removed or rewritten:
 - streaming_cache: old weighted branch now frees `freed_blocks`, not the whole pool; queue identities are labelled abstract ghost bookkeeping; weighted witness added.
 - timeout/ownership: negative timeout, cancellation, empty release, count-0 constructor and reset-from-live/arbitrary-pointer paths are explicit README limitations; qualifying proof names added.
 - comm_recovery/int8_quant: historical literal rows removed; comm delay and INT8 formula rows are classified as arithmetic constraints, not source proofs.
-- Counts regenerated: 446 checks, 251 proofs, 73 counterexamples, 80 witnesses/reachability, 9 arithmetic constraints, 33 sanity.
+- Counts after that round: 446 checks, 251 proofs, 73 counterexamples, 80 witnesses/reachability, 9 arithmetic constraints, 33 sanity. Superseded by the Round 30 counts below.
 
 ## Round 30 AUDIT_3 remediation
 
