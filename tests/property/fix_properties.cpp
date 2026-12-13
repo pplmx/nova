@@ -71,6 +71,7 @@
 #include <cuda/multinode/multi_node_context.h>
 #include <cuda/production/error_injection.h>
 #include <cuda/nccl/nccl_context.h>
+#include <cuda/nccl/nccl_group.h>
 #include <cuda/nccl/nccl_types.h>
 #include <cuda/nccl/nccl_validation.h>
 #include <cuda/neural/loss/loss_functions.h>
@@ -157,6 +158,9 @@ namespace {
 #include <parallel/sort.h>
 #include <parallel/scan.h>
 #include <cuda/raytrace/primitives.h>
+
+// After the NCCL context header: heal_and_ready() names cuda::nccl::NcclContext.
+#include "distributed_test_common.h"
 
 #include <algorithm>
 #include <atomic>
@@ -14319,6 +14323,113 @@ namespace {
 #endif
     }
 
+    // 6cd71f53fc: NcclGroupHandle issued ncclGroupStart() in its constructor and ncclGroupEnd() in
+    // execute_internal(), pairing the two across the object's lifetime instead of one call. Two
+    // handles alive at the same time then share NCCL's per-thread group depth: executing the first
+    // handle ends the group the second handle's constructor opened, and NCCL keeps the first
+    // handle's collective queued until the outermost group ends. execute() still reports success
+    // and synchronizes its stream, so its contract -- the collectives it queued have been issued
+    // and completed when it returns -- is broken even though nothing reports an error; the
+    // reduction only lands when the other handle executes later.
+    //
+    // Each handle's buffer is therefore read as soon as that handle's execute() returns. Checking
+    // both buffers only after both executes cannot see this defect: the two constructor starts
+    // pair with the two execute ends and the final values are correct. Reading the first buffer at
+    // the first execute() is what observes the still-queued collective (the sentinel is still
+    // there). Rank d contributes d + 1 to a 64-element all-reduce, so every element must equal
+    // 1 + 2 + ... + device_count.
+    //
+    // NCCL group state is per thread, and the pre-fix interleaving can hang instead of returning a
+    // wrong value, so the default path runs the probe in a forked child where a hang or a fault is
+    // a failed property rather than a stuck suite.
+#if NOVA_NCCL_ENABLED
+
+    bool NcclGroupHandlesExecuteIndependentlyProbe(RandomGenerator& gen) {
+        (void)gen;
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda::mesh::DeviceMesh& mesh = cuda::mesh::DeviceMesh::instance();
+        mesh.initialize();
+        cuda::nccl::NcclContext context;
+        context.initialize();
+        if (!context.initialized() || !context.has_nccl() || context.device_count() < 2) {
+            context.destroy();
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        const int device_count = context.device_count();
+        constexpr size_t kCount = 64;
+        float expected = 0.0f;
+        for (int rank = 0; rank < device_count; ++rank) {
+            expected += static_cast<float>(rank + 1);
+        }
+        const std::vector<float> sentinel(kCount, -1.0f);
+        std::atomic<bool> passed {true};
+
+        cuda::distributed::test::run_per_rank(device_count, [&](int device) {
+            cudaStream_t stream = nullptr;
+            CUDA_CHECK(cudaStreamCreate(&stream));
+            cuda::memory::Buffer<float> send(kCount);
+            cuda::memory::Buffer<float> first_recv(kCount);
+            cuda::memory::Buffer<float> second_recv(kCount);
+            const std::vector<float> host_send(kCount, static_cast<float>(device + 1));
+            send.copy_from(host_send.data(), kCount);
+            first_recv.copy_from(sentinel.data(), kCount);
+            second_recv.copy_from(sentinel.data(), kCount);
+
+            // Both handles are alive at the same time, which is the shape the constructor's group
+            // start used to leak into the other handle's execute.
+            cuda::nccl::NcclGroupHandle first(context, stream);
+            cuda::nccl::NcclGroupHandle second(context, stream);
+            first.add_all_reduce(send.data(), first_recv.data(), kCount, ncclFloat32, ncclSum);
+            second.add_all_reduce(send.data(), second_recv.data(), kCount, ncclFloat32, ncclSum);
+
+            // Read after the first execute() only: with the group opened in the constructor, this
+            // handle's reduction is still queued inside the second handle's group here, and the
+            // buffer still holds the sentinel.
+            const cuda::nccl::NcclResult first_result = first.execute();
+            std::vector<float> first_values(kCount);
+            first_recv.copy_to(first_values.data(), kCount);
+            const cuda::nccl::NcclResult second_result = second.execute();
+            std::vector<float> second_values(kCount);
+            second_recv.copy_to(second_values.data(), kCount);
+
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaStreamDestroy(stream));
+
+            const auto all_expected = [expected](const std::vector<float>& values) {
+                return std::all_of(values.begin(), values.end(), [expected](float value) { return value == expected; });
+            };
+            if (!first_result.ok() || !all_expected(first_values) || !second_result.ok() || !all_expected(second_values)) {
+                passed.store(false, std::memory_order_release);
+            }
+        });
+
+        context.destroy();
+        (void)cudaGetLastError();
+        return passed.load(std::memory_order_acquire);
+    }
+
+#endif
+
+    bool NcclGroupHandlesExecuteIndependently(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return NcclGroupHandlesExecuteIndependentlyProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-NCCL-GROUP-INTERLEAVED-HANDLES");
+#else
+        // Both group calls live in the NOVA_NCCL_ENABLED branches of the constructor and
+        // execute_internal(), so a build without NCCL never opens a group to nest.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
     // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
     // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
@@ -16649,6 +16760,11 @@ namespace {
          "aa890ea44f",
          1},
         {"PROP-NCCL-CONTEXT-MESH-INITIALIZES-COMMS", "the mesh NcclContext path creates one communicator per visible device", NcclContextMeshInitializesComms, "bfb9e80fcb", 1},
+        {"PROP-NCCL-GROUP-INTERLEAVED-HANDLES",
+         "concurrently live group handles execute their own all-reduce before execute() returns",
+         NcclGroupHandlesExecuteIndependently,
+         "6cd71f53fc",
+         1},
     };
 
     struct ManifestRow {

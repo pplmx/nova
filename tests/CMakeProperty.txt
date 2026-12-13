@@ -127,6 +127,21 @@ add_test(NAME property.nccl.mesh
         $<TARGET_FILE:property_fixes>
 )
 
+# NcclGroupHandle's start/end pairing also lives in a NOVA_NCCL_ENABLED branch, so the default
+# build returns true without exercising it and the entry is registered unconditionally for the
+# NCCL build. The property keeps two group handles alive, queues one all-reduce in each and reads
+# each buffer as soon as that handle's execute() returns; the multi-GPU allowance is needed because
+# the default property entry re-execs with one visible device, and it skips itself when fewer than
+# two devices are visible. Its default path runs the probe in a forked child because the pre-fix
+# interleaving can hang NCCL; this filtered entry runs it in-process and fails on a stale value or a
+# non-ok result.
+add_test(NAME property.nccl.group
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-NCCL-GROUP-INTERLEAVED-HANDLES
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
@@ -156,6 +171,7 @@ target_include_directories(property_fixes PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${PROPERTY_TESTS_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/distributed
 )
 target_compile_options(property_fixes PRIVATE -std=c++23)
 target_compile_definitions(property_fixes PRIVATE
