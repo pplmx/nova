@@ -15441,6 +15441,208 @@ namespace {
         return ok;
     }
 
+    // b091c2da3c: get_best_device() ranked devices by total memory minus this pool's own
+    // allocations. That is not free memory -- every other tenant on the device is invisible to
+    // it -- so with 60 GB held on device 0 and 30 GB on device 1 by an unrelated allocation it
+    // answered device 0, the busiest one, and allocate_auto() sent every request there. On an
+    // idle machine every device is equally free and the old ranking agrees with the driver by
+    // accident, so the property creates the contention itself: it holds a large block on the
+    // device the driver calls emptiest and requires the answer to move to the device that is
+    // emptiest afterwards.
+    bool DistributedPoolBestDeviceUsesDriverFreeMemory(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        int caller = -1;
+        if (cudaGetDevice(&caller) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        // Free memory as the driver reports it, on the device asked for. cudaMemGetInfo answers
+        // for the current device only, so the current device is switched around it.
+        const auto free_on = [](int device, size_t& free_bytes) {
+            size_t total_bytes = 0;
+            if (cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            return true;
+        };
+
+        // Every block must be released on every path, skips included: a hog left behind would
+        // change the ranking every later property measures. The caller's device is restored
+        // after the blocks are freed, which is why it is constructed first.
+        struct CallerDevice {
+            int device = -1;
+            ~CallerDevice() {
+                if (device >= 0) {
+                    (void)cudaSetDevice(device);
+                }
+            }
+        } caller_device {caller};
+        struct Holdings {
+            std::vector<std::pair<int, void*>> blocks;
+            ~Holdings() {
+                for (const auto& block : blocks) {
+                    if (block.second != nullptr) {
+                        (void)cudaSetDevice(block.first);
+                        (void)cudaFree(block.second);
+                    }
+                }
+            }
+        } holdings;
+
+        size_t held_bytes = 0;
+        const auto hold = [&holdings, &held_bytes](int device, size_t bytes) {
+            if (bytes == 0 || cudaSetDevice(device) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            void* block = nullptr;
+            if (cudaMalloc(&block, bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            holdings.blocks.emplace_back(device, block);
+            held_bytes += bytes;
+            return true;
+        };
+
+        // Setup bounds. The property needs room to take, and a machine already uneven by more
+        // than the hog can move belongs to another tenant whose usage can change under it.
+        constexpr size_t kGigabyte = size_t {1} << 30;
+        constexpr size_t kHogCap = 8 * kGigabyte;
+        constexpr size_t kMinimumFree = 8 * kGigabyte;
+        constexpr size_t kMaximumSpread = 4 * kGigabyte;
+        constexpr size_t kStableMargin = kGigabyte;
+
+        std::vector<size_t> free_now(static_cast<size_t>(count), 0);
+        const auto snapshot = [&]() {
+            for (int device = 0; device < count; ++device) {
+                if (!free_on(device, free_now[static_cast<size_t>(device)])) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto emptiest_on = [&free_now]() {
+            int best = 0;
+            for (int device = 1; device < static_cast<int>(free_now.size()); ++device) {
+                if (free_now[static_cast<size_t>(device)] > free_now[static_cast<size_t>(best)]) {
+                    best = device;
+                }
+            }
+            return best;
+        };
+        const auto second_free_on = [&]() {
+            const int best = emptiest_on();
+            size_t second = 0;
+            for (int device = 0; device < static_cast<int>(free_now.size()); ++device) {
+                if (device != best) {
+                    second = std::max(second, free_now[static_cast<size_t>(device)]);
+                }
+            }
+            return second;
+        };
+
+        if (!snapshot()) {
+            return true;
+        }
+        const int emptiest = emptiest_on();
+        if (free_now[static_cast<size_t>(emptiest)] < kMinimumFree || free_now[static_cast<size_t>(emptiest)] - second_free_on() > kMaximumSpread) {
+            return true;
+        }
+
+        // Hold most of the emptiest device's room. A live driver query has to name another
+        // device now, while total minus this pool's own zero use does not move.
+        if (!hold(emptiest, std::min(free_now[static_cast<size_t>(emptiest)] / 2, kHogCap))) {
+            return true;
+        }
+
+        // The pre-fix code always answered device 0, so the setup has to put device 0 clearly
+        // below the driver's maximum; when it does not, move device 0 down as well and look
+        // again. Ties at the top are fine -- any of them is a correct answer on an idle machine.
+        int expected = -1;
+        bool distinguishable = false;
+        for (int attempt = 0; attempt <= count; ++attempt) {
+            if (!snapshot()) {
+                return true;
+            }
+            expected = emptiest_on();
+            const size_t top_free = free_now[static_cast<size_t>(expected)];
+            distinguishable = top_free >= kMinimumFree && free_now[0] + kStableMargin < top_free;
+            if (distinguishable) {
+                break;
+            }
+            if (!hold(0, std::min(free_now[0] / 2, kHogCap))) {
+                return true;
+            }
+        }
+        if (!distinguishable) {
+            return true;
+        }
+
+        // Every device holding a hog must be clearly below that maximum, or the hog did not
+        // create a ranking an implementation could get wrong.
+        const size_t top_free = free_now[static_cast<size_t>(expected)];
+        bool hogs_are_clear = true;
+        for (const auto& block : holdings.blocks) {
+            if (free_now[static_cast<size_t>(block.first)] + kStableMargin >= top_free) {
+                hogs_are_clear = false;
+            }
+        }
+        if (!hogs_are_clear) {
+            return true;
+        }
+
+        int chosen = -1;
+        {
+            cuda::memory::DistributedMemoryPool::Config config;
+            config.block_size = 1 << 20;
+            config.max_blocks_per_device = 1;
+            cuda::memory::DistributedMemoryPool pool(config);
+            chosen = pool.get_best_device();
+        }
+
+        // Re-read the driver after the pool answered: another process allocating or freeing on
+        // any device in between makes the comparison meaningless rather than wrong.
+        if (!snapshot()) {
+            return true;
+        }
+        const int top_device_after = emptiest_on();
+        const size_t top_free_after = free_now[static_cast<size_t>(top_device_after)];
+        bool ranking_survived = top_free_after >= kMinimumFree && free_now[0] + kStableMargin < top_free_after;
+        for (const auto& block : holdings.blocks) {
+            if (free_now[static_cast<size_t>(block.first)] + kStableMargin >= top_free_after) {
+                ranking_survived = false;
+            }
+        }
+        if (!ranking_survived) {
+            std::cout << "[PROP-DISTRIBUTED-POOL-BEST-DEVICE-FREES] the driver ranking moved while the pool was queried; not counted\n";
+            return true;
+        }
+        if (chosen < 0 || chosen >= count) {
+            std::cout << "[PROP-DISTRIBUTED-POOL-BEST-DEVICE-FREES] get_best_device() returned " << chosen << ", outside the " << count << " visible devices\n";
+            return false;
+        }
+        if (free_now[static_cast<size_t>(chosen)] + kStableMargin < top_free_after) {
+            std::cout << "[PROP-DISTRIBUTED-POOL-BEST-DEVICE-FREES] get_best_device() returned " << chosen << " with " << free_now[static_cast<size_t>(chosen)]
+                      << " bytes free while device " << top_device_after << " has the most free memory (" << top_free_after << " bytes); " << held_bytes << " bytes were held on "
+                      << holdings.blocks.size() << " device(s)\n";
+            return false;
+        }
+        std::cout << "[PROP-DISTRIBUTED-POOL-BEST-DEVICE-FREES] held " << held_bytes << " bytes on " << holdings.blocks.size() << " device(s); the driver's most free memory is "
+                  << top_free_after << " bytes (device " << top_device_after << ") and get_best_device() returned " << chosen << "\n";
+        return true;
+    }
+
     // 13aaf344eb: the OccupancyAnalyzer constructor declared `int old_device;`, called
     // cudaGetDevice(&old_device) without checking it, and at the end passed old_device to
     // cudaSetDevice unconditionally. When the query failed, the restore switched the calling
@@ -16233,6 +16435,11 @@ namespace {
          DistributedPoolAllocatesOnAttributedDevice,
          "003f9e33c2",
          6},
+        {"PROP-DISTRIBUTED-POOL-BEST-DEVICE-FREES",
+         "get_best_device ranks devices by the driver's free memory under contention",
+         DistributedPoolBestDeviceUsesDriverFreeMemory,
+         "b091c2da3c",
+         3},
         {"PROP-SSSP-SYNC-FAILURE-REPORT", "delta_stepping reports a failed synchronization", SsspReportsAFailedSynchronize, "4303fb04b6", 12},
         {"PROP-HEALTH-MONITOR-SKIPS-FAILED-QUERY",
          "the device health monitor skips a device whose memory query failed",
@@ -16355,7 +16562,53 @@ namespace {
             (void)cudaGetLastError();
             return;
         }
-        setenv("CUDA_VISIBLE_DEVICES", "0", 1);
+
+        // Re-exec with the device that currently has the most free memory, not blindly
+        // device 0: the machine is shared, and a tenant can leave device 0 with barely
+        // enough memory for the suite (observed as an unrelated segfault inside the
+        // memory-error property). The visible-device string is preserved by picking the
+        // matching token, so a CUDA_VISIBLE_DEVICES=6,7 parent still re-execs onto one of
+        // its own devices rather than switching to physical device 0.
+        int original = 0;
+        CUDA_CHECK(cudaGetDevice(&original));
+        int best_logical = 0;
+        size_t best_free = 0;
+        for (int i = 0; i < count; ++i) {
+            if (cudaSetDevice(i) != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && free_bytes > best_free) {
+                best_free = free_bytes;
+                best_logical = i;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        CUDA_CHECK(cudaSetDevice(original));
+
+        std::string token = std::to_string(best_logical);
+        const char* visible = std::getenv("CUDA_VISIBLE_DEVICES");
+        if (visible != nullptr && visible[0] != '\0') {
+            std::vector<std::string> tokens;
+            std::string current;
+            for (const char* c = visible; *c != '\0'; ++c) {
+                if (*c == ',') {
+                    tokens.push_back(current);
+                    current.clear();
+                } else {
+                    current.push_back(*c);
+                }
+            }
+            tokens.push_back(current);
+            if (best_logical < static_cast<int>(tokens.size()) && !tokens[static_cast<size_t>(best_logical)].empty()) {
+                token = tokens[static_cast<size_t>(best_logical)];
+            }
+        }
+
+        setenv("CUDA_VISIBLE_DEVICES", token.c_str(), 1);
         setenv("NOVA_PROPERTY_SINGLE_DEVICE_REEXEC", "1", 1);
         execv("/proc/self/exe", argv);
         // If the re-exec fails, continue with every device; the affected properties then

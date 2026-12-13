@@ -81,6 +81,12 @@ add_test(NAME property.multigpu.p2p.ctor
         NOVA_PROPERTY_FILTER=PROP-P2P-CTOR-REPEAT-AND-DROPPED-SEND
         $<TARGET_FILE:property_fixes>
 )
+add_test(NAME property.multigpu.best
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-DISTRIBUTED-POOL-BEST-DEVICE-FREES
+        $<TARGET_FILE:property_fixes>
+)
 
 # Combined property test target
 add_custom_target(property_all
