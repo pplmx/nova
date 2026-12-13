@@ -14681,6 +14681,137 @@ namespace {
 #endif
     }
 
+    // 837a96670d: TensorParallelMatmul's ColumnParallel path split B along n into contiguous
+    // blocks — it advanced B by rank*local_n*k and wrote each rank's m*local_n result at
+    // rank*m*local_n, which is wrong for the row-major k x n layout (a column block is strided by
+    // n, not packed) and left the all-reduce unable to reconstruct the full m x n output. The
+    // path now narrows each rank's strided column block with ldb = ldc = n, zero-pads the output
+    // and sums every block with one full-width AllReduce.
+    //
+    // The probe drives the real path: the process-wide mesh NcclContext (the one
+    // TensorParallelMatmul reads), one host thread pinned to each visible device, host-drawn A
+    // and B, a single-GPU reference on device 0, and every rank's full-width output compared
+    // against that reference at the multi-GPU suite's 1e-2 bound. NCCL communicator
+    // initialization is itself a collective that can block, so the default path runs the probe
+    // in a forked child.
+#if NOVA_NCCL_ENABLED
+
+    bool TensorParallelColumnParallelMatchesReferenceProbe(RandomGenerator& gen) {
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda::mesh::DeviceMesh& mesh = cuda::mesh::DeviceMesh::instance();
+        mesh.initialize();
+        cuda::nccl::NcclContext& context = cuda::nccl::NcclContext::instance();
+        context.initialize();
+        if (!context.initialized() || !context.has_nccl() || context.device_count() < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        const int ranks = context.device_count();
+        const int m = gen.Uniform<int>(8, 32);
+        const int k = gen.Uniform<int>(8, 32);
+        const int local_n = gen.Uniform<int>(2, 8);
+        // ColumnParallel's contract is n divisible by the tp degree, and the reference shares the
+        // exact same shape.
+        const int n = local_n * ranks;
+
+        const std::vector<float> host_a = gen.Vector<float>(static_cast<size_t>(m) * static_cast<size_t>(k), -1.0f, 1.0f);
+        const std::vector<float> host_b = gen.Vector<float>(static_cast<size_t>(k) * static_cast<size_t>(n), -1.0f, 1.0f);
+
+        // Single-GPU reference: the same row-major matmul primitive on device 0, computed before
+        // any rank thread exists so no collective is involved.
+        CUDA_CHECK(cudaSetDevice(0));
+        std::vector<float> reference(static_cast<size_t>(m) * static_cast<size_t>(n));
+        {
+            cuda::memory::Buffer<float> d_a(host_a.size());
+            cuda::memory::Buffer<float> d_b(host_b.size());
+            cuda::memory::Buffer<float> d_c(reference.size());
+            d_a.copy_from(host_a.data(), host_a.size());
+            d_b.copy_from(host_b.data(), host_b.size());
+            cuda::neural::matmul(d_a.data(), d_b.data(), d_c.data(), m, n, k);
+            d_c.copy_to(reference.data(), reference.size());
+        }
+
+        // One thread per rank, each pinned to its own device by run_per_rank; the TP matmul
+        // resolves the rank from that active device, never from a passed-in index.
+        std::vector<std::vector<float>> outputs(static_cast<size_t>(ranks), std::vector<float>(static_cast<size_t>(m) * static_cast<size_t>(n)));
+        cuda::distributed::test::run_per_rank(ranks, [&](int device) {
+            cuda::memory::Buffer<float> d_a(host_a.size());
+            cuda::memory::Buffer<float> d_b(host_b.size());
+            cuda::memory::Buffer<float> d_c(outputs[static_cast<size_t>(device)].size());
+            d_a.copy_from(host_a.data(), host_a.size());
+            d_b.copy_from(host_b.data(), host_b.size());
+
+            cuda::neural::TensorParallelMatmul tensor_parallel(context, cuda::neural::TensorParallelStrategy::ColumnParallel);
+            tensor_parallel.matmul(d_a.data(), d_b.data(), d_c.data(), m, n, k);
+
+            d_c.copy_to(outputs[static_cast<size_t>(device)].data(), outputs[static_cast<size_t>(device)].size());
+        });
+
+        // Absolute 1e-2 matches the multi-GPU suite's acceptance bound: it absorbs fp32
+        // accumulate-order differences between the blocked and single-GEMM sums, but sits orders
+        // of magnitude below a wrong partition's deviation.
+        constexpr float tolerance = 1e-2f;
+        const size_t elements = static_cast<size_t>(m) * static_cast<size_t>(n);
+        size_t mismatches = 0;
+        float worst_deviation = 0.0f;
+        float worst_actual = 0.0f;
+        float worst_reference = 0.0f;
+        int worst_rank = -1;
+        int worst_element = -1;
+        for (int rank = 0; rank < ranks; ++rank) {
+            for (size_t element = 0; element < elements; ++element) {
+                const float actual = outputs[static_cast<size_t>(rank)][element];
+                const float expected = reference[element];
+                const bool finite = std::isfinite(actual) && std::isfinite(expected);
+                const float deviation = std::fabs(actual - expected);
+                if (finite && deviation <= tolerance) {
+                    continue;
+                }
+                ++mismatches;
+                const float recorded = finite ? deviation : std::numeric_limits<float>::infinity();
+                if (recorded > worst_deviation) {
+                    worst_deviation = recorded;
+                    worst_actual = actual;
+                    worst_reference = expected;
+                    worst_rank = rank;
+                    worst_element = static_cast<int>(element);
+                }
+            }
+        }
+        const size_t total_elements = static_cast<size_t>(ranks) * elements;
+        std::cout << "[PROP-TENSOR-PARALLEL-COLUMN-MATCHES-REFERENCE] ranks=" << ranks << " m=" << m << " n=" << n << " k=" << k << " local_n=" << local_n
+                  << " mismatches=" << mismatches << "/" << total_elements;
+        if (mismatches != 0) {
+            std::cout << " worst rank=" << worst_rank << " element=" << worst_element << " got=" << worst_actual << " reference=" << worst_reference
+                      << " |diff|=" << worst_deviation;
+        }
+        std::cout << "\n";
+        (void)cudaGetLastError();
+        return mismatches == 0;
+    }
+
+#endif
+
+    bool TensorParallelColumnParallelMatchesReference(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return TensorParallelColumnParallelMatchesReferenceProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-TENSOR-PARALLEL-COLUMN-MATCHES-REFERENCE");
+#else
+        // The multi-GPU column-parallel branch and its AllReduce both live inside
+        // NOVA_NCCL_ENABLED; without NCCL the path rejects every multi-GPU call, so there is no
+        // partition to compare against a reference.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
     // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
     // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
@@ -17025,6 +17156,11 @@ namespace {
          "SyncBatchNorm's multi-GPU forward matches a global-batch host reference",
          SyncBatchNormMultiGpuMatchesGlobalBatch,
          "a8334d1b4d",
+         1},
+        {"PROP-TENSOR-PARALLEL-COLUMN-MATCHES-REFERENCE",
+         "TensorParallelMatmul's column-parallel output matches a single-GPU reference on every rank",
+         TensorParallelColumnParallelMatchesReference,
+         "837a96670d",
          1},
     };
 
