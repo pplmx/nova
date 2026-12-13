@@ -314,6 +314,32 @@ add_test(NAME property.benchmark.no_device
         $<TARGET_FILE:property_fixes>
 )
 
+# PriorityStreamPool::release() must leave the handle it pools valid and the priority's count
+# consistent. The property releases one High-priority stream into a pool of size one and requires
+# the count to stay at one, cudaStreamQuery to accept the handle, and a second acquire/release plus
+# cleanup to succeed. It is an audit invariant, not a row mapping: the real pre-fix source of
+# 74cab1746c (git show 74cab1746c^:src/cuda/production/priority_stream.cu) passes it, so it
+# discriminates only a synthetic destroy-after-push_back mutation and claims no manifest row.
+# A GPU is required; without one the property returns true.
+add_test(NAME property.priority.stream
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-PRIORITY-STREAM-RELEASE-KEEPS-VALID
+        $<TARGET_FILE:property_fixes>
+)
+
+# 74cab1746c: acquire() created a stream through cudaStreamCreateWithPriority without checking the
+# status, so a refused creation returned a PriorityStream with a null handle instead of reporting
+# the failure. The property arms exactly that entry point and builds a size-1 pool: the
+# constructor's own creates are refused and skipped (create_streams checks its status), so
+# acquire(High) reaches the create branch and must throw CudaException. It then disarms and requires
+# a normal acquire/release/cleanup to succeed. A GPU is required; without one the property returns
+# true.
+add_test(NAME property.priority.stream.create_failure
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-PRIORITY-STREAM-ACQUIRE-REPORTS-CREATE-FAILURE
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
@@ -372,7 +398,10 @@ add_dependencies(property_fixes nova)
 # the program observes. cublasCreate_v2 and cublasDestroy_v2 are wrapped here only (cublas_v2.h maps
 # the public names onto the versioned symbols): the multi-GPU matmul caches one handle per device,
 # and counting the destroy calls is what lets a normal property observe that reset_all_singletons()
-# released the cache instead of leaking it to process exit.
+# released the cache instead of leaking it to process exit. cudaStreamCreateWithPriority is wrapped
+# here only too: PriorityStreamPool::acquire() creates through the priority variant, which the plain
+# cudaStreamCreate arm never sees, and the property that fails it needs exactly that entry point to
+# reach the unchecked return.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -380,6 +409,7 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaFree"
     "LINKER:--wrap=cudaStreamCreate"
     "LINKER:--wrap=cudaStreamDestroy"
+    "LINKER:--wrap=cudaStreamCreateWithPriority"
     "LINKER:--wrap=cudaMallocAsync"
     "LINKER:--wrap=cudaFreeAsync"
     "LINKER:--wrap=cudaMemsetAsync"

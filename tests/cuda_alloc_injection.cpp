@@ -32,6 +32,11 @@ extern "C" cudaError_t __real_cudaGraphDestroy(cudaGraph_t graph) __attribute__(
 // Same reason: --wrap=memcpy is in property_fixes' link options only. The wrapper is inert unless
 // the linker routes memcpy through it, and nova-tests never calls __wrap_memcpy.
 extern "C" void* __real_memcpy(void* dst, const void* src, size_t size) __attribute__((weak));
+// cudaStreamCreateWithPriority is wrapped by property_fixes only. The plain cudaStreamCreate arm is
+// in both binaries, but PriorityStreamPool::acquire() creates through the priority variant, and
+// that seam is only needed by the property that fails it. nova-tests links this translation unit
+// without the flag, so the reference is weak for the same reason as the two above.
+extern "C" cudaError_t __real_cudaStreamCreateWithPriority(cudaStream_t* stream, unsigned int flags, int priority) __attribute__((weak));
 // cuBLAS handles are created and destroyed through their own API rather than cudaMalloc, so a
 // cache that drops them is invisible to ASan and LSan until exit. cublas_v2.h maps the public
 // cublasCreate/cublasDestroy names onto the versioned cublasCreate_v2/cublasDestroy_v2 symbols
@@ -62,6 +67,12 @@ namespace {
     thread_local int g_stream_fail_from = -1;
     thread_local int g_stream_attempts = 0;
     thread_local int g_live_streams = 0;
+
+    /// cudaStreamCreateWithPriority, the entry point PriorityStreamPool::acquire() creates through.
+    /// Kept separate from the plain stream arm for the same reason that one is separate from the
+    /// event arm: a case must be able to fail exactly one entry point.
+    thread_local int g_priority_stream_fail_from = -1;
+    thread_local int g_priority_stream_attempts = 0;
 
     /// Stream-ordered allocations. Counted separately from the plain allocations because they are a
     /// different API with a different failure surface (no cudaErrorMemoryAllocation handling, the
@@ -204,6 +215,20 @@ extern "C" cudaError_t __wrap_cudaStreamDestroy(cudaStream_t stream) {
         --g_live_streams;
     }
     return status;
+}
+
+extern "C" cudaError_t __wrap_cudaStreamCreateWithPriority(cudaStream_t* stream, unsigned int flags, int priority) {
+    const int attempt = g_priority_stream_attempts++;
+    if (g_priority_stream_fail_from >= 0 && attempt >= g_priority_stream_fail_from) {
+        // Leave the handle null, as a refused creation may. The pre-fix acquire() returned that
+        // handle without looking at the status; the property distinguishes "came back empty" from
+        // "creation succeeded", not from whatever the variable held before the call.
+        if (stream != nullptr) {
+            *stream = nullptr;
+        }
+        return cudaErrorInvalidValue;
+    }
+    return __real_cudaStreamCreateWithPriority(stream, flags, priority);
 }
 
 extern "C" cudaError_t __wrap_cudaMallocAsync(void** ptr, size_t size, cudaStream_t stream) {
@@ -386,6 +411,19 @@ namespace cuda_test {
     void reset_stream_count() {
         g_stream_attempts = 0;
         g_live_streams = 0;
+    }
+
+    void fail_priority_stream_create_after(int n) {
+        g_priority_stream_fail_from = n < 0 ? 0 : n;
+        g_priority_stream_attempts = 0;
+    }
+
+    void stop_failing_priority_stream_creates() {
+        g_priority_stream_fail_from = -1;
+    }
+
+    int priority_stream_create_attempts() {
+        return g_priority_stream_attempts;
     }
 
     void fail_memcpy_after(int n) {

@@ -2660,6 +2660,7 @@ namespace {
     using FailAllocations = InjectionArm<cuda_test::fail_allocation_after, cuda_test::stop_failing_allocations>;
     using FailEvents = InjectionArm<cuda_test::fail_event_after, cuda_test::stop_failing_events>;
     using FailStreams = InjectionArm<cuda_test::fail_stream_after, cuda_test::stop_failing_streams>;
+    using FailPriorityStreamCreates = InjectionArm<cuda_test::fail_priority_stream_create_after, cuda_test::stop_failing_priority_stream_creates>;
     using FailAsyncCopies = InjectionArm<cuda_test::fail_memcpy_after, cuda_test::stop_failing_memcpys>;
     using FailAsyncFills = InjectionArm<cuda_test::fail_memset_after, cuda_test::stop_failing_memsets>;
     using FailHostAllocations = InjectionArm<cuda_test::fail_host_allocation_after, cuda_test::stop_failing_host_allocations>;
@@ -4017,6 +4018,7 @@ namespace {
     }
 
     bool CudaDeviceIsPresent();
+    bool PropertyPassesInAChildProcess(const char* property_id, const char* probe_env = nullptr);
 
     // found-2026-12-13-audit: end_capture() released the graph executable but left instantiated_
     // true, so is_instantiated() reported a live executable that did not exist and launch() skipped
@@ -11977,6 +11979,112 @@ namespace {
         return true;
     }
 
+    // Audit invariant, not a historical row: release() must return a stream to its priority's pool
+    // with the handle still valid and the count consistent. Releasing one stream into a size-1 pool
+    // therefore has to leave it pooled and usable: the priority's count stays at one, CUDA still
+    // accepts the handle, and the pool can hand it out again. The real pre-fix source for row 021
+    // (74cab1746c^) already passes this, so it discriminates only a synthetic
+    // destroy-after-push_back mutation and is not mapped to that row;
+    // PROP-PRIORITY-STREAM-ACQUIRE-REPORTS-CREATE-FAILURE is the property that covers 74cab1746c.
+    //
+    // The pool is leaked if the invariant is broken: deleting it would destroy a dead handle a
+    // second time, which is the defect this property reports rather than a crash to add to it.
+    bool PriorityStreamReleaseProbe(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::production::PriorityStreamPool;
+        using cuda::production::StreamPriority;
+
+        auto* pool = new PriorityStreamPool(1);
+        const auto stream = pool->acquire(StreamPriority::High);
+        if (!static_cast<bool>(stream)) {
+            delete pool;
+            return false;
+        }
+        pool->release(stream);
+        if (pool->available_count(StreamPriority::High) != 1) {
+            return false;
+        }
+        if (cudaStreamQuery(stream.get()) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        const auto again = pool->acquire(StreamPriority::High);
+        if (!static_cast<bool>(again)) {
+            return false;
+        }
+        pool->release(again);
+        pool->cleanup();
+        delete pool;
+        return true;
+    }
+
+    // A destroyed stream handle does not come back as cudaErrorInvalidResourceHandle on this
+    // driver: every stream call on it faults instead (measured: SIGSEGV inside cudaStreamQuery).
+    // The probe therefore runs in a fresh exec'd copy of this binary, so a mutation that leaves a
+    // dead handle behind is reported as this property's FAIL instead of taking the rest of the
+    // suite down with it.
+    bool PriorityStreamReleaseKeepsTheHandleValid(RandomGenerator& gen) {
+        if (std::getenv("NOVA_PRIORITY_STREAM_PROBE") != nullptr) {
+            return PriorityStreamReleaseProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-PRIORITY-STREAM-RELEASE-KEEPS-VALID", "NOVA_PRIORITY_STREAM_PROBE");
+    }
+
+    // 74cab1746c: acquire() created a stream through cudaStreamCreateWithPriority and did not check
+    // the status, so a refused creation handed the caller a PriorityStream with a null handle
+    // instead of reporting the failure; later stream calls on it were undefined behaviour. The
+    // property arms exactly that entry point and then builds a size-1 pool: the constructor's own
+    // creates are refused and skipped (create_streams checks the status itself), so acquire(High)
+    // reaches the create branch. The checked implementation throws CudaException there, the pre-fix
+    // implementation returned the empty handle. The arm is disarmed afterwards and a normal
+    // acquire/release/cleanup must still work, so a permanently broken pool cannot pass this.
+    bool PriorityStreamAcquireReportsCreateFailure(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::device::CudaException;
+        using cuda::production::PriorityStreamPool;
+        using cuda::production::StreamPriority;
+
+        bool threw = false;
+        {
+            FailPriorityStreamCreates arm(0);
+            try {
+                PriorityStreamPool pool(1);
+                const auto stream = pool.acquire(StreamPriority::High);
+                // Pre-fix: no exception, and this handle is null. It is deliberately not released:
+                // release() ignores an empty handle, and the pool's vectors are empty anyway.
+                (void)stream;
+            } catch (const CudaException&) {
+                threw = true;
+            } catch (...) {
+                (void)cudaGetLastError();
+                return false;
+            }
+        }
+        if (!threw) {
+            return false;
+        }
+        // The constructor creates one stream per priority and acquire creates one: four attempts.
+        // Fewer means the seam did not intercept the call the property is about.
+        if (cuda_test::priority_stream_create_attempts() < 4) {
+            return false;
+        }
+
+        PriorityStreamPool pool(1);
+        const auto stream = pool.acquire(StreamPriority::High);
+        if (!static_cast<bool>(stream)) {
+            return false;
+        }
+        pool.release(stream);
+        pool.cleanup();
+        return true;
+    }
+
     // fad96128ce: snapshot_kv_state() copied every ACTIVE sequence -- not just the runner's own
     // scratch id -- and rollback_kv_state() freed each one. A partially rejected draft therefore
     // deleted the caller's live requests. Two unrelated caller sequences must survive a decode
@@ -13145,8 +13253,10 @@ namespace {
     // CUDA driver: the child dies or reports FAIL, the parent observes a non-zero
     // status, and the rest of this suite keeps a clean context. The child runs the
     // same property function; the NOVA_PROPERTY_FILTER check inside each wrapper
-    // makes it run the probe rather than fork again.
-    bool PropertyPassesInAChildProcess(const char* property_id) {
+    // makes it run the probe rather than fork again. A wrapper that must isolate even
+    // an outer filtered run names an extra environment variable in probe_env; the
+    // child then branches on that instead, so it does not fork again.
+    bool PropertyPassesInAChildProcess(const char* property_id, const char* probe_env) {
         std::fflush(nullptr);
         const pid_t child = fork();
         if (child < 0) {
@@ -13161,6 +13271,9 @@ namespace {
                 (void)dup2(null_fd, STDERR_FILENO);
             }
             setenv("NOVA_PROPERTY_FILTER", property_id, 1);
+            if (probe_env != nullptr) {
+                setenv(probe_env, "1", 1);
+            }
             execl("/proc/self/exe", "/proc/self/exe", static_cast<char*>(nullptr));
             _exit(127);
         }
@@ -17904,6 +18017,16 @@ namespace {
          BenchmarkMainReportsNoDeviceAndExitsWithStatus1,
          "f269814996",
          1},
+        {"PROP-PRIORITY-STREAM-RELEASE-KEEPS-VALID",
+         "releasing a High-priority stream leaves a valid handle in the pool",
+         PriorityStreamReleaseKeepsTheHandleValid,
+         "found-2026-12-13-audit",
+         4},
+        {"PROP-PRIORITY-STREAM-ACQUIRE-REPORTS-CREATE-FAILURE",
+         "a refused priority-stream creation is reported instead of returning an empty handle",
+         PriorityStreamAcquireReportsCreateFailure,
+         "74cab1746c",
+         4},
     };
 
     struct ManifestRow {

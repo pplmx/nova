@@ -84,6 +84,24 @@ namespace cuda_test {
     /// Zeroes the stream counter. Call before the code under test.
     void reset_stream_count();
 
+    /// Fails every cudaStreamCreateWithPriority from the nth onward, with cudaErrorInvalidValue,
+    /// after writing nullptr into the output argument.
+    ///
+    /// This is a separate entry point from cudaStreamCreate, so fail_stream_after() never sees
+    /// PriorityStreamPool: it creates through the priority variant. The pre-fix acquire() ignored
+    /// that call's status and returned a PriorityStream whose handle was null, so a case has to
+    /// fail exactly this symbol to reach that return.
+    ///
+    /// Only property_fixes passes --wrap=cudaStreamCreateWithPriority, so the wrapper is inert in
+    /// nova-tests, which links the same translation unit without the flag.
+    void fail_priority_stream_create_after(int n);
+
+    /// Returns to forwarding every cudaStreamCreateWithPriority.
+    void stop_failing_priority_stream_creates();
+
+    /// cudaStreamCreateWithPriority calls attempted since the last fail/stop, failures included.
+    int priority_stream_create_attempts();
+
     /// Fails every cudaFree from the nth onward, with cudaErrorInvalidValue.
     ///
     /// For destructors that must not throw when a free fails. The alternative used to be
