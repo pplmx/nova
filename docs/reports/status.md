@@ -8,8 +8,8 @@ report that carries its reproduction command.
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | 100x faster                     | Sort: 497x at 1024 elements, about 1,800x at 16384 and 5,800x at 65536 (odd-even path); bitonic 16384/65536 gain 6.8x/6.1x from the cooperative kernel. Reduce: 11.5x steady state, 285x-827x on the allocator's slow path. | The cooperative path covers inputs up to about 220,000 elements; larger inputs fall back to per-stage launches.           |
 | Delete half the code            | 588 net code/test lines removed across 24 file edits (Batches 0, D1/D2, D3), no test target removed, build and affected suites green.                                                                                       | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
-| Every fixed bug a property test | 358 properties; 354 of 467 product fixes are closed in the manifest, 113 remain; every property is mutation-verified against its pre-fix source.                                                                            | 113 defects, 13 property categories, about 8 harnesses.                                                                   |
-| Formal invariants               | 420/420 checks over thirty real modules; 243 bounded proofs, 78 known counterexamples, 67 witnesses, 32 sanity mutants.                                                                                                     | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
+| Every fixed bug a property test | 358 properties; 365 of 467 product fixes are closed in the manifest, 102 remain; every property is mutation-verified against its pre-fix source.                                                                            | 102 defects, 13 property categories, about 8 harnesses.                                                                   |
+| Formal invariants               | 435/435 checks over thirty-two real modules; 253 bounded proofs, 82 known counterexamples, 68 witnesses, 32 sanity mutants.                                                                                                 | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
 
 ## What the two performance results actually mean
 
@@ -48,9 +48,9 @@ decision rather than a cleanup.
 
 `tests/property/fix_properties.cpp` holds 358 properties; `fix_manifest.tsv` maps
 all 565 historical fix commits and records which executable property closes each
-product-behaviour row. The default gate reports 354/467 and passes when every
+product-behaviour row. The default gate reports 365/467 and passes when every
 named property is registered. With `NOVA_PROPERTY_REQUIRE_FULL=1` the remaining
-113 rows fail the gate, so partial coverage cannot be mistaken for completion.
+102 rows fail the gate, so partial coverage cannot be mistaken for completion.
 
 Every property is checked the hard way: the fix commit (or the exact pre-fix
 expression, where a later refactor rewrote the lines) is restored, the target is
@@ -93,21 +93,22 @@ proof about the compiled binary.
 
 ## Verification state
 
-Full Debug suite (`ctest -j1`, 2,863 entries): **zero failures**. The same was
-true of the earlier 2,866-entry list before three duplicate property
-registrations were removed. The serial run is the authoritative result; it
-covers the cooperative sort, the defragment fix, the FP8 fix and the property
-suites. A parallel `-j4` run had four failures, all
-device-memory observation on a shared machine (three out-of-memory in setup,
-one cuSOLVER invalid-argument), and all four passed when rerun alone. That
-concurrency class is the remaining test reliability gap; it is environmental,
-not a product regression.
+Full Debug suite (`ctest -j1`, 2,863 entries): **zero failures**, most recently
+with `CUDA_VISIBLE_DEVICES=4,5,6,7` while other tenants held 72-79 GB on GPUs 0-3.
+The same was true of the earlier 2,866-entry list before three duplicate property
+registrations were removed. The serial run is the authoritative result; it covers
+the cooperative sort, the defragment/FP8/ErrorInjector fixes and the property
+suites. A parallel `-j4` run had four failures, all device-memory observation on
+a shared machine, and all four passed when rerun alone; that concurrency class is
+environmental, not a product regression. A one-visible-device run also fails
+MultiNodeContextTest.ValidMultiNodeConfigurationIsAccepted because that test
+requires local_size 2; that is an environment requirement, not a product bug.
 
 Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
 109 pool/memory tests, 157 quantization tests, and 105/105 properties.
 
-The property suite (`property_fixes`) runs 358/358 with "Manifest: 354/565 fix
-commits and 354/467 product defects mapped". The formal project runs 420/420 checks. `tools/formal/COVERAGE.md` maps 513
+The property suite (`property_fixes`) runs 358/358 with "Manifest: 365/565 fix
+commits and 365/467 product defects mapped". The formal project runs 435/435 checks. `tools/formal/COVERAGE.md` maps 513
 class/struct candidates (30 modelled, 122 partial, 361 not modelled with reasons).
 The speedup gate passes with 12.5x for reduce (threshold 10x) and 537.9x / 2012.5x
 for odd-even sort at 1024 / 16384 (threshold 100x).

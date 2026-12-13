@@ -104,11 +104,11 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **354 of 467** product defects (354 of the 565 fix commits):
+`executable_test` is currently filled for **365 of 467** product defects (365 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 354
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 113-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 365
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 102-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
@@ -152,7 +152,9 @@ trainer transactionality and FusedMatmul error reporting. The 24 added in the
 sixteenth batch cover TP/graph/mesh failure unwinds, linear-algebra and quantize
 round-trips, memory-pressure/occupancy accounting, and guard/crash paths that run
 in an isolated child process. The 21 added in the seventeenth batch cover FP8
-GEMM shape/backward, solver algorithms, ownership/state and logging/guard paths. Each was
+GEMM shape/backward, solver algorithms, ownership/state and logging/guard paths.
+Eleven more rows were then mapped to properties that already cover the same
+invariant (docs/reports/property_gaps.md records the evidence). Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
 expression where a later refactor had rewritten it) and rebuilding, not only by passing on HEAD.
 

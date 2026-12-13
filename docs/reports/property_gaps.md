@@ -94,7 +94,7 @@ All four are deterministic enough to be observed by a forked child. The suite al
 
 ### 3.5 D: same invariant already covered by a registered property (11)
 
-For these rows the executable test exists, but it is registered under a different fix commit. The blank cell is a mapping gap, not a coverage gap. The mapping must be accepted at invariant level, not commit level.
+For these rows the executable test exists, but it is registered under a different fix commit. The blank cell is a mapping gap, not a coverage gap. The mapping must be accepted at invariant level, not commit level. All eleven were mapped in `acc8d3a`, moving the manifest to 365/467.
 
 | Row | Commit    | Existing property                                                                                         | Where it is exercised                                                                                        |
 | --- | --------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
