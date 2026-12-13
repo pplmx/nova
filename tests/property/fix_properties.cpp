@@ -15061,6 +15061,110 @@ namespace {
 #endif
     }
 
+    // e6ce72139b: TensorParallelMultiHeadAttention validated only its positive dims, and the QKV
+    // width (num_heads * head_dim) divides by the TP degree because the inner
+    // ColumnParallelLayer / RowParallelLayer ctors enforce that. The head count itself was never
+    // checked, so a topology like 3 heads of width 2 over two ranks passed: qkv = 6 divides by
+    // tp = 2, while 3 / 2 truncates the local head count and the block silently changes shape.
+    // On eight ranks 4 heads of width 2 truncate to zero local heads and the QKV projection
+    // becomes zero-sized. The ctor refuses a non-divisible head count by name now, so a wrong
+    // topology fails at construction instead of producing a truncated local head count.
+    //
+    // The probe builds the explicit two-device group {0,1}, requires (ctx, 3, 2, 16) to throw
+    // std::invalid_argument naming the head-count/TP-degree divisibility, and requires the
+    // divisible (ctx, 4, 2, 16) to construct with tp_degree() == 2 and num_heads() == 4. The
+    // odd topology is exactly the pre-fix gap: its QKV width divides, so the layers accept it.
+    // Neither object uploads a weight or runs a collective.
+#if NOVA_NCCL_ENABLED
+
+    bool TensorParallelAttentionRequiresHeadDivisibilityProbe(RandomGenerator& gen) {
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            // A two-rank TP degree needs a second visible device; with one device the group
+            // {0,1} cannot be built and every head count divides by tp == 1.
+            (void)cudaGetLastError();
+            return true;
+        }
+        int original_device = 0;
+        if (cudaGetDevice(&original_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        cuda::nccl::NcclContextConfig config;
+        config.device_ids = {0, 1};
+        cuda::nccl::NcclContext context(config);
+        if (!context.initialized() || !context.has_nccl()) {
+            context.destroy();
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        (void)gen;
+        using cuda::neural::TensorParallelMultiHeadAttention;
+        bool divisible_constructs = false;
+        int even_heads = -1;
+        int even_tp_degree = -1;
+        std::string even_failure;
+        try {
+            TensorParallelMultiHeadAttention attention(context, 4, 2, 16);
+            divisible_constructs = true;
+            even_heads = attention.num_heads();
+            even_tp_degree = attention.tp_degree();
+        } catch (const std::exception& error) {
+            even_failure = error.what();
+        }
+
+        bool odd_heads_refused = false;
+        std::string odd_failure;
+        try {
+            TensorParallelMultiHeadAttention attention(context, 3, 2, 16);
+            // The pre-fix ctor accepted this topology: qkv = 3 * 2 = 6 divides by tp = 2.
+            odd_failure = "constructed a head count that does not divide by the TP degree";
+        } catch (const std::invalid_argument& error) {
+            // The refusal must name the rule, not fail on some unrelated argument check.
+            odd_heads_refused = MessageContains(error, "num_heads") && MessageContains(error, "divide evenly by") && MessageContains(error, "TP degree");
+            if (!odd_heads_refused) {
+                odd_failure = error.what();
+            }
+        } catch (const std::exception& error) {
+            odd_failure = error.what();
+        }
+
+        std::cout << "[PROP-TP-ATTENTION-REQUIRES-HEAD-DIVISIBILITY] group={0,1} odd_heads=3 head_dim=2 qkv=6 refused=" << odd_heads_refused
+                  << " even_heads=4 constructed=" << divisible_constructs << " tp_degree=" << even_tp_degree << " num_heads=" << even_heads;
+        if (!odd_heads_refused) {
+            std::cout << " odd_failure=\"" << odd_failure << "\"";
+        }
+        if (!divisible_constructs) {
+            std::cout << " even_failure=\"" << even_failure << "\"";
+        }
+        std::cout << "\n";
+
+        const bool passed = odd_heads_refused && divisible_constructs && even_tp_degree == 2 && even_heads == 4;
+        context.destroy();
+        CUDA_CHECK(cudaSetDevice(original_device));
+        (void)cudaGetLastError();
+        return passed;
+    }
+
+#endif
+
+    bool TensorParallelAttentionRequiresHeadDivisibility(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return TensorParallelAttentionRequiresHeadDivisibilityProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-TP-ATTENTION-REQUIRES-HEAD-DIVISIBILITY");
+#else
+        // The divisibility check is observed through a multi-rank NcclContext: the tensor-parallel
+        // layers derive tp_degree from ctx.device_count(), which is 1 without NCCL, so
+        // num_heads % tp == 0 always holds and the ctor's throw is unreachable here.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
     // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
     // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
@@ -17420,6 +17524,11 @@ namespace {
          "NCCL collectives return an error NcclResult instead of throwing when the device is outside the group",
          NcclCollectiveNeverThrows,
          "6c84803997",
+         1},
+        {"PROP-TP-ATTENTION-REQUIRES-HEAD-DIVISIBILITY",
+         "TensorParallelMultiHeadAttention refuses a head count that does not divide by the TP degree",
+         TensorParallelAttentionRequiresHeadDivisibility,
+         "e6ce72139b",
          1},
     };
 
