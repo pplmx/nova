@@ -89,50 +89,6 @@ def display(s: State) -> dict[str, Any]:
 
 def checks() -> list[Check]:
     r: list[Check] = []
-    imp_a, imp_b, id_a, id_b = z3.Ints("imp_a imp_b id_a id_b")
-    a_before = z3.Or(imp_a < imp_b, z3.And(imp_a == imp_b, id_a < id_b))
-    r.append(
-        _check(
-            name="lowest importance, then lowest sequence id, is chosen first",
-            kind="proof",
-            expected="unsat",
-            constraints=(imp_a >= 0, imp_b >= 0, id_a >= 0, id_b >= 0, a_before, z3.Not(a_before)),
-            detail="streaming_cache_manager.cpp:117-125 comparator",
-            component=DESC_EV,
-        )
-    )
-    target, freed = z3.Ints("target freed")
-    r.append(
-        _check(
-            name="eviction stops only after freeing the requested blocks",
-            kind="proof",
-            expected="unsat",
-            constraints=(target > 0, freed >= 0, freed < target, freed >= target),
-            detail="streaming_cache_manager.cpp:127-140 loop + allocator fallback",
-            component=DESC_EV,
-        )
-    )
-    r.append(
-        _check(
-            name="equal weights keep a deterministic sequence-id order",
-            kind="proof",
-            expected="unsat",
-            constraints=(imp_a == imp_b, id_a == 3, id_b == 4, z3.Not(id_a < id_b)),
-            detail="streaming_cache_manager.cpp:119-124 tie-break",
-            component=DESC_EV,
-        )
-    )
-    r.append(
-        _check(
-            name="an unweighted candidate uses the default importance",
-            kind="proof",
-            expected="unsat",
-            constraints=(z3.Real("default_w") == z3.RealVal(1), z3.Real("default_w") != z3.RealVal(1)),
-            detail="get_importance default 1.0",
-            component=DESC_EV,
-        )
-    )
-
     p = symbolic_path(build_nccl(), DEPTH)
     r.append(
         run_check(

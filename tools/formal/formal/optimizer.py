@@ -67,7 +67,7 @@ def _solve(constraints: Sequence[z3.BoolRef]) -> Verdict:
 def _check(
     *,
     name: str,
-    kind: Literal["proof", "counterexample", "sanity", "witness"],
+    kind: Literal["proof", "counterexample", "sanity", "witness", "arithmetic"],
     expected: Literal["sat", "unsat"],
     constraints: Sequence[z3.BoolRef],
     detail: str,
@@ -218,26 +218,6 @@ def checks() -> list[Check]:
     )
 
     # Historical d8a6e29: step 0 made every parameter NaN.
-    results.append(
-        _check(
-            name="historical d8a6e29: step 0 was accepted and wrote NaN",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                z3.IntVal(0) < 1,
-                z3.RealVal(0) == z3.RealVal(1) - z3.RealVal(1),
-                z3.IntVal(0) == 0,
-            ),
-            detail="commit d8a6e29: step 0 divided the bias correction by zero",
-            trace=(
-                "step=0",
-                "1 - beta1^0 = 0; lr correction is NaN",
-                "old kernel wrote NaN through every parameter; fixed throws",
-            ),
-            evidence="step 0 -> denominator 0; fixed rejects before the kernel",
-        )
-    )
-
     # Bias correction for bounded steps 1..5, beta1 in [0,1).
     beta = z3.Real("beta1")
     step = z3.Int("adam_step")
@@ -247,8 +227,8 @@ def checks() -> list[Check]:
     factor = z3.RealVal(1) - power
     results.append(
         _check(
-            name="AdamW bias factor 1-beta^step is in (0,1] for steps 1..5",
-            kind="proof",
+            name="arithmetic: AdamW bias factor 1-beta^step is in (0,1] for steps 1..5",
+            kind="arithmetic",
             expected="unsat",
             constraints=(
                 beta >= 0,
@@ -258,105 +238,6 @@ def checks() -> list[Check]:
                 z3.Or(factor <= 0, factor > 1),
             ),
             detail="optimizers.cpp:61-91 + optimizer kernel bias correction (bounded step)",
-        )
-    )
-
-    # Historical a56a31d: applying the correction twice squared the factor.
-    beta_ref = z3.RealVal("0.9")
-    one_minus = z3.RealVal(1) - beta_ref
-    old_squared = one_minus * one_minus
-    results.append(
-        _check(
-            name="historical a56a31d: double bias correction shrinks the step twice",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                one_minus > 0,
-                one_minus < 1,
-                old_squared < one_minus,
-                old_squared > 0,
-            ),
-            detail="commit a56a31d: host kernel applied (1-beta)^2 instead of (1-beta)",
-            trace=(
-                "beta1=0.9 at step 1: correct factor 0.1, double-corrected factor 0.01",
-                "measured first step 0.968377 instead of textbook 0.9",
-            ),
-            evidence="correct factor 0.1 vs old 0.01; old update 10x too small",
-        )
-    )
-
-    # copy_moments_from(n) with 0 < n < capacity would leave a stale tail and
-    # must throw; the model action is disabled instead.
-    capacity = z3.Int("moment_capacity")
-    incoming = z3.Int("incoming_moments")
-    results.append(
-        _check(
-            name="a partial moment restore below capacity is rejected",
-            kind="proof",
-            expected="unsat",
-            constraints=(
-                capacity > 0,
-                incoming > 0,
-                incoming < capacity,
-                z3.Or(incoming == 0, incoming >= capacity),
-            ),
-            detail="optimizers.cpp:133-137 stale-tail guard",
-        )
-    )
-    results.append(
-        _check(
-            name="historical stale-tail restore: n < capacity would leave a stale tail",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                z3.IntVal(8) == 8,
-                z3.IntVal(4) == 4,
-                z3.IntVal(4) < z3.IntVal(8),
-            ),
-            detail="optimizers.cpp:133-137 documents the rejected partial overwrite",
-            trace=(
-                "capacity=8, incoming n=4",
-                "old path overwrote half the moments; tail retained stale values",
-                "fixed throws",
-            ),
-            evidence="n=4 < capacity=8 -> stale tail; fixed rejects",
-        )
-    )
-
-    # Checkpoint stores weights/moments but not the step counter; a restored
-    # optimizer must be given K+1.  Model the caller-provided step.
-    checkpoint_step = z3.Int("checkpoint_step")
-    resumed_step = z3.Int("resumed_step")
-    results.append(
-        _check(
-            name="resume must continue the optimizer step at K+1",
-            kind="proof",
-            expected="unsat",
-            constraints=(
-                checkpoint_step == 10,
-                resumed_step == checkpoint_step + 1,
-                resumed_step != 11,
-            ),
-            detail="training.h:120-150 / training.cpp:185-270: step counter is not stored",
-        )
-    )
-    results.append(
-        _check(
-            name="historical wrong resume: continuing at K repeats the last step",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                checkpoint_step == 10,
-                resumed_step == checkpoint_step,
-                resumed_step == 10,
-            ),
-            detail="training.h documents that the checkpoint has no step counter",
-            trace=(
-                "checkpoint after step 10",
-                "resume at step 10 instead of 11",
-                "bias correction repeats the K-th exponent",
-            ),
-            evidence="resume step 10 vs required 11; caller error, documented contract",
         )
     )
 

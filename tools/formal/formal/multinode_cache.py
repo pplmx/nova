@@ -111,22 +111,6 @@ def node_checks() -> list[Check]:
             component=D1,
         )
     )
-    r.append(
-        _check(
-            name="historical zero local_size aborted on integer division",
-            kind="counterexample",
-            expected="sat",
-            constraints=(ls == 0, ws == 4, z3.IntVal(0) == 0),
-            detail="world_size/local_size before the guard was SIGFPE; fixed throws",
-            component=D1,
-            trace=(
-                "world_size=4, local_size=0",
-                "num_nodes=4/0 aborts with SIGFPE",
-                "fixed validates local_size>0 and throws",
-            ),
-            evidence="old local_size=0 crashed; fixed throws",
-        )
-    )
     p = symbolic_path(build_nodes(), DEPTH)
     r.append(
         run_check(
@@ -171,63 +155,5 @@ def node_checks() -> list[Check]:
     return r
 
 
-def cache_checks() -> list[Check]:
-    r: list[Check] = []
-    tokens, block_tokens, cap = z3.Ints("tokens_ahead block_size_tokens prefetch_cap")
-    blocks = z3.If(block_tokens > 0, z3.If(tokens / block_tokens + 1 < cap, tokens / block_tokens + 1, cap), cap)
-    r.append(
-        _check(
-            name="prefetch clamp yields 1..prefetch_ahead_blocks",
-            kind="proof",
-            expected="unsat",
-            constraints=(tokens >= 0, block_tokens > 0, cap >= 1, z3.Or(blocks < 1, blocks > cap)),
-            detail="streaming_cache_manager.cpp:55-70 min(tokens/block+1, cap)",
-            component=D2,
-        )
-    )
-    dup = z3.Int("queued_same_sequence")
-    r.append(
-        _check(
-            name="model-level: duplicate prefetch ids are not coalesced",
-            kind="counterexample",
-            expected="sat",
-            constraints=(dup == 2, dup > 0),
-            detail="streaming_cache_manager.cpp:65-70 always push_back; no sequence-id dedup",
-            component=D2,
-            trace=(
-                "prefetch_async(seq=7) twice",
-                "pending queue holds two requests for seq 7",
-                "model-level: no dedup by design in this path",
-            ),
-            evidence="same id queued twice; queue count 2",
-        )
-    )
-    pending, synced = z3.Ints("pending_count drained_count")
-    r.append(
-        _check(
-            name="sync removes every queued prefetch",
-            kind="proof",
-            expected="unsat",
-            constraints=(pending >= 0, synced == z3.IntVal(0), pending > 0, synced != z3.IntVal(0)),
-            detail="streaming_cache_manager.cpp:180-195 clear after loop",
-            component=D2,
-        )
-    )
-    free, total = z3.Ints("free_blocks total_blocks")
-    ratio = z3.If(total > 0, z3.ToReal(free) / z3.ToReal(total), z3.RealVal(0))
-    trigger = ratio < z3.RealVal("0.1")
-    r.append(
-        _check(
-            name="async eviction triggers below a 10% free ratio",
-            kind="proof",
-            expected="unsat",
-            constraints=(free >= 0, free <= total, total > 0, trigger != (ratio < z3.RealVal("0.1"))),
-            detail="streaming_cache_manager.cpp:143-155 free_ratio < 0.1",
-            component=D2,
-        )
-    )
-    return r
-
-
 def checks() -> list[Check]:
-    return node_checks() + cache_checks()
+    return node_checks()

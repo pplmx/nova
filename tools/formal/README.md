@@ -1,7 +1,7 @@
 # Nova implicit-invariant bounded model checking
 
 This directory is a self-contained Z3 project that extracts implicit state-machine
-invariants from 44 real Nova runtime components, models each component as a
+invariants from 41 real Nova runtime components, models each component as a
 bounded transition system, and asks Z3 whether any execution up to a fixed depth
 violates the property.
 
@@ -33,17 +33,17 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-13, Linux x86_64):
 
 ```text
-232/232 bounded proofs passed
-59/59 known counterexamples reproduced
+202/202 bounded proofs passed
+41/41 known counterexamples reproduced
 80/80 reachability/witness checks passed
-15/15 arithmetic/formula constraints
+18/18 arithmetic/formula constraints
 33/33 sanity mutants reported SAT
-419/419 total checks, Result: PASS, exit 0
+374/374 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
 
-All 44 component families are real, in-tree code. Line numbers refer to the checkout
+All 41 component families are real, in-tree code. Line numbers refer to the checkout
 used for this prototype; re-check them if the sources move.
 
 ### 1. `nova::preemption::ShutdownCoordinator::extend_timeout`
@@ -622,33 +622,16 @@ formula. The negative-index memory-safety effect is documented history, not a
 modelled transition or counterexample; the 6.667 ms figure is the three-slot
 scenario.
 
-### 15. `cuda::topology` collective selection and `cuda::nccl::NcclGroupHandle`
+### 15. `cuda::nccl::NcclGroupHandle` transitions
 
-| Source                                       | What it says                                                                                                                       |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `src/cuda/topology/topology_map.cpp:90-143`  | `select_best_nic` preference rank: RDMA+known bandwidth, RDMA with no speed, non-RDMA bandwidth, first NIC.                        |
-| `src/cuda/topology/topology_map.cpp:264-311` | communicator colours and intra/inter/node counts from the node list (they used to stay 1).                                         |
-| `src/cuda/topology/topology_map.cpp:314-370` | allreduce 32/64 MiB thresholds; broadcast/allgather strict `>32 MiB` and `ranks>8`; allgather used to return Ring unconditionally. |
-| `include/cuda/nccl/nccl_group.h:44-72`       | `execute` owns both group start and end; the old constructor opened the group.                                                     |
-| `src/cuda/nccl/nccl_group.cpp:15-33,130-192` | queue/execute/destructor, second-execute error, destructor drains pending operations.                                              |
-
-Proven: allreduce selects CollNet exactly for IB/RDMA and >=64 MiB, Tree exactly
-for >=32 MiB below that, Ring otherwise; broadcast/allgather select Tree exactly
-for `ranks>8 && size>32 MiB`; `select_best_nic` returns a NIC of minimal
-preference rank; the communicator split partitions the rank set; the fixed group
-has depth 0 on every path, queued operations never run twice, and execute either
-runs the queue once or reports a failure. Historical counterexamples: allgather
-returns Ring for 33 MiB/9 workers (fixed Tree); an RDMA NIC with no speed loses
-to a 10 Gb/s Ethernet NIC (old nic0, fixed nic1); old communicator counts
-`(1,1,1)` vs fixed `(2,1,2)` for 3 ranks/2 local hosts; a failed no-NCCL
-execute leaves old depth **1** (fixed 0). Destructor witness: queued=2,
-ran=2.
-
-Limitations: string-based `from_env()`/`set_nccl_env()` parsing and exact
-`NCCL_ALGO` list handling are not modelled; NIC selection abstracts names and
-uses integer bandwidth; group operations are counters, and the real NCCL
-`ncclGroupStart/End` nesting is modelled as a depth variable, not actual
-collectives or device errors.
+Source: `src/cuda/nccl/nccl_group.cpp:15-33,130-192`. Proven: depth is zero on
+every fixed path; queued operations never run more than once; execute runs the
+queue once or reports a failure; the destructor drains every queued operation
+once. Historical trace: a failed no-NCCL execute left old depth 1 (fixed 0).
+The collective-selection/NIC/communicator-split rows were removed (AUDIT_4
+T-01); they restated formulas and included a raw `broadcast_alg !=
+broadcast_alg` contradiction. Limits: counters only, not NCCL collectives or
+device errors.
 
 ### 16. `cuda::observability::TimelineExporter` begin/end/export
 
@@ -744,34 +727,17 @@ modelled); the decoder is a byte-count abstraction, not serialized bytes or C++
 map writes; the storage backend/file I/O, the old allocator/memcpy paths and the
 step-counter scheduling are not modelled or replayed.
 
-### 20. graph BFS frontier and PageRank option/iteration contract
+### 20. graph BFS frontier
 
-| Source                                | What it says                                                                                                                                                                  |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/cuda/graph/bfs.cu:180-247`       | accumulated distances/visited plus a freshly discovered frontier, merge kernel, `changed` flag, `current_level < n` bound; commit `2befaba` fixed the old one-level loop.     |
-| `src/cuda/graph/bfs.cu:249-260`       | `visited_count`/`max_distance` scan distances >= 0.                                                                                                                           |
-| `src/cuda/graph/pagerank.cu:245-317`  | options validation, zero-vertex early return, `iters_run < max_iterations` loop; commits `410385f` (validation), `fd8c583` (zero vertices), `2befaba` (delta against itself). |
-| `include/cuda/graph/pagerank.h:43-56` | `rank_at` bounds; commit `7cb28e6`.                                                                                                                                           |
-
-The BFS model is a bounded four-vertex path `0->1->2->3`: every frontier expansion
-discovers only unvisited neighbours at `level+1`, a level step folds the frontier
-in, and the loop stops when nothing new appears. Proven: distances stay in
-`[-1,n-1]` and visited count in `[0,n]`; a halted run on the path has distances
-`0,1,2,3` and max distance 3. Historical counterexample: old BFS stopped after
-level 1 -> `level=1`, `visited=2`, `dist2/dist3=-1` (fixed reaches level 3,
-visited 4). PageRank checks prove accepted options are exactly damping in
-`[0,1)`, tolerance > 0 and max_iterations > 0; at most `max_iterations`
-updates run; `top_k` clamps the request to the result size; a zero-vertex graph
-returns an empty result without iterating; `rank_at` stays inside
-`[0,num_vertices)`. Historical counterexamples: damping=1/zero
-tolerance/iterations accepted before `410385f` (fixed throws); delta against
-itself converged in one iteration regardless of graph (`2befaba`); `rank_at(4)`
-on four vertices read past the array (`7cb28e6`).
-
-Limitations: BFS is a fixed four-vertex path, not arbitrary graphs or the GPU
-frontier/merge kernels; PageRank checks are option/iteration arithmetic, not a
-rank simulation (dangling-sink semantics and convergence values are not
-modelled); distances/top_k are integer arithmetic.
+Source: `src/cuda/graph/bfs.cu:180-260`. The BFS model is a bounded four-vertex
+path `0->1->2->3`: frontier expansion discovers only unvisited neighbours at
+`level+1`, a level step folds the frontier in, and the loop stops when nothing
+new appears. Proven: distances stay in `[-1,n-1]`, visited count in `[0,n]`, and
+a halted run has distances `0,1,2,3`/max 3. Historical counterexample: old BFS
+stopped after level 1. The PageRank option/history/top-k rows were removed
+(AUDIT_4 G-01): they were formula restatements or numeric literals, not
+transitions. Limits: fixed 4-vertex path, not GPU frontier/merge or arbitrary
+graphs.
 
 ### 21. `nova::comm` circuit breaker, retry delay and error classification
 
@@ -857,16 +823,13 @@ threshold checks are domain predicates rather than the full setter code.
 | `src/cuda/neural/optimizers/optimizers.cpp:101-147`              | zero_momentum, exact-capacity `copy_moments_to`, `copy_moments_from` zero-reset/grow/stale-tail rejection.                   |
 | `include/cuda/neural/training.h:120-150`, `training.cpp:185-270` | checkpoint stores weights+moments but not the step counter; two-phase load validates before applying.                        |
 
-Proven: moment capacity never shrinks, `copy_moments_to` uses the exact
-capacity, `step` rejects 0/negative and grows capacity to n, a non-zero
-restore below capacity is rejected, and resume requires step `K+1`. AdamW
-bias factor `1-beta1^step` is in `(0,1]` for bounded steps 1..5 and
-`beta1 in [0,1)`. Historical counterexamples: step 0 produced a zero
-denominator/NaN before `d8a6e29`; double bias correction squared the factor
-(0.1 -> 0.01 at beta1=0.9, step 1) before `a56a31d`; a 4-of-8 moment restore
-would leave a stale tail (fixed throws); resuming at K instead of K+1 repeats
-the last bias exponent (documented contract). Witness: capacity 0->8,
-copy_to(8), zero-size reset, grow to 16.
+Remaining checks: a moment-capacity transition proof (capacity never shrinks;
+`copy_moments_to` uses the exact capacity), a step transition proof (rejects
+0/negative, grows capacity to n), the AdamW bias-factor formula as an
+**arithmetic** row for steps 1..5, and the capacity/copy/reset/grow witness.
+The step-0, double-correction, partial-restore, stale-tail and resume history/
+literal rows were removed (AUDIT_4 O-01); no old kernel or resume contract is
+claimed.
 
 Limitations: bias correction is checked for steps 1..5 (symbolic real exponent
 is not decidable in the fragment used); moments are capacity/zero flags, not
@@ -893,29 +856,22 @@ details are documented limitations, not proved.
 
 ### 26. distributed ring attention shard/step arithmetic
 
-Sources: [ring_attention.cu](/workspace/nova/src/cuda/distributed/ring_attention.cu#L92-L151),
-[sequence_parallel.h](/workspace/nova/include/cuda/distributed/sequence_parallel.h#L460-L517).
+Source: `src/cuda/distributed/ring_attention.cu`, `sequence_parallel.h`. Proven:
+empty shard -> 0 blocks/no launch, non-empty -> at least one block, block grid
+covers local rows, exact query/key/value divisibility, the 3-step transcript
+sends twice/finalizes once, and finalize has a zero-normalizer guard/data
+dependency. The two historical literal rows were removed (AUDIT_4 R-01). Limits:
+arithmetic/transcript, not device kernels or online-softmax numerics.
 
-Proved empty shard -> 0 blocks and no launch, non-empty -> >=1 block and the
-grid covers every local row, exact query/key/value divisibility, three ring
-steps produce 3 attended blocks/2 sends/1 finalize, and finalize never divides
-by a zero normalizer. Historical: empty-shard init launched a zero-sized grid
-and zero running_l produced NaN before `9f3506e`; fixed skips both. Limits:
-shard sizes and step counts are arithmetic, not device kernels; online-softmax
-numerics are not re-simulated.
+### 27. production health formulas
 
-### 27. production error injection / health / memory pressure
-
-Sources: [error_injection.cu](/workspace/nova/src/cuda/production/error_injection.cu#L10-L190),
-[health_metrics.cu](/workspace/nova/src/cuda/production/health_metrics.cu#L9-L109).
-
-Proved disabled injector never fires, reset clears/re-enables, health
-used = total-free, error count increment/reset, and the pressure CAS never
-exceeds its limit. Model-level findings: `inject_once` sets probability 1.0
-with no one-shot flag, so every subsequent call fires; `inject_random` accepts
-probabilities outside [0,1] (2.0 behaves as always). Historical:
-`memory_used_mb` reported free memory (78680 vs used 2472 MiB) before
-`1a01e81`. Limits: flags/arithmetic, not atomics/RNG/CUDA snapshots.
+Source: `src/cuda/production/health_metrics.cu`. Two arithmetic/formula rows
+remain: `used = total - free` for a single snapshot, and the memory-pressure CAS
+bound. The error-injection state rows, disabled/reset/count raw contradictions,
+`inject_once`/`inject_random` literals and old health-snapshot history were
+removed (AUDIT_4 P-01); they were not injector transitions or old-code replays.
+The PinnedMemory transition model is separate (section 28). Limits: no atomics,
+RNG, CUDA snapshots or injector state machine.
 
 ### 28. async pinned-memory lifecycle
 
@@ -929,17 +885,22 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [fp8_activation.cu](/workspace/nova/src/cuda/quantize/fp8_activation.cu#L60-L110). A launch transition increments the launch count only when n>0 and stores alpha: witnesses cover n=0 (launches=0, alpha still received) and n=7 (one launch, alpha preserved). The old complement-definition and `alpha==-0.25 && alpha!=-0.25` rows were removed. Limits: launch-count abstraction, not kernel numerics or grid arithmetic.
 
-### 31. DeviceMesh peer matrix
+### 31. DeviceMesh peer matrix (removed)
 
-[device_mesh.h](/workspace/nova/include/cuda/mesh/device_mesh.h), [device_mesh.cu](/workspace/nova/src/cuda/mesh/device_mesh.cu). Proved peer matrix is n x n, valid self-access is true, out-of-range queries are false, single-device is 1x1, and empty mesh has no entries. Limits: matrix arithmetic, not CUDA device enumeration/P2P queries.
+The five peer-matrix proof rows were raw arithmetic contradictions and were
+removed (AUDIT_4 M-01). The DeviceMesh init lifecycle is modelled in
+`memory_defrag_mesh.py` (section 36); the TimelineVisualizer model remains in
+section 32. No peer-access matrix claim is made.
 
 ### 32. TimelineVisualizer event pairing
 
 [timeline_visualizer.h](/workspace/nova/include/cuda/tools/timeline_visualizer.h). Proved active/event counts never negative, end cannot underflow, clear resets both, and nested begin/begin/end/end yields active=0, events=2. Limits: flags/counts, not NVTX/CUDA events or export ordering.
 
-### 33. streaming-cache importance eviction ordering
+### 33. streaming-cache importance ordering (removed)
 
-[streaming_cache_manager.cpp](/workspace/nova/src/cuda/memory/streaming_cache_manager.cpp). Proved lowest importance then lowest sequence id is selected first, equal weights use deterministic id order, an unweighted candidate defaults to 1.0, and eviction stops only after freeing the requested blocks (or allocator fallback). Limits: ordering arithmetic, not allocator free/eviction side effects.
+The four ordering proof rows compared a comparator with its own negation and did
+not model the sort/eviction loop (AUDIT_4 I-01). They were removed; the count
+abstraction in section 8 remains, but no importance-order proof is claimed.
 
 ### 34. NcclContext lifecycle
 
@@ -958,11 +919,20 @@ The separate raw arithmetic defrag rows in `memory_defrag_mesh.py` were removed
 
 ### 37. CublasContext handle ownership
 
-[cublas_context.h](/workspace/nova/include/cuda/device/cublas_context.h#L17-L53). Proved a live handle is destroyed at most once, failed construction leaves no live handle, and normal construct/destroy frees exactly once. No workspace API exists here; workspace/lifetime is the handle only. Limits: ownership flags, not cuBLAS calls.
+Source: `cublas_context.h:17-53`. Proved a live handle is destroyed at most
+once, failed construction leaves no live handle, and normal construct/destroy
+frees exactly once. Limits: one object's lifetime, not move construction/
+assignment or cuBLAS calls.
 
 ### 38. PriorityStreamPool lifecycle
 
-[priority_stream.cu](/workspace/nova/src/cuda/production/priority_stream.cu#L61-L126). Proved stored streams never exceed 2*pool_size, cleanup empties all pools, and cleanup is idempotent when empty. Historical: duplicate release stored a handle twice and cleanup destroyed it twice; fixed deduplicates. Limits: count flags, not CUDA stream priorities or synchronization; High maps to MAX_PRIORITY=0 (not enum +1).
+Source: `priority_stream.cu:61-126`. The release model now has **three
+independent pools**, each capped at `2*pool_size` (default 8 each, total 24);
+proved each pool and the total stay within their per-pool/total bounds; cleanup
+empties all pools and is idempotent when empty; witness stores 8 low + 8 normal +
+8 high. The duplicate-release history literal was removed; duplicate-handle
+deduplication is not modelled. Limits: counts only, not CUDA stream priorities,
+synchronization or handle identity.
 
 ### 39. memory metrics snapshots
 
@@ -974,11 +944,18 @@ The separate raw arithmetic defrag rows in `memory_defrag_mesh.py` were removed
 
 ### 41. MultiNodeContext config/failure cleanup
 
-[multi_node_context.cpp](/workspace/nova/src/cuda/multinode/multi_node_context.cpp#L87-L150). Proved accepted configs have positive node count and in-range ranks, failed init releases streams and stays uninitialized, and success leaves two streams. Historical: zero local_size aborted on integer division; fixed validates. Witness: failure then retry initializes. Limits: flags/counts, not NCCL/stream creation.
+Source: `multi_node_context.cpp:87-150`. Proven: accepted config has positive
+node count and in-range ranks; initialize is idempotent while initialized; failed
+init releases streams and stays uninitialized; retry after failure initializes.
+The zero-`local_size` literal row and all prefetch queue/clamp/threshold rows
+were removed (AUDIT_4 N-01); those were literal or definitional. Limits:
+flags/counts, not NCCL/stream creation or config validation transitions.
 
-### 42. StreamingCacheManager prefetch queue
+### 42. StreamingCacheManager prefetch queue (removed)
 
-[streaming_cache_manager.cpp](/workspace/nova/src/cuda/memory/streaming_cache_manager.cpp#L23-L70). Proved prefetch clamps to 1..prefetch_ahead_blocks, sync drains queued requests, and async eviction triggers below a 10% free ratio. Model-level finding: duplicate sequence-id prefetches are not coalesced, and the pending queue is unbounded. Limits: queue counts, not allocation timing or allocator side effects.
+The prefetch clamp/sync/threshold/duplicate rows were raw or definitional and
+were removed (AUDIT_4 N-01). No queue-transition proof is claimed; only the
+count abstraction in section 8 remains.
 
 ### 43. MemoryOptimizer gradient accumulation
 
@@ -1052,12 +1029,12 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result             |
 | -------------------------------------- | ------- | ------------------ |
-| bounded safety proofs (UNSAT expected) | 232/232 | all unsat          |
-| known counterexamples (SAT expected)   | 59/59   | all sat            |
+| bounded safety proofs (UNSAT expected) | 202/202 | all unsat          |
+| known counterexamples (SAT expected)   | 41/41   | all sat            |
 | reachability / witness checks          | 80/80   | expected verdicts  |
-| arithmetic/formula constraints         | 15/15   | formula-level only |
+| arithmetic/formula constraints         | 18/18   | formula-level only |
 | sanity mutants (SAT expected)          | 33/33   | all sat            |
-| total                                  | 419/419 | exit 0             |
+| total                                  | 374/374 | exit 0             |
 
 Known counterexamples and their actual numbers:
 
@@ -1092,14 +1069,10 @@ The former retry/checkpoint/comm/int8/FFT/beam/calibrator/observability historic
 | pipeline               | historical 1F1B dropped work      | K=2, M=2: old coverage 2/4 forward and 1/4 backward pairs vs 4/4 and 4/4 fixed (commit `8638fcc`)                                               |
 | pipeline               | historical activation leak        | failed second cudaMalloc: old leaves ping allocated (1 live) vs 0 after cleanup (commit `cef01b8`)                                              |
 | pipeline               | historical gap averaging          | three-slot scenario: profiles 10/10 ms with one gap -> old mean 6.667 ms (20/3), current 10 ms (commit `8ae64c7`)                               |
-| nccl/topology          | historical allgather Ring         | 32 MiB+1 with 9 workers: old allgather Ring, current heuristic Tree (topology_map.cpp:351-368)                                                  |
-| nccl/topology          | historical NIC preference         | nic0 Ethernet 10 Gb/s, nic1 RDMA with no speed: old selected nic0; fixed selects nic1 (topology_map.cpp:96-143)                                 |
-| nccl/topology          | historical communicator counts    | 3 ranks / 2 local / 2 hosts: old (intra,inter,nodes)=(1,1,1), fixed (2,1,2)                                                                     |
 | nccl/topology          | historical open NCCL group        | no-NCCL execute: old depth 1 and executed=true after the early return; fixed depth 0 (nccl_group.cpp:15-33)                                     |
 | observability/timeline | historical E records              | two nested pairs: old events=2, B=0, E=2, X=0; fixed X=2 (commit `185ce21`)                                                                     |
 | observability/timeline | historical zero-duration          | record_event(dur=0) then export: old omits `dur`; fixed writes dur=0 (commit `4b75ac7`)                                                         |
 | graph/bfs+pr           | historical one-level BFS          | K=path 0->1->2->3: old level=1, visited=2, dist2/dist3=-1; fixed level=3, visited=4 (commit `2befaba`)                                          |
-| graph/bfs+pr           | historical PageRank validation    | damping=1, tolerance=0, max_iterations=0 accepted; fixed throws (commit `410385f`)                                                              |
 | graph/bfs+pr           | historical delta-vs-itself        | old `compute_pagerank_delta(ranks,ranks)` returned 0 and converged in 1 iteration regardless of graph (commit `2befaba`)                        |
 | graph/bfs+pr           | historical rank_at OOB            | num_vertices=4, rank_at(4) read past the array; fixed throws (commit `7cb28e6`)                                                                 |
 | production/graph-exec  | historical recapture launch       | pre-`f37d3cc`: end_capture left instantiated true with exec null; launch reached with exec_live=false                                           |
@@ -1108,11 +1081,6 @@ The former retry/checkpoint/comm/int8/FFT/beam/calibrator/observability historic
 | memory_error           | historical threshold order        | warning=0.9 >= critical=0.2 accepted; warning band unreachable; fixed throws (commit `f41524d`)                                                 |
 | memory_error           | historical zero interval          | check_interval=0 accepted -> monitor busy-polls; fixed rejects <=0 (commit `f41524d`)                                                           |
 | memory_error           | historical unmeasured health      | ids -1/8/99 never measured: old is_device_healthy -> true, get_health -> Unknown; fixed false (commit `4bae3e2`)                                |
-| optimizer              | historical step 0 NaN             | step=0 -> 1-beta1^0 = 0 and NaN parameters; fixed rejects step<1 (commit `d8a6e29`)                                                             |
-| optimizer              | historical double bias correction | beta1=0.9 step1: correct factor 0.1, old squared 0.01; old first step 0.968377 vs textbook 0.9 (commit `a56a31d`)                               |
-| optimizer              | historical stale moment tail      | capacity=8, restore n=4 overwrote half and left a stale tail; fixed throws (optimizers.cpp:133-137)                                             |
-| optimizer              | historical resume step            | checkpoint after step 10 resumed at 10 instead of 11; step counter is not stored and the last bias exponent repeats                             |
-| distributed/ring       | historical empty shard/NaN        | local_seq=0 launched a zero grid and running_l=0 finalized by 1/0 -> NaN; fixed skips both (`9f3506e`)                                          |
 | quantize/activation    | historical empty grid             | n=0 launched a zero-sized grid (invalid configuration); fixed returns before launch                                                             |
 Full result table (the same rows printed by `verify.py`):
 
@@ -1191,10 +1159,6 @@ Full result table (the same rows printed by `verify.py`):
 | memory/pool                | sanity: rewind model violates non-overlap                                                          | sanity         | sat      | sat    | PASS   |
 | memory/pool                | historical caller-size bug (Int model -8; C++ size_t wraps to 2^64-8)                              | counterexample | sat      | sat    | PASS   |
 | memory/pool                | sanity: caller-size model breaks the allocation sum                                                | sanity         | sat      | sat    | PASS   |
-| streaming/evict            | lowest importance, then lowest sequence id, is chosen first                                        | proof          | unsat    | unsat  | PASS   |
-| streaming/evict            | eviction stops only after freeing the requested blocks                                             | proof          | unsat    | unsat  | PASS   |
-| streaming/evict            | equal weights keep a deterministic sequence-id order                                               | proof          | unsat    | unsat  | PASS   |
-| streaming/evict            | an unweighted candidate uses the default importance                                                | proof          | unsat    | unsat  | PASS   |
 | nccl/context               | successful initialize leaves the context initialized                                               | proof          | unsat    | unsat  | PASS   |
 | nccl/context               | failed initialize leaves it uninitialized                                                          | proof          | unsat    | unsat  | PASS   |
 | nccl/context               | shutdown clears initialized and rank                                                               | proof          | unsat    | unsat  | PASS   |
@@ -1367,16 +1331,6 @@ Full result table (the same rows printed by `verify.py`):
 | pipeline                   | double swap returns to ping and destructor frees both                                              | witness        | sat      | sat    | PASS   |
 | pipeline                   | historical cef01b8: failed pong allocation leaks ping (transition)                                 | counterexample | sat      | sat    | PASS   |
 | pipeline                   | historical 8ae64c7: unprofiled gaps were averaged as zero                                          | counterexample | sat      | sat    | PASS   |
-| nccl/topology              | allreduce selects CollNet exactly for IB/RDMA >= 64 MiB                                            | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | allreduce selects Tree exactly for >= 32 MiB below CollNet                                         | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | allreduce stays on Ring below 32 MiB                                                               | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | broadcast selects Tree only for >8 ranks and >32 MiB                                               | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | allgather selects Tree only for >8 ranks and >32 MiB                                               | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | historical allgather bug: Ring for 33 MiB with 9 workers                                           | counterexample | sat      | sat    | PASS   |
-| nccl/topology              | select_best_nic returns a NIC of minimal preference rank                                           | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | historical NIC bug: RDMA port with no speed loses to 10GbE veth                                    | counterexample | sat      | sat    | PASS   |
-| nccl/topology              | communicator split partitions the rank set                                                         | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | historical communicator counts stayed at one                                                       | counterexample | sat      | sat    | PASS   |
 | nccl/topology              | group depth is zero on every path                                                                  | proof          | unsat    | unsat  | PASS   |
 | nccl/topology              | queued operations never run more than once                                                         | proof          | unsat    | unsat  | PASS   |
 | nccl/topology              | execute runs the queue once or reports a failure                                                   | proof          | unsat    | unsat  | PASS   |
@@ -1415,21 +1369,14 @@ Full result table (the same rows printed by `verify.py`):
 | device/cublas              | a live handle is destroyed at most once                                                            | proof          | unsat    | unsat  | PASS   |
 | device/cublas              | failed construction leaves no live handle                                                          | proof          | unsat    | unsat  | PASS   |
 | device/cublas              | normal construct/destroy frees exactly once                                                        | witness        | sat      | sat    | PASS   |
-| production/priority-stream | stored streams never exceed 2*pool_size                                                            | proof          | unsat    | unsat  | PASS   |
+| production/priority-stream | each priority pool stays within 2*pool_size (total <= 3x)                                          | proof          | unsat    | unsat  | PASS   |
 | production/priority-stream | cleanup empties every pool and destroys stored streams                                             | proof          | unsat    | unsat  | PASS   |
 | production/priority-stream | cleanup is idempotent when pools are empty                                                         | proof          | unsat    | unsat  | PASS   |
-| production/priority-stream | historical double-release: duplicate entries cause double destroy                                  | counterexample | sat      | sat    | PASS   |
+| production/priority-stream | per-priority pools each accept 8, total 24                                                         | witness        | sat      | sat    | PASS   |
 | graph/bfs+pr               | BFS distances stay in [-1, n-1] and visited is bounded                                             | proof          | unsat    | unsat  | PASS   |
 | graph/bfs+pr               | BFS completes the four-level path before halting                                                   | proof          | unsat    | unsat  | PASS   |
 | graph/bfs+pr               | BFS witness: path 0-1-2-3 gives distances 0/1/2/3                                                  | witness        | sat      | sat    | PASS   |
 | graph/bfs+pr               | historical 2befaba: old BFS stops after level 1                                                    | counterexample | sat      | sat    | PASS   |
-| graph/bfs+pr               | PageRank accepts exactly damping in [0,1), tol>0, max_iter>0                                       | proof          | unsat    | unsat  | PASS   |
-| graph/bfs+pr               | historical 410385f: damping=1 accepted without validation                                          | counterexample | sat      | sat    | PASS   |
-| graph/bfs+pr               | PageRank runs at most max_iterations updates                                                       | proof          | unsat    | unsat  | PASS   |
-| graph/bfs+pr               | historical 2befaba: delta against itself converged in one iteration                                | counterexample | sat      | sat    | PASS   |
-| graph/bfs+pr               | a zero-vertex PageRank returns an empty result without iterating                                   | witness        | sat      | sat    | PASS   |
-| graph/bfs+pr               | historical 7cb28e6: rank_at accepted the out-of-range index                                        | counterexample | sat      | sat    | PASS   |
-| graph/bfs+pr               | top_k clamps the request to the result size                                                        | proof          | unsat    | unsat  | PASS   |
 | comm/recovery              | circuit failure count stays non-negative and open time is valid                                    | proof          | unsat    | unsat  | PASS   |
 | comm/recovery              | reset closes the circuit and clears failures                                                       | proof          | unsat    | unsat  | PASS   |
 | comm/recovery              | window expiry closes the circuit and clears failures                                               | proof          | unsat    | unsat  | PASS   |
@@ -1487,32 +1434,16 @@ Full result table (the same rows printed by `verify.py`):
 | memory/health-thresholds   | warning witness: 0.8 maps to Warning, still healthy                                                | witness        | sat      | sat    | PASS   |
 | memory/health-thresholds   | historical pre-f41524d: inverted thresholds make Warning unreachable                               | counterexample | sat      | sat    | PASS   |
 | multinode/config           | accepted NodeConfig has positive node count and in-range ranks                                     | proof          | unsat    | unsat  | PASS   |
-| multinode/config           | historical zero local_size aborted on integer division                                             | counterexample | sat      | sat    | PASS   |
 | multinode/config           | initialization is idempotent while initialized                                                     | proof          | unsat    | unsat  | PASS   |
 | multinode/config           | failed init releases streams and stays uninitialized                                               | proof          | unsat    | unsat  | PASS   |
 | multinode/config           | reset after failure can initialize again                                                           | witness        | sat      | sat    | PASS   |
-| memory/prefetch            | prefetch clamp yields 1..prefetch_ahead_blocks                                                     | proof          | unsat    | unsat  | PASS   |
-| memory/prefetch            | model-level: duplicate prefetch ids are not coalesced                                              | counterexample | sat      | sat    | PASS   |
-| memory/prefetch            | sync removes every queued prefetch                                                                 | proof          | unsat    | unsat  | PASS   |
-| memory/prefetch            | async eviction triggers below a 10% free ratio                                                     | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | peer matrix has exactly n x n entries                                                              | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | valid devices can access themselves                                                                | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | out-of-range peer queries are false                                                                | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | single-device mesh is 1x1 with self access                                                         | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | empty mesh has no peer entries                                                                     | proof          | unsat    | unsat  | PASS   |
 | tools/timeline             | active/event counts never go negative                                                              | proof          | unsat    | unsat  | PASS   |
 | tools/timeline             | each paired begin/end records exactly one event                                                    | proof          | unsat    | unsat  | PASS   |
 | tools/timeline             | clear resets active and event counts                                                               | proof          | unsat    | unsat  | PASS   |
 | tools/timeline             | nested events pair down to one recorded event each                                                 | witness        | sat      | sat    | PASS   |
 | optimizer                  | moment capacity never shrinks; copy_to uses the exact capacity                                     | proof          | unsat    | unsat  | PASS   |
 | optimizer                  | step rejects 0/negative and grows capacity to n                                                    | proof          | unsat    | unsat  | PASS   |
-| optimizer                  | historical d8a6e29: step 0 was accepted and wrote NaN                                              | counterexample | sat      | sat    | PASS   |
-| optimizer                  | AdamW bias factor 1-beta^step is in (0,1] for steps 1..5                                           | proof          | unsat    | unsat  | PASS   |
-| optimizer                  | historical a56a31d: double bias correction shrinks the step twice                                  | counterexample | sat      | sat    | PASS   |
-| optimizer                  | a partial moment restore below capacity is rejected                                                | proof          | unsat    | unsat  | PASS   |
-| optimizer                  | historical stale-tail restore: n < capacity would leave a stale tail                               | counterexample | sat      | sat    | PASS   |
-| optimizer                  | resume must continue the optimizer step at K+1                                                     | proof          | unsat    | unsat  | PASS   |
-| optimizer                  | historical wrong resume: continuing at K repeats the last step                                     | counterexample | sat      | sat    | PASS   |
+| optimizer                  | arithmetic: AdamW bias factor 1-beta^step is in (0,1] for steps 1..5                               | arithmetic     | unsat    | unsat  | PASS   |
 | optimizer                  | moment witness: step grows, copy exact, zero-size reset, larger grow                               | witness        | sat      | sat    | PASS   |
 | observability/stats        | kernel stats: min <= avg <= max and total = avg * invocations                                      | proof          | unsat    | unsat  | PASS   |
 | observability/stats        | kernel stats witness: zero duration then 10us                                                      | witness        | sat      | sat    | PASS   |
@@ -1520,20 +1451,12 @@ Full result table (the same rows printed by `verify.py`):
 | observability/stats        | formula: directional peak estimates are non-negative and d2d >= h2d                                | arithmetic     | unsat    | unsat  | PASS   |
 | distributed/ring           | empty shard has zero blocks; non-empty shard at least one                                          | proof          | unsat    | unsat  | PASS   |
 | distributed/ring           | block grid covers every local query row                                                            | proof          | unsat    | unsat  | PASS   |
-| distributed/ring           | historical 9f3506e: empty-shard init launched a zero grid                                          | counterexample | sat      | sat    | PASS   |
 | distributed/ring           | query/key/value sizes divide exactly into local rows                                               | proof          | unsat    | unsat  | PASS   |
 | distributed/ring           | three ring steps send twice and finalize once                                                      | proof          | unsat    | unsat  | PASS   |
 | distributed/ring           | ring witness: 3 blocks, 2 sends, 1 finalize                                                        | witness        | sat      | sat    | PASS   |
 | distributed/ring           | finalize does not divide by a zero normalizer                                                      | proof          | unsat    | unsat  | PASS   |
-| distributed/ring           | historical 9f3506e: zero normalizer produced NaN                                                   | counterexample | sat      | sat    | PASS   |
-| production/health          | model-level: inject_once arms every subsequent call, not one                                       | counterexample | sat      | sat    | PASS   |
-| production/health          | model-level: random probability outside [0,1] is unvalidated                                       | counterexample | sat      | sat    | PASS   |
-| production/health          | disabled injector never fires                                                                      | proof          | unsat    | unsat  | PASS   |
-| production/health          | reset clears counts and re-enables injection                                                       | proof          | unsat    | unsat  | PASS   |
-| production/health          | health snapshot used = total - free                                                                | proof          | unsat    | unsat  | PASS   |
-| production/health          | historical 1a01e81: used reported free memory                                                      | counterexample | sat      | sat    | PASS   |
-| production/health          | error count increments and reset returns to zero                                                   | proof          | unsat    | unsat  | PASS   |
-| production/health          | memory-pressure CAS never exceeds its limit                                                        | proof          | unsat    | unsat  | PASS   |
+| production/health          | formula: health snapshot used = total - free                                                       | arithmetic     | unsat    | unsat  | PASS   |
+| production/health          | formula: memory-pressure CAS never exceeds its limit                                               | arithmetic     | unsat    | unsat  | PASS   |
 | async/pinned               | pinned object is either live with size>0 or empty with size 0                                      | proof          | unsat    | unsat  | PASS   |
 | async/pinned               | failed reset leaves the object empty (no stale handle)                                             | witness        | sat      | sat    | PASS   |
 | async/pinned               | release transfers ownership and empties the wrapper                                                | witness        | sat      | sat    | PASS   |
@@ -1778,12 +1701,12 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/int8_quant.py`          | INT8 round/clamp/dequantize formula checks (arithmetic category, no kernel/history replay)                                             |
 | `probes/fp8_probe.cpp`          | host probe that reproduces the E5M2 subnormal findings with the real header                                                            |
 | `formal/pipeline.py`            | PipelineScheduler bubble/coverage, ActivationBuffer and StageBalance models                                                            |
-| `formal/nccl_topology.py`       | collective/NIC selection, communicator counts and NcclGroupHandle depth                                                                |
+| `formal/nccl_topology.py`       | NcclGroupHandle depth/queue transitions                                                                                                |
 | `formal/timeline.py`            | TimelineExporter begin/end/export and clear/reset model                                                                                |
 | `formal/calibrator.py`          | MinMax/Histogram/MSE/PerChannel scale, zero-point and shape invariants                                                                 |
 | `formal/autotuner.py`           | Autotuner best/min search, cache consistency and malformed-cache history                                                               |
 | `formal/checkpoint.py`          | byte-offset checkpoint decoder transitions (prefix, tensor-bounds, checksum)                                                           |
-| `formal/graph.py`               | BFS path frontier/level invariants and PageRank options/iteration bounds                                                               |
+| `formal/graph.py`               | BFS path frontier/level invariants                                                                                                     |
 | `formal/comm_recovery.py`       | comm circuit breaker, retry-delay bounds and error classification                                                                      |
 | `formal/graph_executor.py`      | production GraphExecutor ownership, recapture/launch refusal and parameter slots                                                       |
 | `formal/memory_error.py`        | memory-error telemetry/callback accounting and health thresholds                                                                       |
@@ -1792,13 +1715,13 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/ring_attention.py`      | ring-attention block/step/shard arithmetic                                                                                             |
 | `formal/fft_activation.py`      | FFT plan-creation transition and FP8 activation launch transition                                                                      |
 | `formal/memory_defrag_mesh.py`  | MemoryPool defrag accounting and DeviceMesh init lifecycle                                                                             |
-| `formal/mesh_timeline.py`       | DeviceMesh peer matrix and TimelineVisualizer event pairing                                                                            |
-| `formal/nccl_importance.py`     | importance-ordered eviction and NcclContext lifecycle                                                                                  |
-| `formal/production_async.py`    | production error injection/health/pressure and PinnedMemory lifecycle                                                                  |
+| `formal/mesh_timeline.py`       | TimelineVisualizer event pairing (peer-matrix rows removed)                                                                            |
+| `formal/nccl_importance.py`     | NcclContext lifecycle (importance rows removed)                                                                                        |
+| `formal/production_async.py`    | health/pressure formulas and PinnedMemory lifecycle (injector rows removed)                                                            |
 | `formal/cublas_priority.py`     | CublasContext handle and PriorityStreamPool lifecycle                                                                                  |
 | `formal/memory_opt.py`          | GradientAccumulator and CheckpointCompressor transition models                                                                         |
 | `formal/metrics_health.py`      | memory-metrics snapshot and health-threshold transition models                                                                         |
-| `formal/multinode_cache.py`     | MultiNode config/failure cleanup and StreamingCache prefetch queue                                                                     |
+| `formal/multinode_cache.py`     | MultiNode config/failure cleanup                                                                                                       |
 | `README.md`                     | this document                                                                                                                          |
 
 To re-generate the result table after changing a model, run

@@ -16,12 +16,12 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 
 | status                                               | count | meaning                                                                                    |
 | ---------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------ |
-| modelled (bounded subset)                            | 36    | exact class has a bounded model below                                                      |
+| modelled (bounded subset)                            | 31    | exact class has a bounded model below                                                      |
 | partial (same module, class not separately modelled) | 122   | same translation unit/module has a bounded model, this definition is not separately proved |
-| not modelled                                         | 355   | no bounded model; concrete reason in table                                                 |
+| not modelled                                         | 360   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 34 modules, **419/419 checks** — 232 bounded proofs, 59 known counterexamples, 80 witnesses/reachability checks, 15 arithmetic/formula constraints, 33 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 34 modules, **374/374 checks** — 202 bounded proofs, 41 known counterexamples, 80 witnesses/reachability checks, 18 arithmetic/formula constraints, 33 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
@@ -33,7 +33,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `retry`               | `formal/retry.py`               | 15    | 10     | 1               | 3                      | 0          | 1      |
 | `timeout_ctx`         | `formal/timeout_ctx.py`         | 26    | 16     | 2               | 6                      | 0          | 2      |
 | `memory_pool`         | `formal/memory_pool.py`         | 17    | 11     | 2               | 2                      | 0          | 2      |
-| `nccl_importance`     | `formal/nccl_importance.py`     | 8     | 8      | 0               | 0                      | 0          | 0      |
+| `nccl_importance`     | `formal/nccl_importance.py`     | 4     | 4      | 0               | 0                      | 0          | 0      |
 | `kv_cache`            | `formal/kv_cache.py`            | 27    | 17     | 3               | 4                      | 0          | 3      |
 | `inference_scheduler` | `formal/inference_scheduler.py` | 22    | 15     | 2               | 3                      | 0          | 2      |
 | `inference_block`     | `formal/inference_block.py`     | 15    | 8      | 2               | 3                      | 0          | 2      |
@@ -44,25 +44,25 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `fp8`                 | `formal/fp8.py`                 | 11    | 7      | 3               | 0                      | 0          | 1      |
 | `int8_quant`          | `formal/int8_quant.py`          | 8     | 0      | 0               | 1                      | 7          | 0      |
 | `pipeline`            | `formal/pipeline.py`            | 13    | 6      | 5               | 2                      | 0          | 0      |
-| `nccl_topology`       | `formal/nccl_topology.py`       | 17    | 10     | 4               | 2                      | 0          | 1      |
+| `nccl_topology`       | `formal/nccl_topology.py`       | 7     | 3      | 1               | 2                      | 0          | 1      |
 | `timeline`            | `formal/timeline.py`            | 12    | 5      | 2               | 3                      | 0          | 2      |
 | `calibrator`          | `formal/calibrator.py`          | 4     | 0      | 0               | 0                      | 4          | 0      |
 | `autotuner`           | `formal/autotuner.py`           | 7     | 3      | 0               | 4                      | 0          | 0      |
 | `checkpoint`          | `formal/checkpoint.py`          | 5     | 1      | 0               | 4                      | 0          | 0      |
-| `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0          | 0      |
-| `graph`               | `formal/graph.py`               | 11    | 5      | 4               | 2                      | 0          | 0      |
+| `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 0               | 2                      | 0          | 0      |
+| `graph`               | `formal/graph.py`               | 4     | 2      | 1               | 1                      | 0          | 0      |
 | `comm_recovery`       | `formal/comm_recovery.py`       | 11    | 7      | 0               | 2                      | 2          | 0      |
 | `graph_executor`      | `formal/graph_executor.py`      | 12    | 5      | 3               | 1                      | 0          | 3      |
 | `memory_defrag_mesh`  | `formal/memory_defrag_mesh.py`  | 4     | 3      | 0               | 1                      | 0          | 0      |
 | `memory_error`        | `formal/memory_error.py`        | 10    | 6      | 3               | 1                      | 0          | 0      |
 | `memory_opt`          | `formal/memory_opt.py`          | 11    | 6      | 1               | 4                      | 0          | 0      |
 | `metrics_health`      | `formal/metrics_health.py`      | 8     | 4      | 1               | 3                      | 0          | 0      |
-| `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0          | 0      |
-| `mesh_timeline`       | `formal/mesh_timeline.py`       | 9     | 8      | 0               | 1                      | 0          | 0      |
-| `optimizer`           | `formal/optimizer.py`           | 10    | 5      | 4               | 1                      | 0          | 0      |
+| `multinode_cache`     | `formal/multinode_cache.py`     | 4     | 3      | 0               | 1                      | 0          | 0      |
+| `mesh_timeline`       | `formal/mesh_timeline.py`       | 4     | 3      | 0               | 1                      | 0          | 0      |
+| `optimizer`           | `formal/optimizer.py`           | 4     | 2      | 0               | 1                      | 1          | 0      |
 | `observability`       | `formal/observability.py`       | 4     | 1      | 0               | 1                      | 2          | 0      |
-| `ring_attention`      | `formal/ring_attention.py`      | 8     | 5      | 2               | 1                      | 0          | 0      |
-| `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2                      | 0          | 0      |
+| `ring_attention`      | `formal/ring_attention.py`      | 6     | 5      | 0               | 1                      | 0          | 0      |
+| `production_async`    | `formal/production_async.py`    | 5     | 1      | 0               | 2                      | 2          | 0      |
 
 ## Singleton declarations
 
@@ -200,7 +200,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/gnn/sampling.hpp:45`                            | `SampledNeighbors`                 | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/graph/bfs.h:7`                                  | `BFSResult`                        | modelled (bounded subset)                            | graph (bounded model)                                               |
 | `include/cuda/graph/csr_graph.h:12`                           | `CSRGraph`                         | partial (same module, class not separately modelled) | graph                                                               |
-| `include/cuda/graph/pagerank.h:11`                            | `PageRankResult`                   | modelled (bounded subset)                            | graph (bounded model)                                               |
+| `include/cuda/graph/pagerank.h:11`                            | `PageRankResult`                   | not modelled                                         | PageRank arithmetic-only rows removed (AUDIT_4 G-01)                |
 | `include/cuda/graph/pagerank.h:84`                            | `PageRankOptions`                  | partial (same module, class not separately modelled) | graph                                                               |
 | `include/cuda/inference/beam_search.h:38`                     | `BeamSearchConfig`                 | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/inference/beam_search.h:77`                     | `TopKSampler`                      | not modelled                                         | arithmetic-only model removed; no top-k transition (AUDIT_3)        |
@@ -270,7 +270,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/memory_opt/memory_optimizer.h:225`              | `AdaptiveMemoryPoolTuner`          | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
 | `include/cuda/memory_opt/memory_optimizer.h:247`              | `TuningStats`                      | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
 | `include/cuda/mesh/device_mesh.h:43`                          | `PeerInfo`                         | partial (same module, class not separately modelled) | mesh_timeline                                                       |
-| `include/cuda/mesh/device_mesh.h:69`                          | `PeerCapabilityMap`                | modelled (bounded subset)                            | mesh_timeline (bounded model)                                       |
+| `include/cuda/mesh/device_mesh.h:69`                          | `PeerCapabilityMap`                | not modelled                                         | raw peer-matrix rows removed (AUDIT_4 M-01)                         |
 | `include/cuda/mesh/device_mesh.h:119`                         | `DeviceMesh`                       | modelled (bounded subset)                            | mesh_timeline + memory_defrag_mesh init lifecycle (bounded models)  |
 | `include/cuda/mesh/device_mesh.h:193`                         | `ScopedDevice`                     | partial (same module, class not separately modelled) | mesh_timeline                                                       |
 | `include/cuda/mesh/peer_copy.h:53`                            | `PeerCopy`                         | partial (same module, class not separately modelled) | mesh_timeline                                                       |
@@ -444,10 +444,10 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/production/async_error_tracker.h:15`            | `AsyncError`                       | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/production/async_error_tracker.h:23`            | `AsyncErrorTracker`                | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/production/async_error_tracker.h:48`            | `ScopedErrorTracking`              | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
-| `include/cuda/production/error_injection.h:25`                | `ErrorInjector`                    | modelled (bounded subset)                            | production_async (bounded model)                                    |
+| `include/cuda/production/error_injection.h:25`                | `ErrorInjector`                    | not modelled                                         | injector raw/history rows removed (AUDIT_4 P-01)                    |
 | `include/cuda/production/error_injection.h:48`                | `InjectionConfig`                  | partial (same module, class not separately modelled) | production_async                                                    |
 | `include/cuda/production/error_injection.h:65`                | `ScopedErrorInjection`             | partial (same module, class not separately modelled) | production_async                                                    |
-| `include/cuda/production/error_injection.h:83`                | `MemoryPressureTest`               | modelled (bounded subset)                            | production_async (bounded model)                                    |
+| `include/cuda/production/error_injection.h:83`                | `MemoryPressureTest`               | not modelled                                         | only arithmetic CAS formula remains, no transition                  |
 | `include/cuda/production/error_injection.h:99`                | `StressTestConfig`                 | partial (same module, class not separately modelled) | production_async                                                    |
 | `include/cuda/production/graph_executor.h:17`                 | `GraphNode`                        | partial (same module, class not separately modelled) | graph_executor                                                      |
 | `include/cuda/production/graph_executor.h:32`                 | `ParameterNode`                    | partial (same module, class not separately modelled) | graph_executor                                                      |
@@ -455,7 +455,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/production/graph_executor.h:98`                 | `ScopedCapture`                    | partial (same module, class not separately modelled) | graph_executor                                                      |
 | `include/cuda/production/health_metrics.h:10`                 | `HealthMetrics`                    | partial (same module, class not separately modelled) | production_async                                                    |
 | `include/cuda/production/health_metrics.h:27`                 | `MemorySnapshot`                   | partial (same module, class not separately modelled) | production_async                                                    |
-| `include/cuda/production/health_metrics.h:41`                 | `HealthMonitor`                    | modelled (bounded subset)                            | production_async (bounded model)                                    |
+| `include/cuda/production/health_metrics.h:41`                 | `HealthMonitor`                    | not modelled                                         | health history removed; only arithmetic formula remains             |
 | `include/cuda/production/l2_persistence.h:18`                 | `L2PersistenceManager`             | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/production/l2_persistence.h:62`                 | `ScopedL2Persistence`              | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/production/memory_node.h:20`                    | `MemoryNode`                       | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
@@ -695,6 +695,17 @@ High-risk fake-proof rows were removed or rewritten:
 - observability: untimed/DDR definitional proofs and historical literals removed; kernel-stats transition proof/witness plus two formula rows remain.
 - autotuner: SENTINEL is exact FLT_MAX; zero-measurement/duplicate/malformed-cache literals removed.
 - Counts: 419 checks, 232 proofs, 59 counterexamples, 80 witnesses, 15 arithmetic, 33 sanity, 44 components; 34 modules.
+
+## Round 31 AUDIT_4 remediation
+
+- cublas_priority: pool capacity is per priority (each 8, total 24); per-pool proof and 24-stream witness added; duplicate-release literal removed.
+- mesh_timeline: five raw peer-matrix rows removed; DeviceMesh init remains in memory_defrag_mesh; TimelineVisualizer rows retained.
+- multinode_cache: sync/threshold/clamp/duplicate/zero-local rows removed; node init/failure/retry transitions retained.
+- nccl_importance: four ordering definition rows removed; NcclContext transitions retained.
+- nccl_topology: selection/NIC/communicator raw/formula rows removed; NcclGroup transitions retained.
+- production_async: injector/health raw/history rows removed; two health/pressure formulas and PinnedMemory retained.
+- optimizer/graph/ring_attention: literal/raw history and PageRank rows removed; transition cores retained.
+- Counts: 374 checks, 202 proofs, 41 counterexamples, 80 witnesses, 18 arithmetic, 33 sanity; 41 components, 34 modules; candidates 31 modelled + 122 partial + 360 not modelled.
 
 ## Highest-value next candidates
 

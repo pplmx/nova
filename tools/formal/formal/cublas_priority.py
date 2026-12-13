@@ -146,7 +146,7 @@ def build_pool() -> TransitionSystem:
             "low": z3.IntVal(0),
             "normal": z3.IntVal(0),
             "high": z3.IntVal(0),
-            "capacity": z3.IntVal(8),
+            "per_pool_capacity": z3.IntVal(8),
             "destroyed": z3.IntVal(0),
             "last": z3.IntVal(0),
         },
@@ -154,8 +154,8 @@ def build_pool() -> TransitionSystem:
 
     def release(s: State, p: dict[str, Any]) -> dict[str, Any]:
         key = p["priority"]
-        total = s["low"] + s["normal"] + s["high"]
-        store = total < s["capacity"]
+        selected = z3.If(key == 0, s["low"], z3.If(key == 1, s["normal"], s["high"]))
+        store = selected < s["per_pool_capacity"]
         return sys.updated(
             s,
             low=z3.If(z3.And(key == 0, store), s["low"] + 1, s["low"]),
@@ -196,11 +196,19 @@ def pool_checks() -> list[Check]:
         run_check(
             p,
             component=D2,
-            name="stored streams never exceed 2*pool_size",
+            name="each priority pool stays within 2*pool_size (total <= 3x)",
             kind="proof",
             expected="unsat",
-            query=negated_invariant(p, lambda s, _i: s["low"] + s["normal"] + s["high"] <= s["capacity"]),
-            detail="priority_stream.cu:61-87 release cap",
+            query=negated_invariant(
+                p,
+                lambda s, _i: z3.And(
+                    s["low"] <= s["per_pool_capacity"],
+                    s["normal"] <= s["per_pool_capacity"],
+                    s["high"] <= s["per_pool_capacity"],
+                    s["low"] + s["normal"] + s["high"] <= 3 * s["per_pool_capacity"],
+                ),
+            ),
+            detail="priority_stream.cu:76-87 caps the selected priority pool at pool_size_*2",
             display=pool_display,
         )
     )
@@ -232,21 +240,25 @@ def pool_checks() -> list[Check]:
             display=pool_display,
         )
     )
-    old_dup = z3.Int("old_duplicate_entries")
+    full = concrete_path(
+        build_pool(),
+        [("release", {"priority": 0})] * 8 + [("release", {"priority": 1})] * 8 + [("release", {"priority": 2})] * 8,
+    )
     r.append(
-        _check(
-            name="historical double-release: duplicate entries cause double destroy",
-            kind="counterexample",
-            expected="sat",
-            constraints=(old_dup == 2, old_dup > 1),
-            detail="priority_stream.cu:69-80 duplicate guard; old second release was stored twice",
+        run_check(
+            full,
             component=D2,
-            trace=(
-                "release(acquired) twice",
-                "old pool stored the same handle twice",
-                "cleanup called cudaStreamDestroy twice -> fault; fixed ignores duplicate",
+            name="per-priority pools each accept 8, total 24",
+            kind="witness",
+            expected="sat",
+            query=z3.And(
+                full.states[-1]["low"] == 8,
+                full.states[-1]["normal"] == 8,
+                full.states[-1]["high"] == 8,
             ),
-            evidence="old duplicate entries=2, double destroy; fixed release deduplicates",
+            detail="priority_stream.cu:76-87 release cap is per selected pool, not a global total",
+            display=pool_display,
+            evidence=lambda _model: "8 low + 8 normal + 8 high stored; total 24",
         )
     )
     return r

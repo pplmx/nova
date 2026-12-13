@@ -151,67 +151,7 @@ def timeline_checks() -> list[Check]:
     return r
 
 
-def mesh_checks() -> list[Check]:
-    n, src, dst = z3.Ints("mesh_n mesh_src mesh_dst")
-    r: list[Check] = []
-    r.append(
-        _check(
-            name="peer matrix has exactly n x n entries",
-            kind="proof",
-            expected="unsat",
-            constraints=(n >= 0, n * n < 0),
-            detail="device_mesh.cu PeerCapabilityMap::initialize",
-            component=DESC_MESH,
-        )
-    )
-    r.append(
-        _check(
-            name="valid devices can access themselves",
-            kind="proof",
-            expected="unsat",
-            constraints=(n > 0, src >= 0, src < n, src != src),
-            detail="device_mesh.h can_access_peer self-access",
-            component=DESC_MESH,
-        )
-    )
-    r.append(
-        _check(
-            name="out-of-range peer queries are false",
-            kind="proof",
-            expected="unsat",
-            constraints=(
-                n >= 0,
-                z3.Int("peer_result")
-                == z3.If(z3.And(src >= 0, src < n, dst >= 0, dst < n), z3.IntVal(1), z3.IntVal(0)),
-                z3.Or(z3.And(src < 0), z3.And(src >= n), z3.And(dst < 0), z3.And(dst >= n)),
-                z3.Int("peer_result") != 0,
-            ),
-            detail="device_mesh.cu bounds guard",
-            component=DESC_MESH,
-        )
-    )
-    r.append(
-        _check(
-            name="single-device mesh is 1x1 with self access",
-            kind="proof",
-            expected="unsat",
-            constraints=(n == 1, n * n != 1),
-            detail="device_mesh.h:120-122 single-GPU note",
-            component=DESC_MESH,
-        )
-    )
-    r.append(
-        _check(
-            name="empty mesh has no peer entries",
-            kind="proof",
-            expected="unsat",
-            constraints=(n == 0, n * n != 0),
-            detail="device_mesh.cu zero-device path",
-            component=DESC_MESH,
-        )
-    )
-    return r
-
-
+# The five raw peer-matrix arithmetic rows were removed (AUDIT_4 M-01); the
+# DeviceMesh init lifecycle is modelled in memory_defrag_mesh.py instead.
 def checks() -> list[Check]:
-    return mesh_checks() + timeline_checks()
+    return timeline_checks()

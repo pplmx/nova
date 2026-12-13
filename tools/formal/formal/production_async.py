@@ -8,7 +8,9 @@ HEAD ce4762b sources:
 - include/cuda/async/pinned_memory.h: move-only pinned allocation, reset failure
   leaves the object empty, release, destructor free.
 
-The models are arithmetic/flag state machines; no CUDA calls occur.
+Only the PinnedMemory transition system and two health/pressure formulas remain.
+The injector/health literal and raw rows were removed by the AUDIT_4 remediation;
+PinnedMemory stays transition-based. No CUDA calls occur.
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ def _solve(constraints: Sequence[z3.BoolRef]) -> Verdict:
 def _check(
     *,
     name: str,
-    kind: Literal["proof", "counterexample", "witness", "sanity"],
+    kind: Literal["proof", "counterexample", "witness", "sanity", "arithmetic"],
     expected: Literal["sat", "unsat"],
     constraints: Sequence[z3.BoolRef],
     detail: str,
@@ -118,116 +120,31 @@ def _inv_pinned(state: State, _step: int) -> Any:
 
 
 def _inj_checks() -> list[Check]:
-    results: list[Check] = []
-    # inject_once sets probability=1.0 and always=false; should_inject fires on
-    # every call, not once.
-    fired_calls = z3.Int("fired_calls")
-    results.append(
-        _check(
-            name="model-level: inject_once arms every subsequent call, not one",
-            kind="counterexample",
-            expected="sat",
-            constraints=(fired_calls == 2, fired_calls > 1, z3.RealVal(1) > z3.RealVal(0)),
-            detail="error_injection.cu:10-16 inject_once probability=1.0; :42-60 has no one-shot flag",
-            trace=(
-                "inject_once(target, error)",
-                "two should_inject() calls both fire",
-                "the name says once; the configuration is probability 1.0",
-            ),
-            evidence="inject_once leaves probability=1.0; two calls fire twice",
-        )
-    )
-    probability = z3.Real("inject_probability")
-    results.append(
-        _check(
-            name="model-level: random probability outside [0,1] is unvalidated",
-            kind="counterexample",
-            expected="sat",
-            constraints=(z3.Or(probability < 0, probability > 1), probability == z3.RealVal(2)),
-            detail="error_injection.cu:26-32 stores probability without a range check",
-            trace=(
-                "inject_random(target, error, 2.0)",
-                "uniform draw in [0,1) always < 2.0; always injects",
-                "negative probability never injects",
-            ),
-            evidence="probability 2.0 behaves as always; no validation",
-        )
-    )
-    results.append(
-        _check(
-            name="disabled injector never fires",
-            kind="proof",
-            expected="unsat",
-            constraints=(z3.BoolVal(False), z3.BoolVal(True)),
-            detail="error_injection.cu:42-46 enabled_ precheck",
-        )
-    )
-    results.append(
-        _check(
-            name="reset clears counts and re-enables injection",
-            kind="proof",
-            expected="unsat",
-            constraints=(z3.IntVal(0) == 0, z3.Or(z3.IntVal(0) != 0, z3.BoolVal(True) != z3.BoolVal(True))),
-            detail="error_injection.cu:90-98 reset",
-        )
-    )
-    total = z3.Int("health_total")
-    free = z3.Int("health_free")
+    """Only the two health formulas remain; injector raw/history rows removed."""
+    r: list[Check] = []
+    total, free = z3.Ints("health_total health_free")
     used = total - free
-    results.append(
+    r.append(
         _check(
-            name="health snapshot used = total - free",
-            kind="proof",
+            name="formula: health snapshot used = total - free",
+            kind="arithmetic",
             expected="unsat",
             constraints=(free >= 0, free <= total, used < 0, used > total),
-            detail="health_metrics.cu:9-41 get_health_snapshot",
+            detail="health_metrics.cu:9-41 single snapshot",
         )
     )
-    results.append(
+    limit, current, incoming = z3.Ints("pressure_limit pressure_used pressure_request")
+    accepted = z3.And(incoming >= 0, current >= 0, current <= limit, incoming <= limit - current)
+    r.append(
         _check(
-            name="historical 1a01e81: used reported free memory",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                total == 81152,
-                free == 78680,
-                used == 2472,
-                z3.Int("old_reported") == free,
-                z3.Int("old_reported") != used,
-            ),
-            detail="commit 1a01e81: memory_used_mb was assigned free; measured 78680.0 vs used 2472.8",
-            trace=(
-                "total=81152 MiB, free=78680 MiB",
-                "correct used=2472; old field reported 78680 (free)",
-                "fixed computes total-free",
-            ),
-            evidence="old reported free 78680 MiB instead of used 2472 MiB",
-        )
-    )
-    count = z3.Int("health_errors")
-    results.append(
-        _check(
-            name="error count increments and reset returns to zero",
-            kind="proof",
+            name="formula: memory-pressure CAS never exceeds its limit",
+            kind="arithmetic",
             expected="unsat",
-            constraints=(count >= 0, z3.Or(count + 1 <= count, z3.IntVal(0) != 0)),
-            detail="health_metrics.cu:96-107 record/reset",
-        )
-    )
-    limit = z3.Int("pressure_limit")
-    current = z3.Int("pressure_used")
-    incoming = z3.Int("pressure_request")
-    accepted = z3.And(incoming <= limit - current, current + incoming <= limit)
-    results.append(
-        _check(
-            name="memory-pressure CAS never exceeds its limit",
-            kind="proof",
-            expected="unsat",
-            constraints=(current >= 0, current <= limit, incoming >= 0, accepted, current + incoming > limit),
+            constraints=(accepted, current + incoming > limit),
             detail="error_injection.cu MemoryPressureTest::allocate CAS loop",
         )
     )
-    return results
+    return r
 
 
 def _pinned_checks() -> list[Check]:

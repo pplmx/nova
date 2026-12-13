@@ -167,22 +167,6 @@ def checks() -> list[Check]:
             detail="ring_attention.cu:121-123 one thread per query row",
         )
     )
-    results.append(
-        _check(
-            name="historical 9f3506e: empty-shard init launched a zero grid",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                z3.IntVal(0) == 0,
-                block_count(z3.IntVal(0)) == 0,
-                z3.IntVal(0) < 1,
-            ),
-            detail="commit 9f3506e: init threw invalid configuration for an empty shard; block/finalize were no-ops",
-            trace=("local_seq=0", "blocks=0; old init still launched the kernel", "fixed returns before launch"),
-            evidence="local_seq=0 -> blocks=0; fixed skips launch",
-        )
-    )
-
     elems = z3.Int("ring_elems")
     hidden = z3.Int("ring_hidden")
     local = elems / hidden
@@ -252,25 +236,6 @@ def checks() -> list[Check]:
                 divided != 0,
             ),
             detail="ring_attention.cu:70-88 zero-normaliser guard",
-        )
-    )
-    results.append(
-        _check(
-            name="historical 9f3506e: zero normalizer produced NaN",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                normalizer == 0,
-                z3.BoolVal(True),
-                z3.BoolVal(False) == z3.BoolVal(False),
-            ),
-            detail="commit 9f3506e: 1/0 turned every output row into NaN",
-            trace=(
-                "running_l=0 with no keys visited",
-                "old finalize multiplied by 1/0 = inf/NaN",
-                "fixed leaves the zero-accumulated row unchanged",
-            ),
-            evidence="old 1/0 path; fixed skips rows with l<=0",
         )
     )
     return results
