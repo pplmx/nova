@@ -1,14 +1,11 @@
-"""Bounded models of MemoryPool defragmentation and DeviceMesh init lifecycle.
+"""Bounded model of the DeviceMesh init lifecycle (HEAD a9fd512).
 
-Sources (HEAD 5d1efcb):
-- src/memory/memory_pool.cpp:349-400 defragment: no-op while allocations live,
-  shrink each used block to high_water, set block.size to used, recompute
-  total_available = sum(size-offset). Historical eb4937c/19f0481: old loop
-  tested offset>0 (always zero) and kept old size after shrinking.
-- src/cuda/mesh/device_mesh.cu:78-112 initialize: CAS idempotence, device count
-  fallback to 1, peer matrix rebuilt once. No stream/event creation API exists
-  in device_mesh.h/.cu (only initialize/peer queries); this model therefore
-  covers init idempotence/fallback, not stream/event pairing.
+MemoryPool defragmentation is modelled with real high_water/shrunk-size state in
+``formal/pool_lifecycle.py``; the former raw arithmetic defrag rows here were
+removed by the AUDIT_3 remediation. This module now covers only
+``device_mesh.cu:78-112`` initialize: CAS idempotence, device-count fallback and
+the one-time peer-matrix build. No stream/event creation API exists in
+device_mesh, so that is not modelled.
 Arithmetic/flags only.
 """
 
@@ -89,59 +86,8 @@ def display(s: State) -> dict[str, Any]:
 
 def defrag_checks() -> list[Check]:
     r: list[Check] = []
-    live = z3.Bool("allocations_live")
-    size_before, size_after = z3.Ints("block_size_before block_size_after")
-    r.append(
-        _check(
-            name="defrag is a no-op while any allocation is live",
-            kind="proof",
-            expected="unsat",
-            constraints=(live, size_after == size_before, size_after != size_before),
-            detail="memory_pool.cpp:352-367 live-allocation guard",
-            component=D1,
-        )
-    )
-    old_reclaimed = z3.Bool("old_reclaimed")
-    high_water, old_size = z3.Ints("high_water block_size")
-    r.append(
-        _check(
-            name="historical eb4937c: offset>0 loop never reclaimed",
-            kind="counterexample",
-            expected="sat",
-            constraints=(high_water > 0, high_water < old_size, old_reclaimed == z3.BoolVal(False)),
-            detail="memory_pool.cpp:370-391 old loop tested offset>0; fixed uses high_water",
-            component=D1,
-            trace=(
-                "block high_water=1000 < size=4096, offset rewound to 0",
-                "old defrag loop tested offset>0 -> never ran",
-                "fixed shrinks to high_water=1000",
-            ),
-            evidence="old reclaims nothing despite high_water 1000; fixed shrinks block",
-        )
-    )
-    used = z3.Int("used_size")
-    r.append(
-        _check(
-            name="shrunk block size equals high_water used bytes",
-            kind="proof",
-            expected="unsat",
-            constraints=(used >= 0, used <= old_size, z3.Int("new_size") == used, z3.Int("new_size") != used),
-            detail="memory_pool.cpp:378-389 block.size=used_size",
-            component=D1,
-        )
-    )
-    blocks = z3.Ints("block0 block1 block2")
-    total = blocks[0] + blocks[1] + blocks[2]
-    r.append(
-        _check(
-            name="total_available is recomputed from shrunken block sizes",
-            kind="proof",
-            expected="unsat",
-            constraints=(z3.And(*[b >= 0 for b in blocks]), total != blocks[0] + blocks[1] + blocks[2]),
-            detail="memory_pool.cpp:394-399 sum(size-offset), offset=0",
-            component=D1,
-        )
-    )
+    # Defragmentation is modelled as a real high_water/shrunk-size transition in
+    # pool_lifecycle.py; the former raw arithmetic rows here were removed.
     zero = concrete_path(build_mesh(), [("initialize", {})])
     r.append(
         run_check(

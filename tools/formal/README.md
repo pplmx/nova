@@ -1,7 +1,7 @@
 # Nova implicit-invariant bounded model checking
 
 This directory is a self-contained Z3 project that extracts implicit state-machine
-invariants from 47 real Nova runtime components, models each component as a
+invariants from 44 real Nova runtime components, models each component as a
 bounded transition system, and asks Z3 whether any execution up to a fixed depth
 violates the property.
 
@@ -33,17 +33,17 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-13, Linux x86_64):
 
 ```text
-251/251 bounded proofs passed
-73/73 known counterexamples reproduced
+232/232 bounded proofs passed
+59/59 known counterexamples reproduced
 80/80 reachability/witness checks passed
-9/9 arithmetic/formula constraints
+15/15 arithmetic/formula constraints
 33/33 sanity mutants reported SAT
-446/446 total checks, Result: PASS, exit 0
+419/419 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
 
-All 47 component families are real, in-tree code. Line numbers refer to the checkout
+All 44 component families are real, in-tree code. Line numbers refer to the checkout
 used for this prototype; re-check them if the sources move.
 
 ### 1. `nova::preemption::ShutdownCoordinator::extend_timeout`
@@ -408,7 +408,11 @@ never report an error or terminate; every block and every allocation has exactly
 one owner; move construction transfers every field and empties the source
 without releasing a block; move assignment releases the destination's blocks
 exactly once and then takes the source; self move assignment is a no-op; the
-destructor releases only the blocks the pool still owns.
+destructor releases only the blocks the pool still owns. The fixed defragment
+body tracks `high_water`: after allocate(1000)/deallocate/defragment the block's
+`size` and `real` become **1000**, `high_water` resets to 0 and
+`total_available` recomputes to **1000** (witness), matching
+`memory_pool.cpp:374-399`.
 
 Actual results:
 
@@ -429,20 +433,18 @@ Actual results:
   (counterexample, commit `637c020`, matching the measured numbers in the
   commit message);
 - witnesses: `clear`/`release_noexcept`/destructor release every block and zero
-  the counters even with a failing free; `defragment` does not reallocate the
-  empty block; a move transfers 3000 live bytes and the destination can
+  the counters even with a failing free; fixed `defragment` shrinks the
+  1000-byte used tail and recomputes `total_available=1000`; a move transfers
+  3000 live bytes and the destination can
   deallocate and release them; move assignment over a non-empty destination
   releases the old block exactly once; the moved-from destructor frees nothing.
 
-Model-level observation (not reproduced against the real pool): under the
-current guard and the deallocate rule that rewinds an offset only when a block
-becomes empty, the shrink loop in `defragment()` is unreachable -- no live
-allocation implies every offset is already zero, so the operation is a no-op.
-The documented "reclaim the unused tail" path only exists if a block can have
-`offset > 0` without live allocations, which the model proves cannot happen.
-The literal body also never updates `Block::size`; if that path were reached it
-would advertise capacity the replacement buffer does not have, so the guard is
-what keeps the stale-size defect unreachable.
+The fixed body uses `high_water`, not `offset > 0`: `offset` is zero after the
+allocation is released, so the old `offset > 0` loop was a no-op; the current
+body shrinks when `high_water < size`, copies the used prefix, sets
+`block.size = used_size`, and recomputes `total_available` (`memory_pool.cpp:374-399`).
+The pre-fix `buggy_defragment` variant retains the old offset-based body and
+stale `size`, and its historical trace is separate.
 
 ### 10. `cuda::memory::Buffer<T>` resize, move and release ownership
 
@@ -682,23 +684,17 @@ begin/end is not modelled beyond the zero-duration field.
 | `src/cuda/quantize/calibrator.cpp:271-337` | MSE search bound `max(range, magnitude)`; commit `88416d2`.                                                                                                                             |
 | `src/cuda/quantize/calibrator.cpp:339-438` | PerChannel shape/channel/extent validation and the inner-product overflow guard; commits `2f07ae6`, `afb9c34`; empty input rejected since `9b78f6d`.                                    |
 
-Proven with exact `Real` arithmetic plus the INT8 nearest-even model: the
-calibrated scale is positive and at least `1e-6`; the asymmetric zero point is
-finite and inside `[-127,127]`; a constant symmetric sample round-trips within
-half a step; in-range asymmetric data round-trips within `scale/2`; accepted
-percentiles are exactly in `(0,100]`; the inner extent product is checked
-against `INT_MAX`. Historical counterexamples: zero-range MSE had **no
-candidate** and left the `1.0f` initialiser (fixed bound max(0,magnitude)=3);
-percentiles **-10 and 150** were accepted (fixed rejects); `channel_dim=2` for a
-rank-2 shape read past the shape (fixed rejects); `{2,100000,100000}` multiplied
-to **20,000,000,000 > INT_MAX**; zero samples returned a plausible **0.00787**
-scale (fixed throws).
+The remaining four rows are **arithmetic/formula constraints**, not source
+transition proofs: scale is positive and at least `1e-6`; asymmetric zero point
+is finite and inside `[-127,127]`; a constant symmetric sample round-trips within
+half a step; in-range asymmetric data round-trips within `scale/2`. The
+histogram-percentile and inner-extent raw contradictions and all five literal
+historical rows (`88416d2`, `6ef1285`, `2f07ae6`, `afb9c34`, `9b78f6d`) were
+removed, not retained as old-code replays (AUDIT_3 C-01/C-02).
 
 Limitations: data is assumed finite (Z3 `Real` has no NaN/Inf); the histogram
-GPU kernel, `save_cache`/`load_cache` bytes and the actual float `std::round`/
-overflow behaviour are not modelled; empty-input and percentile/per-channel
-counterexamples are arithmetic reproductions of the cited commits, not executed
-C++.
+GPU kernel, `save_cache`/`load_cache` bytes and actual float rounding/overflow
+are not modelled; no calibrator history is claimed.
 
 ### 18. `cuda::performance::Autotuner` search and cache
 
@@ -710,24 +706,17 @@ C++.
 | `src/cuda/performance/autotuner.cpp:222-273`  | `AutotuneRegistry` register/get/clear with the same key shape.                                                                    |
 
 The search model is a four-candidate transcript with symbolic measured times:
-after four measurements `best_time` equals the minimum measured time, never the
-`FLT_MAX` sentinel, and never increases. The cache model has two keys and proves
-load-hit consistency, missing-key miss, overwrite without duplicate entries and
-clear. Witnesses: save key0=7 then load gives hit/value 7; load of an unsaved key
-is a miss; save 7 then save 9 loads 9; save+clear loads a miss. Historical
-counterexample: zero `measure_iterations` (or an empty candidate list) left old
-`best_time` at the **3.40282e+38** sentinel, while the fixed guard throws.
-Model-level observation, not a correctness defect: `block_sizes=[128,128]` and
-`grid_sizes=[64]` are measured **twice** for one distinct `(128,64)` pair; the
-code does not deduplicate candidate lists, but the best result is unaffected.
-Malformed cache field reproduction: old `std::stoi("abc")`/`("nan")` threw out of
-the constructor or kept a NaN timing; fixed parsing skips the field and keeps the
-256/64 defaults.
+after four measurements `best_time` equals the minimum measured time and never
+increases. `SENTINEL` is the exact `FLT_MAX` value
+(`340282346638528859811704183484516925440`), matching
+`std::numeric_limits<float>::max()`; the measure guard and "never FLT_MAX" proof
+use that constant. The cache model has two keys and proves load-hit consistency,
+missing-key miss, overwrite without duplicate entries and clear; witnesses cover
+save/load/clear. The former zero-measurement, duplicate-candidate and
+malformed-cache rows were literal examples and were removed (AUDIT_3 A-01/A-02).
 
 Limitations: four candidates and two keys, exact `Real`/`Int` arithmetic (no
-float timing or CUDA events), no actual GPU measurement, no cache-file string
-parsing beyond the abstracted malformed-field counterexample, and no timing
-synchronisation/threading model.
+float timing or CUDA events), no actual GPU measurement or cache-file parsing.
 
 ### 19. checkpoint manifest / tensor-payload encode-decode
 
@@ -889,16 +878,18 @@ IO are not modelled.
 Sources: [bandwidth_tracker.cpp](/workspace/nova/src/observability/bandwidth_tracker.cpp#L52-L199),
 [kernel_stats.cpp](/workspace/nova/src/observability/kernel_stats.cpp#L11-L82).
 
-KernelStats is a small state machine over invocations/total/min/max/avg:
-proved `min <= avg <= max`, `total = avg*invocations`, non-negative
-counters/blocks, launch-only/unknown-name records have min=0, and zero-duration
-samples are included (avg 5 for samples 0 and 10 us). Bandwidth checks prove
-non-negative GB/s for positive elapsed and the DDR factor-2 peak formula.
-Historical: unknown/untimed stats leaked **DBL_MAX 1.797e308** as min (fixed 0,
-commits `729129b`/`1ca9c00`); missing DDR factor halved peak bandwidth (commit
-`cb4b7d1`). Model-level finding: a zero elapsed time divides by zero in the
-bandwidth formula and is unguarded. Limits: counters are Real/Int arithmetic,
-not CUDA events; occupancy API and actual transfers are not modelled.
+KernelStats is a state machine over invocations/total/min/max/avg: proved
+`min <= avg <= max`, `total = avg*invocations`, non-negative counters/blocks,
+and the zero-duration + untimed-launch witness (samples 0/10 us plus a launch:
+inv=2, total=10, min=0, max=10, avg=5, blocks=9). The bandwidth rows that remain
+are **arithmetic/formula constraints**: non-negative GB/s for positive elapsed and
+directional peak estimates `0.9/0.95` of peak. The untimed-sentinel proof, DDR
+factor proof and historical DBL_MAX/cb4b7d1/zero-elapsed literals were removed
+(AUDIT_3 O-01/O-02).
+
+Limits: counters are Real/Int arithmetic, not CUDA events; occupancy API and
+actual transfers are not modelled; zero-elapsed division and `size_t`/float
+details are documented limitations, not proved.
 
 ### 26. distributed ring attention shard/step arithmetic
 
@@ -954,9 +945,12 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [nccl_context.h](/workspace/nova/include/cuda/nccl/nccl_context.h), [nccl_context.cpp](/workspace/nova/src/cuda/nccl/nccl_context.cpp). Proved successful initialize sets initialized, failed initialize stays uninitialized, shutdown clears initialized/rank, and rank is -1 or in [0,8). Limits: flags/rank arithmetic, not NCCL communicator creation or failure cleanup.
 
-### 35. MemoryPool defragmentation
+### 35. MemoryPool defragmentation (moved)
 
-[memory_pool.cpp](/workspace/nova/src/memory/memory_pool.cpp#L349-L400). Proved defrag is a no-op while allocations are live, shrunken block size equals high_water, and total_available is recomputed from block sizes. Historical: the old `offset>0` loop never reclaimed despite high_water (`eb4937c`/`19f0481`); fixed uses high_water. Limits: block-size arithmetic, not cudaMalloc/memcpy or pointer stability across live allocations.
+The defragmentation model now lives in `formal/pool_lifecycle.py` (section 9),
+where `high_water`, shrunken `block.size` and `total_available` are real state.
+The separate raw arithmetic defrag rows in `memory_defrag_mesh.py` were removed
+(AUDIT_3 M-01); that module retains only the DeviceMesh init lifecycle.
 
 ### 36. DeviceMesh init lifecycle
 
@@ -994,13 +988,9 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [memory_optimizer.cpp](/workspace/nova/src/cuda/memory_opt/memory_optimizer.cpp#L39-L131). A transition system over original/compressed totals: copy writes exactly input, codec writes its reported compressed size (no `compressed <= input` assumption), refusal writes 0 and counts original bytes but leaves the previous ratio unchanged because `record()` is not called; witnesses cover both success ratio 8/6 = 4/3 and refusal keeping ratio 1. Limits: counts only, not zstd codec error fallback, checkpoint IO or float buffers; a build without a backend has ratio 1.0.
 
-### 45. BeamSearch config/stopping
-
-[beam_search.cpp](/workspace/nova/src/cuda/inference/beam_search.cpp#L359-L446), [beam_search.h](/workspace/nova/include/cuda/inference/beam_search.h#L20-L48). Proved live hypotheses never exceed max_beams, decode iterations are max_length-prompt_length, and finished beams/KV forks stay within budget. Historical: max_beams=0 returned an empty result as if search ran; fixed validates >=1. Limits: counts/arithmetic, not logits or block-manager fork side effects.
-
-### 46. TopK/TopP sampling bounds
-
-[beam_search.cpp](/workspace/nova/src/cuda/inference/beam_search.cpp#L15-L160). Proved effective top-k is 1..vocab, top_p accepts exactly (0,1], and top_p=1 keeps all k while p<1 keeps a prefix. Historical: temperature=0 divided logits by zero/NaN; fixed requires positive. Limits: truncation arithmetic, not RNG/softmax numerics or tie handling.
+The former BeamSearch/TopK/TopP model was removed: its rows were definitional
+arithmetic, not beam/top-k transitions (AUDIT_3 B-01). It is not counted as a
+proof or a component.
 
 ## How the queries work
 
@@ -1062,12 +1052,12 @@ Summary from `uv run python verify.py`:
 
 | category                               | passed  | result             |
 | -------------------------------------- | ------- | ------------------ |
-| bounded safety proofs (UNSAT expected) | 251/251 | all unsat          |
-| known counterexamples (SAT expected)   | 73/73   | all sat            |
+| bounded safety proofs (UNSAT expected) | 232/232 | all unsat          |
+| known counterexamples (SAT expected)   | 59/59   | all sat            |
 | reachability / witness checks          | 80/80   | expected verdicts  |
-| arithmetic/formula constraints         | 9/9     | formula-level only |
+| arithmetic/formula constraints         | 15/15   | formula-level only |
 | sanity mutants (SAT expected)          | 33/33   | all sat            |
-| total                                  | 446/446 | exit 0             |
+| total                                  | 419/419 | exit 0             |
 
 Known counterexamples and their actual numbers:
 
@@ -1084,7 +1074,7 @@ Known counterexamples and their actual numbers:
 | memory/kvcache         | historical prefix-off double free | `allocated_blocks = -2`, `free_blocks = 6 > total_blocks = 4`, held = 2                                                                         |
 | memory/kvcache         | historical fork-free              | after `free_fork`: `in_use_b = false` while source still holds B; final `allocated = -1`, B pushed twice                                        |
 | memory/kvcache         | old fragmentation scan            | layout used/free/free/used: correct largest free run 32 tokens, old reported 16 tokens                                                          |
-The former retry/checkpoint/comm/int8/FFT historical rows were arithmetic literals or model-guard tautologies, not old-code replays; they were removed from the suite (see AUDIT_2 dispositions in the sections above).
+The former retry/checkpoint/comm/int8/FFT/beam/calibrator/observability historical rows were arithmetic literals, model-guard tautologies or initial-state assertions, not old-code replays; they were removed from the suite (see the remediation notes above).
 | inference/sched        | old static batching               | add two requests then compose: batch = 0, pending = 2 (commit `7f300e6`)                                                                        |
 | inference/sched        | old token progression             | 3-token sequence after three calls: actual = 0, reported = 1, status Running (commit `30dac2e`)                                                 |
 | inference/block        | old slot double-booking           | create slots 0/1, free slot 0, create again -> seq1 and seq2 both slot 1 (commit `db6f447`)                                                     |
@@ -1108,14 +1098,6 @@ The former retry/checkpoint/comm/int8/FFT historical rows were arithmetic litera
 | nccl/topology          | historical open NCCL group        | no-NCCL execute: old depth 1 and executed=true after the early return; fixed depth 0 (nccl_group.cpp:15-33)                                     |
 | observability/timeline | historical E records              | two nested pairs: old events=2, B=0, E=2, X=0; fixed X=2 (commit `185ce21`)                                                                     |
 | observability/timeline | historical zero-duration          | record_event(dur=0) then export: old omits `dur`; fixed writes dur=0 (commit `4b75ac7`)                                                         |
-| quantize/calib         | historical MSE zero-range         | range 0, constant 3: old search had no candidate and kept best_scale 1.0f; fixed bound max(0,3)=3 (commit `88416d2`)                            |
-| quantize/calib         | historical percentile bounds      | percentiles -10 and 150 were accepted; fixed rejects both at construction (commit `6ef1285`)                                                    |
-| quantize/calib         | historical channel_dim OOB        | rank 2 with channel_dim 2 read past shape; fixed checks 0 <= channel_dim < rank (commit `2f07ae6`)                                              |
-| quantize/calib         | historical inner overflow         | {2,100000,100000}: inner product 20,000,000,000 > INT_MAX, narrowed int stride; fixed throws (commit `afb9c34`)                                 |
-| quantize/calib         | historical empty input            | 0 samples: old returned a plausible scale 0.00787; fixed throws (commit `9b78f6d`)                                                              |
-| autotuner              | historical FLT_MAX sentinel       | measure_iterations=0 / empty candidates: old best_time stayed 3.40282e+38; fixed guard throws                                                   |
-| autotuner              | model-level duplicate candidate   | block_sizes [128,128], grid_sizes [64]: two visits for one distinct pair; not deduplicated, best result unaffected                              |
-| autotuner              | historical damaged cache          | block_size=abc / time_ms=nan: old constructor threw / kept NaN; fixed skips fields and keeps 256/64 (commit `d8740c4`)                          |
 | graph/bfs+pr           | historical one-level BFS          | K=path 0->1->2->3: old level=1, visited=2, dist2/dist3=-1; fixed level=3, visited=4 (commit `2befaba`)                                          |
 | graph/bfs+pr           | historical PageRank validation    | damping=1, tolerance=0, max_iterations=0 accepted; fixed throws (commit `410385f`)                                                              |
 | graph/bfs+pr           | historical delta-vs-itself        | old `compute_pagerank_delta(ranks,ranks)` returned 0 and converged in 1 iteration regardless of graph (commit `2befaba`)                        |
@@ -1130,9 +1112,6 @@ The former retry/checkpoint/comm/int8/FFT historical rows were arithmetic litera
 | optimizer              | historical double bias correction | beta1=0.9 step1: correct factor 0.1, old squared 0.01; old first step 0.968377 vs textbook 0.9 (commit `a56a31d`)                               |
 | optimizer              | historical stale moment tail      | capacity=8, restore n=4 overwrote half and left a stale tail; fixed throws (optimizers.cpp:133-137)                                             |
 | optimizer              | historical resume step            | checkpoint after step 10 resumed at 10 instead of 11; step counter is not stored and the last bias exponent repeats                             |
-| observability/stats    | historical DBL_MAX sentinel       | unknown/untimed kernel min_time_us=1.797e308 beside zero samples; fixed min 0 (`729129b`/`1ca9c00`)                                             |
-| observability/stats    | model-level zero duration         | positive bytes with elapsed_ms=0 divides by zero in the bandwidth formula; unguarded                                                            |
-| observability/stats    | historical DDR factor             | peak omitted the x2 DDR factor, reporting 968.5 instead of 2039 GB/s on A100; fixed doubles peak (`cb4b7d1`)                                    |
 | distributed/ring       | historical empty shard/NaN        | local_seq=0 launched a zero grid and running_l=0 finalized by 1/0 -> NaN; fixed skips both (`9f3506e`)                                          |
 | quantize/activation    | historical empty grid             | n=0 launched a zero-sized grid (invalid configuration); fixed returns before launch                                                             |
 Full result table (the same rows printed by `verify.py`):
@@ -1304,7 +1283,7 @@ Full result table (the same rows printed by `verify.py`):
 | memory/lifecycle           | one owner per block and one owner per allocation                                                   | proof          | unsat    | unsat  | PASS   |
 | memory/lifecycle           | clear witness: one block, 3000 live bytes, all counters reset                                      | witness        | sat      | sat    | PASS   |
 | memory/lifecycle           | release_noexcept witness: a failing cudaFree still releases every block                            | witness        | sat      | sat    | PASS   |
-| memory/lifecycle           | defragment witness: with nothing live it does not reallocate the empty block                       | witness        | sat      | sat    | PASS   |
+| memory/lifecycle           | defragment witness: shrinks 1000-byte high_water tail, size/total=1000                             | witness        | sat      | sat    | PASS   |
 | memory/lifecycle           | destructor witness: a failing cudaFree in teardown does not terminate                              | witness        | sat      | sat    | PASS   |
 | memory/lifecycle           | historical defragment bug: stale pointer and 4096 phantom free bytes in a 1000-byte block          | counterexample | sat      | sat    | PASS   |
 | memory/lifecycle           | historical clear bug: the first failing cudaFree leaks the rest and keeps the counters             | counterexample | sat      | sat    | PASS   |
@@ -1417,35 +1396,17 @@ Full result table (the same rows printed by `verify.py`):
 | observability/timeline     | clear restores the real process id                                                                 | witness        | sat      | sat    | PASS   |
 | observability/timeline     | sanity: old clear keeps the overridden pid                                                         | sanity         | sat      | sat    | PASS   |
 | observability/timeline     | sanity: old clear violates the reset invariant                                                     | sanity         | sat      | sat    | PASS   |
-| quantize/calib             | calibration scale is positive and at least 1e-6                                                    | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | asymmetric zero point is finite and inside the int8 grid                                           | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | constant symmetric sample round-trips within half a step                                           | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | asymmetric calibration round-trips within half a scale                                             | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | historical 88416d2: zero-range MSE search runs no candidate                                        | counterexample | sat      | sat    | PASS   |
-| quantize/calib             | histogram percentile is accepted exactly in (0,100]                                                | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | historical percentile validation bug: -10 and 150 accepted                                         | counterexample | sat      | sat    | PASS   |
-| quantize/calib             | historical 2f07ae6: channel_dim 2 accepted for rank 2                                              | counterexample | sat      | sat    | PASS   |
-| quantize/calib             | inner extent product is checked against INT_MAX                                                    | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | historical afb9c34: 2x100000x100000 overflows the int stride                                       | counterexample | sat      | sat    | PASS   |
-| quantize/calib             | historical 9b78f6d: empty input was accepted                                                       | counterexample | sat      | sat    | PASS   |
+| quantize/calib             | calibration scale is positive and at least 1e-6                                                    | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/calib             | asymmetric zero point is finite and inside the int8 grid                                           | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/calib             | constant symmetric sample round-trips within half a step                                           | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/calib             | asymmetric calibration round-trips within half a scale                                             | arithmetic     | unsat    | unsat  | PASS   |
 | autotuner                  | search best is the minimum measured time, never FLT_MAX                                            | proof          | unsat    | unsat  | PASS   |
 | autotuner                  | best time never increases from a measurement                                                       | proof          | unsat    | unsat  | PASS   |
-| autotuner                  | historical: zero measurements returned the FLT_MAX sentinel                                        | counterexample | sat      | sat    | PASS   |
-| autotuner                  | model-level: duplicate candidate pairs are measured twice                                          | counterexample | sat      | sat    | PASS   |
 | autotuner                  | cache load hits exactly when the key was saved                                                     | proof          | unsat    | unsat  | PASS   |
 | autotuner                  | cache witness: saved value loads back                                                              | witness        | sat      | sat    | PASS   |
 | autotuner                  | cache witness: missing key is a miss                                                               | witness        | sat      | sat    | PASS   |
 | autotuner                  | cache witness: overwrite keeps one entry with the new value                                        | witness        | sat      | sat    | PASS   |
 | autotuner                  | cache clear removes every entry                                                                    | witness        | sat      | sat    | PASS   |
-| autotuner                  | historical d8740c4: malformed cache field threw from constructor                                   | counterexample | sat      | sat    | PASS   |
-| inference/sampling         | effective top-k is at most vocab_size and at least 1                                               | proof          | unsat    | unsat  | PASS   |
-| inference/sampling         | top_p accepts exactly (0,1]                                                                        | proof          | unsat    | unsat  | PASS   |
-| inference/sampling         | historical temperature=0 made probabilities NaN                                                    | counterexample | sat      | sat    | PASS   |
-| inference/sampling         | top_p=1 keeps all k candidates; p<1 keeps a prefix                                                 | proof          | unsat    | unsat  | PASS   |
-| inference/beam             | live hypothesis count never exceeds max_beams                                                      | proof          | unsat    | unsat  | PASS   |
-| inference/beam             | decode iterations are max_length-prompt_length                                                     | proof          | unsat    | unsat  | PASS   |
-| inference/beam             | historical max_beams=0 returned an empty successful search                                         | counterexample | sat      | sat    | PASS   |
-| inference/beam             | finished beams and KV forks stay within beam budget                                                | proof          | unsat    | unsat  | PASS   |
 | checkpoint                 | successful decode never leaves the declared payload                                                | proof          | unsat    | unsat  | PASS   |
 | checkpoint                 | prefix mismatch sets the decoder error state                                                       | witness        | sat      | sat    | PASS   |
 | checkpoint                 | truncated tensor transitions into the error state                                                  | witness        | sat      | sat    | PASS   |
@@ -1492,10 +1453,6 @@ Full result table (the same rows printed by `verify.py`):
 | production/graph-exec      | sanity: old capture end leaks a graph                                                              | sanity         | sat      | sat    | PASS   |
 | production/graph-exec      | sanity: historical recapture state breaks the end-capture invariant                                | sanity         | sat      | sat    | PASS   |
 | production/graph-exec      | sanity: old parameter path breaks MAX_PARAMS                                                       | sanity         | sat      | sat    | PASS   |
-| memory/defrag              | defrag is a no-op while any allocation is live                                                     | proof          | unsat    | unsat  | PASS   |
-| memory/defrag              | historical eb4937c: offset>0 loop never reclaimed                                                  | counterexample | sat      | sat    | PASS   |
-| memory/defrag              | shrunk block size equals high_water used bytes                                                     | proof          | unsat    | unsat  | PASS   |
-| memory/defrag              | total_available is recomputed from shrunken block sizes                                            | proof          | unsat    | unsat  | PASS   |
 | mesh/lifecycle             | first initialize sets initialized and count                                                        | witness        | sat      | sat    | PASS   |
 | mesh/lifecycle             | initialize is idempotent (runs at most once)                                                       | proof          | unsat    | unsat  | PASS   |
 | mesh/lifecycle             | initialized device count is at least one                                                           | proof          | unsat    | unsat  | PASS   |
@@ -1559,13 +1516,8 @@ Full result table (the same rows printed by `verify.py`):
 | optimizer                  | moment witness: step grows, copy exact, zero-size reset, larger grow                               | witness        | sat      | sat    | PASS   |
 | observability/stats        | kernel stats: min <= avg <= max and total = avg * invocations                                      | proof          | unsat    | unsat  | PASS   |
 | observability/stats        | kernel stats witness: zero duration then 10us                                                      | witness        | sat      | sat    | PASS   |
-| observability/stats        | historical 729129b/1ca9c00: unknown/untimed kernel leaked DBL_MAX                                  | counterexample | sat      | sat    | PASS   |
-| observability/stats        | an untimed launch-only entry has no duration                                                       | proof          | unsat    | unsat  | PASS   |
-| observability/stats        | non-zero transfer duration gives a non-negative GB/s rate                                          | proof          | unsat    | unsat  | PASS   |
-| observability/stats        | model-level: zero elapsed gives a non-finite bandwidth                                             | counterexample | sat      | sat    | PASS   |
-| observability/stats        | DDR double-pumping factor doubles the theoretical peak                                             | proof          | unsat    | unsat  | PASS   |
-| observability/stats        | historical cb4b7d1: omitting the DDR factor halved peak bandwidth                                  | counterexample | sat      | sat    | PASS   |
-| observability/stats        | directional peak estimates are non-negative and d2d >= h2d                                         | proof          | unsat    | unsat  | PASS   |
+| observability/stats        | formula: non-zero transfer duration gives a non-negative GB/s rate                                 | arithmetic     | unsat    | unsat  | PASS   |
+| observability/stats        | formula: directional peak estimates are non-negative and d2d >= h2d                                | arithmetic     | unsat    | unsat  | PASS   |
 | distributed/ring           | empty shard has zero blocks; non-empty shard at least one                                          | proof          | unsat    | unsat  | PASS   |
 | distributed/ring           | block grid covers every local query row                                                            | proof          | unsat    | unsat  | PASS   |
 | distributed/ring           | historical 9f3506e: empty-shard init launched a zero grid                                          | counterexample | sat      | sat    | PASS   |
@@ -1687,9 +1639,10 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   regression test: `8704f06` (KV free), `a9999f2` (E5M2), `f37d3cc`
   (GraphExecutor), `eb4937c` (defragment), `9cb64ae` (destructor/clear),
   `637c020` (move counters), `1482b8a` (Buffer::resize) and `70df2f2`
-  (release documentation). The "defragment is a no-op in reachable states"
-  observation and the unguarded self-move counterexamples remain model-level;
-  they were not reproduced by executing the real classes. The KVCache `free()`
+  (release documentation). The fixed pool defragment model now shrinks the
+  `high_water` tail (1000 -> size/total 1000), so the earlier "defragment is a
+  no-op in reachable states" observation is retired; the unguarded self-move
+  counterexamples remain model-level. The KVCache `free()`
   ordering issues are not covered by the current tests (the prefix-sharing tests call
   `merge_prefix_blocks()` directly), so they should be reproduced with the real
   allocator before being treated as live production defects.
@@ -1843,7 +1796,6 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/nccl_importance.py`     | importance-ordered eviction and NcclContext lifecycle                                                                                  |
 | `formal/production_async.py`    | production error injection/health/pressure and PinnedMemory lifecycle                                                                  |
 | `formal/cublas_priority.py`     | CublasContext handle and PriorityStreamPool lifecycle                                                                                  |
-| `formal/beam_sampling.py`       | beam stopping/counts and top-k/top-p bounds                                                                                            |
 | `formal/memory_opt.py`          | GradientAccumulator and CheckpointCompressor transition models                                                                         |
 | `formal/metrics_health.py`      | memory-metrics snapshot and health-threshold transition models                                                                         |
 | `formal/multinode_cache.py`     | MultiNode config/failure cleanup and StreamingCache prefetch queue                                                                     |

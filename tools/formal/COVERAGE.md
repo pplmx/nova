@@ -16,12 +16,12 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 
 | status                                               | count | meaning                                                                                    |
 | ---------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------ |
-| modelled (bounded subset)                            | 39    | exact class has a bounded model below                                                      |
+| modelled (bounded subset)                            | 36    | exact class has a bounded model below                                                      |
 | partial (same module, class not separately modelled) | 122   | same translation unit/module has a bounded model, this definition is not separately proved |
-| not modelled                                         | 352   | no bounded model; concrete reason in table                                                 |
+| not modelled                                         | 355   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 35 modules, **446/446 checks** — 251 bounded proofs, 73 known counterexamples, 80 witnesses/reachability checks, 9 arithmetic/formula constraints, 33 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 34 modules, **419/419 checks** — 232 bounded proofs, 59 known counterexamples, 80 witnesses/reachability checks, 15 arithmetic/formula constraints, 33 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
@@ -46,22 +46,21 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `pipeline`            | `formal/pipeline.py`            | 13    | 6      | 5               | 2                      | 0          | 0      |
 | `nccl_topology`       | `formal/nccl_topology.py`       | 17    | 10     | 4               | 2                      | 0          | 1      |
 | `timeline`            | `formal/timeline.py`            | 12    | 5      | 2               | 3                      | 0          | 2      |
-| `calibrator`          | `formal/calibrator.py`          | 11    | 6      | 5               | 0                      | 0          | 0      |
-| `autotuner`           | `formal/autotuner.py`           | 10    | 3      | 3               | 4                      | 0          | 0      |
-| `beam_sampling`       | `formal/beam_sampling.py`       | 8     | 6      | 2               | 0                      | 0          | 0      |
+| `calibrator`          | `formal/calibrator.py`          | 4     | 0      | 0               | 0                      | 4          | 0      |
+| `autotuner`           | `formal/autotuner.py`           | 7     | 3      | 0               | 4                      | 0          | 0      |
 | `checkpoint`          | `formal/checkpoint.py`          | 5     | 1      | 0               | 4                      | 0          | 0      |
 | `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0          | 0      |
 | `graph`               | `formal/graph.py`               | 11    | 5      | 4               | 2                      | 0          | 0      |
 | `comm_recovery`       | `formal/comm_recovery.py`       | 11    | 7      | 0               | 2                      | 2          | 0      |
 | `graph_executor`      | `formal/graph_executor.py`      | 12    | 5      | 3               | 1                      | 0          | 3      |
-| `memory_defrag_mesh`  | `formal/memory_defrag_mesh.py`  | 8     | 6      | 1               | 1                      | 0          | 0      |
+| `memory_defrag_mesh`  | `formal/memory_defrag_mesh.py`  | 4     | 3      | 0               | 1                      | 0          | 0      |
 | `memory_error`        | `formal/memory_error.py`        | 10    | 6      | 3               | 1                      | 0          | 0      |
 | `memory_opt`          | `formal/memory_opt.py`          | 11    | 6      | 1               | 4                      | 0          | 0      |
 | `metrics_health`      | `formal/metrics_health.py`      | 8     | 4      | 1               | 3                      | 0          | 0      |
 | `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0          | 0      |
 | `mesh_timeline`       | `formal/mesh_timeline.py`       | 9     | 8      | 0               | 1                      | 0          | 0      |
 | `optimizer`           | `formal/optimizer.py`           | 10    | 5      | 4               | 1                      | 0          | 0      |
-| `observability`       | `formal/observability.py`       | 9     | 5      | 3               | 1                      | 0          | 0      |
+| `observability`       | `formal/observability.py`       | 4     | 1      | 0               | 1                      | 2          | 0      |
 | `ring_attention`      | `formal/ring_attention.py`      | 8     | 5      | 2               | 1                      | 0          | 0      |
 | `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2                      | 0          | 0      |
 
@@ -204,11 +203,11 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/graph/pagerank.h:11`                            | `PageRankResult`                   | modelled (bounded subset)                            | graph (bounded model)                                               |
 | `include/cuda/graph/pagerank.h:84`                            | `PageRankOptions`                  | partial (same module, class not separately modelled) | graph                                                               |
 | `include/cuda/inference/beam_search.h:38`                     | `BeamSearchConfig`                 | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
+| `include/cuda/inference/beam_search.h:77`                     | `TopKSampler`                      | not modelled                                         | arithmetic-only model removed; no top-k transition (AUDIT_3)        |
+| `include/cuda/inference/beam_search.h:104`                    | `TopPSampler`                      | not modelled                                         | arithmetic-only model removed; no top-p transition (AUDIT_3)        |
+| `include/cuda/inference/beam_search.h:131`                    | `BeamSearchManager`                | not modelled                                         | arithmetic-only model removed; no beam transition (AUDIT_3)         |
 | `include/cuda/inference/beam_search.h:52`                     | `BeamHypothesis`                   | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/inference/beam_search.h:63`                     | `BeamSearchTraceEntry`             | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
-| `include/cuda/inference/beam_search.h:77`                     | `TopKSampler`                      | modelled (bounded subset)                            | inference/sampling (bounded model)                                  |
-| `include/cuda/inference/beam_search.h:104`                    | `TopPSampler`                      | modelled (bounded subset)                            | inference/sampling (bounded model)                                  |
-| `include/cuda/inference/beam_search.h:131`                    | `BeamSearchManager`                | modelled (bounded subset)                            | inference/beam (bounded model)                                      |
 | `include/cuda/inference/beam_search.h:176`                    | `TraceStats`                       | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/inference/block_manager.h:16`                   | `Sequence`                         | partial (same module, class not separately modelled) | inference_block                                                     |
 | `include/cuda/inference/block_manager.h:30`                   | `BlockManagerConfig`               | partial (same module, class not separately modelled) | inference_block                                                     |
@@ -683,6 +682,16 @@ High-risk fake-proof rows were removed or rewritten:
 - timeout/ownership: negative timeout, cancellation, empty release, count-0 constructor and reset-from-live/arbitrary-pointer paths are explicit README limitations; qualifying proof names added.
 - comm_recovery/int8_quant: historical literal rows removed; comm delay and INT8 formula rows are classified as arithmetic constraints, not source proofs.
 - Counts regenerated: 446 checks, 251 proofs, 73 counterexamples, 80 witnesses/reachability, 9 arithmetic constraints, 33 sanity.
+
+## Round 30 AUDIT_3 remediation
+
+- pool_lifecycle: fixed defragment now tracks `high_water`, sets `size=real=high_water`, resets high, recomputes total; idle witness expects 1000, not BLOCK_SIZE. Historical buggy variant remains separate.
+- beam_sampling: removed entirely; all rows were definitional. Its 3 classes are back to not modelled.
+- calibrator: histogram/inner raw contradictions and all five literal histories removed; four formula rows remain as arithmetic.
+- memory_defrag_mesh: defrag raw rows removed; only DeviceMesh init transitions remain (4 checks).
+- observability: untimed/DDR definitional proofs and historical literals removed; kernel-stats transition proof/witness plus two formula rows remain.
+- autotuner: SENTINEL is exact FLT_MAX; zero-measurement/duplicate/malformed-cache literals removed.
+- Counts: 419 checks, 232 proofs, 59 counterexamples, 80 witnesses, 15 arithmetic, 33 sanity, 44 components; 34 modules.
 
 ## Highest-value next candidates
 

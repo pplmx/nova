@@ -20,9 +20,9 @@ symbolic measured time, updates the best only when strictly smaller, and after
 four steps the best must equal the minimum measured time (never the FLT_MAX
 sentinel).  The cache model tracks two symbolic keys and proves save->load
 consistency, overwrite (no duplicate entries), missing-key behaviour and clear.
-Candidate-list deduplication is not present in the code: the model records the
-observation that duplicate (block,grid) pairs are measured once per position;
-this is labelled model-level and is not a correctness defect.
+The sentinel is the exact FLT_MAX value. Literal history/duplicate/malformed
+cache rows were removed by the AUDIT_3 remediation; search and cache transitions
+remain.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from formal.bmc import (
 
 DESCRIPTION = "performance/Autotuner"
 CANDIDATES = 4
-SENTINEL = z3.RealVal(10**30)
+SENTINEL = z3.RealVal("340282346638528859811704183484516925440")  # FLT_MAX
 PROOF_DEPTH = CANDIDATES
 
 SEARCH_LAST_NONE = 0
@@ -329,45 +329,6 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical masked sentinel: empty candidate list / zero measurements.
-    results.append(
-        _check(
-            name="historical: zero measurements returned the FLT_MAX sentinel",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                z3.IntVal(0) == 0,
-                z3.RealVal(10**30) == SENTINEL,
-                z3.IntVal(0) <= 0,
-            ),
-            detail="autotuner.h:54-59: old code left best_time at FLT_MAX when the loop did not run",
-            trace=(
-                "measure_iterations = 0",
-                "old avg loop never entered; best_time stayed FLT_MAX",
-                "fixed tune_internal throws before the search",
-            ),
-            evidence="old best_time = 3.40282e+38 (FLT_MAX); fixed rejects measure_iterations=0",
-        )
-    )
-    results.append(
-        _check(
-            name="model-level: duplicate candidate pairs are measured twice",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                z3.IntVal(2) * z3.IntVal(1) > z3.IntVal(1),
-                z3.IntVal(128) == z3.IntVal(128),
-            ),
-            detail="autotuner.h:70-74: no deduplication of block_sizes/grid_sizes",
-            trace=(
-                "block_sizes = [128,128], grid_sizes = [64]",
-                "two visits to (128,64); best result unaffected",
-                "model-level observation, not a correctness defect",
-            ),
-            evidence="2 visits for 1 distinct (block,grid) pair",
-        )
-    )
-
     cache_path = symbolic_path(build_cache_system(), 5)
     for name, invariant, detail in [
         ("cache load hits exactly when the key was saved", _inv_cache, "autotuner.cpp:155-165,190-216"),
@@ -467,24 +428,4 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical d8740c4: damaged cache fields threw out of the constructor.
-    results.append(
-        _check(
-            name="historical d8740c4: malformed cache field threw from constructor",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                z3.IntVal(256) == 256,
-                z3.IntVal(64) == 64,
-                z3.BoolVal(True),
-            ),
-            detail="autotuner.cpp:100-135: old std::stoi/std::stof parsing threw; fixed keeps defaults",
-            trace=(
-                "cache line block_size=abc / time_ms=nan",
-                "old constructor threw std::invalid_argument / kept NaN timing",
-                "fixed skips the field and keeps defaults 256/64",
-            ),
-            evidence="old parse failure escaped the constructor; fixed keeps 256/64 defaults",
-        )
-    )
     return results

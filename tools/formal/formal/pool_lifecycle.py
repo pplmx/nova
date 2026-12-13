@@ -98,6 +98,7 @@ LAST_SELF_MOVE = 11
 LAST_SET_THROW = 12
 LAST_DESTROY_A = 13
 LAST_DESTROY_B = 14
+LAST_DEFRAGMENT_IDLE = 15
 
 LIFECYCLE_VARIANT = Literal["fixed", "buggy_defragment", "buggy_clear", "buggy_destructor"]
 MOVE_VARIANT = Literal["fixed", "buggy_move", "buggy_self_move"]
@@ -112,6 +113,8 @@ LIFECYCLE_CORE_INTS = (
     "real1",
     "offset0",
     "offset1",
+    "high0",
+    "high1",
     "gen0",
     "gen1",
     "sblock0",
@@ -163,6 +166,10 @@ def _real_at(state: State, block: Any) -> Any:
 
 def _offset_at(state: State, block: Any) -> Any:
     return _int_at(state, "offset", block)
+
+
+def _high_at(state: State, block: Any) -> Any:
+    return z3.If(block == 0, state["high0"], state["high1"])
 
 
 def _gen_at(state: State, block: Any) -> Any:
@@ -231,6 +238,8 @@ def _zero_lifecycle_updates(state: State, *, last: int) -> dict[str, Any]:
         "real1": z3.IntVal(0),
         "offset0": z3.IntVal(0),
         "offset1": z3.IntVal(0),
+        "high0": z3.IntVal(0),
+        "high1": z3.IntVal(0),
         "gen0": z3.IntVal(0),
         "gen1": z3.IntVal(0),
         "act0": z3.BoolVal(False),
@@ -261,6 +270,8 @@ def build_lifecycle_system(variant: LIFECYCLE_VARIANT = "fixed") -> TransitionSy
         "real1": z3.IntVal(0),
         "offset0": z3.IntVal(0),
         "offset1": z3.IntVal(0),
+        "high0": z3.IntVal(0),
+        "high1": z3.IntVal(0),
         "gen0": z3.IntVal(0),
         "gen1": z3.IntVal(0),
         "act0": z3.BoolVal(False),
@@ -326,10 +337,16 @@ def build_lifecycle_system(variant: LIFECYCLE_VARIANT = "fixed") -> TransitionSy
                 updates[f"size{block_index}"] = z3.If(selected, z3.IntVal(BLOCK_SIZE), state[f"size{block_index}"])
                 updates[f"real{block_index}"] = z3.If(selected, z3.IntVal(BLOCK_SIZE), state[f"real{block_index}"])
                 updates[f"gen{block_index}"] = z3.If(selected, z3.IntVal(0), state[f"gen{block_index}"])
+                new_offset = _offset_at(state, block_index) + nbytes
                 updates[f"offset{block_index}"] = z3.If(
                     block == block_index,
-                    _offset_at(state, block_index) + nbytes,
+                    new_offset,
                     state[f"offset{block_index}"],
+                )
+                updates[f"high{block_index}"] = z3.If(
+                    block == block_index,
+                    z3.If(_high_at(state, block_index) > new_offset, _high_at(state, block_index), new_offset),
+                    state[f"high{block_index}"],
                 )
             return successor(state, **updates)
 
@@ -414,32 +431,39 @@ def build_lifecycle_system(variant: LIFECYCLE_VARIANT = "fixed") -> TransitionSy
 
     system.add_action("deallocate_miss", miss)
 
-    def defragment_body(state: State) -> dict[str, Any]:
+    def defragment_body(state: State, last: int = LAST_DEFRAGMENT) -> dict[str, Any]:
         updates: dict[str, Any] = {}
         new_offset: dict[int, Any] = {}
         for block_index in range(MAX_BLOCKS):
-            reallocated = z3.And(state["blocks"] > block_index, state[f"offset{block_index}"] > 0)
-            new_offset[block_index] = z3.If(reallocated, z3.IntVal(0), state[f"offset{block_index}"])
-            updates[f"real{block_index}"] = z3.If(
-                reallocated, state[f"offset{block_index}"], state[f"real{block_index}"]
-            )
-            # The fixed body only replaces block.ptr and resets block.offset; it never
-            # updates block.size. Keep that literal so the stale-size defect is visible
-            # in the pre-fix variant.
-            updates[f"size{block_index}"] = state[f"size{block_index}"]
+            if variant == "buggy_defragment":
+                reallocated = z3.And(state["blocks"] > block_index, state[f"offset{block_index}"] > 0)
+                used = state[f"offset{block_index}"]
+                new_size = state[f"size{block_index}"]
+            else:
+                used = state[f"high{block_index}"]
+                active = z3.And(state["blocks"] > block_index, used > 0)
+                reallocated = z3.And(active, used < state[f"size{block_index}"])
+                new_size = z3.If(reallocated, used, state[f"size{block_index}"])
+            active = z3.And(state["blocks"] > block_index, used > 0)
+            new_offset[block_index] = z3.If(active, z3.IntVal(0), state[f"offset{block_index}"])
+            updates[f"real{block_index}"] = z3.If(reallocated, used, state[f"real{block_index}"])
+            updates[f"size{block_index}"] = new_size
             updates[f"gen{block_index}"] = z3.If(
                 reallocated, state[f"gen{block_index}"] + z3.IntVal(1), state[f"gen{block_index}"]
             )
             updates[f"offset{block_index}"] = new_offset[block_index]
+            updates[f"high{block_index}"] = z3.If(active, z3.IntVal(0), state[f"high{block_index}"])
         updates["total_available"] = z3.Sum(
             [
                 z3.If(
-                    state["blocks"] > block_index, state[f"size{block_index}"] - new_offset[block_index], z3.IntVal(0)
+                    state["blocks"] > block_index,
+                    updates[f"size{block_index}"] - new_offset[block_index],
+                    z3.IntVal(0),
                 )
                 for block_index in range(MAX_BLOCKS)
             ]
         )
-        updates["last"] = z3.IntVal(LAST_DEFRAGMENT)
+        updates["last"] = z3.IntVal(last)
         return successor(state, **updates)
 
     def defragment_live(state: State, _params: dict[str, Any]) -> dict[str, Any]:
@@ -447,6 +471,9 @@ def build_lifecycle_system(variant: LIFECYCLE_VARIANT = "fixed") -> TransitionSy
 
     def defragment(state: State, _params: dict[str, Any]) -> dict[str, Any]:
         return defragment_body(state)
+
+    def defragment_idle(state: State, _params: dict[str, Any]) -> dict[str, Any]:
+        return defragment_body(state, LAST_DEFRAGMENT_IDLE)
 
     if variant == "buggy_defragment":
         system.add_action("defragment", defragment)
@@ -458,7 +485,7 @@ def build_lifecycle_system(variant: LIFECYCLE_VARIANT = "fixed") -> TransitionSy
         )
         system.add_action(
             "defragment_idle",
-            defragment,
+            defragment_idle,
             guard=lambda state, _params: z3.Not(z3.Or(_active(state, 0), _active(state, 1))),
         )
 
@@ -579,9 +606,12 @@ def _inv_consistency(state: State, _step: int) -> Any:
         exists = state["blocks"] > block
         per_block.extend(
             [
-                z3.Implies(exists, state[f"size{block}"] == BLOCK_SIZE),
+                z3.Implies(exists, state[f"size{block}"] >= 0),
+                z3.Implies(exists, state[f"size{block}"] <= BLOCK_SIZE),
                 z3.Implies(exists, state[f"real{block}"] >= 0),
-                z3.Implies(exists, state[f"real{block}"] <= BLOCK_SIZE),
+                z3.Implies(exists, state[f"real{block}"] <= state[f"size{block}"]),
+                z3.Implies(exists, state[f"high{block}"] >= 0),
+                z3.Implies(exists, state[f"high{block}"] <= state[f"size{block}"]),
                 z3.Implies(exists, state[f"offset{block}"] >= 0),
                 z3.Implies(exists, state[f"offset{block}"] <= state[f"real{block}"]),
                 z3.Implies(z3.Not(exists), state[f"size{block}"] == 0),
@@ -822,19 +852,22 @@ def lifecycle_checks() -> list[Check]:
     results.append(
         _lifecycle_check(
             defragment_idle,
-            name="defragment witness: with nothing live it does not reallocate the empty block",
+            name="defragment witness: shrinks 1000-byte high_water tail, size/total=1000",
             kind="witness",
             query=z3.And(
                 defragment_idle.states[-1]["blocks"] == 1,
                 defragment_idle.states[-1]["offset0"] == 0,
-                defragment_idle.states[-1]["gen0"] == 0,
-                defragment_idle.states[-1]["real0"] == BLOCK_SIZE,
-                defragment_idle.states[-1]["total_available"] == BLOCK_SIZE,
+                defragment_idle.states[-1]["gen0"] == 1,
+                defragment_idle.states[-1]["real0"] == 1000,
+                defragment_idle.states[-1]["size0"] == 1000,
+                defragment_idle.states[-1]["high0"] == 0,
+                defragment_idle.states[-1]["total_available"] == 1000,
             ),
-            detail="memory_pool.cpp:366-376 (the loop only rewrites blocks with offset > 0)",
+            detail="memory_pool.cpp:374-399 (high_water shrink, block.size=used_size, recompute total)",
             evidence=lambda model: (
                 f"gen0={_state_value(defragment_idle, model, -1, 'gen0')}, "
                 f"real0={_state_value(defragment_idle, model, -1, 'real0')}, "
+                f"size0={_state_value(defragment_idle, model, -1, 'size0')}, "
                 f"offset0={_state_value(defragment_idle, model, -1, 'offset0')}"
             ),
         )

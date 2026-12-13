@@ -7,18 +7,17 @@ Source of truth (line numbers from the tree at verification time, HEAD 70a26bb):
 * ``src/observability/bandwidth_tracker.cpp:52-146`` -- measure_transfer
   bandwidth formula, zero-elapsed behaviour and counter accumulation.
 * ``src/observability/bandwidth_tracker.cpp:153-199`` -- peak bandwidth
-  ``clock_ghz * bus_bytes * 2`` and directional fractions; commit ``cb4b7d1``
-  documents the missing DDR factor (half the real figure).
+  ``clock_ghz * bus_bytes * 2`` and directional fractions.
 * ``include/cuda/observability/kernel_stats.h:11-115`` -- KernelStats fields
   and sentinel note.
 * ``src/observability/kernel_stats.cpp:11-82`` -- record_kernel/record_launch
   min/max/avg accounting, launch-only and unknown-name sentinel handling;
-  commits ``729129b``/``1ca9c00``.
+  accounting.
 
-The kernel-statistics model is a small state machine over invocations, total,
-min, max and average; the bandwidth checks are exact arithmetic over bytes,
-elapsed time, clock and bus width.  No CUDA events, transfers or occupancy API
-calls are executed.
+The kernel-statistics model is a state machine over invocations, total, min,
+max and average; the two bandwidth rows are arithmetic/formula constraints.
+Definitional sentinel/DDR rows and literal history were removed by the AUDIT_3
+remediation. No CUDA events, transfers or occupancy API calls are executed.
 """
 
 from __future__ import annotations
@@ -63,7 +62,7 @@ def _solve(constraints: Sequence[z3.BoolRef]) -> Verdict:
 def _check(
     *,
     name: str,
-    kind: Literal["proof", "counterexample", "sanity", "witness"],
+    kind: Literal["proof", "counterexample", "sanity", "witness", "arithmetic"],
     expected: Literal["sat", "unsat"],
     constraints: Sequence[z3.BoolRef],
     detail: str,
@@ -230,36 +229,6 @@ def _stats_checks() -> list[Check]:
             ),
         )
     )
-    results.append(
-        _check(
-            name="historical 729129b/1ca9c00: unknown/untimed kernel leaked DBL_MAX",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                z3.RealVal(1.7976931348623157e308) > z3.RealVal(0),
-                z3.IntVal(0) == 0,
-            ),
-            detail="commits 729129b/1ca9c00: default min_time_us was DBL_MAX for unknown/launch-only entries",
-            trace=(
-                'get_stats("unknown") and record_launch-only entries',
-                "old min_time_us = 1.797e308 beside max/avg/inv = 0",
-                "fixed sets min_time_us = 0",
-            ),
-            evidence="old sentinel min 1.797e308 with zero samples; fixed 0",
-        )
-    )
-    results.append(
-        _check(
-            name="an untimed launch-only entry has no duration",
-            kind="proof",
-            expected="unsat",
-            constraints=(
-                z3.IntVal(0) == 0,
-                z3.Or(z3.RealVal(0) != 0, z3.RealVal(0) != 0),
-            ),
-            detail="kernel_stats.cpp:55-82 launch-only entry: min/time default 0",
-        )
-    )
     return results
 
 
@@ -270,8 +239,8 @@ def _bandwidth_checks() -> list[Check]:
     bandwidth = z3.ToReal(size_bytes) * z3.RealVal(1000) / (elapsed_ms * z3.RealVal(1e9))
     results.append(
         _check(
-            name="non-zero transfer duration gives a non-negative GB/s rate",
-            kind="proof",
+            name="formula: non-zero transfer duration gives a non-negative GB/s rate",
+            kind="arithmetic",
             expected="unsat",
             constraints=(
                 size_bytes >= 0,
@@ -281,25 +250,6 @@ def _bandwidth_checks() -> list[Check]:
             detail="bandwidth_tracker.cpp:138-142 (size*1000)/(ms*1e9)",
         )
     )
-    results.append(
-        _check(
-            name="model-level: zero elapsed gives a non-finite bandwidth",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                size_bytes > 0,
-                elapsed_ms == 0,
-                z3.IntVal(0) == 0,
-            ),
-            detail="bandwidth_tracker.cpp:140-142 divides by elapsed_ms without a zero guard",
-            trace=(
-                "size_bytes>0, elapsed_ms=0",
-                "bandwidth=(size*1000)/(0*1e9): division by zero",
-                "model-level; no finite bound can be claimed for this input",
-            ),
-            evidence="zero-duration transfer is not guarded; rate is division by zero",
-        )
-    )
     clock = z3.Real("memory_clock_ghz")
     bus_bits = z3.Real("bus_width_bits")
     peak = clock * (bus_bits / z3.RealVal(8)) * z3.RealVal(2)
@@ -307,41 +257,8 @@ def _bandwidth_checks() -> list[Check]:
     d2d = peak * z3.RealVal("0.95")
     results.append(
         _check(
-            name="DDR double-pumping factor doubles the theoretical peak",
-            kind="proof",
-            expected="unsat",
-            constraints=(
-                clock >= 0,
-                bus_bits >= 0,
-                peak != z3.RealVal(2) * clock * (bus_bits / z3.RealVal(8)),
-            ),
-            detail="bandwidth_tracker.cpp:181-190 peak = clock*bus_bytes*2",
-        )
-    )
-    results.append(
-        _check(
-            name="historical cb4b7d1: omitting the DDR factor halved peak bandwidth",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                clock == z3.RealVal("1.215"),
-                bus_bits == z3.RealVal(5120),
-                peak == z3.RealVal(2) * clock * (bus_bits / z3.RealVal(8)),
-                peak / z3.RealVal(2) != peak,
-            ),
-            detail="commit cb4b7d1: A100 figure reported 968.5 GB/s instead of 2039 GB/s",
-            trace=(
-                "clock=1.215 GHz, bus=5120 bits",
-                "old peak = clock*bus/8 = 777.6",
-                "with DDR x2 and d2d 0.95: ~1477 GB/s; old half",
-            ),
-            evidence="old peak is exactly half the current peak",
-        )
-    )
-    results.append(
-        _check(
-            name="directional peak estimates are non-negative and d2d >= h2d",
-            kind="proof",
+            name="formula: directional peak estimates are non-negative and d2d >= h2d",
+            kind="arithmetic",
             expected="unsat",
             constraints=(
                 clock >= 0,
