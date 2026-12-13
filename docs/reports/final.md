@@ -108,8 +108,8 @@ all seven are fixed and property-covered:
 cd tools/formal && uv run python verify.py
 ```
 
-Result: **453/453** (266 UNSAT proofs, 86 SAT counterexamples, 69 witness/
-reachability checks, 32 sanity mutants) over 34 modules, exit 0. The checks cover
+Result: **463/463** (275 UNSAT proofs, 83 SAT counterexamples, 72 witness/
+reachability checks, 33 sanity mutants) over 35 modules, exit 0. The checks cover
 shutdown budgets, retry/backoff, timeout accounting, pool and KV-cache
 lifecycles, ownership, scheduling and block tables, streaming cache, FP8/INT8,
 pipeline/NCCL, checkpoint, graph algorithms, comm recovery, graph executor,
@@ -117,7 +117,7 @@ memory errors, AdamW, observability, ring attention, error injection, FFT, mesh,
 timeline, and gradient accumulation.
 
 `tools/formal/COVERAGE.md` is the audit trail: 513 class/struct candidates from
-the tree are classified as 36 modelled (bounded subset), 122 partial and 355 not
+the tree are classified as 39 modelled (bounded subset), 122 partial and 352 not
 modelled with a concrete reason. "Modelled" never means unbounded verification or
 behavioural equivalence; the models are 4-10 step transcripts, some with fixed
 graph sizes, and the README states the limits per module.
@@ -144,6 +144,9 @@ graph sizes, and the README states the limits per module.
   missing hardware/compiler modes (multi-GPU, sanitizers), by code that no longer
   exists at HEAD, by compile-time-only contracts, or by missing observables.
 - Formal results are bounded and hand-transcribed, not unbounded proofs about the
-  compiled binary.
+  compiled binary. An independent audit (tools/formal/AUDIT.md) found and the
+  remediation removed tautological checks, stale historical-as-current labels and
+  a model that had masked the GraphExecutor defect; the suite is now smaller and
+  stricter, not larger and looser.
 - The machine is shared; device-memory observation tests can flake under another
   tenant. The serial run and the pinned-GPU gate are the authoritative results.
