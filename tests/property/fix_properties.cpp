@@ -17221,6 +17221,67 @@ namespace {
                && names_the_missing_destination && restored;
     }
 
+    // f269814996: main() in src/main.cpp had no exception handler, and every device call reports
+    // failure by throwing CudaException. With no usable device the pre-fix binary ended in
+    // std::terminate -- measured as SIGABRT/exit 134 with a core dump -- instead of a diagnostic and
+    // a status a script can check. The probe forks its own child and execs NOVA_BENCHMARK_BIN, the
+    // executable built from src/main.cpp (target `nova`); `nova_benchmarks` is the separate Google
+    // Benchmark executable, whose main never contained this handler. The child runs with
+    // CUDA_VISIBLE_DEVICES="" and its output is discarded; the property requires a normal exit with
+    // status 1 and no terminating signal.
+    bool BenchmarkMainReportsNoDeviceAndExitsWithStatus1(RandomGenerator& gen) {
+        (void)gen;
+#if !defined(__linux__)
+        // The probe needs fork/exec.
+        return true;
+#elif !defined(NOVA_BENCHMARK_BIN)
+        // A CMake build of property_fixes must provide the binary path; without it this property
+        // would pass without observing anything.
+        return false;
+#else
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            const int null_fd = open("/dev/null", O_WRONLY);
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDOUT_FILENO);
+                (void)dup2(null_fd, STDERR_FILENO);
+                (void)close(null_fd);
+            }
+            setenv("CUDA_VISIBLE_DEVICES", "", 1);
+            execl(NOVA_BENCHMARK_BIN, NOVA_BENCHMARK_BIN, static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        // The binary fails on its first device call, so the bounded wait only guards against a hang.
+        // A signal exit or any status other than 1 is the pre-fix behaviour.
+        int status = 0;
+        for (int waits = 0; waits < 600; ++waits) {
+            const pid_t done = waitpid(child, &status, WNOHANG);
+            if (done == child) {
+                const bool exited = WIFEXITED(status);
+                const bool signaled = WIFSIGNALED(status);
+                const int exit_code = exited ? WEXITSTATUS(status) : -1;
+                if (!exited || exit_code != 1 || signaled) {
+                    std::cout << "[PROP-BENCHMARK-NO-DEVICE-EXITS-WITH-STATUS] child exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                              << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
+                    return false;
+                }
+                return true;
+            }
+            if (done < 0) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+        return false;
+#endif
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -17838,6 +17899,11 @@ namespace {
          1},
         {"PROP-CUBLAS-CACHE-RELEASED-ON-RESET", "reset_all_singletons() releases the multi-GPU matmul's cached cuBLAS handles", CublasCacheReleasedOnReset, "6c5cf3d601", 1},
         {"PROP-CHECKPOINT-EMPTY-MANIFEST-NO-NULL-MEMCPY", "saving an empty manifest never copies from a null pointer", EmptyManifestSaveNeverCopiesFromNull, "35555f0be3", 10},
+        {"PROP-BENCHMARK-NO-DEVICE-EXITS-WITH-STATUS",
+         "the benchmark main reports a missing device and exits 1 instead of aborting",
+         BenchmarkMainReportsNoDeviceAndExitsWithStatus1,
+         "f269814996",
+         1},
     };
 
     struct ManifestRow {

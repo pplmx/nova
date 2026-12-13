@@ -302,6 +302,18 @@ add_test(NAME property.checkpoint.empty
         $<TARGET_FILE:property_fixes>
 )
 
+# f269814996: src/main.cpp's main() had no exception handler, and every device call reports failure
+# by throwing. Without the handler the process ended in std::terminate -- the measured no-device run
+# was SIGABRT/exit 134 with a core dump instead of a diagnostic and a status a script can check. The
+# property forks/execs the binary built from src/main.cpp (target `nova`; `nova_benchmarks` is the
+# separate Google Benchmark binary) with CUDA_VISIBLE_DEVICES empty and requires a normal exit with
+# status 1. No GPU is needed: the binary fails before any device is used.
+add_test(NAME property.benchmark.no_device
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-BENCHMARK-NO-DEVICE-EXITS-WITH-STATUS
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
@@ -334,9 +346,15 @@ target_include_directories(property_fixes PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/distributed
 )
 target_compile_options(property_fixes PRIVATE -std=c++23)
+# NOVA_BENCHMARK_BIN points at the executable built from src/main.cpp (target `nova`), not at
+# `nova_benchmarks`: the latter is the separate Google Benchmark executable with its own main, so
+# the property that checks main()'s exception handler must exec the binary that contains it.
 target_compile_definitions(property_fixes PRIVATE
     NOVA_FIX_MANIFEST_PATH="${PROPERTY_TESTS_DIR}/fix_manifest.tsv"
+    NOVA_BENCHMARK_BIN="$<TARGET_FILE:nova>"
 )
+# That property only runs the binary, so building property_fixes must build it too.
+add_dependencies(property_fixes nova)
 
 # The ownership and error-propagation properties need to make a specific CUDA allocation, event,
 # copy, synchronize or device-memory query fail; tests/cuda_alloc_injection.h provides that through
