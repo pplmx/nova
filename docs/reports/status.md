@@ -8,7 +8,7 @@ report that carries its reproduction command.
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | 100x faster                     | Sort: 497x at 1024 elements, about 1,800x at 16384 and 5,800x at 65536 (odd-even path); bitonic 16384/65536 gain 6.8x/6.1x from the cooperative kernel. Reduce: 11.5x steady state, 285x-827x on the allocator's slow path. | The cooperative path covers inputs up to about 220,000 elements; larger inputs fall back to per-stage launches.           |
 | Delete half the code            | 588 net code/test lines removed across 24 file edits (Batches 0, D1/D2, D3), no test target removed, build and affected suites green.                                                                                       | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
-| Every fixed bug a property test | 395 properties; 400 of 467 product fixes are closed in the manifest, 67 remain; every property is mutation-verified against its pre-fix source.                                                                             | 67 defects, 13 property categories, about 8 harnesses.                                                                    |
+| Every fixed bug a property test | 396 properties; 401 of 467 product fixes are closed in the manifest, 66 remain; every property is mutation-verified against its pre-fix source.                                                                             | 66 defects, 13 property categories, about 8 harnesses.                                                                    |
 | Formal invariants               | 374/374 checks over thirty-four modules (41 components); 202 bounded proofs, 41 known counterexamples, 80 witnesses, 18 arithmetic constraints, 33 sanity mutants.                                                          | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
 
 ## What the two performance results actually mean
@@ -39,18 +39,18 @@ least 5,457 test lines. `docs/reports/dead_code.md` inventories every candidate:
 - Deleting tests to reach a line target would lower coverage, not prove the
   product still works. The report keeps that out of the safe number.
 
-The current tracked source tree is 147,862 lines, not below the baseline: the
+The current tracked source tree is 147,999 lines, not below the baseline: the
 property suite and its manifest add more lines than the deletion batches removed.
 A negative net number requires executing Tier B/C, which is an API
 decision rather than a cleanup.
 
 ## How the property coverage grows
 
-`tests/property/fix_properties.cpp` holds 395 properties; `fix_manifest.tsv` maps
+`tests/property/fix_properties.cpp` holds 396 properties; `fix_manifest.tsv` maps
 all 565 historical fix commits and records which executable property closes each
-product-behaviour row. The default gate reports 400/467 and passes when every
+product-behaviour row. The default gate reports 401/467 and passes when every
 named property is registered. With `NOVA_PROPERTY_REQUIRE_FULL=1` the remaining
-67 rows fail the gate, so partial coverage cannot be mistaken for completion.
+66 rows fail the gate, so partial coverage cannot be mistaken for completion.
 
 Every property is checked the hard way: the fix commit (or the exact pre-fix
 expression, where a later refactor rewrote the lines) is restored, the target is
@@ -110,8 +110,8 @@ requires local_size 2; that is an environment requirement, not a product bug.
 Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
 109 pool/memory tests, 157 quantization tests, and 395/395 properties.
 
-The property suite (`property_fixes`) runs 395/395 with "Manifest: 400/565 fix
-commits and 400/467 product defects mapped". The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
+The property suite (`property_fixes`) runs 396/396 with "Manifest: 401/565 fix
+commits and 401/467 product defects mapped". The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
 class/struct candidates (31 modelled, 122 partial, 360 not modelled with reasons).
 Release full suite (`ctest -j1`): **zero failures** on the 2,893-entry list,
 finished 2026-12-13 22:41 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL enabled.
