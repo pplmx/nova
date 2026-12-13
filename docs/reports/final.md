@@ -123,7 +123,8 @@ graph sizes, and the README states the limits per module.
 ## Verification state
 
 - Debug full suite: **zero failures** over 2,863 ctest entries, run serially with
-  `CUDA_VISIBLE_DEVICES=4,5,6,7` while other tenants held GPUs 0-3.
+  `CUDA_VISIBLE_DEVICES=4,5,6,7` while other tenants held GPUs 0-3 (latest run
+  ended 2026-12-13 12:49 CST).
 - Property suites: 376/376 in Debug and in the NCCL-enabled Release build;
   `ctest -R property` 4/4 in both.
 - Release targeted tests (sort/reduce/pool/FP8/INT8/error): 235 passed, 13
