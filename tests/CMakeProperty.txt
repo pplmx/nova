@@ -42,10 +42,9 @@ target_compile_options(property_numerical PRIVATE -std=c++23)
 
 add_test(NAME property.numerical COMMAND property_numerical)
 
-# Row 207a2b08 needs at least two visible devices. The main property entry
-# re-execs with one device for the single-GPU paths; this entry runs the one
-# multi-device property with multiple devices visible and skips itself when the
-# machine has fewer than two.
+# The multi-device properties need at least two visible devices. The main property entry
+# re-execs with one device for the single-GPU paths; these entries run one property each with
+# multiple devices visible and skip themselves when the machine has fewer than two.
 add_test(NAME property.multigpu
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -62,6 +61,18 @@ add_test(NAME property.multigpu.occupancy
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
         NOVA_PROPERTY_FILTER=PROP-OCCUPANCY-RESTORES-CALLER-AFTER-GET-FAILURE
+        $<TARGET_FILE:property_fixes>
+)
+add_test(NAME property.multigpu.p2p
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-P2P-SEND-COPIES-TO-DST
+        $<TARGET_FILE:property_fixes>
+)
+add_test(NAME property.multigpu.p2p.size
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-P2P-REFUSES-OVERSIZED-SEND
         $<TARGET_FILE:property_fixes>
 )
 

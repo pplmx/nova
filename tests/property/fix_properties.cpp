@@ -15490,6 +15490,160 @@ namespace {
         return attempts >= 1 && query_works && after == 0;
     }
 
+    // Both P2P properties below need two visible devices AND a topology where the first can reach
+    // the second. A host without that is an environment limitation, not a defect, so they skip.
+    bool PeerPairIsAvailable(int src_device, int dst_device) {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count <= src_device || count <= dst_device) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        int can_access = 0;
+        if (cudaDeviceCanAccessPeer(&can_access, src_device, dst_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return can_access != 0;
+    }
+
+    // One device-resident buffer on each side of the peer pair. cudaFree acts on the device that
+    // owns the pointer, so Release() selects each owner before freeing and returns the calling
+    // thread to the device it was on when the property started. The destructor makes an early
+    // return or a throw from either property leak-free and device-clean.
+    class PeerPairBuffers {
+    public:
+        PeerPairBuffers(int src_device, int dst_device, size_t src_bytes, size_t dst_bytes)
+            : src_device_(src_device),
+              dst_device_(dst_device) {
+            had_caller_device_ = cudaGetDevice(&caller_device_) == cudaSuccess;
+            if (cudaSetDevice(src_device_) == cudaSuccess && cudaMalloc(&source_, src_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            if (cudaSetDevice(dst_device_) == cudaSuccess && cudaMalloc(&destination_, dst_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
+
+        ~PeerPairBuffers() { Release(); }
+
+        PeerPairBuffers(const PeerPairBuffers&) = delete;
+        PeerPairBuffers& operator=(const PeerPairBuffers&) = delete;
+
+        [[nodiscard]] bool valid() const { return source_ != nullptr && destination_ != nullptr; }
+
+        [[nodiscard]] void* source() const { return source_; }
+
+        [[nodiscard]] void* destination() const { return destination_; }
+
+        void Release() {
+            if (source_ != nullptr) {
+                (void)cudaSetDevice(src_device_);
+                (void)cudaFree(source_);
+                source_ = nullptr;
+            }
+            if (destination_ != nullptr) {
+                (void)cudaSetDevice(dst_device_);
+                (void)cudaFree(destination_);
+                destination_ = nullptr;
+            }
+            if (had_caller_device_) {
+                (void)cudaSetDevice(caller_device_);
+            }
+        }
+
+    private:
+        int src_device_;
+        int dst_device_;
+        int caller_device_ = -1;
+        bool had_caller_device_ = false;
+        void* source_ = nullptr;
+        void* destination_ = nullptr;
+    };
+
+    // 708faa98bf: send_async() called cudaMemcpyAsync with a null destination, and recv_async()
+    // recorded its event without ever storing the buffer it was handed, so the transfer had no
+    // target at all. The fix stores the destination pointer from recv_async() and copies to it with
+    // cudaMemcpyPeerAsync(dst_ptr_, dst_device_, data, src_device_, ...). The property fills the
+    // source with a random non-zero pattern, receives across the pair and compares the bytes read
+    // back from the destination; a self-copy or a copy to the wrong buffer leaves the registered
+    // destination at the zero fill it started with, so the mismatch does not depend on timing.
+    bool P2PSendCopiesToTheRegisteredDestination(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent() || !PeerPairIsAvailable(0, 1)) {
+            return true;
+        }
+        const size_t bytes = static_cast<size_t>(gen.Uniform<int>(16, 1024)) * sizeof(float);
+        PeerPairBuffers buffers(0, 1, bytes, bytes);
+        if (!buffers.valid()) {
+            return false;
+        }
+
+        std::vector<unsigned char> expected(bytes);
+        for (unsigned char& byte : expected) {
+            byte = static_cast<unsigned char>(gen.Uniform<int>(1, 255));
+        }
+
+        CUDA_CHECK(cudaSetDevice(0));
+        CUDA_CHECK(cudaMemcpy(buffers.source(), expected.data(), bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaSetDevice(1));
+        CUDA_CHECK(cudaMemset(buffers.destination(), 0, bytes));
+
+        cuda::pipeline::P2PSendRecv p2p(0, 1);
+        p2p.recv_async(buffers.destination(), bytes, nullptr);
+        p2p.send_async(buffers.source(), bytes, nullptr);
+        p2p.wait_send();
+        p2p.wait_recv();
+
+        CUDA_CHECK(cudaSetDevice(1));
+        std::vector<unsigned char> received(bytes);
+        CUDA_CHECK(cudaMemcpy(received.data(), buffers.destination(), bytes, cudaMemcpyDeviceToHost));
+        return received == expected;
+    }
+
+    // b867d64930: recv_async() stored the receive buffer's size in bytes_ and send_async() never
+    // read it, so a send larger than the buffer the receiver registered ran past the end of that
+    // allocation. The property registers a small destination, asks to send four times as much and
+    // requires a refusal whose message names the limit, then sends the matching size to show the
+    // check is a limit and not a blanket rejection.
+    bool P2PRefusesASendLargerThanTheRegisteredBuffer(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent() || !PeerPairIsAvailable(0, 1)) {
+            return true;
+        }
+        const size_t destination_bytes = static_cast<size_t>(gen.Uniform<int>(16, 256)) * sizeof(float);
+        const size_t source_bytes = 4 * destination_bytes;
+        PeerPairBuffers buffers(0, 1, source_bytes, destination_bytes);
+        if (!buffers.valid()) {
+            return false;
+        }
+
+        CUDA_CHECK(cudaSetDevice(0));
+        CUDA_CHECK(cudaMemset(buffers.source(), 0, source_bytes));
+
+        cuda::pipeline::P2PSendRecv p2p(0, 1);
+        p2p.recv_async(buffers.destination(), destination_bytes, nullptr);
+
+        bool refused = false;
+        bool names_the_limit = false;
+        try {
+            p2p.send_async(buffers.source(), source_bytes, nullptr);
+        } catch (const std::runtime_error& error) {
+            refused = true;
+            names_the_limit = std::string(error.what()).find("exceed") != std::string::npos;
+        }
+
+        // The oversized transfer must not have been queued, so the size the receiver declared is
+        // still accepted and completes.
+        bool matching_size_accepted = true;
+        try {
+            p2p.send_async(buffers.source(), destination_bytes, nullptr);
+            p2p.wait_send();
+            p2p.wait_recv();
+        } catch (const std::exception&) {
+            matching_size_accepted = false;
+            (void)cudaGetLastError();
+        }
+        return refused && names_the_limit && matching_size_accepted;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -16036,6 +16190,12 @@ namespace {
          "a failed current-device query leaves the caller on its device after OccupancyAnalyzer construction",
          OccupancyAnalyzerKeepsTheCallerDeviceWhenGetDeviceFails,
          "13aaf344eb",
+         4},
+        {"PROP-P2P-SEND-COPIES-TO-DST", "send_async copies the source into the destination registered by recv_async", P2PSendCopiesToTheRegisteredDestination, "708faa98bf", 4},
+        {"PROP-P2P-REFUSES-OVERSIZED-SEND",
+         "send_async refuses to copy more bytes than the receive buffer registered",
+         P2PRefusesASendLargerThanTheRegisteredBuffer,
+         "b867d64930",
          4},
     };
 
