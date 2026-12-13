@@ -135,6 +135,10 @@ graph sizes, and the README states the limits per module.
 - Release targeted tests (sort/reduce/pool/FP8/INT8/error/GraphExecutor): 261 ran,
   248 passed, 13 skipped (multi-GPU), 0 failed; the Release tree is
   `NOVA_ENABLE_NCCL=ON`. Release property_fixes is 377/377.
+- A `compute-sanitizer --tool memcheck` pass over property_fixes and a
+  300-test allocator/async subset reported no invalid memory accesses or leaks;
+  the only reported errors were the suites' intentional injected allocation
+  failures. This is a targeted sanitizer check, not a full-suite run.
 - Speedup gate: 15.2x / 542.5x / 2094.5x, all above their thresholds.
 - The only uncommitted file in the workspace is an external
   `.pre-commit-config.yaml` revision bump that predates this work; it is not part
