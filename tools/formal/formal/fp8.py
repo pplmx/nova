@@ -130,12 +130,11 @@ def _e5m2_magnitude(bits: z3.ArithRef) -> z3.ArithRef:
         exp_bits,
         [(e, _pow2(e - FORMAT_BIAS[E5M2])) for e in range(0, 32)],
     )
-    # The code has no exp_bits == 0 branch: use the normal formula for every
-    # non-special field, which is the defect modelled below.
-    return (z3.RealVal(1) + mant / z3.RealVal(4)) * normal_scale
+    subnormal = mant * _pow2(1 - FORMAT_BIAS[E5M2] - FORMAT_MANTISSA[E5M2])
+    return z3.If(exp_bits == 0, subnormal, (z3.RealVal(1) + mant / z3.RealVal(4)) * normal_scale)
 
 
-def decode_value(fmt: Format, bits: z3.ArithRef) -> z3.ArithRef:
+def decode_finite_value(fmt: Format, bits: z3.ArithRef) -> z3.ArithRef:
     magnitude = _e4m3_magnitude(bits) if fmt == E4M3 else _e5m2_magnitude(bits)
     signed = z3.If(bits >= NEG_ZERO_BITS, -magnitude, magnitude)
     return z3.If(_is_special(bits), z3.RealVal(0), signed)
@@ -153,7 +152,42 @@ def subnormal_spec(fmt: Format, bits: z3.ArithRef) -> z3.ArithRef:
     return z3.If(bits >= NEG_ZERO_BITS, -magnitude, magnitude)
 
 
-def old_e4m3_decode_value(bits: z3.ArithRef) -> z3.ArithRef:
+def old_e5m2_magnitude(bits: z3.ArithRef) -> z3.ArithRef:
+    """Pre-a9999f2 E5M2 decoder: no exp_bits == 0 branch."""
+    exp_bits = _exponent_bits(bits, E5M2)
+    mant = z3.ToReal(_mantissa_bits(bits, E5M2))
+    normal_scale = _if_chain(exp_bits, [(e, _pow2(e - FORMAT_BIAS[E5M2])) for e in range(0, 32)])
+    return (z3.RealVal(1) + mant / z3.RealVal(4)) * normal_scale
+
+
+def decode_old_e5m2_value(bits: z3.ArithRef) -> z3.ArithRef:
+    magnitude = old_e5m2_magnitude(bits)
+    signed = z3.If(bits >= NEG_ZERO_BITS, -magnitude, magnitude)
+    return z3.If(_is_special(bits), z3.RealVal(0), signed)
+
+
+def decode_special_fp(bits: z3.ArithRef) -> z3.ArithRef:
+    """FP value for the source's five special/zero bit patterns."""
+    return z3.If(
+        bits == POS_INF_BITS,
+        z3.fpPlusInfinity(z3.Float32()),
+        z3.If(
+            bits == NEG_INF_BITS,
+            z3.fpMinusInfinity(z3.Float32()),
+            z3.If(
+                bits == NAN_BITS,
+                z3.fpNaN(z3.Float32()),
+                z3.If(
+                    bits == NEG_ZERO_BITS,
+                    z3.fpZero(z3.Float32(), True),
+                    z3.fpZero(z3.Float32(), False),
+                ),
+            ),
+        ),
+    )
+
+
+def old_e4m3_decode_finite_value(bits: z3.ArithRef) -> z3.ArithRef:
     """Pre-c7dc74f E4M3 decoder: no subnormal branch."""
     exp_bits = _exponent_bits(bits, E4M3)
     mant = z3.ToReal(_mantissa_bits(bits, E4M3))
@@ -222,32 +256,41 @@ def checks() -> list[Check]:
                 hi,
                 z3.Not(_is_special(bits)),
                 _exponent_bits(bits, E4M3) == 0,
-                decode_value(E4M3, bits) != subnormal_spec(E4M3, bits),
+                decode_finite_value(E4M3, bits) != subnormal_spec(E4M3, bits),
             ),
             detail="fp8_types.hpp:177-183 (fixed by c7dc74f)",
         )
     )
 
-    # E5M2 has no subnormal decode branch: code value is wrong for 0x01..0x03.
+    # Current E5M2 decoder has the subnormal branch (a9999f2).
     results.append(
         _check(
-            name="new finding: E5M2 subnormal 0x01 decodes 2.5x too large",
+            name="E5M2 subnormal 0x01 decodes to 2^-16",
+            kind="proof",
+            expected="unsat",
+            constraints=(
+                lo,
+                hi,
+                bits == 1,
+                decode_finite_value(E5M2, bits) != _pow2(-16),
+            ),
+            detail="fp8_types.hpp:307-314 exp_bits==0 subnormal branch (a9999f2)",
+        )
+    )
+    results.append(
+        _check(
+            name="historical pre-a9999f2: E5M2 0x01 decoded 2.5x too large",
             kind="counterexample",
             expected="sat",
             constraints=(
                 lo,
                 hi,
                 bits == 1,
-                decode_value(E5M2, bits) != subnormal_spec(E5M2, bits),
+                decode_old_e5m2_value(bits) != subnormal_spec(E5M2, bits),
             ),
-            detail="fp8_types.hpp:276-302 decodes exp_bits==0 with the normal formula; c7dc74f only fixed E4M3",
-            trace=(
-                "input bits = 0x01",
-                "decoded value = 3.81469727e-05",
-                "IEEE-style subnormal = 1.52587891e-05",
-                "ratio decoded / subnormal = 2.5",
-            ),
-            evidence="bits=0x01: code=3.81469727e-05, expected=1.52587891e-05 (host C++ reproduction agrees)",
+            detail="pre-a9999f2 fp8_types.hpp had no exp_bits==0 decoder branch",
+            trace=("bits=0x01", "old decode = 3.81469727e-05", "current = 1.52587891e-05"),
+            evidence="historical 0x01 decode 3.81469727e-05 vs current 2^-16",
         )
     )
 
@@ -261,7 +304,7 @@ def checks() -> list[Check]:
                 lo,
                 hi,
                 bits == 1,
-                decode_value(E4M3, bits) != old_e4m3_decode_value(bits),
+                decode_finite_value(E4M3, bits) != old_e4m3_decode_finite_value(bits),
             ),
             detail="fp8_types.hpp:156-190; commit c7dc74f added the exp_bits==0 decoder branch",
             trace=(
@@ -273,26 +316,39 @@ def checks() -> list[Check]:
         )
     )
 
-    # Special codes: zero, negative zero, +/-inf, NaN.
+    # Special codes: check FP predicates, not a table compared with itself.
+    sp = decode_special_fp(bits)
     results.append(
         _check(
-            name="special bit patterns map to zero / infinity / NaN",
+            name="special bit patterns decode to +/-inf and NaN",
             kind="proof",
             expected="unsat",
             constraints=(
                 lo,
                 hi,
                 z3.Or(
-                    z3.And(bits == 0, z3.Or(decode_kind(bits) != KIND_FINITE, decode_value(E4M3, bits) != 0)),
-                    z3.And(
-                        bits == NEG_ZERO_BITS, z3.Or(decode_kind(bits) != KIND_FINITE, decode_value(E4M3, bits) != 0)
-                    ),
-                    z3.And(bits == POS_INF_BITS, decode_kind(bits) != KIND_POS_INF),
-                    z3.And(bits == NEG_INF_BITS, decode_kind(bits) != KIND_NEG_INF),
-                    z3.And(bits == NAN_BITS, decode_kind(bits) != KIND_NAN),
+                    z3.And(bits == POS_INF_BITS, z3.Not(z3.And(z3.fpIsInf(sp), z3.Not(z3.fpIsNegative(sp))))),
+                    z3.And(bits == NEG_INF_BITS, z3.Not(z3.And(z3.fpIsInf(sp), z3.fpIsNegative(sp)))),
+                    z3.And(bits == NAN_BITS, z3.Not(z3.fpIsNaN(sp))),
                 ),
             ),
-            detail="fp8_types.hpp:156-175, 276-291 (both formats share the constants)",
+            detail="fp8_types.hpp:156-175/276-291 return huge_valf/-huge_valf/nanf",
+        )
+    )
+    results.append(
+        _check(
+            name="zero and negative zero decode to signed FP zero",
+            kind="proof",
+            expected="unsat",
+            constraints=(
+                lo,
+                hi,
+                z3.Or(
+                    z3.And(bits == 0, z3.Not(z3.And(z3.fpIsZero(sp), z3.Not(z3.fpIsNegative(sp))))),
+                    z3.And(bits == NEG_ZERO_BITS, z3.Not(z3.And(z3.fpIsZero(sp), z3.fpIsNegative(sp)))),
+                ),
+            ),
+            detail="fp8_types.hpp:156-160/279-283 return 0.0f/-0.0f",
         )
     )
 
@@ -310,7 +366,9 @@ def checks() -> list[Check]:
                     lo,
                     hi,
                     z3.Not(_is_special(bits)),
-                    z3.Or(decode_value(fmt, bits) > _real(bound), decode_value(fmt, bits) < -_real(bound)),
+                    z3.Or(
+                        decode_finite_value(fmt, bits) > _real(bound), decode_finite_value(fmt, bits) < -_real(bound)
+                    ),
                 ),
                 detail="fp8_types.hpp:156-190/276-302: non-special codes with exp field all ones",
             )
@@ -329,70 +387,26 @@ def checks() -> list[Check]:
                 z3.Not(_is_special(bits)),
                 _exponent_bits(bits, E4M3) == 15,
                 z3.And(
-                    decode_value(E4M3, bits) <= _real(MAX_E4M3),
-                    decode_value(E4M3, bits) >= -_real(MAX_E4M3),
+                    decode_finite_value(E4M3, bits) <= _real(MAX_E4M3),
+                    decode_finite_value(E4M3, bits) >= -_real(MAX_E4M3),
                 ),
             ),
             detail="fp8_types.hpp:81-89: 0x78..0x7B/0x7E..0x7F (and negatives) are finite 256..480",
         )
     )
 
-    # Historical E4M3 carry bug 786b978: 1.9545 encoded as 1.0, not 2.0.
-    results.append(
-        _check(
-            name="historical 786b978: 1.9545 encoded as 1.0 instead of 2.0",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                decode_value(E4M3, z3.IntVal(0x38)) == z3.RealVal(1),
-                decode_value(E4M3, z3.IntVal(0x40)) == z3.RealVal(2),
-                z3.Abs(z3.RealVal("1.9545") - z3.RealVal(1)) > z3.Abs(z3.RealVal("1.9545") - z3.RealVal(2)),
-            ),
-            detail="fp8_types.hpp:137-148; commit 786b978 added the carry into the exponent",
-            trace=(
-                "input = 1.9545",
-                "rounded fraction = 8 -> old mask kept exponent 7 -> bits 0x38 -> 1.0",
-                "carry -> exponent 8, fraction 0 -> bits 0x40 -> 2.0 (nearest representable)",
-            ),
-            evidence="1.9545: old encoding 0x38 decodes to 1.0, fixed 0x40 decodes to 2.0",
-        )
-    )
-
-    # Historical E4M3 subnormal encoder bug: 0.01 encoded as 0.046875 (old
-    # exponent-folding formula), fixed to the nearest subnormal 0x05.
-    results.append(
-        _check(
-            name="historical c7dc74f: E4M3 0.01 encoded as 0.046875 instead of 0.009765625",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                decode_value(E4M3, z3.IntVal(0x14)) == z3.RealVal("0.046875"),
-                decode_value(E4M3, z3.IntVal(0x05)) == z3.RealVal("0.009765625"),
-                z3.IntVal(0x14) != z3.IntVal(0x05),
-            ),
-            detail="fp8_types.hpp:112-128; old fp8_types.hpp folded the exponent into the mantissa bits",
-            trace=(
-                "input = 0.01",
-                "old formula -> bits 0x14 -> 1.5 * 2^-5 = 0.046875",
-                "fixed formula -> bits 0x05 -> 5 * 2^-9 = 0.009765625",
-            ),
-            evidence="0.01: old=0.046875, fixed=0.009765625; nearest representable is 0.009765625",
-        )
-    )
-
-    # New finding: the E5M2 subnormal encoder branch never produces a subnormal
-    # field.  It truncates mantissa*2*(1 << (2+shift)) into the low seven bits,
-    # which sets exponent bits for every subnormal input.
+    # Historical pre-a9999f2: the E5M2 subnormal encoder folded the exponent into
+    # the low bits. Current source uses lround(f / step) and emits 0x01 for 2^-16.
     e = z3.Int("e5m2_exp_adjust")
     m = z3.Real("e5m2_mantissa")
     factor = z3.If(e == -2, z3.IntVal(32), z3.If(e == -1, z3.IntVal(16), z3.IntVal(8)))
     x = m * _if_chain(e, [(-2, _pow2(-16)), (-1, _pow2(-15)), (0, _pow2(-14))])
     mval = z3.ToInt(m * z3.RealVal(2) * z3.ToReal(factor))
     encoded_bits = mval % 128
-    decoded = decode_value(E5M2, encoded_bits)
+    decoded = decode_finite_value(E5M2, encoded_bits)
     results.append(
         _check(
-            name="new finding: E5M2 subnormal encode sets exponent bits",
+            name="historical pre-a9999f2: E5M2 subnormal encode sets exponent bits",
             kind="counterexample",
             expected="sat",
             constraints=(
@@ -402,14 +416,14 @@ def checks() -> list[Check]:
                 encoded_bits <= 127,
                 decoded != x,
             ),
-            detail="fp8_types.hpp:244-252: the exp<=0 branch shifts the exponent into the mantissa field",
+            detail="pre-a9999f2 fp8_types.hpp:244-252 folded the exponent; current uses lround(f/step)",
             trace=(
                 "e5m2_exp_adjust = -1, mantissa = 1/2",
                 "x = 2^-16 = 1.52587891e-05",
                 "encoded_bits = 0x10, decoded = 0.00048828125",
-                "host C++: FP8E5M2(2^-16).to_bits() == 0x10",
+                "historical host C++: bits 0x10; current a9999f2: 0x01",
             ),
-            evidence="model witness: x=1.52587891e-05 -> bits 0x10 -> 0.00048828125; host C++ confirms bits 0x10",
+            evidence="historical encoder: x=2^-16 -> bits 0x10; current a9999f2 returns 0x01",
         )
     )
 
@@ -425,7 +439,7 @@ def checks() -> list[Check]:
                 z3.Not(_is_special(bits)),
                 _exponent_bits(bits, E4M3) == 0,
                 _mantissa_bits(bits, E4M3) >= 1,
-                old_e4m3_decode_value(bits) != subnormal_spec(E4M3, bits),
+                old_e4m3_decode_finite_value(bits) != subnormal_spec(E4M3, bits),
             ),
             detail="the same subnormal-spec query run against the old decoder is SAT",
         )

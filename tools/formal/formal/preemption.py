@@ -49,7 +49,6 @@ from formal.bmc import (
     first_violation,
     format_value,
     negated_invariant,
-    reachable,
     run_check,
     symbolic_path,
 )
@@ -317,15 +316,6 @@ def _inv_phase_in_range(state: State, _step: int) -> z3.BoolRef:
     return z3.And(state["phase"] >= PHASE_IDLE, state["phase"] <= PHASE_COMPLETE)
 
 
-def _no_stuck_active_round(state: State, _step: int) -> z3.BoolRef:
-    worker_enabled = z3.And(state["active"], state["phase"] < PHASE_COMPLETE)
-    return z3.And(
-        state["active"] == z3.BoolVal(True),
-        state["phase"] != PHASE_COMPLETE,
-        z3.Not(worker_enabled),
-    )
-
-
 def _proof(
     path: Path,
     *,
@@ -399,7 +389,7 @@ def checks() -> list[Check]:
     results.append(
         _proof(
             fixed_path,
-            name="budget and remaining time are non-negative",
+            name="budget and remaining time are non-negative (given cfg >= 0)",
             invariant=_inv_budget_non_negative,
             detail="initialize() accepts cfg>=0; positive-only extension keeps the budget non-negative",
         )
@@ -444,19 +434,6 @@ def checks() -> list[Check]:
             detail="preemption_handler.h:13",
         )
     )
-    stuck_path = symbolic_path(build_system("fixed"), PROOF_DEPTH, require_enabled=False)
-    results.append(
-        run_check(
-            stuck_path,
-            component=DESCRIPTION,
-            name="no active round is stuck before Complete",
-            kind="reachability",
-            expected="unsat",
-            query=reachable(stuck_path, _no_stuck_active_round),
-            detail="the worker action (begin/checkpoint/finalize) is always enabled until Complete",
-        )
-    )
-
     # Bounded liveness witness: request_shutdown then four worker steps reaches Complete.
     progress = concrete_path(
         build_system("fixed"),

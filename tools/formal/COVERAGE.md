@@ -21,7 +21,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | not modelled                                         | 352   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 35 modules, **461/461 checks** — 272 bounded proofs, 88 known counterexamples, 69 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 35 modules, **463/463 checks** — 275 bounded proofs, 83 known counterexamples, 72 witnesses/reachability checks, 33 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
@@ -29,41 +29,41 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 
 | module                | file                            | total | proofs | counterexamples | witnesses+reachability | sanity |
 | --------------------- | ------------------------------- | ----- | ------ | --------------- | ---------------------- | ------ |
-| `preemption`          | `formal/preemption.py`          | 16    | 9      | 3               | 2                      | 2      |
+| `preemption`          | `formal/preemption.py`          | 15    | 9      | 3               | 1                      | 2      |
 | `retry`               | `formal/retry.py`               | 18    | 11     | 2               | 4                      | 1      |
 | `timeout_ctx`         | `formal/timeout_ctx.py`         | 26    | 16     | 2               | 6                      | 2      |
 | `memory_pool`         | `formal/memory_pool.py`         | 17    | 11     | 2               | 2                      | 2      |
 | `nccl_importance`     | `formal/nccl_importance.py`     | 8     | 8      | 0               | 0                      | 0      |
-| `kv_cache`            | `formal/kv_cache.py`            | 26    | 17     | 3               | 3                      | 3      |
+| `kv_cache`            | `formal/kv_cache.py`            | 27    | 17     | 3               | 4                      | 3      |
 | `inference_scheduler` | `formal/inference_scheduler.py` | 22    | 15     | 2               | 3                      | 2      |
 | `inference_block`     | `formal/inference_block.py`     | 15    | 8      | 2               | 3                      | 2      |
 | `streaming_cache`     | `formal/streaming_cache.py`     | 11    | 6      | 1               | 3                      | 1      |
 | `pool_lifecycle`      | `formal/pool_lifecycle.py`      | 29    | 12     | 4               | 7                      | 6      |
 | `ownership`           | `formal/ownership.py`           | 27    | 15     | 1               | 6                      | 5      |
 | `fft_activation`      | `formal/fft_activation.py`      | 12    | 8      | 4               | 0                      | 0      |
-| `fp8`                 | `formal/fp8.py`                 | 11    | 5      | 5               | 0                      | 1      |
+| `fp8`                 | `formal/fp8.py`                 | 11    | 7      | 3               | 0                      | 1      |
 | `int8_quant`          | `formal/int8_quant.py`          | 9     | 7      | 1               | 1                      | 0      |
-| `pipeline`            | `formal/pipeline.py`            | 14    | 6      | 6               | 2                      | 0      |
+| `pipeline`            | `formal/pipeline.py`            | 13    | 6      | 5               | 2                      | 0      |
 | `nccl_topology`       | `formal/nccl_topology.py`       | 17    | 10     | 4               | 2                      | 1      |
 | `timeline`            | `formal/timeline.py`            | 12    | 5      | 2               | 3                      | 2      |
 | `calibrator`          | `formal/calibrator.py`          | 11    | 6      | 5               | 0                      | 0      |
 | `autotuner`           | `formal/autotuner.py`           | 10    | 3      | 3               | 4                      | 0      |
+| `beam_sampling`       | `formal/beam_sampling.py`       | 8     | 6      | 2               | 0                      | 0      |
 | `checkpoint`          | `formal/checkpoint.py`          | 12    | 6      | 3               | 3                      | 0      |
+| `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0      |
 | `graph`               | `formal/graph.py`               | 11    | 5      | 4               | 2                      | 0      |
 | `comm_recovery`       | `formal/comm_recovery.py`       | 12    | 9      | 1               | 2                      | 0      |
-| `graph_executor`      | `formal/graph_executor.py`      | 9     | 4      | 2               | 1                      | 2      |
+| `graph_executor`      | `formal/graph_executor.py`      | 12    | 5      | 3               | 1                      | 3      |
 | `memory_defrag_mesh`  | `formal/memory_defrag_mesh.py`  | 8     | 6      | 1               | 1                      | 0      |
 | `memory_error`        | `formal/memory_error.py`        | 10    | 6      | 3               | 1                      | 0      |
+| `memory_opt`          | `formal/memory_opt.py`          | 9     | 6      | 1               | 2                      | 0      |
+| `metrics_health`      | `formal/metrics_health.py`      | 8     | 6      | 1               | 1                      | 0      |
+| `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0      |
 | `mesh_timeline`       | `formal/mesh_timeline.py`       | 9     | 8      | 0               | 1                      | 0      |
 | `optimizer`           | `formal/optimizer.py`           | 10    | 5      | 4               | 1                      | 0      |
 | `observability`       | `formal/observability.py`       | 9     | 5      | 3               | 1                      | 0      |
 | `ring_attention`      | `formal/ring_attention.py`      | 8     | 5      | 2               | 1                      | 0      |
 | `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2                      | 0      |
-| `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0      |
-| `metrics_health`      | `formal/metrics_health.py`      | 8     | 5      | 3               | 0                      | 0      |
-| `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0      |
-| `memory_opt`          | `formal/memory_opt.py`          | 9     | 7      | 2               | 0                      | 0      |
-| `beam_sampling`       | `formal/beam_sampling.py`       | 8     | 6      | 2               | 0                      | 0      |
 
 ## Singleton declarations
 
@@ -631,7 +631,7 @@ BeamSearch stopping/counts and TopK/TopP bounds now have bounded models in `beam
 
 ## Round 24 additions
 
-MemoryOptimizer GradientAccumulator and CheckpointCompressor now have bounded models in `memory_opt.py` (9 checks). Historical max_steps=0 first-microbatch readiness and step-change reset keeping only the last gradient are replayed; no data-loader/tokenizer source exists in this tree.
+MemoryOptimizer GradientAccumulator and CheckpointCompressor now have bounded transition models in `memory_opt.py` (9 checks). The constructor guard is a transition path; the historical step-change reset is a concrete 4-add trace; no data-loader/tokenizer source exists in this tree.
 
 ## Round 23 additions
 
@@ -639,7 +639,7 @@ MultiNodeContext config/failure cleanup and StreamingCacheManager prefetch queue
 
 ## Round 20 additions
 
-Memory metrics snapshots and DeviceHealthMonitor threshold transitions now have bounded models in `metrics_health.py` (8 checks). Two model-level issues are labelled: zero-total utilization division, and independent cudaMemGetInfo accessor snapshots disagreeing; historical inverted thresholds (`f41524d`) make Warning unreachable.
+Memory metrics snapshots and DeviceHealthMonitor threshold transitions now have bounded models in `metrics_health.py` (8 checks). Zero-total division is documented only as an arithmetic limitation; historical inverted thresholds (`f41524d`) are a transition trace.
 
 ## Round 19 additions
 
@@ -648,6 +648,19 @@ CublasContext handle ownership and PriorityStreamPool lifecycle now have bounded
 ## Round 18 additions
 
 MemoryPool defragmentation and DeviceMesh init lifecycle now have bounded models in `memory_defrag_mesh.py` (8 checks). The defrag old-loop counterexample is historical (`eb4937c`/`19f0481`). DeviceMesh has no stream/event creation API, so stream/event pairing remains **not modelled**; only CAS initialization/fallback are covered.
+
+## Round 26 audit remediation
+
+The independent audit in `AUDIT.md` found these model-level issues; all are addressed:
+
+- `kv_cache`: pre-`8704f06` fork-free/prefix-off double-free are relabelled historical; a current prefix-off double free witness was added.
+- `fp8`: E5M2 subnormal decode/encode are historical (pre-`a9999f2`); the current decoder has its subnormal branch; specials are checked as FP inf/NaN, not a table against itself.
+- `graph_executor`: model aligned with fixed source `f37d3cc`; end-capture clears `instantiated`; a pre-fix recapture/launch trace and sanity mutant are retained.
+- `preemption`: the vacuous "no stuck round" claim was removed; the bounded progress witness remains through explicit worker steps.
+- `memory_opt` and `metrics_health`: rewritten as transition systems; the raw tautologies are gone.
+- `pipeline`: StageBalance old mean corrected to 6.667 ms for the three-slot scenario; the literal negative-stage counterexample was removed.
+- `memory_pool`: caller-size result is explicitly labelled Int -8 vs C++ `size_t` wrap.
+- README counts/table now match `verify.py`.
 
 ## Highest-value next candidates
 

@@ -13,10 +13,12 @@ Source of truth (line numbers from the tree at verification time, HEAD 7aee3b5):
   ceiling-division to blocks, ``evict`` when the free list is short, return {}
   and count ``allocation_failures`` when still short, otherwise pop blocks and
   update ``allocated_blocks`` / ``free_blocks`` / ``used_memory``.
-* ``include/cuda/memory/kv_cache_allocator.h:418-448`` -- ``free``:
-  ``merge_prefix_blocks`` only when prefix caching is enabled; the block loop
-  skips ``ref_count > 1`` and otherwise pushes back to ``free_list_`` while
-  decrementing ``allocated_blocks`` and incrementing ``free_blocks``.
+* ``include/cuda/memory/kv_cache_allocator.h:454-497`` -- current ``free()``:
+  it erases ``sequence_blocks_`` unconditionally, removes the sequence from
+  each block's ``shared_by``, decrements one reference when ``ref_count > 1``
+  and otherwise returns the block to the free list. Commit ``8704f06``
+  replaced the old merge-then-loop body; ``723c1dc`` fixed the stale
+  ``shared_by`` list.
 * ``include/cuda/memory/kv_cache_allocator.h:450-482`` -- ``evict`` frees the
   oldest sequence's blocks and updates the counters.
 * ``include/cuda/memory/kv_cache_allocator.h:575-582`` -- ``get_stats`` computes
@@ -34,16 +36,18 @@ Source of truth (line numbers from the tree at verification time, HEAD 7aee3b5):
 Three abstractions are modelled:
 
 1. **block-count allocator** -- two sequence ids, symbolic allocate/evict/free
-   order, counters and per-sequence held counts.  It proves conservation and
-   bounds for the default (prefix caching on) path and reproduces the
-   double-free that the prefix-caching-off path permits because ``free()``
-   never erases the sequence entry in that configuration.
+   order, counters and per-sequence held counts.  Current ``free()`` erases the
+   sequence entry unconditionally, so a second free is a miss even with prefix
+   caching off.  The pre-``8704f06`` variant that leaves the entry in place is
+   retained only as ``historical_prefix_off`` and its double-free trace is
+   labelled historical.
 2. **prefix reference counting** -- the concrete two-sequence case: the source
    owns a shared prefix block and one private block; a fork shares the prefix.
-   ``free()`` calls ``merge_prefix_blocks`` (which decrements ``ref_count``)
-   *before* the loop that checks ``ref_count > 1``, so the code frees a block
-   the source still holds.  A corrected ref-count variant proves the intended
-   invariant and the code variant produces the counterexample.
+   Current ``free()`` erases the sequence entry, removes the holder from
+   ``shared_by``, decrements one reference and keeps the block in use until the
+   last holder releases it.  The ``correct`` variant models that body; the
+   ``code`` variant is the pre-``8704f06`` merge-before-loop ordering and its
+   trace is labelled historical.
 3. **fragmentation scan** -- ``analyze_fragmentation``'s loop over a symbolic
    four-block layout, proving ``largest_free_block_size`` equals the longest
    run of free blocks, plus the free-count/ratio/average fields; the pre-fix
@@ -124,7 +128,9 @@ def _count_successor(system: TransitionSystem, state: State, **updates: Any) -> 
     return system.updated(state, **{**ghosts, **updates})
 
 
-def build_count_system(variant: Literal["prefix_on", "prefix_off"] = "prefix_on") -> TransitionSystem:
+def build_count_system(
+    variant: Literal["prefix_on", "prefix_off", "historical_prefix_off"] = "prefix_on",
+) -> TransitionSystem:
     system = TransitionSystem(
         name=f"kv_cache_count[{variant}]",
         init={
@@ -197,9 +203,10 @@ def build_count_system(variant: Literal["prefix_on", "prefix_off"] = "prefix_on"
         seq = params["seq"]
         held_before = held_at(state, seq)
         new_allocated = state["allocated"] - held_before
-        # prefix caching off: free() never calls merge_prefix_blocks(), so the
-        # sequence_blocks_ entry survives and a second free repeats the release.
-        clear_entry = variant == "prefix_on"
+        # Historical pre-8704f06: the prefix-off path skipped
+        # merge_prefix_blocks() and left the sequence entry behind. Current free()
+        # erases the entry unconditionally, so clear_entry is true here too.
+        clear_entry = variant != "historical_prefix_off"
         return successor(
             state,
             allocated=new_allocated,
@@ -486,10 +493,10 @@ def _count_checks() -> list[Check]:
         )
     )
 
-    # New finding: with prefix caching disabled, free() leaves the sequence entry.
-    stale_path = symbolic_path(build_count_system("prefix_off"), PROOF_DEPTH)
+    # Historical pre-8704f06: with prefix caching disabled, free() left the entry.
+    stale_path = symbolic_path(build_count_system("historical_prefix_off"), PROOF_DEPTH)
     stale_run = concrete_path(
-        build_count_system("prefix_off"),
+        build_count_system("historical_prefix_off"),
         [
             ("allocate", {"seq": 0, "k": 2}),
             ("free_sequence", {"seq": 0}),
@@ -500,7 +507,7 @@ def _count_checks() -> list[Check]:
         run_check(
             stale_run,
             component=DESCRIPTION,
-            name="new counterexample: prefix-off double free exceeds total_blocks",
+            name="historical pre-8704f06: prefix-off double free exceeds total_blocks",
             kind="counterexample",
             expected="sat",
             query=z3.And(
@@ -509,7 +516,7 @@ def _count_checks() -> list[Check]:
                 stale_run.states[-1]["held0"] == 2,
                 stale_run.states[-1]["free_blocks"] > stale_run.states[-1]["total_blocks"],
             ),
-            detail="kv_cache_allocator.h:428-429: merge_prefix_blocks() is skipped when prefix caching is off",
+            detail="pre-8704f06 prefix-off free left sequence_blocks_; current erases it at :467-468",
             display=count_display,
             evidence=lambda model: (
                 f"allocated={_state_value(stale_run, model, -1, 'allocated')}, "
@@ -523,13 +530,40 @@ def _count_checks() -> list[Check]:
         run_check(
             stale_path,
             component=DESCRIPTION,
-            name="sanity: prefix-off double free breaks the counter bounds",
+            name="sanity: historical prefix-off double free breaks the counter bounds",
             kind="sanity",
             expected="sat",
             query=negated_invariant(stale_path, _in_count_bounds),
-            detail="the same bounds proof must reject the prefix-caching-off free path",
+            detail="the same bounds proof must reject the pre-8704f06 prefix-off free path",
             display=count_display,
             evidence=lambda model: _violation_evidence(stale_path, model, _in_count_bounds),
+        )
+    )
+    # Current source: free() erases the entry unconditionally, so the second
+    # free with prefix caching off is a miss and does not touch counters.
+    current_run = concrete_path(
+        build_count_system("prefix_off"),
+        [
+            ("allocate", {"seq": 0, "k": 2}),
+            ("free_sequence", {"seq": 0}),
+            ("free_missing", {}),
+        ],
+    )
+    results.append(
+        run_check(
+            current_run,
+            component=DESCRIPTION,
+            name="current prefix-off: second free is a miss and counters stay valid",
+            kind="witness",
+            expected="sat",
+            query=z3.And(
+                current_run.states[-1]["last"] == COUNT_LAST_FREE_MISS,
+                current_run.states[-1]["allocated"] == 0,
+                current_run.states[-1]["free_blocks"] == TOTAL_BLOCKS,
+            ),
+            detail="kv_cache_allocator.h:454-468 erases sequence_blocks_ before the loop",
+            display=count_display,
+            evidence=lambda _model: "current double free is a miss; allocated=0/free=total",
         )
     )
     return results
@@ -755,7 +789,8 @@ def _ref_checks() -> list[Check]:
             )
         )
 
-    # New finding: code frees the shared block after decrementing its refcount.
+    # Historical pre-8704f06: the code variant frees the shared block after
+    # decrementing its refcount. Current free() is the "correct" variant.
     ref_run = concrete_path(
         build_refcount_system("code"),
         [
@@ -769,7 +804,7 @@ def _ref_checks() -> list[Check]:
         run_check(
             ref_run,
             component=DESCRIPTION,
-            name="new counterexample: freeing a fork frees the source's shared block",
+            name="historical pre-8704f06: freeing a fork freed the source's shared block",
             kind="counterexample",
             expected="sat",
             query=z3.And(
@@ -778,7 +813,7 @@ def _ref_checks() -> list[Check]:
                 ref_run.states[-1]["allocated"] == -1,
                 ref_run.states[-1]["b_free_pushes"] == 2,
             ),
-            detail="kv_cache_allocator.h:432-445 tests ref_count after merge_prefix_blocks() decremented it",
+            detail="pre-8704f06 merge_prefix_blocks() decremented ref_count before the free loop",
             display=ref_display,
             evidence=lambda model: (
                 f"after free_fork: in_use_b={_state_value(ref_run, model, 3, 'in_use_b')}, "
@@ -792,11 +827,11 @@ def _ref_checks() -> list[Check]:
         run_check(
             code_path,
             component=DESCRIPTION,
-            name="sanity: code refcount model breaks holder validity",
+            name="sanity: historical refcount model breaks holder validity",
             kind="sanity",
             expected="sat",
             query=negated_invariant(code_path, _inv_ref_holders_in_use),
-            detail="the corrected refcount proof must reject the current free() ordering",
+            detail="the corrected refcount proof must reject the pre-8704f06 free() ordering",
             display=ref_display,
             evidence=lambda model: _ref_violation_evidence(code_path, model),
         )

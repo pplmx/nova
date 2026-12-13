@@ -496,27 +496,14 @@ def _stage_checks() -> list[Check]:
             trace=(
                 "profile stage 1 = 10 ms, stage 2 = 10 ms; stage 0 unprofiled",
                 "current mean = 10 ms, variance 0 (balanced)",
-                "old mean = 10/3 = 3.33 ms; gap counted as zero cost",
+                "old mean = (0 + 10 + 10)/3 = 6.667 ms; gap counted as zero cost",
             ),
-            evidence="current mean 10 ms, old mean 3.333 ms for the same two profiles",
+            evidence="three-slot scenario: current mean 10 ms, old mean 6.667 ms (20/3)",
         )
     )
-    # Validation: negative stage/time are rejected; pre-fix accepted negative stage.
-    results.append(
-        _check(
-            name="historical 8ae64c7: negative stage passed the old size test",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                z3.IntVal(-1) < 0,
-                z3.IntVal(-1) < z3.IntVal(3),
-                z3.IntVal(3) == 3,
-            ),
-            detail="commit 8ae64c7: `stage >= size()` let -1 write before the vector",
-            trace=("-1 >= 3 is false; no resize; compute_times_[-1] writes before the buffer"),
-            evidence="old code accepted -1 and indexed before the vector; fixed throws",
-        )
-    )
+    # The historical negative-stage out-of-bounds write is documented in
+    # README limitations; a literal -1 < size assertion is not a model trace and
+    # is deliberately not counted as a bounded proof or counterexample.
     return results
 
 

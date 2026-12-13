@@ -688,16 +688,17 @@ def checks() -> list[Check]:
     results.append(
         _counterexample(
             caller_run,
-            name="historical caller-size bug: overstated release underflows accounting",
+            name="historical caller-size bug (Int model -8; C++ size_t wraps to 2^64-8)",
             kind="counterexample",
             query=z3.And(
                 caller_run.states[-1]["total_allocated"] < 0,
                 caller_run.states[-1]["last_bytes"] == 32,
                 caller_run.states[-1]["last_reported"] == 40,
             ),
-            detail="commit 095b7a4: released 32 bytes reported as 40, underflowing the counter",
+            detail="commit 095b7a4: 32 recorded / 40 reported; model -8, C++ size_t wraps to 2^64-8",
             evidence=lambda model: (
-                f"allocated={_state_value(caller_run, model, -1, 'total_allocated')}, "
+                f"model Int allocated={_state_value(caller_run, model, -1, 'total_allocated')} "
+                "(C++ size_t wraps to 2^64-8 = 18446744073709551608), "
                 f"recorded={_state_value(caller_run, model, -1, 'last_bytes')}, "
                 f"reported={_state_value(caller_run, model, -1, 'last_reported')}"
             ),

@@ -1,13 +1,14 @@
 """Bounded models of the production GraphExecutor capture/execute lifecycle.
 
-Source of truth (line numbers from the tree at verification time, HEAD 1439b7c):
+Source of truth (line numbers from the tree at verification time, HEAD e0ec26b):
 
 * ``include/cuda/production/graph_executor.h:60-111`` -- state flags, parameter
   slots (``MAX_PARAMS = 64``), capture/instantiate/launch/update_param/reset.
-* ``src/cuda/production/graph_executor.cu:47-164`` -- begin/end capture,
-  instantiate, launch and update_param; commit ``43e730d`` documents the graph
-  leak when a second capture overwrote the previous graph, commit ``bc63bda``
-  the ignored parameter bound.
+* ``src/cuda/production/graph_executor.cu:75-120`` -- begin/end capture,
+  instantiate and launch; commit ``f37d3cc`` made ``cleanup_exec()`` clear
+  ``instantiated_`` so a recapture cannot leave a launchable flag over a null
+  executable. Commit ``43e730d`` documents the historical graph leak and
+  ``bc63bda`` the ignored parameter bound.
 * ``src/cuda/production/graph_executor.cu:166-204`` -- reset and cleanup.
 * ``src/cuda/production/graph_executor.cu:207-227`` -- ScopedCapture.
 
@@ -48,7 +49,7 @@ LAST_UPDATE = 5
 LAST_RESET = 6
 LAST_DESTROY = 7
 
-Variant = Literal["fixed", "old_end", "old_param"]
+Variant = Literal["fixed", "old_end", "old_param", "old_instantiated"]
 
 
 def _solve(constraints: Sequence[z3.BoolRef]) -> Verdict:
@@ -136,7 +137,7 @@ def build_system(variant: Variant = "fixed") -> TransitionSystem:
             graph_live=z3.BoolVal(True),
             exec_live=z3.BoolVal(False),
             capturing=z3.BoolVal(False),
-            instantiated=z3.BoolVal(False),
+            instantiated=z3.If(variant == "old_instantiated", state["instantiated"], z3.BoolVal(False)),
             graphs_allocated=state["graphs_allocated"] + 1,
             graphs_freed=state["graphs_freed"] + freed_graph,
             execs_freed=state["execs_freed"] + z3.If(had_exec, z3.IntVal(1), z3.IntVal(0)),
@@ -208,7 +209,10 @@ def build_system(variant: Variant = "fixed") -> TransitionSystem:
     system.add_action(
         "launch",
         launch,
-        guard=lambda state, _params: z3.And(state["instantiated"], state["exec_live"]),
+        # The C++ launch() checks instantiated_ only (graph_executor.cu:111-116).
+        # Do not add exec_live here: that stronger guard would hide the historical
+        # recapture defect the model must be able to replay.
+        guard=lambda state, _params: state["instantiated"],
     )
     if variant == "old_param":
         system.add_action(
@@ -260,6 +264,17 @@ def _inv_resources(state: State, _step: int) -> Any:
     )
 
 
+def _inv_recapture(state: State, _step: int) -> Any:
+    return z3.Implies(
+        state["last"] == LAST_END,
+        z3.And(
+            state["graph_live"],
+            z3.Not(state["exec_live"]),
+            z3.Not(state["instantiated"]),
+        ),
+    )
+
+
 def _inv_params(state: State, _step: int) -> Any:
     return z3.And(state["params_count"] >= 0, state["params_count"] <= MAX_PARAMS)
 
@@ -298,16 +313,29 @@ def checks() -> list[Check]:
     fixed_path = symbolic_path(build_system("fixed"), PROOF_DEPTH)
     old_end_path = symbolic_path(build_system("old_end"), 3)
     old_param_path = symbolic_path(build_system("old_param"), 6)
+    old_instantiated_path = symbolic_path(build_system("old_instantiated"), PROOF_DEPTH)
 
     results.append(
         run_check(
             fixed_path,
             component=DESCRIPTION,
-            name="graph/exec resources are live exactly once and never leaked",
+            name="graph/exec handle-count bookkeeping is consistent (abstraction)",
             kind="proof",
             expected="unsat",
             query=negated_invariant(fixed_path, _inv_resources),
             detail="graph_executor.cu:47-227 ownership flags/cleanup",
+            display=display,
+        )
+    )
+    results.append(
+        run_check(
+            fixed_path,
+            component=DESCRIPTION,
+            name="end_capture clears instantiated together with exec",
+            kind="proof",
+            expected="unsat",
+            query=negated_invariant(fixed_path, _inv_recapture),
+            detail="graph_executor.cu:91-92 cleanup_exec clears instantiated (f37d3cc)",
             display=display,
         )
     )
@@ -345,6 +373,36 @@ def checks() -> list[Check]:
             query=negated_invariant(fixed_path, _inv_reset),
             detail="graph_executor.cu:166-186",
             display=display,
+        )
+    )
+
+    # Historical pre-f37d3cc: cleanup_exec cleared exec_ but not instantiated_.
+    old_inst_run = concrete_path(
+        build_system("old_instantiated"),
+        [
+            ("instantiate", {}),
+            ("begin_capture", {}),
+            ("end_capture", {}),
+            ("launch", {}),
+        ],
+    )
+    results.append(
+        run_check(
+            old_inst_run,
+            component=DESCRIPTION,
+            name="historical pre-f37d3cc: recapture leaves a launchable instantiated flag",
+            kind="counterexample",
+            expected="sat",
+            query=z3.And(
+                old_inst_run.states[-1]["last"] == LAST_LAUNCH,
+                old_inst_run.states[-1]["instantiated"] == z3.BoolVal(True),
+                old_inst_run.states[-1]["exec_live"] == z3.BoolVal(False),
+            ),
+            detail="pre-f37d3cc left instantiated_ true with exec_ null; launch used null",
+            display=display,
+            evidence=lambda _model: (
+                "old: instantiate->begin->end->launch reaches launch with exec=null; fixed end clears instantiated"
+            ),
         )
     )
 
@@ -432,6 +490,18 @@ def checks() -> list[Check]:
             expected="sat",
             query=negated_invariant(old_end_path, _inv_resources),
             detail="the same ownership proof must reject the pre-43e730d end_capture",
+            display=display,
+        )
+    )
+    results.append(
+        run_check(
+            old_instantiated_path,
+            component=DESCRIPTION,
+            name="sanity: historical recapture state breaks the end-capture invariant",
+            kind="sanity",
+            expected="sat",
+            query=negated_invariant(old_instantiated_path, _inv_recapture),
+            detail="the fixed end-capture proof must reject the pre-f37d3cc flag state",
             display=display,
         )
     )
