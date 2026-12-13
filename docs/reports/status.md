@@ -106,6 +106,11 @@ four passed when rerun alone; that concurrency class is environmental, not a
 product regression. A one-visible-device run also fails
 MultiNodeContextTest.ValidMultiNodeConfigurationIsAccepted because that test
 requires local_size 2; that is an environment requirement, not a product bug.
+A later attempt on the 2,883-entry list was contaminated: another tenant grew to
+60 GB on the chosen pair during the run, and three cases (one fused layer-norm test
+and two properties) failed; each passed when rerun alone. The clean 2,880-entry
+run remains the authoritative serial result, and the entries added since then are
+covered by the 24/24 property ctest run.
 
 `compute-sanitizer --tool initcheck` on the SpMV output-initialisation tests
 reports 0 errors with the two output memsets in place and 2 uninitialized-read

@@ -138,7 +138,11 @@ graph sizes, and the README states the limits per module.
   serially with `CUDA_VISIBLE_DEVICES=2,3` (latest run ended 2026-12-13 21:24
   CST). A first attempt on GPU 0/1 hit one StreamingCache OOM caused by another
   tenant holding 75 GB there; the test passed alone and the clean run used the
-  idle pair.
+  idle pair. A later attempt on the 2,883-entry list was contaminated by another
+  tenant growing to 60 GB on the chosen pair; its three failures (one fused
+  layer-norm test and two properties) each passed when rerun alone. The clean
+  2,880-entry run is the authoritative serial result, and the added entries are
+  covered by the 24/24 property ctest run.
 - Property suites: 398/398 in Debug and in the NCCL-enabled Release build;
   `ctest -R property` is 21/21 in Debug, and the Release NCCL filters pass.
 - Release full suite: **zero failures** over the 2,893 entries, finished
