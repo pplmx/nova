@@ -14524,6 +14524,163 @@ namespace {
 #endif
     }
 
+    // a8334d1b4d: SyncBatchNorm::forward_training's multi-GPU path all-reduced the per-rank
+    // local mean and variance but never divided the summed statistics by the rank count, so the
+    // normalization used R x the true mean and R x the true variance (the single-rank path
+    // subtracts the mean exactly once). The fix scales both stats buffers by 1/device_count after
+    // the collective.
+    //
+    // The probe drives the real path end to end: the process-wide mesh NcclContext (the one
+    // DistributedReduce reads), one host thread pinned to each visible device, one batch shard
+    // per rank, and gamma=1 / beta=0 from the constructor. The shards are drawn from one host
+    // generator before the rank threads start and the reference is computed on the host over the
+    // GLOBAL batch, so the comparison depends on no per-rank or shared RNG state. The pre-fix
+    // scaling makes every output element deviate from that reference; NCCL communicator
+    // initialization is itself a collective that can block, so the default path runs the probe
+    // in a forked child.
+#if NOVA_NCCL_ENABLED
+
+    bool SyncBatchNormMultiGpuMatchesGlobalBatchProbe(RandomGenerator& gen) {
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda::mesh::DeviceMesh& mesh = cuda::mesh::DeviceMesh::instance();
+        mesh.initialize();
+        cuda::nccl::NcclContext& context = cuda::nccl::NcclContext::instance();
+        context.initialize();
+        if (!context.initialized() || !context.has_nccl() || context.device_count() < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        const int ranks = context.device_count();
+        const int per_rank_batch = gen.Uniform<int>(2, 4);
+        const int num_features = gen.Uniform<int>(1, 8);
+        const int spatial_size = gen.Uniform<int>(2, 5);
+        const float eps = 1e-5f;
+        const int global_batch = per_rank_batch * ranks;
+        const int shard_elements = per_rank_batch * num_features * spatial_size;
+        const float inv_global = 1.0f / static_cast<float>(global_batch * spatial_size);
+
+        // The global batch is built once, before any rank thread exists. Shard r owns the global
+        // batch rows [r*per_rank_batch, (r+1)*per_rank_batch), so a shard element i lives at
+        // global flat index r*shard_elements + i in the row-major (batch, feature, spatial) layout.
+        std::vector<float> global_input = gen.Vector<float>(static_cast<size_t>(global_batch) * static_cast<size_t>(num_features) * static_cast<size_t>(spatial_size), -1.0f, 1.0f);
+        const auto global_index = [num_features, spatial_size](int batch, int feature, int position) { return (batch * num_features + feature) * spatial_size + position; };
+
+        // Host reference over the whole global batch: the batch-norm statistics per feature and
+        // the normalized output for the constructor's gamma=1, beta=0.
+        std::vector<float> reference_mean(static_cast<size_t>(num_features));
+        std::vector<float> reference_variance(static_cast<size_t>(num_features));
+        for (int feature = 0; feature < num_features; ++feature) {
+            float sum = 0.0f;
+            for (int batch = 0; batch < global_batch; ++batch) {
+                for (int position = 0; position < spatial_size; ++position) {
+                    sum += global_input[static_cast<size_t>(global_index(batch, feature, position))];
+                }
+            }
+            const float mean = sum * inv_global;
+            reference_mean[static_cast<size_t>(feature)] = mean;
+            float squared = 0.0f;
+            for (int batch = 0; batch < global_batch; ++batch) {
+                for (int position = 0; position < spatial_size; ++position) {
+                    const float centered = global_input[static_cast<size_t>(global_index(batch, feature, position))] - mean;
+                    squared += centered * centered;
+                }
+            }
+            reference_variance[static_cast<size_t>(feature)] = squared * inv_global;
+        }
+        std::vector<float> reference(global_input.size());
+        for (int batch = 0; batch < global_batch; ++batch) {
+            for (int feature = 0; feature < num_features; ++feature) {
+                for (int position = 0; position < spatial_size; ++position) {
+                    const size_t index = static_cast<size_t>(global_index(batch, feature, position));
+                    reference[index] = (global_input[index] - reference_mean[static_cast<size_t>(feature)]) / std::sqrt(reference_variance[static_cast<size_t>(feature)] + eps);
+                }
+            }
+        }
+
+        // One thread per rank, each pinned to its own device with its own stream. DeviceMesh and
+        // the context report the same devices, so rank r uses device r's shard and comm.
+        std::vector<std::vector<float>> outputs(static_cast<size_t>(ranks), std::vector<float>(static_cast<size_t>(shard_elements)));
+        cuda::distributed::test::run_per_rank(ranks, [&](int device) {
+            const size_t base = static_cast<size_t>(device) * static_cast<size_t>(shard_elements);
+            cuda::memory::Buffer<float> d_input(static_cast<size_t>(shard_elements));
+            cuda::memory::Buffer<float> d_output(static_cast<size_t>(shard_elements));
+            d_input.copy_from(global_input.data() + base, static_cast<size_t>(shard_elements));
+
+            cudaStream_t stream = nullptr;
+            CUDA_CHECK(cudaStreamCreate(&stream));
+            // gamma=1 and beta=0 are the constructor defaults, so the output is exactly the
+            // mean-centered, variance-normalized input the host reference above computes.
+            cuda::neural::SyncBatchNorm batch_norm(num_features, eps);
+            batch_norm.forward_training(d_input.data(), d_output.data(), per_rank_batch, spatial_size, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            d_output.copy_to(outputs[static_cast<size_t>(device)].data(), static_cast<size_t>(shard_elements));
+            CUDA_CHECK(cudaStreamDestroy(stream));
+        });
+
+        // Compare every element against the global-batch reference. The tolerance is 1e-4
+        // relative or absolute, far below the deviation the missing 1/R scaling produces.
+        const float tolerance = 1e-4f;
+        size_t mismatches = 0;
+        float worst_deviation = 0.0f;
+        float worst_actual = 0.0f;
+        float worst_reference = 0.0f;
+        int worst_rank = -1;
+        int worst_element = -1;
+        for (int rank = 0; rank < ranks; ++rank) {
+            const size_t base = static_cast<size_t>(rank) * static_cast<size_t>(shard_elements);
+            for (int element = 0; element < shard_elements; ++element) {
+                const float actual = outputs[static_cast<size_t>(rank)][static_cast<size_t>(element)];
+                const float expected = reference[base + static_cast<size_t>(element)];
+                const float deviation = std::fabs(actual - expected);
+                const bool finite = std::isfinite(actual) && std::isfinite(expected);
+                if (finite && deviation <= tolerance * std::max(1.0f, std::fabs(expected))) {
+                    continue;
+                }
+                ++mismatches;
+                const float recorded = finite ? deviation : std::numeric_limits<float>::infinity();
+                if (recorded > worst_deviation) {
+                    worst_deviation = recorded;
+                    worst_actual = actual;
+                    worst_reference = expected;
+                    worst_rank = rank;
+                    worst_element = element;
+                }
+            }
+        }
+        const size_t total_elements = static_cast<size_t>(ranks) * static_cast<size_t>(shard_elements);
+        std::cout << "[PROP-SYNCBN-MULTIGPU-MATCHES-GLOBAL] ranks=" << ranks << " per_rank_batch=" << per_rank_batch << " features=" << num_features << " spatial=" << spatial_size
+                  << " mismatches=" << mismatches << "/" << total_elements;
+        if (mismatches != 0) {
+            std::cout << " worst rank=" << worst_rank << " element=" << worst_element << " got=" << worst_actual << " reference=" << worst_reference
+                      << " |diff|=" << worst_deviation;
+        }
+        std::cout << "\n";
+        (void)cudaGetLastError();
+        return mismatches == 0;
+    }
+
+#endif
+
+    bool SyncBatchNormMultiGpuMatchesGlobalBatch(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return SyncBatchNormMultiGpuMatchesGlobalBatchProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-SYNCBN-MULTIGPU-MATCHES-GLOBAL");
+#else
+        // The multi-GPU branch and the all-reduce that feeds it both live inside
+        // NOVA_NCCL_ENABLED; without NCCL, forward_training only has its single-rank path and
+        // there is no cross-rank statistic to compare.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
     // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
     // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
@@ -16863,6 +17020,11 @@ namespace {
          "HierarchicalAllReduce reports a failed cudaStreamSynchronize",
          HierarchicalAllReduceReportsAFailedSynchronize,
          "5ff1e457ef",
+         1},
+        {"PROP-SYNCBN-MULTIGPU-MATCHES-GLOBAL",
+         "SyncBatchNorm's multi-GPU forward matches a global-batch host reference",
+         SyncBatchNormMultiGpuMatchesGlobalBatch,
+         "a8334d1b4d",
          1},
     };
 
