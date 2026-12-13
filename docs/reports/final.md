@@ -108,8 +108,9 @@ all seven are fixed and property-covered:
 cd tools/formal && uv run python verify.py
 ```
 
-Result: **465/465** (273 UNSAT proofs, 83 SAT counterexamples, 76 witness/
-reachability checks, 33 sanity mutants) over 35 modules, exit 0. The checks cover
+Result: **446/446** (251 UNSAT proofs, 73 SAT counterexamples, 80 witness/
+reachability checks, 9 arithmetic constraints, 33 sanity mutants) over 35
+modules, exit 0. The checks cover
 shutdown budgets, retry/backoff, timeout accounting, pool and KV-cache
 lifecycles, ownership, scheduling and block tables, streaming cache, FP8/INT8,
 pipeline/NCCL, checkpoint, graph algorithms, comm recovery, graph executor,
@@ -144,9 +145,9 @@ graph sizes, and the README states the limits per module.
   missing hardware/compiler modes (multi-GPU, sanitizers), by code that no longer
   exists at HEAD, by compile-time-only contracts, or by missing observables.
 - Formal results are bounded and hand-transcribed, not unbounded proofs about the
-  compiled binary. Two independent audits (tools/formal/AUDIT.md and AUDIT_SIGNOFF.md)
-  found and the remediation removed tautological checks, stale historical-as-current
-  labels and a model that had masked the GraphExecutor defect; the suite is now
-  smaller and stricter, not larger and looser.
+  compiled binary. Three independent audits (tools/formal/AUDIT.md, AUDIT_2.md and their
+  sign-offs) found and the remediation removed tautological checks, stale
+  historical-as-current labels and a model that had masked the GraphExecutor
+  defect; the suite shrank from 465 to 446 checks and is stricter, not looser.
 - The machine is shared; device-memory observation tests can flake under another
   tenant. The serial run and the pinned-GPU gate are the authoritative results.
