@@ -1,6 +1,6 @@
 """Bounded models of ``cuda::observability::TimelineExporter`` begin/end state.
 
-Source of truth (line numbers from the tree at verification time, HEAD 3a3186e):
+Source of truth (line numbers from the tree at verification time):
 
 * ``include/cuda/observability/timeline.h:47-70`` -- ``TimelineEvent`` /
   ``ChromeTraceEvent`` with ``ph`` and ``dur``.

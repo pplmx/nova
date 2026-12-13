@@ -1,6 +1,6 @@
 """Bounded transition models of memory-metrics snapshots and health thresholds.
 
-HEAD e0ec26b sources:
+Sources at verification time:
 - include/cuda/performance/memory_metrics.h:44-50: get_metrics samples once,
   sets used=total-available and utilization=used/total*100.
 - src/cuda/memory_error/memory_error_handler.cpp:91-107,189-209: thresholds

@@ -1,6 +1,6 @@
 """Bounded transition models of MemoryOptimizer accumulation and compression.
 
-HEAD e0ec26b sources:
+Sources at verification time:
 - src/cuda/memory_opt/memory_optimizer.cpp:134-207 GradientAccumulator:
   constructor rejects max_steps<1; add_gradient sums every microbatch and
   records the last step (it no longer resets on a step change); ready is
@@ -12,6 +12,10 @@ HEAD e0ec26b sources:
 These are real TransitionSystems: every proof is an invariant over reachable
 states, not a comparison of a definition with its own negation. The historical
 step-reset replay is a concrete path through the old transition variant.
+
+The `ready` field is the result of the last check_ready transition, not a
+continuously maintained flag; treating it as a standing invariant requires
+recomputing it (AUDIT_SIGNOFF.md, R-03).
 """
 
 from __future__ import annotations

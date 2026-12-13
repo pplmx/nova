@@ -1,6 +1,6 @@
 """Bounded models of NCCL collective selection and group start/end pairing.
 
-Source of truth (line numbers from the tree at verification time, HEAD 3a3186e):
+Source of truth (line numbers from the tree at verification time):
 
 * ``include/cuda/topology/topology_map.h:21-39`` -- algorithm and NIC enums.
 * ``include/cuda/topology/topology_map.h:96-142`` -- ``CollectiveSelector``

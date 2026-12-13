@@ -1740,8 +1740,8 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   path.
 - **Pipeline scope.** The 1F1B/interleaved loops are represented by a K=2,M=2
   transcript (interleaved order is not modelled); ActivationBuffer models the
-  live/released ping/pong state, not cudaMalloc failure transitions, device
-  restore or pointer identity; StageBalance uses Integer/Real values and does
+  live/released ping/pong state and the pong allocation-failure transition; it
+  does not model device restore or pointer identity; StageBalance uses Integer/Real values and does
   not model float NaN/Inf or the exact variance formula (its negative-index
   defect is an arithmetic counterexample, not an ASan memory model).
 - **NCCL/topology scope.** `from_env()` / `set_nccl_env()` string and list

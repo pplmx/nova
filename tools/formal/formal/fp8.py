@@ -1,6 +1,6 @@
 """Z3 models of the FP8 E4M3 / E5M2 encoding in ``fp8_types.hpp``.
 
-Source of truth at HEAD e0ec26b:
+Source of truth at verification time:
 
 * ``include/cuda/quantize/fp8_types.hpp:61-190`` -- E4M3 layout/encode/decode,
   including the current ``exp_bits == 0`` subnormal branch.

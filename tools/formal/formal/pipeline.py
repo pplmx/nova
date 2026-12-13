@@ -1,6 +1,6 @@
 """Bounded Z3 models of the pipeline scheduler, activation buffers and stage balance.
 
-Source of truth (line numbers from the tree at verification time, HEAD 3a3186e):
+Source of truth (line numbers from the tree at verification time):
 
 * ``include/cuda/pipeline/pipeline_scheduler.h:58-77`` -- constructor contract:
   ``num_stages``, ``num_microbatches`` and ``microbatch_size`` must be positive.

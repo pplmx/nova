@@ -1,6 +1,6 @@
 """Bounded models of the production GraphExecutor capture/execute lifecycle.
 
-Source of truth (line numbers from the tree at verification time, HEAD e0ec26b):
+Source of truth (line numbers from the tree at verification time):
 
 * ``include/cuda/production/graph_executor.h:60-111`` -- state flags, parameter
   slots (``MAX_PARAMS = 64``), capture/instantiate/launch/update_param/reset.
