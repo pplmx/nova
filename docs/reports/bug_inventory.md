@@ -104,11 +104,11 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **396 of 467** product defects (396 of the 565 fix commits):
+`executable_test` is currently filled for **397 of 467** product defects (397 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 396
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 71-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 397
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 70-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
@@ -169,7 +169,8 @@ best-device ranking, and the NCCL-only PipelineCommunicators
 device-count check and the SequenceParallel broken-comm fail-fast, and the mesh path creating real
 communicators, and NcclGroup handles not sharing an open group, and HierarchicalAllReduce
 reporting a failed synchronize, and SyncBatchNorm matching the global
-batch across ranks). The 2
+batch across ranks, and TensorParallel column partitioning matching a
+single-GPU reference). The 2
 added in the twentieth batch cover the set-device and inner-occupancy-query
 failure halves. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
