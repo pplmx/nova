@@ -104,11 +104,11 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **382 of 467** product defects (382 of the 565 fix commits):
+`executable_test` is currently filled for **383 of 467** product defects (383 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 382
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 85-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 383
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 84-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
@@ -160,7 +160,8 @@ prefix deadlock, minmax allocation, injector destructor, SyncBN references,
 checkpoint prefix, defrag live pointers, pipeline accessor, TransformerBlock
 overflow). The 6 added in the nineteenth batch extend the injection seams to
 synchronize/event-destroy/memory-query/sync-memset/sync-memcpy and cover the
-calibrator, timeline clear, SSSP, health monitor and BFS failure paths. The 2
+calibrator, timeline clear, SSSP, health monitor and BFS failure paths. The
+last one adds cudaGetDeviceCount and covers the MPI device-id fallback. The 2
 added in the twentieth batch cover the set-device and inner-occupancy-query
 failure halves. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
