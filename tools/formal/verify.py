@@ -22,6 +22,7 @@ from formal import (
     calibrator,
     checkpoint,
     comm_recovery,
+    cublas_priority,
     fft_activation,
     fp8,
     graph,
@@ -72,6 +73,7 @@ MODULES = (
     calibrator,
     autotuner,
     checkpoint,
+    cublas_priority,
     graph,
     comm_recovery,
     graph_executor,
@@ -122,6 +124,8 @@ SHORT_COMPONENT = {
     "nccl/context-lifecycle": "nccl/context",
     "memory/defragment": "memory/defrag",
     "mesh/init-lifecycle": "mesh/lifecycle",
+    "device/CublasContext": "device/cublas",
+    "production/PriorityStreamPool": "production/priority-stream",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")

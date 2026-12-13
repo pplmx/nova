@@ -16,12 +16,12 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 
 | status                                               | count | meaning                                                                                    |
 | ---------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------ |
-| modelled (bounded subset)                            | 30    | exact class has a bounded model below                                                      |
+| modelled (bounded subset)                            | 32    | exact class has a bounded model below                                                      |
 | partial (same module, class not separately modelled) | 122   | same translation unit/module has a bounded model, this definition is not separately proved |
-| not modelled                                         | 361   | no bounded model; concrete reason in table                                                 |
+| not modelled                                         | 359   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 30 modules, **420/420 checks** — 243 bounded proofs, 78 known counterexamples, 67 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 31 modules, **427/427 checks** — 248 bounded proofs, 79 known counterexamples, 68 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
@@ -59,6 +59,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `observability`       | `formal/observability.py`       | 9     | 5      | 3               | 1                      | 0      |
 | `ring_attention`      | `formal/ring_attention.py`      | 8     | 5      | 2               | 1                      | 0      |
 | `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2                      | 0      |
+| `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0      |
 
 ## Singleton declarations
 
@@ -152,7 +153,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/comm/comm_error_recovery.h:88`                  | `State`                            | partial (same module, class not separately modelled) | comm_recovery                                                       |
 | `include/cuda/comm/comm_error_recovery.h:188`                 | `ErrorClassifier`                  | partial (same module, class not separately modelled) | comm_recovery                                                       |
 | `include/cuda/comm/comm_error_recovery.h:207`                 | `CommErrorRecovery`                | modelled (bounded subset)                            | comm_recovery (bounded model)                                       |
-| `include/cuda/device/cublas_context.h:16`                     | `CublasContext`                    | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
+| `include/cuda/device/cublas_context.h:16`                     | `CublasContext`                    | modelled (bounded subset)                            | cublas_priority (bounded handle-owned model)                        |
 | `include/cuda/device/error.h:13`                              | `CudaException`                    | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/device/error.h:29`                              | `CublasException`                  | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/device/error.h:76`                              | `OperationContext`                 | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
@@ -459,7 +460,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/production/memory_node.h:79`                    | `Allocation`                       | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
 | `include/cuda/production/memory_node.h:91`                    | `ScopedGraphBuffer`                | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
 | `include/cuda/production/priority_stream.h:21`                | `PriorityStream`                   | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
-| `include/cuda/production/priority_stream.h:51`                | `PriorityStreamPool`               | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
+| `include/cuda/production/priority_stream.h:51`                | `PriorityStreamPool`               | modelled (bounded subset)                            | cublas_priority (bounded pool-count model)                          |
 | `include/cuda/quantize/benchmark.hpp:39`                      | `BenchmarkResult`                  | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/quantize/benchmark.hpp:62`                      | `QuantizationBenchmark`            | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/quantize/benchmark.hpp:64`                      | `Config`                           | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
@@ -619,6 +620,10 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `src/testing/integration.cpp:127`                             | `AlgorithmValidation`              | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:49`                           | `CUDATestIsolationContext`         | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:104`                          | `SingletonRegistrations`           | not modelled                                         | test scaffolding, not a product invariant                           |
+
+## Round 19 additions
+
+CublasContext handle ownership and PriorityStreamPool lifecycle now have bounded models in `cublas_priority.py` (7 checks). No workspace API exists in the cuBLAS wrapper; the model covers handle ownership only. PriorityStreamPool counts/cleanup are modeled, not real CUDA stream priority or synchronization.
 
 ## Round 18 additions
 
