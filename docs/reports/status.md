@@ -100,7 +100,7 @@ devices; it passed when rerun alone, and the clean run used the idle pair. The
 occupancy error-consumption property was also made crash-free (it used a stack
 pointer as a kernel handle; now a real kernel with a non-positive block size).
 The serial run is the authoritative result; it covers the cooperative sort, the
-defragment/FP8/ErrorInjector fixes and all 395 properties. A parallel `-j4` run
+defragment/FP8/ErrorInjector fixes and all 396 properties. A parallel `-j4` run
 had four failures, all device-memory observation on a shared machine, and all
 four passed when rerun alone; that concurrency class is environmental, not a
 product regression. A one-visible-device run also fails
@@ -113,7 +113,7 @@ errors when both are commented out (the tests still pass); that is the measured
 basis for treating the SpMV initialisation row as sanitizer-only.
 
 Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
-109 pool/memory tests, 157 quantization tests, and 395/395 properties.
+109 pool/memory tests, 157 quantization tests, and 396/396 properties.
 
 The property suite (`property_fixes`) runs 396/396 with "Manifest: 401/565 fix
 commits and 401/467 product defects mapped". The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
