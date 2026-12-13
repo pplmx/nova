@@ -367,6 +367,17 @@ add_test(NAME property.benchmark.no_device
         $<TARGET_FILE:property_fixes>
 )
 
+# 30ee9f368b: Benchmark::run() destroyed its two CUDA events only after the measurement loop, so an
+# exception from the measured kernel unwound past both destroys and left them alive. CUDA has no
+# handle-count query, so the property counts events created and destroyed through the injection
+# wrapper: the old structure left live_event_count() at 2 after the throw; the fixed structure
+# cleans up in a catch and reports 0. A GPU is required; without one the property returns true.
+add_test(NAME property.benchmark.events
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-BENCHMARK-RUN-RELEASES-EVENTS-ON-THROW
+        $<TARGET_FILE:property_fixes>
+)
+
 # PriorityStreamPool::release() must leave the handle it pools valid and the priority's count
 # consistent. The property releases one High-priority stream into a pool of size one and requires
 # the count to stay at one, cudaStreamQuery to accept the handle, and a second acquire/release plus

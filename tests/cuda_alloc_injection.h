@@ -43,13 +43,12 @@ namespace cuda_test {
     /// allocations, so ASan says nothing about an event that is never destroyed and CUDA offers no
     /// handle-count query -- counting them here is the only way a case can tell.
     ///
-    /// Only useful for callers that live in a compiled translation unit. It does NOT see calls made
-    /// from a header-only template instantiated in the test itself: --wrap redirects unresolved
-    /// symbols at link time, and a template body compiled into the caller resolves cudaEventCreate
-    /// directly. Verified by trying to use it on Benchmark::run(), which is a template in
-    /// include/cuda/benchmark/benchmark.h -- the count stayed 0 through a mutation that created two
-    /// events and never destroyed them, so the case written for it was removed rather than left
-    /// green and meaningless.
+    /// --wrap redirects unresolved symbols at link time, so this sees calls from compiled library
+    /// code and from header-only templates instantiated in a test translation unit. Measured on
+    /// Benchmark::run() (a template in include/cuda/benchmark/benchmark.h): the mutated leak left
+    /// live_event_count()==2 and the fixed code returns 0. The count can miss a call that the
+    /// compiler resolves or inlines past the wrapper, so a case that relies on it should still be
+    /// checked with a mutation rather than assumed to be measurable.
     int live_event_count();
 
     /// Zeroes the event counter. Call before the code under test, then check live_event_count() after.

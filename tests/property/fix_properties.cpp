@@ -17675,6 +17675,53 @@ namespace {
 #endif
     }
 
+    // 30ee9f368b: Benchmark::run() created both CUDA events before the measurement loop and
+    // destroyed them only on the last line, past six CUDA_CHECKs. The kernel, the two records, the
+    // synchronise and the elapsed-time query can all throw, and an exception unwound straight past
+    // both destroys -- a throw from the measured kernel left the two events alive for the life of
+    // the process. CUDA offers no handle-count query, so the injection wrapper's live_event_count()
+    // is the only way to observe it; it counts the events created and destroyed through the wrapper
+    // in this translation unit. The fixed code cleans up in a catch and rethrows, so the same throw
+    // leaves zero.
+    bool BenchmarkRunReleasesEventsOnThrow(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+
+        cuda::benchmark::BenchmarkOptions options;
+        options.warmup_iterations = 1;
+        options.measurement_iterations = 1;
+        cuda::benchmark::Benchmark benchmark("property_events_on_throw", options);
+
+        // The warmup call has to pass so the single measurement iteration is where run() takes the
+        // two events; the second call is that iteration and throws from under them.
+        int calls = 0;
+        const auto kernel = [&calls] {
+            if (calls++ >= 1) {
+                throw std::runtime_error("the measurement iteration throws");
+            }
+        };
+
+        cuda_test::reset_event_count();
+        bool threw = false;
+        try {
+            (void)benchmark.run(kernel);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        if (!threw) {
+            std::cout << "[PROP-BENCHMARK-RUN-RELEASES-EVENTS-ON-THROW] run() swallowed the kernel exception\n";
+            return false;
+        }
+        const int live_events = cuda_test::live_event_count();
+        if (live_events != 0) {
+            std::cout << "[PROP-BENCHMARK-RUN-RELEASES-EVENTS-ON-THROW] live_event_count()=" << live_events << " after the kernel threw; both events stayed alive\n";
+            return false;
+        }
+        return true;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -18312,6 +18359,7 @@ namespace {
          BenchmarkMainReportsNoDeviceAndExitsWithStatus1,
          "f269814996",
          1},
+        {"PROP-BENCHMARK-RUN-RELEASES-EVENTS-ON-THROW", "Benchmark::run releases both events when the measured kernel throws", BenchmarkRunReleasesEventsOnThrow, "30ee9f368b", 1},
         {"PROP-PRIORITY-STREAM-RELEASE-KEEPS-VALID",
          "releasing a High-priority stream leaves a valid handle in the pool",
          PriorityStreamReleaseKeepsTheHandleValid,
