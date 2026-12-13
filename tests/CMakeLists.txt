@@ -326,6 +326,12 @@ target_link_options(nova-tests PRIVATE
     "LINKER:--wrap=cudaFreeAsync"
     "LINKER:--wrap=cudaMemsetAsync"
     "LINKER:--wrap=cudaMemcpyAsync"
+    "LINKER:--wrap=cudaStreamSynchronize"
+    "LINKER:--wrap=cudaMemGetInfo"
+    "LINKER:--wrap=cudaMemset"
+    "LINKER:--wrap=cudaMemcpy"
+    "LINKER:--wrap=cudaSetDevice"
+    "LINKER:--wrap=cudaOccupancyMaxActiveBlocksPerMultiprocessor"
 )
 target_include_directories(nova-tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
