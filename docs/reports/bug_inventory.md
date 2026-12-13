@@ -104,11 +104,11 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **412 of 467** product defects (412 of the 565 fix commits):
+`executable_test` is currently filled for **413 of 467** product defects (413 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 412
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 55-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 413
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 54-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
@@ -178,7 +178,7 @@ replaces, and empty-manifest saves never copying from a null source, and the cuB
 visible, plus a priority-stream create-failure property and an
 unmapped release-validity audit invariant, and NcclContext reporting uninitialised after a reset, and NcclContext exiting safely after a device reset, and NcclGroup issuing its collectives inside the group, and the checked-STL KV compact guard, and Benchmark releasing its events when a
 kernel throws, and the health snapshot skipping a discarded device-property
-query). The 2
+query, and StreamManager clearing its cache on reset). The 2
 added in the twentieth batch cover the set-device and inner-occupancy-query
 failure halves. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
