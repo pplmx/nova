@@ -104,11 +104,11 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **386 of 467** product defects (386 of the 565 fix commits):
+`executable_test` is currently filled for **388 of 467** product defects (388 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 386
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 81-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 388
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 79-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
@@ -163,7 +163,8 @@ synchronize/event-destroy/memory-query/sync-memset/sync-memcpy and cover the
 calibrator, timeline clear, SSSP, health monitor and BFS failure paths. The
 last two add cudaGetDeviceCount (MPI device-id fallback) and two-device properties for MeshStreams caller-device restoration
 DistributedMemoryPool device attribution, and OccupancyAnalyzer restoring
-the caller after a failed device query. The 2
+the caller after a failed device query, plus two P2P properties (peer copy
+destination, receive-size limit). The 2
 added in the twentieth batch cover the set-device and inner-occupancy-query
 failure halves. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
