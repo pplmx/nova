@@ -140,10 +140,12 @@ graph sizes, and the README states the limits per module.
   tenant holding 75 GB there; the test passed alone and the clean run used the
   idle pair.
 - Property suites: 395/395 in Debug and in the NCCL-enabled Release build;
-  `ctest -R property` 4/4 in both.
-- Release full suite: **zero failures** over the 2,863 entries present at that run
-  (same one-test caveat) with
-  `NOVA_ENABLE_NCCL=ON` (2026-12-13 16:32, GPUs 2-3). The earlier targeted filter
+  `ctest -R property` is 21/21 in Debug, and the Release NCCL filters pass.
+- Release full suite: **zero failures** over the 2,893 entries, finished
+  2026-12-13 22:41 CST with `NOVA_ENABLE_NCCL=ON` and
+  `CUDA_VISIBLE_DEVICES=4,5`. Two earlier attempts on GPUs 2-3 hit CUDA OOM in
+  unrelated tests while another tenant held most of that pair's memory; those
+  tests passed alone. The earlier targeted filter
   (sort/reduce/pool/FP8/INT8/error/GraphExecutor) ran 261 tests, 248 passed, 13
   skipped, 0 failed; Release property_fixes is 395/395.
 - Two `compute-sanitizer --tool memcheck` passes - the full property suite plus a

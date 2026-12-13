@@ -108,12 +108,17 @@ MultiNodeContextTest.ValidMultiNodeConfigurationIsAccepted because that test
 requires local_size 2; that is an environment requirement, not a product bug.
 
 Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
-109 pool/memory tests, 157 quantization tests, and 378/378 properties.
+109 pool/memory tests, 157 quantization tests, and 395/395 properties.
 
 The property suite (`property_fixes`) runs 395/395 with "Manifest: 400/565 fix
 commits and 400/467 product defects mapped". The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
 class/struct candidates (31 modelled, 122 partial, 360 not modelled with reasons).
-The speedup gate passes on pinned free GPUs with 11.5-15.2x for reduce
-(threshold 10x) and 525-542x / 2070-2095x for odd-even sort at 1024 / 16384
+Release full suite (`ctest -j1`): **zero failures** on the 2,893-entry list,
+finished 2026-12-13 22:41 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL enabled.
+Two earlier attempts on GPU 2/3 hit CUDA OOM in unrelated tests while another
+tenant held most of that pair's memory; those tests passed alone, and the clean
+run used the idle pair. The speedup gate passes on pinned free GPUs with
+11.5-15.2x for reduce (threshold 10x) and 525-542x / 2070-2095x for odd-even
+sort at 1024 / 16384
 (threshold 100x). The spread is the shared machine; both runs are in
 `performance.md`.
