@@ -104,11 +104,11 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **394 of 467** product defects (394 of the 565 fix commits):
+`executable_test` is currently filled for **395 of 467** product defects (395 of the 565 fix commits):
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 394
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 73-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 395
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 72-row gap
 ```
 
 The 18 product fixes that have no test at all are the first batch below. The suite now contains
@@ -167,7 +167,8 @@ the caller after a failed device query, plus three P2P properties (peer copy des
 constructor/repeat/dropped-send contracts, and the distributed pool's
 best-device ranking, and the NCCL-only PipelineCommunicators
 device-count check and the SequenceParallel broken-comm fail-fast, and the mesh path creating real
-communicators, and NcclGroup handles not sharing an open group). The 2
+communicators, and NcclGroup handles not sharing an open group, and HierarchicalAllReduce
+reporting a failed synchronize). The 2
 added in the twentieth batch cover the set-device and inner-occupancy-query
 failure halves. Each was
 shown to fail on the pre-fix source by reverse-applying its commit (or point-restoring the changed
