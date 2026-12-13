@@ -426,6 +426,19 @@ add_test(NAME property.health.noquery
         $<TARGET_FILE:property_fixes>
 )
 
+# b43aeef64e: StreamManager is a cache of CUDA streams that registered no resetter, so
+# reset_all_singletons() left it holding handles from the context the tree had already reset. The
+# property caches one stream and requires num_streams() to be non-zero, calls the reset, and
+# requires the cache to be empty; the pre-fix registration made the second check fail. The reset
+# also tears down the mesh and every other registered singleton, so the default property runs the
+# probe in a forked child; this filtered entry runs it in-process and the process exits right
+# after. No multi-GPU allowance: one visible device is enough.
+add_test(NAME property.stream.reset
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-STREAM-MANAGER-RESET-CLEARS-CACHE
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical

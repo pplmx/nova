@@ -17744,6 +17744,44 @@ namespace {
         return true;
     }
 
+    // b43aeef64e: StreamManager caches one CUDA stream per requested priority and broke both of the
+    // rules ci.md gives for handle caches at once. It registered no resetter, so
+    // reset_all_singletons() walked past it and the cache kept handing out streams created on a
+    // context this tree had already reset; and its destructor destroyed those handles from a
+    // process-wide static during __run_exit_handlers. The reset facet is directly observable:
+    // num_streams() is the cache size, so a reset that reaches the manager must leave it empty.
+    // reset_all_singletons() also tears down the mesh and every other registered singleton, so the
+    // default path runs the probe in a forked child; the filtered ctest entry runs it in-process,
+    // where the process exits right after the reset.
+    bool StreamManagerResetClearsTheCacheProbe(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        auto& manager = cuda::async::global_stream_manager();
+        (void)manager.get_stream();
+        const size_t cached = manager.num_streams();
+        if (cached < 1) {
+            // The reset can only be observed empty when the cache had something to drop first.
+            std::cout << "[PROP-STREAM-MANAGER-RESET-CLEARS-CACHE] get_stream() cached no stream: num_streams()=" << cached << "\n";
+            return false;
+        }
+        cuda::testing::reset_all_singletons();
+        const size_t remaining = manager.num_streams();
+        if (remaining != 0) {
+            std::cout << "[PROP-STREAM-MANAGER-RESET-CLEARS-CACHE] num_streams()=" << remaining << " after reset_all_singletons(); it was " << cached << " before\n";
+            return false;
+        }
+        return true;
+    }
+
+    bool StreamManagerResetClearsTheCache(RandomGenerator& gen) {
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return StreamManagerResetClearsTheCacheProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-STREAM-MANAGER-RESET-CLEARS-CACHE");
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -18398,6 +18436,7 @@ namespace {
          HealthSnapshotSkipsDiscardedPropertyQuery,
          "5d72c8a796",
          4},
+        {"PROP-STREAM-MANAGER-RESET-CLEARS-CACHE", "reset_all_singletons() empties the global stream manager's cache", StreamManagerResetClearsTheCache, "b43aeef64e", 1},
     };
 
     struct ManifestRow {
