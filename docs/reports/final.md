@@ -134,11 +134,11 @@ graph sizes, and the README states the limits per module.
 
 ## Verification state
 
-- Debug full suite: **zero failures** over the 2,863 entries present at the last
-  full run (the current list is 2,880 after seventeen multi-GPU/NCCL property entries; their
-  21/21 property run is green), run serially with
-  `CUDA_VISIBLE_DEVICES=6,7` while other tenants held GPUs 0-3 (latest run ended
-  2026-12-13 14:35 CST).
+- Debug full suite: **zero failures** over the current 2,880 entries, run
+  serially with `CUDA_VISIBLE_DEVICES=2,3` (latest run ended 2026-12-13 21:24
+  CST). A first attempt on GPU 0/1 hit one StreamingCache OOM caused by another
+  tenant holding 75 GB there; the test passed alone and the clean run used the
+  idle pair.
 - Property suites: 395/395 in Debug and in the NCCL-enabled Release build;
   `ctest -R property` 4/4 in both.
 - Release full suite: **zero failures** over the 2,863 entries present at that run

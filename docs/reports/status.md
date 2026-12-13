@@ -93,18 +93,17 @@ proof about the compiled binary.
 
 ## Verification state
 
-Full Debug suite (`ctest -j1`): **zero failures** on the 2,863-entry list present
-at the last full run (2026-12-13 14:35 CST with `CUDA_VISIBLE_DEVICES=6,7`; an
-earlier run at 12:49 used GPUs 4-7 while other tenants held 72-79 GB on 0-3).
-The current list is 2,880 after adding seventeen multi-GPU/NCCL property entries, whose 21/21
-property run is green. The occupancy error-consumption property was also made
-crash-free (it used a stack pointer as a kernel handle; now a real kernel with a
-non-positive block size). The same was true of the earlier 2,866-entry list before
-three duplicate property registrations were removed. The serial run is the authoritative result; it covers
-the cooperative sort, the defragment/FP8/ErrorInjector fixes and the property
-suites. A parallel `-j4` run had four failures, all device-memory observation on
-a shared machine, and all four passed when rerun alone; that concurrency class is
-environmental, not a product regression. A one-visible-device run also fails
+Full Debug suite (`ctest -j1`): **zero failures** on the 2,880-entry list,
+finished 2026-12-13 21:24 CST with `CUDA_VISIBLE_DEVICES=2,3`. A first attempt on
+GPU 0/1 had one `StreamingCacheTest` OOM while another tenant held 75 GB on those
+devices; it passed when rerun alone, and the clean run used the idle pair. The
+occupancy error-consumption property was also made crash-free (it used a stack
+pointer as a kernel handle; now a real kernel with a non-positive block size).
+The serial run is the authoritative result; it covers the cooperative sort, the
+defragment/FP8/ErrorInjector fixes and all 395 properties. A parallel `-j4` run
+had four failures, all device-memory observation on a shared machine, and all
+four passed when rerun alone; that concurrency class is environmental, not a
+product regression. A one-visible-device run also fails
 MultiNodeContextTest.ValidMultiNodeConfigurationIsAccepted because that test
 requires local_size 2; that is an environment requirement, not a product bug.
 
