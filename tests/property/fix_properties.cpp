@@ -14849,6 +14849,65 @@ namespace {
 #endif
     }
 
+    // 5f228c3abf: NcclContext owned per-device streams and NCCL communicators but was not in the
+    // reset registry. execute_isolated() runs the resetters and then cudaDeviceReset(), so the
+    // singleton kept its handles across the reset and every query about them kept answering:
+    // measured on this host after such a reset, has_nccl() was true, device_count() was 2 and
+    // get_stream(0) returned the same pointer. The first collective issued on that stream then
+    // came from a destroyed context. The fix registers destroy() with the registry.
+    //
+    // The probe initialises the process-wide singleton and only then asks the registry to reset:
+    // the registration under test belongs to the singleton, so a local NcclContext would never be
+    // reached by reset_all_singletons(). After the reset the context must report itself
+    // uninitialised and unusable instead of handing out streams from a destroyed context. The
+    // reset also tears down the mesh NcclContext and every other registered singleton, so the
+    // default path runs the probe in a forked child; the filtered ctest entry runs it in-process
+    // where the process ends right after.
+#if NOVA_NCCL_ENABLED
+
+    bool NcclContextResetReportsUninitialisedProbe(RandomGenerator& gen) {
+        (void)gen;
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda::mesh::DeviceMesh& mesh = cuda::mesh::DeviceMesh::instance();
+        mesh.initialize();
+        cuda::nccl::NcclContext& context = cuda::nccl::NcclContext::instance();
+        context.initialize();
+        if (!context.initialized() || !context.has_nccl()) {
+            std::cout << "[PROP-NCCL-CONTEXT-RESET-REPORTED-UNINITIALISED] initialize() produced no usable context: initialized=" << context.initialized()
+                      << " has_nccl=" << context.has_nccl() << "\n";
+            (void)cudaGetLastError();
+            return false;
+        }
+
+        cuda::testing::reset_all_singletons();
+        const bool still_initialised = context.initialized();
+        const bool still_reports_nccl = context.has_nccl();
+        (void)cudaGetLastError();
+        std::cout << "[PROP-NCCL-CONTEXT-RESET-REPORTED-UNINITIALISED] after reset: initialized=" << still_initialised << " has_nccl=" << still_reports_nccl
+                  << " device_count=" << context.device_count() << "\n";
+        return !still_initialised && !still_reports_nccl;
+    }
+
+#endif
+
+    bool NcclContextResetReportsUninitialised(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return NcclContextResetReportsUninitialisedProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-NCCL-CONTEXT-RESET-REPORTED-UNINITIALISED");
+#else
+        // has_nccl() is false by construction in a build without NCCL, so there is no live
+        // communicator whose reset reporting could be observed; the guard skips.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // 5ff1e457ef: HierarchicalAllReduce::all_reduce issued the intra-node collective, waited for it
     // with an unchecked cudaStreamSynchronize, and went straight on to the inter-node all-reduce. A
     // failed wait therefore returned normally: the caller read the receive buffer and assumed the
@@ -18011,6 +18070,11 @@ namespace {
          "729208bb48",
          1},
         {"PROP-CUBLAS-CACHE-RELEASED-ON-RESET", "reset_all_singletons() releases the multi-GPU matmul's cached cuBLAS handles", CublasCacheReleasedOnReset, "6c5cf3d601", 1},
+        {"PROP-NCCL-CONTEXT-RESET-REPORTED-UNINITIALISED",
+         "reset_all_singletons() leaves the singleton NcclContext reported uninitialised",
+         NcclContextResetReportsUninitialised,
+         "5f228c3abf",
+         1},
         {"PROP-CHECKPOINT-EMPTY-MANIFEST-NO-NULL-MEMCPY", "saving an empty manifest never copies from a null pointer", EmptyManifestSaveNeverCopiesFromNull, "35555f0be3", 10},
         {"PROP-BENCHMARK-NO-DEVICE-EXITS-WITH-STATUS",
          "the benchmark main reports a missing device and exits 1 instead of aborting",

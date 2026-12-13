@@ -145,6 +145,25 @@ add_test(NAME property.nccl.cublas
         $<TARGET_FILE:property_fixes>
 )
 
+# NcclContext's reset registration lives outside the NOVA_NCCL_ENABLED branches, but a build
+# without NCCL has no communicator whose reset reporting could be observed (has_nccl() is false by
+# construction), so the property returns true there and the entry is registered unconditionally for
+# the NCCL build. The property initialises the singleton NcclContext, requires it to report usable,
+# calls reset_all_singletons(), and then requires initialized() and has_nccl() to be false; the
+# pre-fix context registered nothing, so reset_all_singletons() did not reach it and both stayed
+# true while execute_isolated() went on to destroy the context those handles lived on. The
+# multi-GPU allowance is needed because the default property entry re-execs with a single visible
+# device, and it skips itself when fewer than two devices are visible. Its default path runs the
+# probe in a forked child because the reset tears down the mesh NcclContext and every other
+# singleton; this filtered entry runs it in-process and fails when the reset leaves the context
+# reporting itself initialised or usable.
+add_test(NAME property.nccl.reset
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-NCCL-CONTEXT-RESET-REPORTED-UNINITIALISED
+        $<TARGET_FILE:property_fixes>
+)
+
 # NcclGroupHandle's start/end pairing also lives in a NOVA_NCCL_ENABLED branch, so the default
 # build returns true without exercising it and the entry is registered unconditionally for the
 # NCCL build. The property keeps two group handles alive, queues one all-reduce in each and reads
