@@ -1,10 +1,10 @@
 # Property Coverage Gaps: Classifying the 113 Unmapped Product-Behavior Rows
 
 Analysis of `tests/property/fix_manifest.tsv` at HEAD `391a016`. The 113-row
-classification below is the historical state; as of `4aeceb0` the manifest maps
-391/467, so 37 of these rows have since been mapped (11 invariant-level mappings in
+classification below is the historical state; as of `d950b91` the manifest maps
+392/467, so 38 of these rows have since been mapped (11 invariant-level mappings in
 `acc8d3a`; 9 new properties plus row 108 in `fbf6bf4`; 6 new properties after new
-injection seams in `96a8ce5`; row 036 in `72e5ea5`; row 031 in `5e9548c`; row 101 in `ac36fc4`; row 100 in `d0210a9`; row 055 in `727812e`; rows 020 and 074 in `426fede`; row 054 in `94a2585`; row 077 in `d63c3c6`; row 033 in `4aeceb0`). This report is read-only with
+injection seams in `96a8ce5`; row 036 in `72e5ea5`; row 031 in `5e9548c`; row 101 in `ac36fc4`; row 100 in `d0210a9`; row 055 in `727812e`; rows 020 and 074 in `426fede`; row 054 in `94a2585`; row 077 in `d63c3c6`; row 033 in `4aeceb0`; row 053 in `d950b91`). This report is read-only with
 respect to the tree: it did not build, run ctest, modify product code or modify
 `tests/property`. The only file written is this report.
 
@@ -30,7 +30,7 @@ The manifest carries **565 data rows** (566 lines including the header), of whic
 
 Category counts: 23 + 10 + 7 + 4 + 11 + 16 + 8 + 2 + 11 + 8 + 10 + 2 + 1 = **113**.
 
-Readiness totals: **15 feasible now** (11 `O` + 4 `C`), **11 already covered** (`D`, mapping only), **8 need a build gate** (`P`), **61 structurally hard** (23 `M` + 10 `S` + 7 `R` + 2 `V` + 7 `U1` + 10 `U2` + 2 `H`), and **18 not applicable at HEAD** (17 `X` + 1 `A`). Mapping the 11 `D` rows and writing the 15 feasible properties would leave 87 rows: 61 structurally hard, 18 not applicable and 8 build-gate. As of `4aeceb0`, 37 of the 113 are mapped.
+Readiness totals: **15 feasible now** (11 `O` + 4 `C`), **11 already covered** (`D`, mapping only), **8 need a build gate** (`P`), **61 structurally hard** (23 `M` + 10 `S` + 7 `R` + 2 `V` + 7 `U1` + 10 `U2` + 2 `H`), and **18 not applicable at HEAD** (17 `X` + 1 `A`). Mapping the 11 `D` rows and writing the 15 feasible properties would leave 87 rows: 61 structurally hard, 18 not applicable and 8 build-gate. As of `d950b91`, 38 of the 113 are mapped.
 
 ## 2. Method and evidence base
 
