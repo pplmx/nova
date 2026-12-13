@@ -16,12 +16,12 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 
 | status                                               | count | meaning                                                                                    |
 | ---------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------ |
-| modelled (bounded subset)                            | 32    | exact class has a bounded model below                                                      |
+| modelled (bounded subset)                            | 33    | exact class has a bounded model below                                                      |
 | partial (same module, class not separately modelled) | 122   | same translation unit/module has a bounded model, this definition is not separately proved |
-| not modelled                                         | 359   | no bounded model; concrete reason in table                                                 |
+| not modelled                                         | 358   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 31 modules, **427/427 checks** — 248 bounded proofs, 79 known counterexamples, 68 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 32 modules, **435/435 checks** — 253 bounded proofs, 82 known counterexamples, 68 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
@@ -60,6 +60,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `ring_attention`      | `formal/ring_attention.py`      | 8     | 5      | 2               | 1                      | 0      |
 | `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2                      | 0      |
 | `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0      |
+| `metrics_health`      | `formal/metrics_health.py`      | 8     | 5      | 3               | 0                      | 0      |
 
 ## Singleton declarations
 
@@ -403,7 +404,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/performance/kernel_profiler.h:15`               | `KernelProfiler`                   | not modelled                                         | CUDA driver/profiling state, not modelled                           |
 | `include/cuda/performance/kernel_profiler.h:57`               | `ScopedKernelProfile`              | not modelled                                         | CUDA driver/profiling state, not modelled                           |
 | `include/cuda/performance/kernel_profiler.h:78`               | `OccupancyCalculator`              | not modelled                                         | CUDA driver/profiling state, not modelled                           |
-| `include/cuda/performance/memory_metrics.h:16`                | `MemoryMetrics`                    | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
+| `include/cuda/performance/memory_metrics.h:16`                | `MemoryMetrics`                    | modelled (bounded subset)                            | metrics_health (bounded snapshot arithmetic)                        |
 | `include/cuda/performance/metric_aggregators.h:12`            | `AggregatedMetric`                 | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/performance/metric_aggregators.h:21`            | `ArithmeticIntensityAggregator`    | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/performance/metric_aggregators.h:35`            | `FLOPsAggregator`                  | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
@@ -620,6 +621,10 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `src/testing/integration.cpp:127`                             | `AlgorithmValidation`              | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:49`                           | `CUDATestIsolationContext`         | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:104`                          | `SingletonRegistrations`           | not modelled                                         | test scaffolding, not a product invariant                           |
+
+## Round 20 additions
+
+Memory metrics snapshots and DeviceHealthMonitor threshold transitions now have bounded models in `metrics_health.py` (8 checks). Two model-level issues are labelled: zero-total utilization division, and independent cudaMemGetInfo accessor snapshots disagreeing; historical inverted thresholds (`f41524d`) make Warning unreachable.
 
 ## Round 19 additions
 

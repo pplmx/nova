@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-248/248 bounded proofs passed
-79/79 known counterexamples reproduced
+253/253 bounded proofs passed
+82/82 known counterexamples reproduced
 68/68 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-427/427 total checks, Result: PASS, exit 0
+435/435 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -943,6 +943,14 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [priority_stream.cu](/workspace/nova/src/cuda/production/priority_stream.cu#L61-L126). Proved stored streams never exceed 2*pool_size, cleanup empties all pools, and cleanup is idempotent when empty. Historical: duplicate release stored a handle twice and cleanup destroyed it twice; fixed deduplicates. Limits: count flags, not CUDA stream priorities or synchronization; High maps to MAX_PRIORITY=0 (not enum +1).
 
+### 39. memory metrics snapshots
+
+[memory_metrics.h](/workspace/nova/include/cuda/performance/memory_metrics.h). Proved `used = total - available` and utilization in [0,100] for positive total. Model-level findings: total=0 divides by zero in utilization; independent `used()`/`available()`/`total()` calls can return inconsistent snapshots because each samples cudaMemGetInfo separately, while `get_metrics()` is one call. Limits: arithmetic, not CUDA queries.
+
+### 40. DeviceHealthMonitor threshold states
+
+[memory_error_handler.cpp](/workspace/nova/src/cuda/memory_error/memory_error_handler.cpp#L91-L107). Proved Healthy iff utilization < critical, Warning requires warning ≤ u < critical, and status is always one of the three. Historical: inverted thresholds made Warning unreachable before `f41524d`; setter now rejects warning>=critical. Limits: threshold arithmetic, not monitor threads or health-cache timing.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -1518,6 +1526,14 @@ Full result table (the same rows printed by `verify.py`):
 | production/priority-stream | cleanup empties every pool and destroys stored streams                                           | proof          | unsat    | unsat  | PASS   |
 | production/priority-stream | cleanup is idempotent when pools are empty                                                       | proof          | unsat    | unsat  | PASS   |
 | production/priority-stream | historical double-release causes double destroy                                                  | counterexample | sat      | sat    | PASS   |
+| memory/metrics             | snapshot used = total - available                                                                | proof          | unsat    | unsat  | PASS   |
+| memory/metrics             | utilization is in [0,100] for a positive total                                                   | proof          | unsat    | unsat  | PASS   |
+| memory/metrics             | model-level: zero total divides by zero in utilization                                           | counterexample | sat      | sat    | PASS   |
+| memory/metrics             | model-level: two cudaMemGetInfo calls can disagree                                               | counterexample | sat      | sat    | PASS   |
+| memory/health-thresholds   | healthy iff utilization < critical                                                               | proof          | unsat    | unsat  | PASS   |
+| memory/health-thresholds   | warning band requires warning <= utilization < critical                                          | proof          | unsat    | unsat  | PASS   |
+| memory/health-thresholds   | status is always one of Healthy/Warning/Critical                                                 | proof          | unsat    | unsat  | PASS   |
+| memory/health-thresholds   | historical inverted threshold made Warning unreachable                                           | counterexample | sat      | sat    | PASS   |
 
 ## Coverage map
 

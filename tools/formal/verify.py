@@ -35,6 +35,7 @@ from formal import (
     memory_error,
     memory_pool,
     mesh_timeline,
+    metrics_health,
     nccl_importance,
     nccl_topology,
     observability,
@@ -79,6 +80,7 @@ MODULES = (
     graph_executor,
     memory_defrag_mesh,
     memory_error,
+    metrics_health,
     mesh_timeline,
     optimizer,
     observability,
@@ -126,6 +128,8 @@ SHORT_COMPONENT = {
     "mesh/init-lifecycle": "mesh/lifecycle",
     "device/CublasContext": "device/cublas",
     "production/PriorityStreamPool": "production/priority-stream",
+    "memory/metrics-snapshot": "memory/metrics",
+    "memory/health-thresholds": "memory/health-thresholds",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
