@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-266/266 bounded proofs passed
-86/86 known counterexamples reproduced
+272/272 bounded proofs passed
+88/88 known counterexamples reproduced
 69/69 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-453/453 total checks, Result: PASS, exit 0
+461/461 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -967,6 +967,14 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [memory_optimizer.cpp](/workspace/nova/src/cuda/memory_opt/memory_optimizer.cpp#L39-L131). Proved too-small output returns 0 rather than truncating, disabled/below-threshold compression copies exactly input size, and ratio=original/compressed with 1.0 when no bytes. Limits: arithmetic, not zstd codec or checkpoint IO; a build without a backend has ratio 1.0.
 
+### 45. BeamSearch config/stopping
+
+[beam_search.cpp](/workspace/nova/src/cuda/inference/beam_search.cpp#L359-L446), [beam_search.h](/workspace/nova/include/cuda/inference/beam_search.h#L20-L48). Proved live hypotheses never exceed max_beams, decode iterations are max_length-prompt_length, and finished beams/KV forks stay within budget. Historical: max_beams=0 returned an empty result as if search ran; fixed validates >=1. Limits: counts/arithmetic, not logits or block-manager fork side effects.
+
+### 46. TopK/TopP sampling bounds
+
+[beam_search.cpp](/workspace/nova/src/cuda/inference/beam_search.cpp#L15-L160). Proved effective top-k is 1..vocab, top_p accepts exactly (0,1], and top_p=1 keeps all k while p<1 keeps a prefix. Historical: temperature=0 divided logits by zero/NaN; fixed requires positive. Limits: truncation arithmetic, not RNG/softmax numerics or tie handling.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -1568,6 +1576,14 @@ Full result table (the same rows printed by `verify.py`):
 | memory_opt/compression     | verbatim path refuses rather than truncating a too-small output                                  | proof          | unsat    | unsat  | PASS   |
 | memory_opt/compression     | disabled compression copies exactly input_size bytes                                             | proof          | unsat    | unsat  | PASS   |
 | memory_opt/compression     | compression ratio is original/compressed, 1.0 when no bytes                                      | proof          | unsat    | unsat  | PASS   |
+| inference/beam             | live hypothesis count never exceeds max_beams                                                    | proof          | unsat    | unsat  | PASS   |
+| inference/beam             | decode iterations are max_length-prompt_length                                                   | proof          | unsat    | unsat  | PASS   |
+| inference/beam             | historical max_beams=0 returned an empty successful search                                       | counterexample | sat      | sat    | PASS   |
+| inference/beam             | finished beams and KV forks stay within beam budget                                              | proof          | unsat    | unsat  | PASS   |
+| inference/sampling         | effective top-k is at most vocab_size and at least 1                                             | proof          | unsat    | unsat  | PASS   |
+| inference/sampling         | top_p accepts exactly (0,1]                                                                      | proof          | unsat    | unsat  | PASS   |
+| inference/sampling         | historical temperature=0 made probabilities NaN                                                  | counterexample | sat      | sat    | PASS   |
+| inference/sampling         | top_p=1 keeps all k candidates; p<1 keeps a prefix                                               | proof          | unsat    | unsat  | PASS   |
 
 ## Coverage map
 

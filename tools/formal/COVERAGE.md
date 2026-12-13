@@ -16,12 +16,12 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 
 | status                                               | count | meaning                                                                                    |
 | ---------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------ |
-| modelled (bounded subset)                            | 36    | exact class has a bounded model below                                                      |
+| modelled (bounded subset)                            | 39    | exact class has a bounded model below                                                      |
 | partial (same module, class not separately modelled) | 122   | same translation unit/module has a bounded model, this definition is not separately proved |
-| not modelled                                         | 355   | no bounded model; concrete reason in table                                                 |
+| not modelled                                         | 352   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 34 modules, **453/453 checks** — 266 bounded proofs, 86 known counterexamples, 69 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 35 modules, **461/461 checks** — 272 bounded proofs, 88 known counterexamples, 69 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
@@ -63,6 +63,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `metrics_health`      | `formal/metrics_health.py`      | 8     | 5      | 3               | 0                      | 0      |
 | `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0      |
 | `memory_opt`          | `formal/memory_opt.py`          | 9     | 7      | 2               | 0                      | 0      |
+| `beam_sampling`       | `formal/beam_sampling.py`       | 8     | 6      | 2               | 0                      | 0      |
 
 ## Singleton declarations
 
@@ -205,9 +206,9 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/inference/beam_search.h:38`                     | `BeamSearchConfig`                 | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/inference/beam_search.h:52`                     | `BeamHypothesis`                   | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/inference/beam_search.h:63`                     | `BeamSearchTraceEntry`             | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
-| `include/cuda/inference/beam_search.h:77`                     | `TopKSampler`                      | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
-| `include/cuda/inference/beam_search.h:104`                    | `TopPSampler`                      | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
-| `include/cuda/inference/beam_search.h:131`                    | `BeamSearchManager`                | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
+| `include/cuda/inference/beam_search.h:77`                     | `TopKSampler`                      | modelled (bounded subset)                            | inference/sampling (bounded model)                                  |
+| `include/cuda/inference/beam_search.h:104`                    | `TopPSampler`                      | modelled (bounded subset)                            | inference/sampling (bounded model)                                  |
+| `include/cuda/inference/beam_search.h:131`                    | `BeamSearchManager`                | modelled (bounded subset)                            | inference/beam (bounded model)                                      |
 | `include/cuda/inference/beam_search.h:176`                    | `TraceStats`                       | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/inference/block_manager.h:16`                   | `Sequence`                         | partial (same module, class not separately modelled) | inference_block                                                     |
 | `include/cuda/inference/block_manager.h:30`                   | `BlockManagerConfig`               | partial (same module, class not separately modelled) | inference_block                                                     |
@@ -623,6 +624,10 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `src/testing/integration.cpp:127`                             | `AlgorithmValidation`              | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:49`                           | `CUDATestIsolationContext`         | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:104`                          | `SingletonRegistrations`           | not modelled                                         | test scaffolding, not a product invariant                           |
+
+## Round 26 additions
+
+BeamSearch stopping/counts and TopK/TopP bounds now have bounded models in `beam_sampling.py` (8 checks). Historical max_beams=0 empty-search and temperature=0 NaN are replayed. Limits: counts/arithmetic, not logits, RNG, ties or block-manager side effects.
 
 ## Round 24 additions
 

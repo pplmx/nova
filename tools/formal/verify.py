@@ -19,6 +19,7 @@ import z3
 
 from formal import (
     autotuner,
+    beam_sampling,
     calibrator,
     checkpoint,
     comm_recovery,
@@ -75,6 +76,7 @@ MODULES = (
     timeline,
     calibrator,
     autotuner,
+    beam_sampling,
     checkpoint,
     cublas_priority,
     graph,
@@ -138,6 +140,8 @@ SHORT_COMPONENT = {
     "memory/prefetch-queue": "memory/prefetch",
     "memory_opt/GradientAccumulator": "memory_opt/accum",
     "memory_opt/CheckpointCompressor": "memory_opt/compression",
+    "inference/BeamSearch": "inference/beam",
+    "inference/TopK+TopP": "inference/sampling",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")
