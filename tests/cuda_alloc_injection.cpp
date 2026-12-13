@@ -1,6 +1,7 @@
 #include "cuda_alloc_injection.h"
 
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 
 #include <atomic>
 #include <new>
@@ -31,6 +32,14 @@ extern "C" cudaError_t __real_cudaGraphDestroy(cudaGraph_t graph) __attribute__(
 // Same reason: --wrap=memcpy is in property_fixes' link options only. The wrapper is inert unless
 // the linker routes memcpy through it, and nova-tests never calls __wrap_memcpy.
 extern "C" void* __real_memcpy(void* dst, const void* src, size_t size) __attribute__((weak));
+// cuBLAS handles are created and destroyed through their own API rather than cudaMalloc, so a
+// cache that drops them is invisible to ASan and LSan until exit. cublas_v2.h maps the public
+// cublasCreate/cublasDestroy names onto the versioned cublasCreate_v2/cublasDestroy_v2 symbols
+// that callers actually reference, so the link options wrap those. They are in property_fixes'
+// options only, so the __real references are weak for the same reason as the two above: nova-tests
+// links this translation unit too.
+extern "C" cublasStatus_t __real_cublasCreate_v2(cublasHandle_t* handle) __attribute__((weak));
+extern "C" cublasStatus_t __real_cublasDestroy_v2(cublasHandle_t handle) __attribute__((weak));
 
 namespace {
 
@@ -108,6 +117,8 @@ namespace {
     std::atomic<int> g_get_device_attempts {0};
     std::atomic<int> g_graph_destroy_attempts {0};
     std::atomic<int> g_null_memcpy_attempts {0};
+    std::atomic<int> g_cublas_create_attempts {0};
+    std::atomic<int> g_cublas_destroy_attempts {0};
 
 }  // namespace
 
@@ -335,6 +346,16 @@ extern "C" cudaError_t __wrap_cudaGetDevice(int* device) {
 extern "C" cudaError_t __wrap_cudaGraphDestroy(cudaGraph_t graph) {
     g_graph_destroy_attempts.fetch_add(1, std::memory_order_relaxed);
     return __real_cudaGraphDestroy(graph);
+}
+
+extern "C" cublasStatus_t __wrap_cublasCreate_v2(cublasHandle_t* handle) {
+    g_cublas_create_attempts.fetch_add(1, std::memory_order_relaxed);
+    return __real_cublasCreate_v2(handle);
+}
+
+extern "C" cublasStatus_t __wrap_cublasDestroy_v2(cublasHandle_t handle) {
+    g_cublas_destroy_attempts.fetch_add(1, std::memory_order_relaxed);
+    return __real_cublasDestroy_v2(handle);
 }
 
 extern "C" void* __wrap_memcpy(void* dst, const void* src, size_t size) {
@@ -728,6 +749,19 @@ namespace cuda_test {
 
     void reset_null_memcpy_attempts() {
         g_null_memcpy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int cublas_create_attempts() {
+        return g_cublas_create_attempts.load(std::memory_order_relaxed);
+    }
+
+    int cublas_destroy_attempts() {
+        return g_cublas_destroy_attempts.load(std::memory_order_relaxed);
+    }
+
+    void reset_cublas_attempts() {
+        g_cublas_create_attempts.store(0, std::memory_order_relaxed);
+        g_cublas_destroy_attempts.store(0, std::memory_order_relaxed);
     }
 
 }  // namespace cuda_test

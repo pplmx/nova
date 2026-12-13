@@ -147,6 +147,7 @@ namespace {
 #include <cuda/sparse/preconditioner.hpp>
 #include <cuda/sparse/reordering.hpp>
 #include <cuda/sparse/roofline.hpp>
+#include <cuda/testing/test_isolation.h>
 #include <cuda/tools/bank_conflict_analyzer.h>
 #include <cuda/tools/timeline_visualizer.h>
 #include <cuda/topology/topology_map.h>
@@ -14636,6 +14637,105 @@ namespace {
 #endif
     }
 
+    // 6c5cf3d601: DistributedMatmul cached one cuBLAS handle per device and never released them,
+    // so the multi-GPU path leaked the handles until process exit. Nothing in the API reports a
+    // handle's liveness, and a cuBLAS handle is not a heap allocation: ASan says nothing, and
+    // LeakSanitizer only speaks at exit ("136096 byte(s) leaked in 32 allocation(s)"). The cache
+    // now registers release() with the reset registry, whose resetters run before the CUDA context
+    // is torn down. The property counts cublasCreate/cublasDestroy through the injection seam:
+    // driving the real multi-GPU matmul has to create at least one handle, then
+    // reset_all_singletons() has to destroy at least one. The pre-fix cache registered nothing, so
+    // the destroy count stayed zero and only LSan failed.
+    //
+    // The reset also tears down the process-wide mesh NcclContext and every other registered
+    // singleton, which is not safe to do in the middle of the shared suite, so the default path
+    // runs the probe in a forked child; the filtered ctest entry runs it in-process where the
+    // process ends right after.
+#if NOVA_NCCL_ENABLED
+
+    bool CublasCacheReleasedOnResetProbe(RandomGenerator& gen) {
+        (void)gen;
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda::mesh::DeviceMesh& mesh = cuda::mesh::DeviceMesh::instance();
+        mesh.initialize();
+        cuda::nccl::NcclContext& context = cuda::nccl::NcclContext::instance();
+        context.initialize();
+        if (!context.initialized() || !context.has_nccl() || context.device_count() < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        const int ranks = context.device_count();
+        // 8x8x8 with the default options: the row split leaves every rank a non-empty slice when
+        // ceil(8 / ranks) * (ranks - 1) < 8, which holds for 2, 3, 4 and 8 visible devices. A host
+        // with five to seven devices makes the split reject the last rank, and that rejection is
+        // not what this property is about, so it skips there.
+        constexpr int m = 8;
+        constexpr int n = 8;
+        constexpr int k = 8;
+        const int rows_per_gpu = (m + ranks - 1) / ranks;
+        if (m < ranks || (ranks - 1) * rows_per_gpu >= m) {
+            return true;
+        }
+
+        std::atomic<bool> every_rank_computed {true};
+        cuda_test::reset_cublas_attempts();
+        cuda::distributed::test::run_per_rank(ranks, [&](int device) {
+            (void)device;
+            cuda::memory::Buffer<float> a(static_cast<size_t>(m) * k);
+            cuda::memory::Buffer<float> b(static_cast<size_t>(k) * n);
+            cuda::memory::Buffer<float> c(static_cast<size_t>(m) * n);
+            a.fill(0.5f);
+            b.fill(0.25f);
+            c.fill(0.0f);
+            const cuda::nccl::NcclResult result = cuda::distributed::DistributedMatmul::matmul_multi_gpu(a.data(), b.data(), c.data(), m, n, k);
+            if (!result.ok()) {
+                every_rank_computed.store(false, std::memory_order_release);
+            }
+        });
+        (void)cudaGetLastError();
+
+        if (!every_rank_computed.load(std::memory_order_acquire)) {
+            return false;
+        }
+        // Every rank's first GEMM asks DistributedMatmul's cache for its device's handle, and the
+        // cache creates one on miss. The pre-fix code reached exactly the same cublasCreate calls;
+        // it is the release that was missing, so this count is the control that the probe really
+        // populated the cache before the reset is asked about.
+        const int created = cuda_test::cublas_create_attempts();
+        if (created < 1) {
+            std::cout << "[PROP-CUBLAS-CACHE-RELEASED-ON-RESET] matmul_multi_gpu created no cuBLAS handle\n";
+            return false;
+        }
+
+        // Only what the reset does is under test from here on.
+        cuda_test::reset_cublas_attempts();
+        cuda::testing::reset_all_singletons();
+        const int destroyed = cuda_test::cublas_destroy_attempts();
+        std::cout << "[PROP-CUBLAS-CACHE-RELEASED-ON-RESET] handle creates before reset=" << created << " destroys after reset=" << destroyed << "\n";
+        return destroyed >= 1;
+    }
+
+#endif
+
+    bool CublasCacheReleasedOnReset(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return CublasCacheReleasedOnResetProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-CUBLAS-CACHE-RELEASED-ON-RESET");
+#else
+        // Both the handle cache and its reset registration live in matmul_multi_gpu's
+        // NOVA_NCCL_ENABLED path, so a build without NCCL never populates the cache.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // 5ff1e457ef: HierarchicalAllReduce::all_reduce issued the intra-node collective, waited for it
     // with an unchecked cudaStreamSynchronize, and went straight on to the inter-node all-reduce. A
     // failed wait therefore returned normally: the caller read the receive buffer and assumed the
@@ -17736,6 +17836,7 @@ namespace {
          RingAttentionThrowsOnAnAbortedComm,
          "729208bb48",
          1},
+        {"PROP-CUBLAS-CACHE-RELEASED-ON-RESET", "reset_all_singletons() releases the multi-GPU matmul's cached cuBLAS handles", CublasCacheReleasedOnReset, "6c5cf3d601", 1},
         {"PROP-CHECKPOINT-EMPTY-MANIFEST-NO-NULL-MEMCPY", "saving an empty manifest never copies from a null pointer", EmptyManifestSaveNeverCopiesFromNull, "35555f0be3", 10},
     };
 

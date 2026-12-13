@@ -127,6 +127,24 @@ add_test(NAME property.nccl.mesh
         $<TARGET_FILE:property_fixes>
 )
 
+# DistributedMatmul caches one cuBLAS handle per device. The cache registers its release() with the
+# reset registry, so reset_all_singletons() destroys the handles while their CUDA contexts are still
+# alive; the pre-fix cache registered nothing and the handles only leaked, which LeakSanitizer
+# reported at process exit and nothing else observed. The property counts cublasCreate/cublasDestroy
+# through the injection seam, populates the cache by driving the real multi-GPU matmul once (8x8x8),
+# resets the counters, runs reset_all_singletons() and requires at least one destroy. The multi-GPU
+# allowance is needed because the default property entry re-execs with a single visible device, and
+# it skips itself when fewer than two devices are visible (or when the 8-row split cannot give every
+# rank a row). Its default path runs the probe in a forked child because the reset tears down the
+# mesh NcclContext and every other singleton; this filtered entry runs it in-process and fails on a
+# missing create or destroy.
+add_test(NAME property.nccl.cublas
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-CUBLAS-CACHE-RELEASED-ON-RESET
+        $<TARGET_FILE:property_fixes>
+)
+
 # NcclGroupHandle's start/end pairing also lives in a NOVA_NCCL_ENABLED branch, so the default
 # build returns true without exercising it and the entry is registered unconditionally for the
 # NCCL build. The property keeps two group handles alive, queues one all-reduce in each and reads
@@ -333,7 +351,10 @@ target_compile_definitions(property_fixes PRIVATE
 # wrapped here only: it is the one observable release of a captured graph, so the property that a
 # recapture frees the graph it replaces counts its calls. memcpy is wrapped here only as well: the
 # empty-manifest property counts the null-and-zero argument pair that UBSan reports but nothing in
-# the program observes.
+# the program observes. cublasCreate_v2 and cublasDestroy_v2 are wrapped here only (cublas_v2.h maps
+# the public names onto the versioned symbols): the multi-GPU matmul caches one handle per device,
+# and counting the destroy calls is what lets a normal property observe that reset_all_singletons()
+# released the cache instead of leaking it to process exit.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -355,6 +376,8 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaGetDevice"
     "LINKER:--wrap=cudaGraphDestroy"
     "LINKER:--wrap=memcpy"
+    "LINKER:--wrap=cublasCreate_v2"
+    "LINKER:--wrap=cublasDestroy_v2"
 )
 add_test(NAME property_fixes COMMAND property_fixes)
 

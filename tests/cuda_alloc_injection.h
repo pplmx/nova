@@ -308,6 +308,28 @@ namespace cuda_test {
     /// Zeroes the graph-destroy counter. Call after the setup whose destroys are not under test.
     void reset_graph_destroy_attempts();
 
+    /// cublasCreate calls attempted since the last reset_cublas_attempts(). Only property_fixes
+    /// passes --wrap=cublasCreate_v2, so the wrapper is inert in nova-tests.
+    ///
+    /// A cuBLAS handle is created and released through its own API rather than through cudaMalloc,
+    /// so neither ASan nor any caller-side status observes a dropped one: LeakSanitizer only
+    /// reports it at process exit, when the driver is about to reclaim the resource anyway.
+    /// Counting the create calls is what lets a normal property prove that the multi-device
+    /// matmul populated DistributedMatmul's per-device handle cache, so the destroy count below
+    /// is meaningful.
+    int cublas_create_attempts();
+
+    /// cublasDestroy calls attempted since the last reset_cublas_attempts().
+    ///
+    /// The multi-device matmul cache now registers its release() with the reset registry; a reset
+    /// has to destroy the handles it cached. The pre-fix cache had no registration, so the count
+    /// stayed zero -- see PROP-CUBLAS-CACHE-RELEASED-ON-RESET.
+    int cublas_destroy_attempts();
+
+    /// Zeroes both cuBLAS counters. Call after the setup whose creates are not under test, or
+    /// before the code under test when both counts are the observation.
+    void reset_cublas_attempts();
+
     /// std::memcpy calls seen with a null source or destination and a zero count, since the last
     /// reset.
     ///
