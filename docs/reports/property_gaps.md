@@ -13,18 +13,18 @@ The manifest carries **565 data rows** (566 lines including the header), of whic
 | R    | Race, deadlock or signal-handler failure whose native observation is timing-dependent |     7 | structural     |
 | C    | Deterministic crash, hang, terminate or exit status; a child process can observe it   |     4 | feasible-now   |
 | D    | The same invariant is already covered by a registered property                        |    11 | covered        |
-| X    | The code or API the row names is gone at HEAD or was replaced by a later design       |    16 | not-applicable |
+| X    | The code or API the row names is gone at HEAD or was replaced by a later design       |    17 | not-applicable |
 | P    | Compile/link/API-surface contract: a build gate, not a runtime property               |     8 | build-gate     |
 | V    | Very large VRAM is required to reach the defect                                       |     2 | structural     |
 | O    | Single-GPU runtime behavior reachable with the existing harness; feasible now         |    11 | feasible-now   |
-| U1   | Failure path cannot be induced with the current injection seams                       |     8 | structural     |
+| U1   | Failure path cannot be induced with the current injection seams                       |     7 | structural     |
 | U2   | No black-box difference: the change is internal or defensive only                     |    10 | structural     |
 | H    | Outside the property harness (example CLI, header-only template)                      |     2 | structural     |
 | A    | Manifest/commit anomaly: the row does not describe the commit it names                |     1 | not-applicable |
 
 Category counts: 23 + 10 + 7 + 4 + 11 + 16 + 8 + 2 + 11 + 8 + 10 + 2 + 1 = **113**.
 
-Readiness totals: **15 feasible now** (11 `O` + 4 `C`), **11 already covered** (`D`, mapping only), **8 need a build gate** (`P`), **62 structurally hard** (23 `M` + 10 `S` + 7 `R` + 2 `V` + 8 `U1` + 10 `U2` + 2 `H`), and **17 not applicable at HEAD** (16 `X` + 1 `A`). Mapping the 11 `D` rows and writing the 15 feasible properties would leave 87 rows: 62 structurally hard, 17 not applicable and 8 build-gate.
+Readiness totals: **15 feasible now** (11 `O` + 4 `C`), **11 already covered** (`D`, mapping only), **8 need a build gate** (`P`), **61 structurally hard** (23 `M` + 10 `S` + 7 `R` + 2 `V` + 7 `U1` + 10 `U2` + 2 `H`), and **18 not applicable at HEAD** (17 `X` + 1 `A`). Mapping the 11 `D` rows and writing the 15 feasible properties would leave 87 rows: 61 structurally hard, 18 not applicable and 8 build-gate. As of `96a8ce5`, 27 of the 113 are mapped.
 
 ## 2. Method and evidence base
 
@@ -183,7 +183,7 @@ The change is internal, defensive, or produces byte-identical behavior; the comm
 | feasible-now           |    15 | 004, 009, 013, 014, 017, 021, 025, 040, 081, 087, 091, 094, 099, 105, 108           |
 | covered, mapping only  |    11 | 003, 006, 007, 010, 022, 027, 039, 051, 093, 096, 097                               |
 | build gate             |     8 | 056, 057, 061, 064, 075, 103, 112, 113                                              |
-| structurally hard      |    62 | M 23, S 10, R 7, V 2, U1 8, U2 10, H 2 (see Appendix A)                             |
+| structurally hard      |    61 | M 23, S 10, R 7, V 2, U1 7, U2 10, H 2 (see Appendix A)                             |
 | not applicable at HEAD |    17 | 001, 002, 005, 011, 012, 015, 026, 037, 045, 046, 058, 060, 062, 066, 080, 083, 102 |
 
 The 15 **feasible-now** rows are not attempted, not impossible: they have a concrete assertion and an existing
@@ -276,7 +276,7 @@ Defect text is the manifest column, trimmed to 100 characters; the full text is 
 |  025 | `ec1d4f1dbc` | neural        | implement SyncBatchNorm backward pass and fix gradient math                                            | O   | feasible-now   | SyncBatchNorm backward is implemented (src/cuda/neural/sync_batch_norm.cu:551 onward); one-device gradient comparison against a host reference is reachable.                                                                                                         |
 |  026 | `f07548fde1` | graph         | fix pagerank device memory copy bug and wrap cudaFree                                                  | X   | not-applicable | 2befaba replaced the host degree vector with on-device compute_degrees (see src/cuda/graph/pagerank.cu:216-224); the copy bug the row records no longer exists.                                                                                                      |
 |  027 | `f7ab6bdae3` | neural        | fix SyncBatchNorm constructor exception safety and nullptr checks                                      | D   | covered        | PROP-SYNCBN-ALLOC-FAILURE-REPORT (fix_properties.cpp:14407, body 2874-2888) injects a failed cudaMalloc in the constructor; PROP-SYNCBN-HOST-SCRATCH-UNWIND (14653) covers the later host-scratch gap.                                                               |
-|  028 | `f7c00aba35` | error         | wrap unchecked cudaMemset/cudaMemcpy in sssp with CUDA_CHECK                                           | U1  | structural     | sssp uses synchronous cudaMemset/cudaMemcpy that the --wrap set does not cover (tests/CMakeLists.txt:319-328), and there is no invalid-argument route to them.                                                                                                       |
+|  028 | `f7c00aba35` | error         | wrap unchecked cudaMemset/cudaMemcpy in sssp with CUDA_CHECK                                           | X   | not-applicable | stale: 75913f5 rewrote delta_stepping to delegate to bellman_ford, so the synchronous memset/memcpy site is gone; `rg -n "cudaMemset|cudaMemcpy" src/algo/sssp.cu` finds only cudaMemcpyAsync at 105 and cudaStreamSynchronize at 107, both already wrapped.         |
 |  029 | `f8731a22d3` | distributed   | wrap unchecked cudaEventDestroy in MeshBarrier::synchronize_devices                                    | M   | structural     | MeshBarrier::synchronize_devices loops over the supplied device list and takes the NCCL path (src/cuda/distributed/barrier.cu:130-166); a one-device call exercises nothing.                                                                                         |
 |  030 | `fae24cae27` | memory        | fix data race in StreamingCacheManager::evict_importance_weighted                                      | R   | structural     | the race is between update_importance()/sync_prefetch() and the eviction snapshot (src/cuda/memory/streaming_cache_manager.cpp); observation needs thread interleaving.                                                                                              |
 |  031 | `3b0036dcf4` | mpi           | guard cudaGetDeviceCount in get_local_device_id                                                        | U1  | structural     | the guard covers a cudaGetDeviceCount failure (src/cuda/mpi/mpi_context.cpp:223 onward); that call has no seam and MPI is off in the default build (build/CMakeCache.txt).                                                                                           |
@@ -363,4 +363,4 @@ Defect text is the manifest column, trimmed to 100 characters; the full text is 
 |  112 | `80522c2872` | error         | retry_executor::execute could not be called with a void callable                                       | P   | build-gate     | void-returning callables are a template/compile-time contract (include/cuda/error/retry.hpp uses std::is_void_v); a runtime property cannot be built against the old header.                                                                                         |
 |  113 | `d1f8145b18` | comm          | RetryHandler::execute_with_retry rejected void callables                                               | P   | build-gate     | the same compile-time fix in the second file (include/cuda/comm/comm_error_recovery.h:158 uses std::is_void_v).                                                                                                                                                      |
 
-Counts by category from the appendix: `M` 23, `S` 10, `R` 7, `C` 4, `D` 11, `X` 16, `P` 8, `V` 2, `O` 11, `U1` 8, `U2` 10, `H` 2, `A` 1; total **113**.
+Counts by category from the appendix: `M` 23, `S` 10, `R` 7, `C` 4, `D` 11, `X` 17, `P` 8, `V` 2, `O` 11, `U1` 7, `U2` 10, `H` 2, `A` 1; total **113**.
