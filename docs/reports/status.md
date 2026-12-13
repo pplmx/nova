@@ -112,6 +112,12 @@ and two properties) failed; each passed when rerun alone. The clean 2,880-entry
 run remains the authoritative serial result, and the entries added since then are
 covered by the 24/24 property ctest run.
 
+Even the property suite needs headroom: with other tenants holding all eight GPUs
+down to about 10 GB free, a full `ctest -R property` run can OOM in
+`PROP-TRANSFORMER-BLOCK-STEP-ROWS`; the same property passes on an idle pair or
+once memory is released, and the direct seeded run is 398/398 under the same
+pressure. Run the suite on an idle pair.
+
 `compute-sanitizer --tool initcheck` on the SpMV output-initialisation tests
 reports 0 errors with the two output memsets in place and 2 uninitialized-read
 errors when both are commented out (the tests still pass); that is the measured
