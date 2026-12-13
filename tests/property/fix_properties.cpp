@@ -72,6 +72,7 @@
 #include <cuda/production/error_injection.h>
 #include <cuda/nccl/nccl_context.h>
 #include <cuda/nccl/nccl_group.h>
+#include <cuda/nccl/nccl_recovery.h>
 #include <cuda/nccl/nccl_types.h>
 #include <cuda/nccl/nccl_validation.h>
 #include <cuda/neural/loss/loss_functions.h>
@@ -14283,6 +14284,137 @@ namespace {
 #endif
     }
 
+    // 729208bb48: the raw NCCL collectives in sequence_parallel.h discarded their ncclResult_t
+    // (the ring's send_recv_kv P2P exchange included), so a collective that failed on a broken
+    // communicator could return normally and leave the caller scanning garbage or hanging on the
+    // next collective. The ring now reports a rejected send/recv and a failed group end as
+    // exceptions. The probe aborts every rank's communicator through the same comm-recovery seam
+    // the async-error layer uses and then runs the real ring path: every rank must surface NCCL's
+    // rejection instead of silently succeeding.
+    //
+    // The owning context is deliberately not wired into the config. After the seam flags it
+    // broken, check_comm_healthy (the fail-fast gate covered by
+    // PROP-SEQUENCE-PARALLEL-REJECTS-BROKEN-COMM) throws before the first NCCL call, and this
+    // property would then pass even if the ring exchange discarded the error again — which is
+    // exactly the pre-fix behavior. The handles saved before poisoning are the ones the owner
+    // used, so the exchange still talks to an aborted communicator and the throw must come from
+    // its own result checks.
+    //
+    // The seam call aborts the comm AND flags the owner broken, so the context nulls the aborted
+    // handles out and destroy() never double-aborts one (ncclCommAbort on an already aborted
+    // communicator is undefined). NCCL communicator initialization is itself a collective that
+    // can block, so the default path runs the probe in a forked child; the filtered ctest entry
+    // runs it in-process and fails when any rank returns without reporting the dead comm.
+#if NOVA_NCCL_ENABLED
+
+    bool RingAttentionThrowsOnAnAbortedCommProbe(RandomGenerator& gen) {
+        (void)gen;
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda::mesh::DeviceMesh& mesh = cuda::mesh::DeviceMesh::instance();
+        mesh.initialize();
+        cuda::nccl::NcclContext context;
+        context.initialize();
+        if (!context.initialized() || !context.has_nccl() || context.device_count() < 2) {
+            context.destroy();
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        const int device_count = context.device_count();
+        const int hidden = 4;
+        const int local_seq = 4;
+        const size_t elems = static_cast<size_t>(local_seq) * static_cast<size_t>(hidden);
+        const std::vector<float> host(elems, 0.5f);
+
+        // Save each rank's handle before poisoning: mark_comm_aborted nulls the slot out, so
+        // current_comm() no longer resolves to the aborted communicator afterwards.
+        std::vector<ncclComm_t> stale_comms(static_cast<size_t>(device_count), nullptr);
+        cuda::distributed::test::run_per_rank(device_count, [&](int device) { stale_comms[static_cast<size_t>(device)] = context.current_comm(); });
+        cuda::distributed::test::run_per_rank(device_count, [&](int device) { cuda::nccl::poison_failed_comm(stale_comms[static_cast<size_t>(device)], &context); });
+        if (context.has_nccl()) {
+            // Precondition: the seam must report the owning context broken. A context that still
+            // claims a live communicator means the poisoning seam itself regressed.
+            context.destroy();
+            (void)cudaGetLastError();
+            return false;
+        }
+
+        std::vector<int> threw(static_cast<size_t>(device_count), 0);
+        cuda::distributed::test::run_per_rank(device_count, [&](int device) {
+            cuda::memory::Buffer<float> query(elems);
+            cuda::memory::Buffer<float> key(elems);
+            cuda::memory::Buffer<float> value(elems);
+            cuda::memory::Buffer<float> output(elems);
+            query.copy_from(host.data(), elems);
+            key.copy_from(host.data(), elems);
+            value.copy_from(host.data(), elems);
+
+            cuda::distributed::SequenceParallelConfig config {
+                .num_model_parallel_gpus = device_count,
+                .sequence_parallel_size = device_count,
+                .reduce_scatter_output = true,
+                .rank = device,
+                .world_size = device_count,
+                .comm = static_cast<void*>(stale_comms[static_cast<size_t>(device)]),
+                // Deliberately null: see the comment above the probe. The owner is broken, but
+                // wiring it here would let the fail-fast health gate answer before the ring
+                // exchange whose error reporting is under test.
+                .nccl_context = nullptr,
+                .hidden_dim = hidden,
+            };
+            cuda::distributed::RingSequenceParallelism ring(config);
+            cuda::stream::Stream stream;
+
+            bool reported = false;
+            try {
+                ring.ring_attention(query, key, value, output, stream);
+            } catch (const std::exception&) {
+                reported = true;
+            }
+            // Drain whatever the ring already launched on both paths so the next code on this
+            // device starts on a quiescent stream. The sync result is irrelevant: the property is
+            // whether the exchange surfaced NCCL's rejection at all.
+            (void)cudaStreamSynchronize(stream.get());
+            (void)cudaGetLastError();
+            threw[static_cast<size_t>(device)] = reported ? 1 : 0;
+        });
+
+        context.destroy();
+        (void)cudaGetLastError();
+        const bool every_rank_reported = std::all_of(threw.begin(), threw.end(), [](int value) { return value != 0; });
+        if (!every_rank_reported) {
+            std::cout << "[PROP-RING-ATTENTION-ABORTED-COMM-THROWS] ranks whose ring_attention "
+                         "returned without surfacing the aborted comm:";
+            for (int device = 0; device < device_count; ++device) {
+                if (threw[static_cast<size_t>(device)] == 0) {
+                    std::cout << " " << device;
+                }
+            }
+            std::cout << "\n";
+        }
+        return every_rank_reported;
+    }
+
+#endif
+
+    bool RingAttentionThrowsOnAnAbortedComm(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return RingAttentionThrowsOnAnAbortedCommProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-RING-ATTENTION-ABORTED-COMM-THROWS");
+#else
+        // The ring's NCCL exchange lives in a NOVA_NCCL_ENABLED branch, so a build without NCCL
+        // has no communicator to abort and no collective to report.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // bfb9e80fcb: the mesh path of NcclContext::initialize() filled device_count_ and device_ids_
     // and then never created the per-device streams or communicators, so a context reporting
     // initialized() and device_count() had nothing to issue a collective on. The mesh path must
@@ -17529,6 +17661,11 @@ namespace {
          "TensorParallelMultiHeadAttention refuses a head count that does not divide by the TP degree",
          TensorParallelAttentionRequiresHeadDivisibility,
          "e6ce72139b",
+         1},
+        {"PROP-RING-ATTENTION-ABORTED-COMM-THROWS",
+         "ring attention surfaces an aborted communicator as an exception on every rank",
+         RingAttentionThrowsOnAnAbortedComm,
+         "729208bb48",
          1},
     };
 
