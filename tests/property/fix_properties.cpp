@@ -14163,6 +14163,42 @@ namespace {
 #endif
     }
 
+    // 4ab02f39bd: PipelineCommunicators' constructor called cudaGetDeviceCount into an
+    // uninitialised device_count and ignored the status, so a failed query decided the split from
+    // whatever the stack held. The count is initialised and the call is checked now, so the failure
+    // is a CudaException instead of a split based on stale memory. The wrapper writes 0 on failure;
+    // the old code compared that against tp*dp and reported "0 available devices", which is why the
+    // property accepts only the checked CudaException. The query lives in the NCCL branch, so a
+    // build without NCCL never reaches it and this property returns true without exercising
+    // anything.
+    bool PipelineCommunicatorsReportsAFailedDeviceCount(RandomGenerator& gen) {
+        (void)gen;
+#if NOVA_NCCL_ENABLED
+        cuda::nccl::NcclContext& context = cuda::nccl::NcclContext::instance();
+        bool reported = false;
+        int attempts = 0;
+        {
+            FailGetDeviceCount arm(0);
+            try {
+                cuda::pipeline::PipelineCommunicators communicators(context, 1, 1);
+                (void)communicators;
+            } catch (const cuda::device::CudaException&) {
+                reported = true;
+            } catch (...) {
+                // Another exception type means the failed query was reported as something else,
+                // which is the old behaviour this property exists to catch.
+            }
+            attempts = cuda_test::get_device_count_attempts();
+        }
+        (void)cudaGetLastError();
+        // The attempt count proves the armed query was reached; without it a run that never called
+        // it could pass by not exercising the check.
+        return reported && attempts >= 1;
+#else
+        return true;
+#endif
+    }
+
     // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
     // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
     // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
@@ -16482,6 +16518,11 @@ namespace {
          P2PConstructsRepeatAndRefusesADroppedSend,
          "ce9b3a257c",
          4},
+        {"PROP-PIPELINE-COMM-REPORTS-GET-DEVICE-COUNT",
+         "PipelineCommunicators reports a failed device-count query",
+         PipelineCommunicatorsReportsAFailedDeviceCount,
+         "4ab02f39bd",
+         1},
     };
 
     struct ManifestRow {

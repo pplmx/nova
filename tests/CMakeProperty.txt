@@ -88,6 +88,17 @@ add_test(NAME property.multigpu.best
         $<TARGET_FILE:property_fixes>
 )
 
+# The cudaGetDeviceCount check in PipelineCommunicators' constructor sits in the
+# NOVA_NCCL_ENABLED branch, so the default build compiles it out and the property returns true
+# without exercising anything there. The entry is registered unconditionally so the NCCL build
+# runs it; no multi-GPU allowance is needed because the injected failure happens before any
+# communicator is created.
+add_test(NAME property.nccl.pipeline
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-PIPELINE-COMM-REPORTS-GET-DEVICE-COUNT
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
