@@ -13,6 +13,19 @@ A production-ready CUDA library for sparse matrix operations, neural network inf
 - **Multi-GPU Support**: NCCL collectives and distributed memory pools
 - **Observability**: Structured logging, NVTX profiling, performance analysis tools
 
+## Engineering results
+
+The measured results and their limits are consolidated in
+[docs/reports/final.md](docs/reports/final.md): odd-even sort runs 525-542x at 1024
+elements and 2070-2095x at 16384 over the original implementation across two
+pinned-GPU runs; 588 net lines were
+deleted with the 50% target shown to be unreachable while the test tree stays;
+382 of 467 historical product defects have executable properties; and the
+formal suite has 374 bounded checks over 34 modules, audited for whether each
+row actually proves what it claims. Each topic report states its measurement
+conditions, reproduction commands and explicit non-claims. Each topic report states its measurement
+conditions, reproduction commands and explicit non-claims.
+
 ## Quick Start
 
 ### Installation

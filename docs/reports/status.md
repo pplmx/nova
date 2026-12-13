@@ -111,5 +111,7 @@ Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
 The property suite (`property_fixes`) runs 377/377 with "Manifest: 382/565 fix
 commits and 382/467 product defects mapped". The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
 class/struct candidates (30 modelled, 122 partial, 361 not modelled with reasons).
-The speedup gate passes with 12.5x for reduce (threshold 10x) and 537.9x / 2012.5x
-for odd-even sort at 1024 / 16384 (threshold 100x).
+The speedup gate passes on pinned free GPUs with 11.5-15.2x for reduce
+(threshold 10x) and 525-542x / 2070-2095x for odd-even sort at 1024 / 16384
+(threshold 100x). The spread is the shared machine; both runs are in
+`performance.md`.
