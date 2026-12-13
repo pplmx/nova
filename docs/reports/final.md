@@ -108,8 +108,8 @@ all seven are fixed and property-covered:
 cd tools/formal && uv run python verify.py
 ```
 
-Result: **419/419** (232 UNSAT proofs, 59 SAT counterexamples, 80 witness/
-reachability checks, 15 arithmetic constraints, 33 sanity mutants) over 34
+Result: **374/374** (202 UNSAT proofs, 41 SAT counterexamples, 80 witness/
+reachability checks, 18 arithmetic constraints, 33 sanity mutants) over 34
 modules, exit 0. The checks cover
 shutdown budgets, retry/backoff, timeout accounting, pool and KV-cache
 lifecycles, ownership, scheduling and block tables, streaming cache, FP8/INT8,
@@ -118,7 +118,7 @@ memory errors, AdamW, observability, ring attention, error injection, FFT, mesh,
 timeline, and gradient accumulation.
 
 `tools/formal/COVERAGE.md` is the audit trail: 513 class/struct candidates from
-the tree are classified as 36 modelled (bounded subset), 122 partial and 355 not
+the tree are classified as 31 modelled (bounded subset), 122 partial and 360 not
 modelled with a concrete reason. "Modelled" never means unbounded verification or
 behavioural equivalence; the models are 4-10 step transcripts, some with fixed
 graph sizes, and the README states the limits per module.
@@ -145,9 +145,9 @@ graph sizes, and the README states the limits per module.
   missing hardware/compiler modes (multi-GPU, sanitizers), by code that no longer
   exists at HEAD, by compile-time-only contracts, or by missing observables.
 - Formal results are bounded and hand-transcribed, not unbounded proofs about the
-  compiled binary. Three independent audits (tools/formal/AUDIT.md, AUDIT_2.md and their
-  sign-offs) found and the remediation removed tautological checks, stale
+  compiled binary. Four independent audit batches (tools/formal/AUDIT*.md, ending in
+  AUDIT_FINAL.md) found and the remediation removed tautological checks, stale
   historical-as-current labels and a model that had masked the GraphExecutor
-  defect; the suite shrank from 465 to 446 to 419 checks and is stricter, not looser.
+  defect; the suite shrank from 465 to 446 to 419 to 374 checks and is stricter, not looser.
 - The machine is shared; device-memory observation tests can flake under another
   tenant. The serial run and the pinned-GPU gate are the authoritative results.
