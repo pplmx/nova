@@ -91,7 +91,7 @@ NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes 12345
 ```
 
 `docs/reports/property_gaps.md` classifies every remaining row and its evidence.
-The 59 are 3 multi-GPU/NCCL-only, 17 stale at HEAD, 7 sanitizer-only, 10 with
+The 59 are 2 multi-GPU/NCCL-only, 18 stale at HEAD, 7 sanitizer-only, 10 with
 no black-box difference, 8 compile/link contracts, 7 races, 2 very-large-VRAM,
 1 exit-status case, 1 practically unobservable "feasible" row, 2 outside the
 harness, 1 manifest anomaly. None is counted as covered.
