@@ -16,12 +16,12 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 
 | status                                               | count | meaning                                                                                    |
 | ---------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------ |
-| modelled (bounded subset)                            | 33    | exact class has a bounded model below                                                      |
+| modelled (bounded subset)                            | 34    | exact class has a bounded model below                                                      |
 | partial (same module, class not separately modelled) | 122   | same translation unit/module has a bounded model, this definition is not separately proved |
-| not modelled                                         | 358   | no bounded model; concrete reason in table                                                 |
+| not modelled                                         | 357   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 32 modules, **435/435 checks** — 253 bounded proofs, 82 known counterexamples, 68 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 33 modules, **444/444 checks** — 259 bounded proofs, 84 known counterexamples, 69 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
@@ -61,6 +61,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2                      | 0      |
 | `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0      |
 | `metrics_health`      | `formal/metrics_health.py`      | 8     | 5      | 3               | 0                      | 0      |
+| `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0      |
 
 ## Singleton declarations
 
@@ -275,7 +276,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/mpi/mpi_context.h:51`                           | `MpiException`                     | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/mpi/mpi_context.h:80`                           | `MpiConfig`                        | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
 | `include/cuda/mpi/mpi_context.h:100`                          | `MpiContext`                       | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
-| `include/cuda/multinode/multi_node_context.h:26`              | `MultiNodeContext`                 | not modelled                                         | real collective/communicator state, not modelled                    |
+| `include/cuda/multinode/multi_node_context.h:26`              | `MultiNodeContext`                 | modelled (bounded subset)                            | multinode_cache (bounded config/lifecycle model)                    |
 | `include/cuda/multinode/multi_node_context.h:31`              | `NodeConfig`                       | not modelled                                         | real collective/communicator state, not modelled                    |
 | `include/cuda/multinode/multi_node_context.h:84`              | `HierarchicalAllReduce`            | not modelled                                         | real collective/communicator state, not modelled                    |
 | `include/cuda/multinode/multi_node_context.h:99`              | `HierarchicalBarrier`              | not modelled                                         | real collective/communicator state, not modelled                    |
@@ -621,6 +622,10 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `src/testing/integration.cpp:127`                             | `AlgorithmValidation`              | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:49`                           | `CUDATestIsolationContext`         | not modelled                                         | test scaffolding, not a product invariant                           |
 | `src/testing/test_isolation.cpp:104`                          | `SingletonRegistrations`           | not modelled                                         | test scaffolding, not a product invariant                           |
+
+## Round 23 additions
+
+MultiNodeContext config/failure cleanup and StreamingCacheManager prefetch queue now have bounded models in `multinode_cache.py` (9 checks). Model-level: duplicate prefetch sequence ids are not coalesced and the pending queue is unbounded; historical zero local_size SIGFPE is replayed.
 
 ## Round 20 additions
 

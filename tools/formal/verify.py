@@ -36,6 +36,7 @@ from formal import (
     memory_pool,
     mesh_timeline,
     metrics_health,
+    multinode_cache,
     nccl_importance,
     nccl_topology,
     observability,
@@ -81,6 +82,7 @@ MODULES = (
     memory_defrag_mesh,
     memory_error,
     metrics_health,
+    multinode_cache,
     mesh_timeline,
     optimizer,
     observability,
@@ -130,6 +132,8 @@ SHORT_COMPONENT = {
     "production/PriorityStreamPool": "production/priority-stream",
     "memory/metrics-snapshot": "memory/metrics",
     "memory/health-thresholds": "memory/health-thresholds",
+    "multinode/config-lifecycle": "multinode/config",
+    "memory/prefetch-queue": "memory/prefetch",
 }
 
 TRACE_KINDS = ("counterexample", "sanity")

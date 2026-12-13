@@ -33,11 +33,11 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-12, Linux x86_64):
 
 ```text
-253/253 bounded proofs passed
-82/82 known counterexamples reproduced
-68/68 reachability/witness checks passed
+259/259 bounded proofs passed
+84/84 known counterexamples reproduced
+69/69 reachability/witness checks passed
 32/32 sanity mutants reported SAT
-435/435 total checks, Result: PASS, exit 0
+444/444 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -951,6 +951,14 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [memory_error_handler.cpp](/workspace/nova/src/cuda/memory_error/memory_error_handler.cpp#L91-L107). Proved Healthy iff utilization < critical, Warning requires warning ≤ u < critical, and status is always one of the three. Historical: inverted thresholds made Warning unreachable before `f41524d`; setter now rejects warning>=critical. Limits: threshold arithmetic, not monitor threads or health-cache timing.
 
+### 41. MultiNodeContext config/failure cleanup
+
+[multi_node_context.cpp](/workspace/nova/src/cuda/multinode/multi_node_context.cpp#L87-L150). Proved accepted configs have positive node count and in-range ranks, failed init releases streams and stays uninitialized, and success leaves two streams. Historical: zero local_size aborted on integer division; fixed validates. Witness: failure then retry initializes. Limits: flags/counts, not NCCL/stream creation.
+
+### 42. StreamingCacheManager prefetch queue
+
+[streaming_cache_manager.cpp](/workspace/nova/src/cuda/memory/streaming_cache_manager.cpp#L23-L70). Proved prefetch clamps to 1..prefetch_ahead_blocks, sync drains queued requests, and async eviction triggers below a 10% free ratio. Model-level finding: duplicate sequence-id prefetches are not coalesced, and the pending queue is unbounded. Limits: queue counts, not allocation timing or allocator side effects.
+
 ## How the queries work
 
 `formal/bmc.py` is a small bounded-model-checking core. A `TransitionSystem` is
@@ -1534,6 +1542,15 @@ Full result table (the same rows printed by `verify.py`):
 | memory/health-thresholds   | warning band requires warning <= utilization < critical                                          | proof          | unsat    | unsat  | PASS   |
 | memory/health-thresholds   | status is always one of Healthy/Warning/Critical                                                 | proof          | unsat    | unsat  | PASS   |
 | memory/health-thresholds   | historical inverted threshold made Warning unreachable                                           | counterexample | sat      | sat    | PASS   |
+| multinode/config           | accepted NodeConfig has positive node count and in-range ranks                                   | proof          | unsat    | unsat  | PASS   |
+| multinode/config           | historical zero local_size aborted on integer division                                           | counterexample | sat      | sat    | PASS   |
+| multinode/config           | initialization is idempotent while initialized                                                   | proof          | unsat    | unsat  | PASS   |
+| multinode/config           | failed init releases streams and stays uninitialized                                             | proof          | unsat    | unsat  | PASS   |
+| multinode/config           | reset after failure can initialize again                                                         | witness        | sat      | sat    | PASS   |
+| memory/prefetch            | prefetch clamp yields 1..prefetch_ahead_blocks                                                   | proof          | unsat    | unsat  | PASS   |
+| memory/prefetch            | model-level: duplicate prefetch ids are not coalesced                                            | counterexample | sat      | sat    | PASS   |
+| memory/prefetch            | sync removes every queued prefetch                                                               | proof          | unsat    | unsat  | PASS   |
+| memory/prefetch            | async eviction triggers below a 10% free ratio                                                   | proof          | unsat    | unsat  | PASS   |
 
 ## Coverage map
 
