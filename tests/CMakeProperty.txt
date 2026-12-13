@@ -439,6 +439,23 @@ add_test(NAME property.stream.reset
         $<TARGET_FILE:property_fixes>
 )
 
+# 7aaaa20bcb: segmented::sort_by_key() declared a cudaStream_t and discarded it -- its uploads were
+# synchronous cudaMemcpy calls on the default stream and every thrust call ran without an execution
+# policy, so work the caller queued on its own stream was not ordered against the sort. No result
+# exposes it: the copies write the same bytes, and being synchronous they drain the device, which is
+# why the two tests the fix commit tried failed to tell the old code from the fixed one. The property
+# uses the cudaMemcpyAsync seam instead: it counts the async copies and records whether each one's
+# stream is the stream the caller passed, runs the sort on a non-default stream, and requires
+# async_memcpy_attempts() > 0 with zero stream mismatches. The pre-fix body uploads synchronously
+# and leaves its thrust work on the default stream, so measured on this driver it fails on six
+# default-stream copies in the first iteration, none on the caller's stream. A GPU is required;
+# without one the property returns true.
+add_test(NAME property.sort.stream
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-SEGMENTED-SORT-USES-GIVEN-STREAM
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical

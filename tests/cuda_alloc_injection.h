@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cuda_runtime.h>
 
 /**
  * @file cuda_alloc_injection.h
@@ -119,6 +120,29 @@ namespace cuda_test {
 
     /// Returns to forwarding every cudaMemcpyAsync.
     void stop_failing_memcpys();
+
+    /// cudaMemcpyAsync calls made since the last reset_async_memcpy_counters(), injected failures
+    /// included.
+    ///
+    /// The stream argument is invisible in the copy's result: a copy issued on the default stream
+    /// when the caller passed its own produces the same bytes, and if it is synchronous it also
+    /// drains the device, so nothing a caller can observe afterwards tells it the work was not
+    /// ordered against the caller's queue. Counting the call is the direct seam for that contract;
+    /// the property that requires segmented::sort_by_key() to honour the stream it is given uses it.
+    int async_memcpy_attempts();
+
+    /// cudaMemcpyAsync calls whose stream argument differed from the expected stream, since the last
+    /// reset_async_memcpy_counters(). Stays zero until set_expected_async_memcpy_stream() arms the
+    /// check.
+    int async_memcpy_stream_mismatches();
+
+    /// Requires every subsequent cudaMemcpyAsync on this thread to pass `stream`. nullptr is a valid
+    /// expectation (it means the default stream). The check stays armed and both counters keep
+    /// accumulating until reset_async_memcpy_counters().
+    void set_expected_async_memcpy_stream(cudaStream_t stream);
+
+    /// Zeroes both counters and disarms the expected-stream check.
+    void reset_async_memcpy_counters();
 
     /// Fails every cudaMemsetAsync from the nth onward. This is the injectable failure point for
     /// code that allocates scratch, initialises it, and releases it later -- the fill sits between

@@ -10498,6 +10498,100 @@ namespace {
         return true;
     }
 
+    // 7aaaa20bcb: segmented::sort_by_key() took a cudaStream_t argument and discarded it. Its
+    // uploads were synchronous cudaMemcpy calls on the default stream and every thrust call ran
+    // with no execution policy, so the caller's stream ordered none of the work. No result exposes
+    // it: the copies write the same bytes, and being synchronous they drain the device -- which is
+    // exactly why the two regression tests the fix commit describes passed against the old code.
+    // The injection seam observes the calls directly instead. It counts cudaMemcpyAsync and records
+    // whether each one's stream is the expected stream; the property runs the sort on a non-default
+    // stream and requires asynchronous copies on exactly that stream. The pre-fix body uploads with
+    // synchronous cudaMemcpy and runs its policy-less thrust calls on the default stream, so
+    // measured on this driver the fix reverses six default-stream copies per sort and none on the
+    // caller's stream -- the property fails on the mismatch (a build whose thrust stayed silent
+    // would fail on the zero count instead). The output is also checked per segment so an
+    // implementation that only copies, without sorting, cannot satisfy the property.
+    bool SegmentedSortUsesGivenStream(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const size_t count = gen.Uniform<size_t>(8, 48);
+        const int num_segments = gen.Uniform<int>(2, 4);
+        std::vector<int> keys(count);
+        std::vector<int> segments(count);
+        size_t position = 0;
+        for (int segment = 0; segment < num_segments && position < count; ++segment) {
+            const size_t remaining = count - position;
+            const size_t left = static_cast<size_t>(num_segments - segment);
+            const size_t take = std::min(remaining - (left - 1), static_cast<size_t>(gen.Uniform<int>(1, 6)));
+            for (size_t i = 0; i < take; ++i) {
+                keys[position] = gen.Uniform<int>(-1000, 1000);
+                segments[position] = segment;
+                ++position;
+            }
+        }
+        while (position < count) {
+            keys[position] = gen.Uniform<int>(-1000, 1000);
+            segments[position] = num_segments - 1;
+            ++position;
+        }
+
+        cuda::stream::Stream stream;
+        cuda::memory::Buffer<int> d_keys(count);
+        cuda::memory::Buffer<int> d_segments(count);
+        cuda::memory::Buffer<int> d_out_keys(count);
+        cuda::memory::Buffer<int> d_out_segments(count);
+        d_keys.copy_from(keys.data(), count);
+        d_segments.copy_from(segments.data(), count);
+
+        // The stream is created before the counters are reset so its own CUDA calls are not part of
+        // what the property measures.
+        cuda_test::reset_async_memcpy_counters();
+        cuda_test::set_expected_async_memcpy_stream(stream.get());
+        cuda::algo::segmented::sort_by_key<int>(d_keys.data(), d_segments.data(), d_out_keys.data(), d_out_segments.data(), count, static_cast<size_t>(num_segments), stream.get());
+        const cudaError_t sync_status = cudaStreamSynchronize(stream.get());
+        const int attempts = cuda_test::async_memcpy_attempts();
+        const int mismatches = cuda_test::async_memcpy_stream_mismatches();
+        cuda_test::reset_async_memcpy_counters();
+        if (sync_status != cudaSuccess) {
+            (void)cudaGetLastError();
+            std::cout << "[PROP-SEGMENTED-SORT-USES-GIVEN-STREAM] cudaStreamSynchronize failed after the sort: " << cudaGetErrorString(sync_status) << "\n";
+            return false;
+        }
+        if (attempts == 0) {
+            std::cout << "[PROP-SEGMENTED-SORT-USES-GIVEN-STREAM] sort_by_key() issued no cudaMemcpyAsync, so the caller's stream ordered no copy; the pre-fix body "
+                         "used synchronous cudaMemcpy and default-stream thrust work\n";
+            return false;
+        }
+        if (mismatches != 0) {
+            std::cout << "[PROP-SEGMENTED-SORT-USES-GIVEN-STREAM] " << mismatches << " of " << attempts
+                      << " cudaMemcpyAsync call(s) used a stream other than the one passed to sort_by_key()\n";
+            return false;
+        }
+
+        std::vector<int> actual_keys(count);
+        std::vector<int> actual_segments(count);
+        d_out_keys.copy_to(actual_keys.data(), count);
+        d_out_segments.copy_to(actual_segments.data(), count);
+        size_t begin = 0;
+        while (begin < count) {
+            size_t end = begin + 1;
+            while (end < count && segments[end] == segments[begin]) {
+                ++end;
+            }
+            std::vector<int> expected(keys.begin() + static_cast<std::ptrdiff_t>(begin), keys.begin() + static_cast<std::ptrdiff_t>(end));
+            std::sort(expected.begin(), expected.end());
+            for (size_t i = begin; i < end; ++i) {
+                if (actual_keys[i] != expected[i - begin] || actual_segments[i] != segments[begin]) {
+                    std::cout << "[PROP-SEGMENTED-SORT-USES-GIVEN-STREAM] segment " << segments[begin] << " came back unsorted or with a foreign id at offset " << i << "\n";
+                    return false;
+                }
+            }
+            begin = end;
+        }
+        return true;
+    }
+
     // 2befaba08018: bfs() ran exactly one level, so nodes at depth 2 or more stayed unreachable.
     // The distances must equal a host breadth-first traversal from the same source.
     bool BfsReachesEveryDepth(RandomGenerator& gen) {
@@ -18437,6 +18531,7 @@ namespace {
          "5d72c8a796",
          4},
         {"PROP-STREAM-MANAGER-RESET-CLEARS-CACHE", "reset_all_singletons() empties the global stream manager's cache", StreamManagerResetClearsTheCache, "b43aeef64e", 1},
+        {"PROP-SEGMENTED-SORT-USES-GIVEN-STREAM", "segmented sort orders its copies on the stream the caller passed", SegmentedSortUsesGivenStream, "7aaaa20bcb", 4},
     };
 
     struct ManifestRow {

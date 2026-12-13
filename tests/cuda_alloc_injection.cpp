@@ -117,6 +117,14 @@ namespace {
     thread_local int g_memcpy_fail_from = -1;
     thread_local int g_memcpy_attempts = 0;
 
+    /// cudaMemcpyAsync attempts and expected-stream observations, per thread. A property observes
+    /// the copies the code under test issues on its own thread; a copy from a library-owned
+    /// background thread is a different call and must not decide it.
+    thread_local int g_async_memcpy_attempts = 0;
+    thread_local int g_async_memcpy_stream_mismatches = 0;
+    thread_local cudaStream_t g_expected_async_memcpy_stream = nullptr;
+    thread_local bool g_expect_async_memcpy_stream = false;
+
     /// Allocations from the wrapper that have not been released.
     thread_local int g_live_allocations = 0;
 
@@ -287,6 +295,10 @@ extern "C" cudaError_t __wrap_cudaMemsetAsync(void* ptr, int value, size_t count
 }
 
 extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpyKind kind, cudaStream_t stream) {
+    ++g_async_memcpy_attempts;
+    if (g_expect_async_memcpy_stream && stream != g_expected_async_memcpy_stream) {
+        ++g_async_memcpy_stream_mismatches;
+    }
     const int attempt = g_memcpy_attempts++;
     if (g_memcpy_fail_from >= 0 && attempt >= g_memcpy_fail_from) {
         return cudaErrorInvalidValue;
@@ -495,6 +507,26 @@ namespace cuda_test {
 
     void stop_failing_memcpys() {
         g_memcpy_fail_from = -1;
+    }
+
+    int async_memcpy_attempts() {
+        return g_async_memcpy_attempts;
+    }
+
+    int async_memcpy_stream_mismatches() {
+        return g_async_memcpy_stream_mismatches;
+    }
+
+    void set_expected_async_memcpy_stream(cudaStream_t stream) {
+        g_expected_async_memcpy_stream = stream;
+        g_expect_async_memcpy_stream = true;
+    }
+
+    void reset_async_memcpy_counters() {
+        g_async_memcpy_attempts = 0;
+        g_async_memcpy_stream_mismatches = 0;
+        g_expected_async_memcpy_stream = nullptr;
+        g_expect_async_memcpy_stream = false;
     }
 
     void fail_memset_after(int n) {
