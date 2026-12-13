@@ -21,41 +21,44 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | not modelled                                         | 361   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
+**Formal check totals:** 30 modules, **420/420 checks** — 243 bounded proofs, 78 known counterexamples, 67 witnesses/reachability checks, 32 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
 ## Per-module counts (from `verify.py`)
 
-| module                | file                            | total | proofs | counterexamples | witnesses | sanity |
-| --------------------- | ------------------------------- | ----- | ------ | --------------- | --------- | ------ |
-| `preemption`          | `formal/preemption.py`          | 16    | 9      | 3               | 1         | 2      |
-| `retry`               | `formal/retry.py`               | 18    | 11     | 2               | 3         | 1      |
-| `timeout_ctx`         | `formal/timeout_ctx.py`         | 26    | 16     | 2               | 5         | 2      |
-| `memory_pool`         | `formal/memory_pool.py`         | 17    | 11     | 2               | 2         | 2      |
-| `nccl_importance`     | `formal/nccl_importance.py`     | 8     | 8      | 0               | 0         | 0      |
-| `kv_cache`            | `formal/kv_cache.py`            | 26    | 17     | 3               | 3         | 3      |
-| `inference_scheduler` | `formal/inference_scheduler.py` | 22    | 15     | 2               | 3         | 2      |
-| `inference_block`     | `formal/inference_block.py`     | 15    | 8      | 2               | 3         | 2      |
-| `streaming_cache`     | `formal/streaming_cache.py`     | 11    | 6      | 1               | 3         | 1      |
-| `pool_lifecycle`      | `formal/pool_lifecycle.py`      | 29    | 12     | 4               | 7         | 6      |
-| `ownership`           | `formal/ownership.py`           | 27    | 15     | 1               | 6         | 5      |
-| `fft_activation`      | `formal/fft_activation.py`      | 12    | 8      | 4               | 0         | 0      |
-| `fp8`                 | `formal/fp8.py`                 | 11    | 5      | 5               | 0         | 1      |
-| `int8_quant`          | `formal/int8_quant.py`          | 9     | 7      | 1               | 1         | 0      |
-| `pipeline`            | `formal/pipeline.py`            | 14    | 6      | 6               | 2         | 0      |
-| `nccl_topology`       | `formal/nccl_topology.py`       | 17    | 10     | 4               | 2         | 1      |
-| `timeline`            | `formal/timeline.py`            | 12    | 5      | 2               | 3         | 2      |
-| `calibrator`          | `formal/calibrator.py`          | 11    | 6      | 5               | 0         | 0      |
-| `autotuner`           | `formal/autotuner.py`           | 10    | 3      | 3               | 4         | 0      |
-| `checkpoint`          | `formal/checkpoint.py`          | 12    | 6      | 3               | 3         | 0      |
-| `graph`               | `formal/graph.py`               | 11    | 5      | 4               | 2         | 0      |
-| `comm_recovery`       | `formal/comm_recovery.py`       | 12    | 9      | 1               | 2         | 0      |
-| `graph_executor`      | `formal/graph_executor.py`      | 9     | 4      | 2               | 1         | 2      |
-| `memory_error`        | `formal/memory_error.py`        | 10    | 6      | 3               | 1         | 0      |
-| `mesh_timeline`       | `formal/mesh_timeline.py`       | 9     | 8      | 0               | 1         | 0      |
-| `optimizer`           | `formal/optimizer.py`           | 10    | 5      | 4               | 1         | 0      |
-| `observability`       | `formal/observability.py`       | 9     | 5      | 3               | 1         | 0      |
-| `ring_attention`      | `formal/ring_attention.py`      | 8     | 5      | 2               | 1         | 0      |
-| `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2         | 0      |
+| module                | file                            | total | proofs | counterexamples | witnesses+reachability | sanity |
+| --------------------- | ------------------------------- | ----- | ------ | --------------- | ---------------------- | ------ |
+| `preemption`          | `formal/preemption.py`          | 16    | 9      | 3               | 2                      | 2      |
+| `retry`               | `formal/retry.py`               | 18    | 11     | 2               | 4                      | 1      |
+| `timeout_ctx`         | `formal/timeout_ctx.py`         | 26    | 16     | 2               | 6                      | 2      |
+| `memory_pool`         | `formal/memory_pool.py`         | 17    | 11     | 2               | 2                      | 2      |
+| `nccl_importance`     | `formal/nccl_importance.py`     | 8     | 8      | 0               | 0                      | 0      |
+| `kv_cache`            | `formal/kv_cache.py`            | 26    | 17     | 3               | 3                      | 3      |
+| `inference_scheduler` | `formal/inference_scheduler.py` | 22    | 15     | 2               | 3                      | 2      |
+| `inference_block`     | `formal/inference_block.py`     | 15    | 8      | 2               | 3                      | 2      |
+| `streaming_cache`     | `formal/streaming_cache.py`     | 11    | 6      | 1               | 3                      | 1      |
+| `pool_lifecycle`      | `formal/pool_lifecycle.py`      | 29    | 12     | 4               | 7                      | 6      |
+| `ownership`           | `formal/ownership.py`           | 27    | 15     | 1               | 6                      | 5      |
+| `fft_activation`      | `formal/fft_activation.py`      | 12    | 8      | 4               | 0                      | 0      |
+| `fp8`                 | `formal/fp8.py`                 | 11    | 5      | 5               | 0                      | 1      |
+| `int8_quant`          | `formal/int8_quant.py`          | 9     | 7      | 1               | 1                      | 0      |
+| `pipeline`            | `formal/pipeline.py`            | 14    | 6      | 6               | 2                      | 0      |
+| `nccl_topology`       | `formal/nccl_topology.py`       | 17    | 10     | 4               | 2                      | 1      |
+| `timeline`            | `formal/timeline.py`            | 12    | 5      | 2               | 3                      | 2      |
+| `calibrator`          | `formal/calibrator.py`          | 11    | 6      | 5               | 0                      | 0      |
+| `autotuner`           | `formal/autotuner.py`           | 10    | 3      | 3               | 4                      | 0      |
+| `checkpoint`          | `formal/checkpoint.py`          | 12    | 6      | 3               | 3                      | 0      |
+| `graph`               | `formal/graph.py`               | 11    | 5      | 4               | 2                      | 0      |
+| `comm_recovery`       | `formal/comm_recovery.py`       | 12    | 9      | 1               | 2                      | 0      |
+| `graph_executor`      | `formal/graph_executor.py`      | 9     | 4      | 2               | 1                      | 2      |
+| `memory_defrag_mesh`  | `formal/memory_defrag_mesh.py`  | 8     | 6      | 1               | 1                      | 0      |
+| `memory_error`        | `formal/memory_error.py`        | 10    | 6      | 3               | 1                      | 0      |
+| `mesh_timeline`       | `formal/mesh_timeline.py`       | 9     | 8      | 0               | 1                      | 0      |
+| `optimizer`           | `formal/optimizer.py`           | 10    | 5      | 4               | 1                      | 0      |
+| `observability`       | `formal/observability.py`       | 9     | 5      | 3               | 1                      | 0      |
+| `ring_attention`      | `formal/ring_attention.py`      | 8     | 5      | 2               | 1                      | 0      |
+| `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2                      | 0      |
 
 ## Singleton declarations
 
@@ -234,7 +237,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/memory/kv_cache_allocator.h:177`                | `FragmentationReport`              | partial (same module, class not separately modelled) | kv_cache                                                            |
 | `include/cuda/memory/kv_cache_allocator.h:207`                | `ChunkedPrefill`                   | partial (same module, class not separately modelled) | kv_cache                                                            |
 | `include/cuda/memory/kv_cache_allocator.h:235`                | `PrefixCacheEntry`                 | partial (same module, class not separately modelled) | kv_cache                                                            |
-| `include/cuda/memory/memory_pool.h:14`                        | `MemoryPool`                       | modelled (bounded subset)                            | memory_pool (bounded model)                                         |
+| `include/cuda/memory/memory_pool.h:14`                        | `MemoryPool`                       | modelled (bounded subset)                            | memory_pool + memory_defrag_mesh (bounded models)                   |
 | `include/cuda/memory/memory_pool.h:16`                        | `Config`                           | partial (same module, class not separately modelled) | memory_pool                                                         |
 | `include/cuda/memory/memory_pool.h:23`                        | `PoolMetrics`                      | partial (same module, class not separately modelled) | memory_pool                                                         |
 | `include/cuda/memory/memory_pool.h:132`                       | `Block`                            | partial (same module, class not separately modelled) | memory_pool                                                         |
@@ -264,7 +267,7 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | `include/cuda/memory_opt/memory_optimizer.h:247`              | `TuningStats`                      | not modelled                                         | allocator/IO/ownership state without a dedicated bounded model      |
 | `include/cuda/mesh/device_mesh.h:43`                          | `PeerInfo`                         | partial (same module, class not separately modelled) | mesh_timeline                                                       |
 | `include/cuda/mesh/device_mesh.h:69`                          | `PeerCapabilityMap`                | modelled (bounded subset)                            | mesh_timeline (bounded model)                                       |
-| `include/cuda/mesh/device_mesh.h:119`                         | `DeviceMesh`                       | modelled (bounded subset)                            | mesh_timeline (bounded model)                                       |
+| `include/cuda/mesh/device_mesh.h:119`                         | `DeviceMesh`                       | modelled (bounded subset)                            | mesh_timeline + memory_defrag_mesh init lifecycle (bounded models)  |
 | `include/cuda/mesh/device_mesh.h:193`                         | `ScopedDevice`                     | partial (same module, class not separately modelled) | mesh_timeline                                                       |
 | `include/cuda/mesh/peer_copy.h:53`                            | `PeerCopy`                         | partial (same module, class not separately modelled) | mesh_timeline                                                       |
 | `include/cuda/mpi/mpi_context.h:51`                           | `MpiException`                     | not modelled                                         | no dedicated model; POD/utility or requires driver/thread semantics |
