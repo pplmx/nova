@@ -52,6 +52,12 @@ add_test(NAME property.multigpu
         NOVA_PROPERTY_FILTER=PROP-MESHSTREAMS-RESTORES-CALLER-DEVICE
         $<TARGET_FILE:property_fixes>
 )
+add_test(NAME property.multigpu.pool
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-DISTRIBUTED-POOL-DEVICE-ATTRIBUTION
+        $<TARGET_FILE:property_fixes>
+)
 
 # Combined property test target
 add_custom_target(property_all

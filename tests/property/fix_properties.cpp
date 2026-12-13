@@ -15400,6 +15400,46 @@ namespace {
         return after == 0;
     }
 
+    // 003f9e33c2: every DistributedMemoryPool was constructed on whichever device happened to
+    // be current, while ownership was recorded from the loop index. Ask the driver where each
+    // block actually lives.
+    bool DistributedPoolAllocatesOnAttributedDevice(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        int original = 0;
+        CUDA_CHECK(cudaGetDevice(&original));
+        CUDA_CHECK(cudaSetDevice(0));
+
+        cuda::memory::DistributedMemoryPool::Config config;
+        config.block_size = 1 << 20;
+        config.max_blocks_per_device = 2;
+        cuda::memory::DistributedMemoryPool pool(config);
+        CUDA_CHECK(cudaSetDevice(original));
+
+        bool ok = true;
+        for (int device = 0; device < 2; ++device) {
+            const size_t bytes = gen.Uniform<size_t>(1, 4096);
+            void* ptr = pool.allocate(bytes, device);
+            if (ptr == nullptr) {
+                ok = false;
+                break;
+            }
+            cudaPointerAttributes attributes {};
+            if (cudaPointerGetAttributes(&attributes, ptr) != cudaSuccess || attributes.device != device) {
+                ok = false;
+            }
+            pool.deallocate(ptr);
+        }
+        (void)cudaGetLastError();
+        return ok;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -15911,6 +15951,11 @@ namespace {
         {"PROP-TIMELINE-CLEAR-DESTROY-FAILURE", "clear reports a failed event destroy and keeps the handle releasable", TimelineClearReportsAFailedEventDestroy, "abcf498521", 20},
         {"PROP-BFS-SYNC-FAILURE-REPORT", "bfs reports a failed stream synchronize", BfsReportsAFailedSynchronize, "20c37f92e0", 12},
         {"PROP-MESHSTREAMS-RESTORES-CALLER-DEVICE", "MeshStreams initialize restores the caller's device", MeshStreamsRestoresCallerDevice, "207a2b083a", 4},
+        {"PROP-DISTRIBUTED-POOL-DEVICE-ATTRIBUTION",
+         "a distributed pool block lives on the device it is attributed to",
+         DistributedPoolAllocatesOnAttributedDevice,
+         "003f9e33c2",
+         6},
         {"PROP-SSSP-SYNC-FAILURE-REPORT", "delta_stepping reports a failed synchronization", SsspReportsAFailedSynchronize, "4303fb04b6", 12},
         {"PROP-HEALTH-MONITOR-SKIPS-FAILED-QUERY",
          "the device health monitor skips a device whose memory query failed",
