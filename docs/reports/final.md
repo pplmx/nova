@@ -154,7 +154,10 @@ graph sizes, and the README states the limits per module.
   invalid memory accesses or leaks. The only reported errors were intentional
   injected allocation failures and tests that deliberately pass invalid graph or
   capture handles. This is targeted sanitizer work, not a full-suite run.
-- Speedup gate: 15.2x / 542.5x / 2094.5x, all above their thresholds.
+- Speedup gate: the latest full gate run measured 55.9x / 528.8x / 2013.5x; all
+  above their thresholds. Earlier pinned runs measured 11.5-15.2x / 525-543x /
+  2070-2095x; the spread is shared-machine baseline variance, reported in
+  `docs/reports/performance.md`.
 - The only uncommitted file in the workspace is an external
   `.pre-commit-config.yaml` revision bump that predates this work; it is not part
   of the changes.

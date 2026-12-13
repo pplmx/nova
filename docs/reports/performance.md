@@ -220,9 +220,11 @@ CUDA_VISIBLE_DEVICES=2 scripts/benchmark/ab_speedup_gate.sh \
 Last run on this machine, against the original baseline binary and with the cooperative
 sort in place, through `scripts/verify_engineering.sh` on GPU 2: reduce 11.8x (PASS at 10x),
 odd-even 1024 543.0x, odd-even 16384 2079.5x (both PASS at 100x). Earlier pinned
-runs measured 11.5x/524.9x/2069.7x and 15.2x/542.5x/2094.5x; the sets are
-consistent and the variation is the shared machine, so the report keeps the range
-rather than one run. The run used `CUDA_VISIBLE_DEVICES=4` while other tenants held
+runs measured 11.5x/524.9x/2069.7x and 15.2x/542.5x/2094.5x; a later full gate
+run on GPU 4/5 measured 55.9x/528.8x/2013.5x, all still PASS. In that run the
+reduce baseline was 1502 us versus 422 us in the pinned runs, so the ratio spread
+is baseline-side shared-machine variance, not a code change. The report keeps the
+range rather than one run. The run used `CUDA_VISIBLE_DEVICES=4` while other tenants held
 72-79 GB on GPUs 0-3; an unpinned run can make the reduce case look like 1x because
 both binaries pay the contended allocator, so pin a free GPU before judging it.
 
