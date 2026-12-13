@@ -23,6 +23,7 @@ extern "C" cudaError_t __real_cudaMemset(void* ptr, int value, size_t count);
 extern "C" cudaError_t __real_cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind);
 extern "C" cudaError_t __real_cudaSetDevice(int device);
 extern "C" cudaError_t __real_cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* num_blocks, const void* func, int block_size, size_t dynamic_smem);
+extern "C" cudaError_t __real_cudaGetDeviceCount(int* count);
 
 namespace {
 
@@ -94,6 +95,8 @@ namespace {
     std::atomic<int> g_set_device_attempts {0};
     std::atomic<int> g_occupancy_active_blocks_fail_from {-1};
     std::atomic<int> g_occupancy_active_blocks_attempts {0};
+    std::atomic<int> g_get_device_count_fail_from {-1};
+    std::atomic<int> g_get_device_count_attempts {0};
 
 }  // namespace
 
@@ -285,6 +288,22 @@ extern "C" cudaError_t __wrap_cudaOccupancyMaxActiveBlocksPerMultiprocessor(int*
         return cudaErrorInvalidValue;
     }
     return __real_cudaOccupancyMaxActiveBlocksPerMultiprocessor(num_blocks, func, block_size, dynamic_smem);
+}
+
+extern "C" cudaError_t __wrap_cudaGetDeviceCount(int* count) {
+    const int attempt = g_get_device_count_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_get_device_count_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        // Write 0 rather than leaving the output untouched: 0 is a device count a failing query
+        // may produce, and the pre-fix get_local_device_id() took local_rank_ % device_count, so
+        // this is what makes the SIGFPE deterministic instead of dependent on uninitialised
+        // stack contents. The wrapper does not touch the sticky error, like the arms above.
+        if (count != nullptr) {
+            *count = 0;
+        }
+        return cudaErrorInvalidValue;
+    }
+    return __real_cudaGetDeviceCount(count);
 }
 
 namespace cuda_test {
@@ -624,6 +643,20 @@ namespace cuda_test {
 
     int occupancy_active_blocks_attempts() {
         return g_occupancy_active_blocks_attempts.load(std::memory_order_relaxed);
+    }
+
+    void fail_get_device_count_after(int n) {
+        g_get_device_count_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_get_device_count_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_get_device_count() {
+        g_get_device_count_fail_from.store(-1, std::memory_order_relaxed);
+        g_get_device_count_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int get_device_count_attempts() {
+        return g_get_device_count_attempts.load(std::memory_order_relaxed);
     }
 
 }  // namespace cuda_test

@@ -66,6 +66,7 @@
 #include <cuda/quantize/quantize_tensor.hpp>
 #include <cuda/memory_error/memory_error_handler.h>
 #include <cuda/memory_opt/memory_optimizer.h>
+#include <cuda/mpi/mpi_context.h>
 #include <cuda/multinode/multi_node_context.h>
 #include <cuda/production/error_injection.h>
 #include <cuda/nccl/nccl_context.h>
@@ -2630,6 +2631,7 @@ namespace {
     using FailSyncCopies = InjectionArm<cuda_test::fail_sync_memcpy_after, cuda_test::stop_failing_sync_memcpys>;
     using FailSetDevice = InjectionArm<cuda_test::fail_set_device_after, cuda_test::stop_failing_set_device>;
     using FailOccupancyActiveBlocks = InjectionArm<cuda_test::fail_occupancy_active_blocks_after, cuda_test::stop_failing_occupancy_active_blocks>;
+    using FailGetDeviceCount = InjectionArm<cuda_test::fail_get_device_count_after, cuda_test::stop_failing_get_device_count>;
 
     std::unique_ptr<cuda::graph::CSRGraph> MakeRandomCsrGraph(RandomGenerator& gen, int* vertices) {
         const int num_vertices = gen.Uniform<int>(2, 12);
@@ -15296,6 +15298,38 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-HEALTH-MONITOR-SKIPS-FAILED-SET-DEVICE");
     }
 
+    // 3b0036dcf4: get_local_device_id() called cudaGetDeviceCount into an uninitialised
+    // device_count and returned local_rank_ % device_count, so a failed query divided by whatever
+    // the stack held and aborted with SIGFPE once that was zero. The count is initialised to 0 and
+    // a failed or non-positive count now returns device 0. The probe clears CUDA_VISIBLE_DEVICES,
+    // because the early return on a visible device never reaches the query, and runs in a child
+    // process so the pre-fix SIGFPE is a failed property instead of a dead suite.
+    bool MpiContextFallsBackToDeviceZeroWhenTheCountFailsProbe(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        ScopedEnvVar visible_devices {"CUDA_VISIBLE_DEVICES"};
+        unsetenv("CUDA_VISIBLE_DEVICES");
+        int attempts = 0;
+        int device_id = -1;
+        {
+            FailGetDeviceCount arm(0);
+            device_id = cuda::mpi::MpiContext::instance().get_local_device_id();
+            attempts = cuda_test::get_device_count_attempts();
+        }
+        // The attempt count proves the query ran: without it a run that failed to clear
+        // CUDA_VISIBLE_DEVICES would pass through the early return and exercise nothing.
+        return attempts >= 1 && device_id == 0;
+    }
+
+    bool MpiContextFallsBackToDeviceZeroWhenTheCountFails(RandomGenerator& gen) {
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return MpiContextFallsBackToDeviceZeroWhenTheCountFailsProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-MPI-DEVICE-COUNT-FAILURE-FALLS-BACK");
+    }
+
     // 737f62285d: get_health_snapshot() and get_memory_snapshot() used the result of an unchecked
     // cudaMemGetInfo, so a failed query became a reported memory reading instead of "unavailable".
     // Both now fill their memory fields only when the query succeeded, leaving the zero-initialised
@@ -15871,6 +15905,11 @@ namespace {
          HealthMonitorSkipsADeviceWhoseSetDeviceFailed,
          "61db97a777",
          2},
+        {"PROP-MPI-DEVICE-COUNT-FAILURE-FALLS-BACK",
+         "a failed device-count query falls back to device 0 instead of dividing by zero",
+         MpiContextFallsBackToDeviceZeroWhenTheCountFails,
+         "3b0036dcf4",
+         1},
     };
 
     struct ManifestRow {

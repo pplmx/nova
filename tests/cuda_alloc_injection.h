@@ -151,7 +151,7 @@ namespace cuda_test {
     void reset_live_host_allocation_count();
 
     // ---------------------------------------------------------------------------------------------
-    // Arms for the CUDA calls that are not allocations. These five are process-global rather than
+    // Arms for the CUDA calls that are not allocations. These are process-global rather than
     // per-thread (the arms above are thread_local): the call a case has to make fail can run on a
     // thread the library owns. DeviceHealthMonitor samples devices from its own background thread,
     // and an arm set on the test thread would never be seen there. The suite runs one property at
@@ -254,5 +254,22 @@ namespace cuda_test {
 
     /// cudaOccupancyMaxActiveBlocksPerMultiprocessor calls attempted since the last fail/stop.
     int occupancy_active_blocks_attempts();
+
+    /// Fails every cudaGetDeviceCount from the nth onward, with cudaErrorInvalidValue, after
+    /// writing 0 into the output argument.
+    ///
+    /// A failing query is not required to leave its output untouched, and 0 is the value that
+    /// makes the pre-fix MpiContext::get_local_device_id() fault deterministically: it returned
+    /// local_rank_ % device_count, so a device count of zero aborts the process with SIGFPE
+    /// instead of falling back to device 0. This arm is only armed from the property suite, but
+    /// it is declared for both binaries because the same translation unit defines the wrapper
+    /// and __real_cudaGetDeviceCount only exists where the linker is told to wrap the call.
+    void fail_get_device_count_after(int n);
+
+    /// Returns to forwarding every cudaGetDeviceCount.
+    void stop_failing_get_device_count();
+
+    /// cudaGetDeviceCount calls attempted since the last fail/stop, failures included.
+    int get_device_count_attempts();
 
 }  // namespace cuda_test

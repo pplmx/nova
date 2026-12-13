@@ -314,7 +314,10 @@ target_link_libraries(nova-tests
 # Lets a test make the next allocation fail. A few library error paths only run when cudaMalloc
 # returns cudaErrorMemoryAllocation and cannot be reached through any public API otherwise; see
 # tests/cuda_alloc_injection.h. This affects the test binary only -- the shipped libraries are built
-# without it -- and is inert unless a case calls cuda_test::fail_allocation_after().
+# without it -- and is inert unless a case calls one of its fail_* functions. The device-count
+# query is wrapped here only because cuda_alloc_injection.cpp defines its wrapper for this binary
+# too; no case in nova-tests arms it, but __real_cudaGetDeviceCount exists only where --wrap names
+# the symbol.
 target_link_options(nova-tests PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -332,6 +335,7 @@ target_link_options(nova-tests PRIVATE
     "LINKER:--wrap=cudaMemcpy"
     "LINKER:--wrap=cudaSetDevice"
     "LINKER:--wrap=cudaOccupancyMaxActiveBlocksPerMultiprocessor"
+    "LINKER:--wrap=cudaGetDeviceCount"
 )
 target_include_directories(nova-tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
