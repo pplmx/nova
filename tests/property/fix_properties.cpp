@@ -15644,6 +15644,79 @@ namespace {
         return refused && names_the_limit && matching_size_accepted;
     }
 
+    // ce9b3a257c: the constructor created its events and enabled peer access on whatever device
+    // the calling thread happened to be on, a second object for the same pair threw "peer access
+    // is already enabled", and send_async() returned silently when no destination had been
+    // registered, dropping the data while the receiver waited for bytes that were never queued.
+    // All three facets are pinned on one pair from the destination device: both objects must
+    // construct without migrating the caller, and the send with nowhere to go must be refused with
+    // a message that names the missing destination.
+    bool P2PConstructsRepeatAndRefusesADroppedSend(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent() || !PeerPairIsAvailable(0, 1)) {
+            return true;
+        }
+        const size_t bytes = static_cast<size_t>(gen.Uniform<int>(1, 64)) * sizeof(float);
+        PeerPairBuffers buffers(0, 1, bytes, bytes);
+        if (!buffers.valid()) {
+            return false;
+        }
+        std::vector<unsigned char> source(bytes);
+        for (unsigned char& byte : source) {
+            byte = static_cast<unsigned char>(gen.Uniform<int>(1, 255));
+        }
+        CUDA_CHECK(cudaSetDevice(0));
+        CUDA_CHECK(cudaMemcpy(buffers.source(), source.data(), bytes, cudaMemcpyHostToDevice));
+
+        int caller_device = -1;
+        if (cudaGetDevice(&caller_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        // Sit on the destination device. The pre-fix constructor acted on the current device, so
+        // from here enabling the pair either fails outright or configures the wrong one.
+        const bool caller_parked = cudaSetDevice(1) == cudaSuccess;
+        bool first_constructed = false;
+        bool first_has_access = false;
+        bool caller_preserved = false;
+        bool second_constructed = false;
+        bool second_has_access = false;
+        bool dropped_send_refused = false;
+        bool names_the_missing_destination = false;
+        if (caller_parked) {
+            try {
+                cuda::pipeline::P2PSendRecv first(0, 1);
+                first_constructed = true;
+                first_has_access = first.has_peer_access();
+                int after_first = -1;
+                caller_preserved = cudaGetDevice(&after_first) == cudaSuccess && after_first == 1;
+                try {
+                    cuda::pipeline::P2PSendRecv second(0, 1);
+                    second_constructed = true;
+                    second_has_access = second.has_peer_access();
+                    int after_second = -1;
+                    caller_preserved = caller_preserved && cudaGetDevice(&after_second) == cudaSuccess && after_second == 1;
+                    try {
+                        first.send_async(buffers.source(), bytes, nullptr);
+                    } catch (const std::runtime_error& error) {
+                        const std::string what = error.what();
+                        dropped_send_refused = true;
+                        names_the_missing_destination = what.find("no destination") != std::string::npos || what.find("register") != std::string::npos;
+                    }
+                } catch (const std::exception&) {
+                    (void)cudaGetLastError();
+                }
+            } catch (const std::exception&) {
+                (void)cudaGetLastError();
+            }
+        }
+        const bool restored = cudaSetDevice(caller_device) == cudaSuccess;
+        (void)cudaGetLastError();
+        // A refusal for another reason does not satisfy the third facet: without the message check
+        // a copy error from an unrelated cause would count as the dropped send being reported.
+        return caller_parked && first_constructed && first_has_access && caller_preserved && second_constructed && second_has_access && dropped_send_refused
+               && names_the_missing_destination && restored;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -16196,6 +16269,11 @@ namespace {
          "send_async refuses to copy more bytes than the receive buffer registered",
          P2PRefusesASendLargerThanTheRegisteredBuffer,
          "b867d64930",
+         4},
+        {"PROP-P2P-CTOR-REPEAT-AND-DROPPED-SEND",
+         "P2PSendRecv constructs twice over one pair without migrating the caller and refuses a send with no destination",
+         P2PConstructsRepeatAndRefusesADroppedSend,
+         "ce9b3a257c",
          4},
     };
 
