@@ -132,9 +132,10 @@ graph sizes, and the README states the limits per module.
   2026-12-13 14:35 CST).
 - Property suites: 378/378 in Debug and in the NCCL-enabled Release build;
   `ctest -R property` 4/4 in both.
-- Release targeted tests (sort/reduce/pool/FP8/INT8/error/GraphExecutor): 261 ran,
-  248 passed, 13 skipped (multi-GPU), 0 failed; the Release tree is
-  `NOVA_ENABLE_NCCL=ON`. Release property_fixes is 378/378.
+- Release full suite: **zero failures** over 2,863 ctest entries with
+  `NOVA_ENABLE_NCCL=ON` (2026-12-13 16:32, GPUs 2-3). The earlier targeted filter
+  (sort/reduce/pool/FP8/INT8/error/GraphExecutor) ran 261 tests, 248 passed, 13
+  skipped, 0 failed; Release property_fixes is 378/378.
 - Two `compute-sanitizer --tool memcheck` passes - the full property suite plus a
   300-test allocator/async subset, and a high-risk kernel subset
   (sparse/Krylov/quantization/FP8/attention/checkpoint/graph/signal) - reported no
