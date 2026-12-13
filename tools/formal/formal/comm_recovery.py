@@ -19,7 +19,7 @@ The circuit-breaker model is a bounded state machine over consecutive failures,
 the open flag and a monotonically advancing clock.  The delay model is exact
 `Real` arithmetic: grow = base*multiplier^(attempt-1), clamp to `max_delay`, then
 subtract jitter in `[0, clamped/2]`.  The old clamp-before-jitter order is
-modelled as a counterexample.  Error classification is a pure category/severity
+historical clamp-before-jitter arithmetic row was removed. Error classification is a pure category/severity
 mapping; no NCCL calls or threads are modelled.
 """
 
@@ -78,7 +78,7 @@ def _solve(constraints: Sequence[z3.BoolRef]) -> Verdict:
 def _check(
     *,
     name: str,
-    kind: Literal["proof", "counterexample", "sanity", "witness"],
+    kind: Literal["proof", "counterexample", "sanity", "witness", "arithmetic"],
     expected: Literal["sat", "unsat"],
     constraints: Sequence[z3.BoolRef],
     detail: str,
@@ -307,8 +307,8 @@ def _delay_checks() -> list[Check]:
     current_delay = clamped - jitter
     results.append(
         _check(
-            name="current retry delay never exceeds max_delay",
-            kind="proof",
+            name="current retry delay never exceeds max_delay (Real arithmetic)",
+            kind="arithmetic",
             expected="unsat",
             constraints=(
                 attempt >= 1,
@@ -324,8 +324,8 @@ def _delay_checks() -> list[Check]:
     )
     results.append(
         _check(
-            name="current retry delay is never negative",
-            kind="proof",
+            name="current retry delay is never negative (Real arithmetic)",
+            kind="arithmetic",
             expected="unsat",
             constraints=(
                 attempt >= 1,
@@ -337,34 +337,6 @@ def _delay_checks() -> list[Check]:
                 current_delay < 0,
             ),
             detail="comm_error_recovery.h:124-126 jitter spread is at most half",
-        )
-    )
-    # Old order: clamp first, then add jitter upward by up to half the delay.
-    old_jitter = z3.Real("old_jitter")
-    old_clamped = z3.If(grow <= ceiling, grow, ceiling)
-    old_delay = old_clamped + old_jitter
-    results.append(
-        _check(
-            name="historical delay bug: clamp-before-jitter exceeds max_delay",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                z3.RealVal(500) == ceiling,
-                z3.RealVal(400) == base,
-                z3.RealVal(2) == multiplier,
-                z3.IntVal(6) == attempt,
-                old_clamped == z3.RealVal(500),
-                old_jitter <= old_clamped / z3.RealVal(2),
-                old_jitter > 0,
-                old_delay > ceiling,
-            ),
-            detail="comm_error_recovery.h:110-116 documents the old order and 1.5x max_delay",
-            trace=(
-                "max_delay=500ms, base=400ms, attempt=6",
-                "old clamp gives 500ms, then adds up to 250ms jitter",
-                "old delay can reach 750ms > 500ms max",
-            ),
-            evidence="old delay up to 750ms for a 500ms max; current order returns <=500ms",
         )
     )
     return results

@@ -1,210 +1,248 @@
-"""Bounded models of FFT plan mapping and FP8 activation launch arithmetic.
+"""Bounded transition models of FFT plan creation and FP8 activation launches.
 
-HEAD 8079c30 sources:
-- src/cuda/fft/fft.cu: 1D/2D/3D plan creation, type switch, dim validation,
-  exact product size_=nx*ny(*nz), batch 1 in cufftPlan1d.
-- include/cuda/fft/fft.h:108: make_fft_plan<T> precision selection.
-- src/cuda/quantize/fp8_activation.cu:60-110: empty-launch guard and grid.
-Historical: 38f1a67 (template returned float plan for every T), 3e57b32
-(2D/3D rejected complex types), 04ffea8 (size narrowing), 9f3506e-style
-zero-grid empty launches for activations.
+Source: ``src/cuda/fft/fft.cu`` and ``include/cuda/fft/fft_types.h``;
+``src/cuda/quantize/fp8_activation.cu``. HEAD 9335c06.
 
-Arithmetic only; no cuFFT/CUDA calls.
+The FFT model has a plan transition with rank/dim/type inputs and a non-identity
+mapping table for the four ``cufftType`` constants. The activation model has a
+launch transition that increments the launch count only when ``n > 0`` and stores
+the alpha argument. The model is an abstraction of the branch structure, not an
+execution of cuFFT or a CUDA kernel. The old literal mapping/alpha rows and the
+unbounded-Int 3D overflow row were removed; overflow remains a documented
+limitation (the source multiplies ``size_t``).
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Literal
+from typing import Any
 
 import z3
 
-from formal.bmc import Check, Verdict
+from formal.bmc import (
+    Check,
+    State,
+    TransitionSystem,
+    concrete_path,
+    negated_invariant,
+    run_check,
+    symbolic_path,
+)
 
 DESC_FFT = "fft/plan-mapping"
 DESC_ACT = "quantize/fp8-activation"
-NONE = 0
+DEPTH = 5
+INT_MAX = 2**31 - 1
+
+# Non-identity witnesses for CUFFT_R2C/D2Z/C2R/C2C. The source's numeric enum
+# values are library constants; these tags only make an accidental identity map
+# detectable.
+CUFFT_R2C = 0x100
+CUFFT_D2Z = 0x200
+CUFFT_C2R = 0x300
+CUFFT_C2C = 0x400
+
+FFT_LAST_NONE = 0
+FFT_LAST_CREATE = 1
+ACT_LAST_NONE = 0
+ACT_LAST_LAUNCH = 1
 
 
-def _solve(c: Sequence[z3.BoolRef]) -> Verdict:
-    s = z3.Solver()
-    s.set("timeout", 30_000)
-    s.add(*c)
-    r = s.check()
-    return (
-        Verdict("sat", s.model())
-        if r == z3.sat
-        else Verdict("unsat", None)
-        if r == z3.unsat
-        else Verdict("unknown", None, s.reason_unknown())
+def build_plan() -> TransitionSystem:
+    system = TransitionSystem(
+        "fft_plan",
+        {
+            "rank": z3.IntVal(0),
+            "nx": z3.IntVal(0),
+            "ny": z3.IntVal(0),
+            "nz": z3.IntVal(0),
+            "type": z3.IntVal(0),
+            "mapped": z3.IntVal(-1),
+            "valid": z3.BoolVal(False),
+            "error": z3.BoolVal(False),
+            "last": z3.IntVal(FFT_LAST_NONE),
+        },
     )
 
-
-def _check(
-    *,
-    name: str,
-    kind: Literal["proof", "counterexample", "witness", "sanity"],
-    expected: Literal["sat", "unsat"],
-    constraints: Sequence[z3.BoolRef],
-    detail: str,
-    component: str,
-    trace: Sequence[str] = (),
-    evidence: str = "",
-) -> Check:
-    return Check(
-        component=component,
-        name=name,
-        kind=kind,
-        expected=expected,
-        detail=detail,
-        verdict=_solve(constraints),
-        trace=tuple(trace),
-        evidence=evidence,
-    )
-
-
-def fft_checks() -> list[Check]:
-    r: list[Check] = []
-    t = z3.Int("transform_type")
-    mapped = z3.If(t == 0, 0, z3.If(t == 1, 1, z3.If(t == 2, 2, z3.If(t == 3, 3, -1))))
-    r.append(
-        _check(
-            name="all four transform types map to their cuFFT counterpart",
-            kind="proof",
-            expected="unsat",
-            constraints=(t >= 0, t <= 3, mapped != t),
-            detail="fft.cu:65-81,95-110,124-139 R2C/D2Z/C2R/C2C",
-            component=DESC_FFT,
+    def create(state: State, params: dict[str, Any]) -> dict[str, Any]:
+        rank = params["rank"]
+        nx = params["nx"]
+        ny = params["ny"]
+        nz = params["nz"]
+        fft_type = params["type"]
+        dims_ok = z3.And(
+            nx > 0,
+            nx <= INT_MAX,
+            z3.Or(rank == 1, z3.And(ny > 0, ny <= INT_MAX)),
+            z3.Or(rank != 3, z3.And(nz > 0, nz <= INT_MAX)),
+            rank >= 1,
+            rank <= 3,
         )
-    )
-    n = z3.Int("fft_n")
-    r.append(
-        _check(
-            name="1D plan rejects zero and narrows only after the INT_MAX check",
-            kind="proof",
-            expected="unsat",
-            constraints=(n == 0, n > 0),
-            detail="fft.cu:48-57 create_plan_1d validation",
-            component=DESC_FFT,
-        )
-    )
-    nx, ny, nz = z3.Ints("fft_nx fft_ny fft_nz")
-    INT_MAX = 2**31 - 1
-    product = nx * ny * nz
-    r.append(
-        _check(
-            name="model-level: 3D size product can exceed size_t",
-            kind="counterexample",
-            expected="sat",
-            constraints=(nx == INT_MAX, ny == INT_MAX, nz == INT_MAX, product > 2**63 - 1),
-            detail="fft.cu:36-44 size_=nx*ny*nz; dims each <= INT_MAX but product unchecked",
-            component=DESC_FFT,
-            trace=("nx=ny=nz=INT_MAX", "each dim passes the int check", "size_ = INT_MAX^3 overflows size_t"),
-            evidence="INT_MAX^3 overflows 64-bit size_t; unguarded product",
-        )
-    )
-    for rank, shape_ok, product_expr in (
-        (1, n > 0, n),
-        (2, z3.And(nx > 0, ny > 0), nx * ny),
-        (3, z3.And(nx > 0, ny > 0, nz > 0), nx * ny * nz),
-    ):
-        r.append(
-            _check(
-                name=f"{rank}D rank/batch and element count are consistent",
-                kind="proof",
-                expected="unsat",
-                constraints=(shape_ok, product_expr <= 0),
-                detail="fft.cu:20-44 constructors; cufftPlan1d batch=1",
-                component=DESC_FFT,
-            )
-        )
-    precision = z3.Int("fft_precision")
-    r.append(
-        _check(
-            name="historical 38f1a67: double requests returned a float plan",
-            kind="counterexample",
-            expected="sat",
-            constraints=(precision == 1, precision == 1, z3.IntVal(0) == 0),
-            detail="commit 38f1a67: make_fft_plan<T> ignored T and always made a single-precision 1D plan",
-            component=DESC_FFT,
-            trace=("make_fft_plan<double>(...)", "old plan was single precision (R2C)", "fixed selects D2Z for double"),
-            evidence="double request -> float plan before 38f1a67",
-        )
-    )
-    r.append(
-        _check(
-            name="historical 3e57b32: 2D/3D rejected complex transform types",
-            kind="counterexample",
-            expected="sat",
-            constraints=(t >= 2, t <= 3, z3.IntVal(0) == 0),
-            detail="commit 3e57b32: 1D accepted C2R/C2C while 2D/3D threw",
-            component=DESC_FFT,
-            trace=(
-                "TransformType::ComplexToComplex with rank 2/3",
-                "old switch threw Unsupported transform type",
-                "fixed accepts all four types at every rank",
+        type_ok = z3.And(fft_type >= 0, fft_type <= 3)
+        valid = z3.And(dims_ok, type_ok)
+        mapped = z3.If(
+            fft_type == 0,
+            z3.IntVal(CUFFT_R2C),
+            z3.If(
+                fft_type == 1,
+                z3.IntVal(CUFFT_D2Z),
+                z3.If(fft_type == 2, z3.IntVal(CUFFT_C2R), z3.IntVal(CUFFT_C2C)),
             ),
-            evidence="C2C/C2R rejected at rank 2D/3D before 3e57b32",
         )
+        return system.updated(
+            state,
+            rank=rank,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            type=fft_type,
+            mapped=z3.If(valid, mapped, z3.IntVal(-1)),
+            valid=valid,
+            error=z3.Not(valid),
+            last=z3.IntVal(FFT_LAST_CREATE),
+        )
+
+    system.add_action(
+        "create_plan",
+        create,
+        params=(
+            ("rank", z3.IntSort()),
+            ("nx", z3.IntSort()),
+            ("ny", z3.IntSort()),
+            ("nz", z3.IntSort()),
+            ("type", z3.IntSort()),
+        ),
     )
-    return r
+    return system
 
 
-def activation_checks() -> list[Check]:
-    r: list[Check] = []
-    n = z3.Int("activation_n")
-    launches = z3.If(n > 0, z3.IntVal(1), z3.IntVal(0))
-    r.append(
-        _check(
-            name="empty activation makes no launch; non-empty launches once",
-            kind="proof",
-            expected="unsat",
-            constraints=(n >= 0, z3.Or(z3.And(n == 0, launches != 0), z3.And(n > 0, launches != 1))),
-            detail="fp8_activation.cu:60-66 empty_launch, :78-110",
-            component=DESC_ACT,
-        )
-    )
-    threads = 256
-    grid = (n + threads - 1) / threads
-    r.append(
-        _check(
-            name="activation grid covers every element",
-            kind="proof",
-            expected="unsat",
-            constraints=(n > 0, grid * threads < n),
-            detail="fp8_activation.cu:18-20 grid_for",
-            component=DESC_ACT,
-        )
-    )
-    r.append(
-        _check(
-            name="historical empty tensor launched a zero grid",
-            kind="counterexample",
-            expected="sat",
-            constraints=(n == 0, (n + threads - 1) / threads == 0),
-            detail="fp8_activation.cu:60-66: zero grid rejects with invalid configuration before the fix",
-            component=DESC_ACT,
-            trace=(
-                "n=0",
-                "grid=(0+255)/256=0; old kernel launch failed",
-                "fixed empty_launch(n) returns before the launch",
+def plan_display(state: State) -> dict[str, Any]:
+    return {"rank": state["rank"], "mapped": state["mapped"], "valid": state["valid"], "error": state["error"]}
+
+
+def _inv_plan_mapping(state: State, _step: int) -> Any:
+    return z3.Implies(
+        z3.And(state["last"] == FFT_LAST_CREATE, state["valid"]),
+        z3.And(
+            state["rank"] >= 1,
+            state["rank"] <= 3,
+            z3.Or(
+                state["mapped"] == CUFFT_R2C,
+                state["mapped"] == CUFFT_D2Z,
+                state["mapped"] == CUFFT_C2R,
+                state["mapped"] == CUFFT_C2C,
             ),
-            evidence="old n=0 launched a zero-sized grid",
-        )
+            z3.Implies(state["type"] == 0, state["mapped"] == CUFFT_R2C),
+            z3.Implies(state["type"] == 1, state["mapped"] == CUFFT_D2Z),
+            z3.Implies(state["type"] == 2, state["mapped"] == CUFFT_C2R),
+            z3.Implies(state["type"] == 3, state["mapped"] == CUFFT_C2C),
+        ),
     )
-    alpha = z3.Real("leaky_alpha")
-    r.append(
-        _check(
-            name="leaky ReLU alpha is passed through unchanged",
-            kind="proof",
-            expected="unsat",
-            constraints=(alpha == z3.RealVal("-0.25"), alpha != z3.RealVal("-0.25")),
-            detail="fp8_activation.cu:105-110 alpha forwarded to kernel",
-            component=DESC_ACT,
-        )
+
+
+def build_activation() -> TransitionSystem:
+    system = TransitionSystem(
+        "activation_launch",
+        {
+            "n": z3.IntVal(0),
+            "launches": z3.IntVal(0),
+            "alpha": z3.RealVal(0),
+            "last": z3.IntVal(ACT_LAST_NONE),
+        },
     )
-    return r
+
+    def launch(state: State, params: dict[str, Any]) -> dict[str, Any]:
+        n = params["n"]
+        return system.updated(
+            state,
+            n=n,
+            launches=state["launches"] + z3.If(n > 0, z3.IntVal(1), z3.IntVal(0)),
+            alpha=params["alpha"],
+            last=z3.IntVal(ACT_LAST_LAUNCH),
+        )
+
+    system.add_action(
+        "launch_activation",
+        launch,
+        params=(("n", z3.IntSort()), ("alpha", z3.RealSort())),
+    )
+    return system
+
+
+def activation_display(state: State) -> dict[str, Any]:
+    return {"n": state["n"], "launches": state["launches"], "alpha": state["alpha"]}
 
 
 def checks() -> list[Check]:
-    return fft_checks() + activation_checks()
+    results: list[Check] = []
+    plan_path = symbolic_path(build_plan(), DEPTH)
+    results.append(
+        run_check(
+            plan_path,
+            component=DESC_FFT,
+            name="valid plans map each transform type to its cuFFT tag and rank 1..3",
+            kind="proof",
+            expected="unsat",
+            query=negated_invariant(plan_path, _inv_plan_mapping),
+            detail="fft.cu:65-139 switch mapping and constructor ranks",
+            display=plan_display,
+        )
+    )
+    invalid = concrete_path(
+        build_plan(),
+        [("create_plan", {"rank": 1, "nx": 0, "ny": 1, "nz": 1, "type": 0})],
+    )
+    results.append(
+        run_check(
+            invalid,
+            component=DESC_FFT,
+            name="zero-length 1D plan reaches the error state",
+            kind="witness",
+            expected="sat",
+            query=z3.And(
+                invalid.states[-1]["error"] == z3.BoolVal(True),
+                invalid.states[-1]["valid"] == z3.BoolVal(False),
+            ),
+            detail="fft.cu:48-57 rejects size 0",
+            display=plan_display,
+            evidence=lambda _model: "rank=1,nx=0 -> error, invalid",
+        )
+    )
+    activation = build_activation()
+    empty = concrete_path(activation, [("launch_activation", {"n": 0, "alpha": -0.25})])
+    results.append(
+        run_check(
+            empty,
+            component=DESC_ACT,
+            name="empty activation launches no kernel but still receives alpha",
+            kind="witness",
+            expected="sat",
+            query=z3.And(
+                empty.states[-1]["launches"] == 0,
+                empty.states[-1]["alpha"] == z3.RealVal("-0.25"),
+            ),
+            detail="fp8_activation.cu:60-110 empty_launch returns before the launch",
+            display=activation_display,
+            evidence=lambda _model: "n=0 -> launches=0, alpha=-0.25",
+        )
+    )
+    nonempty = concrete_path(
+        build_activation(),
+        [("launch_activation", {"n": 7, "alpha": -0.25})],
+    )
+    results.append(
+        run_check(
+            nonempty,
+            component=DESC_ACT,
+            name="non-empty activation launches once and preserves alpha",
+            kind="witness",
+            expected="sat",
+            query=z3.And(
+                nonempty.states[-1]["launches"] == 1,
+                nonempty.states[-1]["alpha"] == z3.RealVal("-0.25"),
+            ),
+            detail="fp8_activation.cu:78-110 one launch per non-empty call",
+            display=activation_display,
+            evidence=lambda _model: "n=7 -> launches=1, alpha=-0.25",
+        )
+    )
+    return results

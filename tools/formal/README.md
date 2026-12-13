@@ -33,11 +33,12 @@ known counterexample/witness is SAT, and every deliberately broken sanity model
 is reported SAT. The last recorded run (2026-12-13, Linux x86_64):
 
 ```text
-273/273 bounded proofs passed
-83/83 known counterexamples reproduced
-76/76 reachability/witness checks passed
+251/251 bounded proofs passed
+73/73 known counterexamples reproduced
+80/80 reachability/witness checks passed
+9/9 arithmetic/formula constraints
 33/33 sanity mutants reported SAT
-465/465 total checks, Result: PASS, exit 0
+446/446 total checks, Result: PASS, exit 0
 ```
 
 ## Models and source mapping
@@ -137,6 +138,9 @@ attempt 4 fails -> computed delay 800 ms, sleep 800 ms
 attempt 5 fails -> attempts == 5, phase EXHAUSTED, throws
 ```
 
+The former `calculate_backoff(0)`/attempt-<1 historical rows were arithmetic
+literals, not old-code replays; both were removed (audit R-02).
+
 Two non-monotonicity results are recorded, neither is a product defect:
 
 - **jitter (intended):** with `jitter_enabled = true`, the actual sleeps are not
@@ -144,10 +148,8 @@ Two non-monotonicity results are recorded, neither is a product defect:
   delays 2 ms each, sleeps 1 ms then 0 ms (SAT). `full_jitter` is documented as
   a uniform draw from `[0, delay]`; the monotone property is only claimed for
   the pre-jitter computed delay.
-- **historical `calculate_backoff(0)`:** the pre-fix formula with default
-  base=100 ms and multiplier=2 returns 50 ms for attempt 0, less than the base
-  delay; reproduced SAT. The fixed function rejects `attempt < 1` with
-  `std::invalid_argument`; its guard query is UNSAT.
+- The former `calculate_backoff(0)` and fixed-rejection rows were arithmetic
+  literals, not replays of the old body; both were removed (audit R-02).
 
 ### 3. `nova::error::timeout_context` / `timeout_manager`
 
@@ -191,6 +193,12 @@ after another tick(50ms), now = 51ms:
 fixed replay:
   child deadline 50 ms; at t=1ms both remain 49 ms; at t=51ms both are 0 ms
 ```
+
+Limitations: the model starts operations only with `timeout >= 0`; negative
+`std::chrono::milliseconds` inputs accepted by the C++ are not modelled. The
+cancelled-operation branch of the watchdog is not modelled, and the parent/child
+system has one operation and one child slot rather than the source's maps. The
+stated proofs are conditional on those guards.
 
 ### 4. `cuda::memory::MemoryPool` bump/accounting invariants
 
@@ -351,23 +359,27 @@ then `forward`, commit `bdacdeb`). Fixed witnesses: the freed index is reused
 | `src/cuda/memory/streaming_cache_manager.cpp:145-156`       | `should_evict_async` is `enable_async_eviction && free/total < 0.1`.                                                                                                                                                                                         |
 | `src/cuda/memory/streaming_cache_manager.cpp:180-200`       | `sync_prefetch` runs each queued request once and clears the queue.                                                                                                                                                                                          |
 
-Abstraction: the queue is a count (pending/completed/requests); the eviction
-model tracks free/allocated blocks, not sequence identities (whole-sequence
-eviction lets a request overshoot, represented by any increase between the
-requested count and the total). Proven: `requests == pending + completed`;
-`sync_prefetch` drains the queue and moves its size into completed; disabled
-prefetch is a no-op; the fixed eviction frees at least the requested blocks and
-keeps `free` in `[0,total]`; `should_evict_async` matches
-`enabled && 10*free < total`, the intended 10% policy expressed in integer
-block counts; the exact `float` rounding at the boundary is not modelled.
+Abstraction: the queue is a count (pending/completed/requests); these are
+**model ghost counters**, not members of the source class (which keeps only
+`pending_prefetch_`). They are labelled abstract-queue bookkeeping, not a source
+queue proof. The eviction model tracks free/allocated blocks, not sequence
+identities (fixed whole-sequence eviction can overshoot, represented by any
+increase between the requested count and the total). Proven: abstract queue
+identities; fixed eviction frees at least the requested blocks and keeps `free`
+in `[0,total]`; `should_evict_async` matches `enabled && 10*free < total`, with
+the float boundary not modelled. The historical weighted branch is an abstract
+one-sequence replay (`freed_blocks`), not "free the whole pool"; the documented
+no-weight replay still frees 0.
 
 All inference/streaming counterexamples in this batch correspond to the cited
-historical commits; no new model-level defect was found in these three state
-machines. The streaming eviction model is a count abstraction: it does not claim
-a sequence-level ordering guarantee. Historical counterexample: with `free=0, total=4` and no
-sequence weighted, the old path's `evict(1)` frees 0 (commit `c37dbdd`).
-Witnesses: two prefetches then sync gives `completed=2, pending=0`; whole-sequence
-eviction frees 3 for a 1-block request; `free=0, total=8` reports async eviction.
+historical commits; no new model-level defect was found in these state machines.
+The streaming eviction model is a count abstraction: it does not claim a
+sequence-level ordering guarantee. Historical counterexample: with `free=0,
+total=4` and no sequence weighted, the old path's `evict(1)` frees 0 (commit
+`c37dbdd`). Witnesses: two prefetches then sync gives `completed=2, pending=0`;
+fixed whole-sequence eviction frees 3 for a 1-block request; a weighted old path
+frees only its scored 2 blocks (abstract), not the whole pool; `free=0, total=8`
+reports async eviction.
 
 ### 9. `cuda::memory::MemoryPool` lifecycle: defragment, clear, release_noexcept and moves
 
@@ -469,6 +481,12 @@ construction followed by destruction frees the block once (witness); an ignored
 `release()` leaves the block in the caller's state after the destructor, i.e. a
 leak unless the caller frees it (witness).
 
+Limitations: `release()` is modelled only from a non-empty owner; empty
+release and Buffer `count == 0` constructor calls are not transitions.
+`unique_ptr::reset` is modelled only from the RELEASED block; reset-from-live,
+same-pointer/foreign-owner reset and arbitrary-pointer misuse are outside the
+model. The fixed proofs are conditional on those guards.
+
 ### 11. `cuda::memory::unique_ptr<T>` move, release and reset ownership
 
 | Source                                   | What it says                                                                                                                                                      |
@@ -558,10 +576,11 @@ about the compiled float kernel): the code is always in `[-127,127]`; in-range r
 within half a unit of their rounded code; out-of-range ratios saturate at
 `+/-127`; ratio 0 maps to code 0; ties go to even codes; the fixed dequantize is
 within `scale/2` of the input in the in-range region; and the zero point
-dequantizes back to itself. Historical counterexample: with `scale = 1/254`,
-`zero_point = 1/2`, input `0`, `q = -127`; fixed dequant is `0`, old
-`(q+zero_point)*scale` is **-0.498031** (error far above `scale/2`). A witness
-with `v=0.25` gives `q=-64` and dequant `0.248031`, error `0.001969 = scale/2`.
+dequantizes back to itself. These are **arithmetic constraints on the encoded
+formulas**, not proofs about the compiled CUDA kernel; they are counted in the
+arithmetic category. The old asymmetric literal example was removed, not kept
+as a historical replay. A witness with `v=0.25` gives `q=-64` and dequant
+`0.248031`, error `0.001969 = scale/2`.
 
 The model assumes `scale > 0` (the calibrators produce a positive scale) and
 exact arithmetic; float last-bit rounding at ties and integer-overflow behavior
@@ -720,21 +739,21 @@ synchronisation/threading model.
 | `src/cuda/checkpoint/checkpoint_manager.cpp:524-610` | read_blob prefix/actual-size match, decode into temporaries, checksum verification; commit `91a4c76` stored the checksums.         |
 | `src/cuda/checkpoint/checkpoint_manager.cpp:612-653` | step-counter rollback reset; commit `6c80662`.                                                                                     |
 
-Proven: an accepted field range is inside the blob; `in_bounds` cannot overflow the
-offset; the declared payload prefix must equal the actual payload length; a
-truncated tensor record cannot decode; present checksums must match before a
-load is accepted; a legacy manifest without checksums is accepted; manifest line
-count is five headers plus checksums; and a failed decode leaves the caller's
-model/optimizer maps untouched (all-or-nothing temporary maps). Historical
-counterexamples: actual blob 9 bytes/declared prefix **2^63** was trusted for
-allocation (fixed rejects); an empty payload hit `memcpy(nullptr, 0)`
-(`35555f0`); a rotted payload with mismatched checksums loaded before
-`91a4c76`. Witness: an empty 8-byte payload decodes to zero tensors.
+The model is a byte-offset transition system: `read_prefix` validates the
+declared/actual payload sizes and starts at offset 8; `decode_tensor` consumes
+`8+name+8+shape+4+data` bytes only when the whole record fits; `read_field`
+advances within the blob or sets an error; `verify_checksum` sets an error on a
+mismatch only after a successful decode. Proven: a successful decode never
+leaves the declared blob; witnesses cover prefix mismatch, truncated tensor,
+checksum mismatch and an empty payload (zero tensors, offset 8). The old
+tautological arithmetic proof rows and the literal historical counterexamples
+(`35abd24`, `35555f0`, `91a4c76`) were removed; they were not old-code replays.
+The transactional load action is no longer presented as a proof (see below).
 
-Limitations: checksums are abstract booleans (SHA-256 bytes and hash collision
-not modelled); field sizes are integer arithmetic, not actual serialized bytes;
-the storage backend and file I/O are not modelled; the step-counter and
-emergency-checkpoint scheduling are not re-simulated.
+Limitations: checksums are abstract booleans (SHA-256 bytes/collisions not
+modelled); the decoder is a byte-count abstraction, not serialized bytes or C++
+map writes; the storage backend/file I/O, the old allocator/memcpy paths and the
+step-counter scheduling are not modelled or replayed.
 
 ### 20. graph BFS frontier and PageRank option/iteration contract
 
@@ -778,17 +797,16 @@ modelled); distances/top_k are integer arithmetic.
 Proved: failure count stays non-negative and an open circuit has a valid open
 time; reset clears failures and closes; window expiry clears both; five
 consecutive failures open the circuit; a 61s advance over the 60s window
-closes it; the current retry delay never exceeds `max_delay` and is
-non-negative; permanent categories (InvalidArgument/InternalError) are never
+closes it; permanent categories (InvalidArgument/InternalError) are never
 retried; network errors are transient; timeout severity is Transient exactly
-for the "intermittent" detail. Historical counterexample: the old
-clamp-before-jitter order can return up to **1.5x max_delay** (500ms max,
-400ms base, attempt 6 -> up to 750ms); the current grow-clamp-subtract order
-returns <=500ms.
+for the "intermittent" detail. The retry-delay rows are labelled **arithmetic
+constraints** (exact `Real`, no int cast); they are not counted as source
+proofs. The old clamp-before-jitter literal counterexample was removed (audit
+CR-01), because it was hand arithmetic, not a replay of the old body.
 
 Limitations: a bounded state machine over failures/open/clock, not the real
-atomics, mutexes or NCCL calls; delay uses exact `Real` arithmetic (no integer
-truncation or RNG distribution); the health monitor's stream-query loop,
+atomics, mutexes or NCCL calls; delay uses exact `Real` arithmetic and omits
+the source's int truncation/overflow; the health monitor's stream-query loop,
 thread races and callback lifecycle are not modelled.
 
 ### 22. `cuda::production::GraphExecutor` lifecycle and parameter slots
@@ -912,13 +930,13 @@ probabilities outside [0,1] (2.0 behaves as always). Historical:
 
 [pinned_memory.h](/workspace/nova/include/cuda/async/pinned_memory.h#L28-L150). Proved a live object has size>0 and an empty one size 0; failed reset leaves it empty (no stale handle); release empties the wrapper; destructor frees only a live buffer. Witnesses: reset failure and reset(8)+release both end empty. Limits: allocation success/failure is a transition choice, not cudaMallocHost; move assignment/copy deletion modeled only through the live/size invariant.
 
-### 29. FFT plan type/size mapping
+### 29. FFT plan transition
 
-[fft.cu](/workspace/nova/src/cuda/fft/fft.cu#L20-L139), [fft.h](/workspace/nova/include/cuda/fft/fft.h#L95-L103). Proved all four transform types map to R2C/D2Z/C2R/C2C at 1D/2D/3D, 1D rejects zero after the INT_MAX check, and rank/batch/element counts are consistent. Historical: `make_fft_plan<T>` returned a float plan for double (`38f1a67`) and 2D/3D rejected complex types (`3e57b32`). Model-level finding: 3D `size_=nx*ny*nz` can overflow `size_t` while each dim passes INT_MAX. Limits: arithmetic, not cuFFT plans/execution.
+[fft.cu](/workspace/nova/src/cuda/fft/fft.cu), [fft_types.h](/workspace/nova/include/cuda/fft/fft_types.h). A plan-creation transition system with rank/dim/type inputs and a non-identity tag table for R2C/D2Z/C2R/C2C: proven that a valid plan has rank 1..3 and its type maps to the correct tag; witness shows a zero-length 1D request reaches the error state. The old `mapped != t`, `n==0 && n>0`, literal historical rows and unbounded-Int overflow row were removed. Limits: branch abstraction, not cuFFT; `size_t` overflow is documented as a bounded limitation, not proved.
 
-### 30. FP8 activation launch/shape
+### 30. FP8 activation launch transition
 
-[fp8_activation.cu](/workspace/nova/src/cuda/quantize/fp8_activation.cu#L60-L110). Proved n=0 makes no launch, n>0 launches once, the 256-thread grid covers every element, and leaky-ReLU alpha is forwarded unchanged. Historical: empty tensors launched a zero-sized grid before the `empty_launch` guard. Limits: launch arithmetic, not kernel numerics/round-trip error.
+[fp8_activation.cu](/workspace/nova/src/cuda/quantize/fp8_activation.cu#L60-L110). A launch transition increments the launch count only when n>0 and stores alpha: witnesses cover n=0 (launches=0, alpha still received) and n=7 (one launch, alpha preserved). The old complement-definition and `alpha==-0.25 && alpha!=-0.25` rows were removed. Limits: launch-count abstraction, not kernel numerics or grid arithmetic.
 
 ### 31. DeviceMesh peer matrix
 
@@ -1042,13 +1060,14 @@ the stated postcondition.
 
 Summary from `uv run python verify.py`:
 
-| category                               | passed  | result            |
-| -------------------------------------- | ------- | ----------------- |
-| bounded safety proofs (UNSAT expected) | 273/273 | all unsat         |
-| known counterexamples (SAT expected)   | 83/83   | all sat           |
-| reachability / witness checks          | 76/76   | expected verdicts |
-| sanity mutants (SAT expected)          | 33/33   | all sat           |
-| total                                  | 465/465 | exit 0            |
+| category                               | passed  | result             |
+| -------------------------------------- | ------- | ------------------ |
+| bounded safety proofs (UNSAT expected) | 251/251 | all unsat          |
+| known counterexamples (SAT expected)   | 73/73   | all sat            |
+| reachability / witness checks          | 80/80   | expected verdicts  |
+| arithmetic/formula constraints         | 9/9     | formula-level only |
+| sanity mutants (SAT expected)          | 33/33   | all sat            |
+| total                                  | 446/446 | exit 0             |
 
 Known counterexamples and their actual numbers:
 
@@ -1058,7 +1077,6 @@ Known counterexamples and their actual numbers:
 | preemption             | pre-fix direct stored-budget case | stored budget 14 s -> 1 s, remaining 14 s -> 1 s, `extend(-13s)` returned true                                                                  |
 | preemption             | fixed replay of the same call     | stored budget 15 s -> 15 s, remaining 14 s -> 14 s, returned false                                                                              |
 | retry                  | jittered sleeps are not monotone  | consecutive computed delays 2 ms, sleeps 1 ms then 0 ms (intended full jitter)                                                                  |
-| retry                  | historical `calculate_backoff(0)` | attempt 0, base 100 ms, multiplier 2 -> 50 ms, below the base delay                                                                             |
 | timeout                | pre-fix parent/child propagation  | t=1 ms: child 4999 ms vs parent 49 ms; t=51 ms: child 4949 ms vs parent 0 ms                                                                    |
 | timeout                | fixed replay                      | child deadline capped at 50 ms; t=1 ms both 49 ms; t=51 ms both 0 ms                                                                            |
 | memory/pool            | historical rewind bug             | after alloc(16)x3, free(first), alloc(16): two live slots both have offset 32 (commit `1c82384`)                                                |
@@ -1066,6 +1084,7 @@ Known counterexamples and their actual numbers:
 | memory/kvcache         | historical prefix-off double free | `allocated_blocks = -2`, `free_blocks = 6 > total_blocks = 4`, held = 2                                                                         |
 | memory/kvcache         | historical fork-free              | after `free_fork`: `in_use_b = false` while source still holds B; final `allocated = -1`, B pushed twice                                        |
 | memory/kvcache         | old fragmentation scan            | layout used/free/free/used: correct largest free run 32 tokens, old reported 16 tokens                                                          |
+The former retry/checkpoint/comm/int8/FFT historical rows were arithmetic literals or model-guard tautologies, not old-code replays; they were removed from the suite (see AUDIT_2 dispositions in the sections above).
 | inference/sched        | old static batching               | add two requests then compose: batch = 0, pending = 2 (commit `7f300e6`)                                                                        |
 | inference/sched        | old token progression             | 3-token sequence after three calls: actual = 0, reported = 1, status Running (commit `30dac2e`)                                                 |
 | inference/block        | old slot double-booking           | create slots 0/1, free slot 0, create again -> seq1 and seq2 both slot 1 (commit `db6f447`)                                                     |
@@ -1078,7 +1097,6 @@ Known counterexamples and their actual numbers:
 | memory/buffer          | historical resize bug             | allocate(16), failed resize(4096): size reports 4096 while block 1 is already freed; destructor frees it again -> faults = 1 (commit `1482b8a`) |
 | quantize/fp8           | historical E5M2 subnormal decode  | pre-`a9999f2`: `0x01` -> 3.81469727e-05; current 1.52587891e-05 (2^-16)                                                                         |
 | quantize/fp8           | historical E5M2 subnormal encode  | pre-`a9999f2`: `2^-16` -> bits 0x10; current source emits 0x01                                                                                  |
-| quantize/int8          | historical asymmetric dequantize  | v=0, scale=1/254, zp=1/2: q=-127, fixed=0, old `(q+zp)*scale` = -0.498031                                                                       |
 | pipeline               | historical bubble M=0             | K=2, M=0 -> old `bubble_overhead_percent` = 100% (commit `8ae64c7`)                                                                             |
 | pipeline               | historical bubble K=-2            | K=-2, M=8 -> old bubble = 0% while run() does no work and marks completed (commit `8ae64c7`)                                                    |
 | pipeline               | historical 1F1B dropped work      | K=2, M=2: old coverage 2/4 forward and 1/4 backward pairs vs 4/4 and 4/4 fixed (commit `8638fcc`)                                               |
@@ -1098,14 +1116,10 @@ Known counterexamples and their actual numbers:
 | autotuner              | historical FLT_MAX sentinel       | measure_iterations=0 / empty candidates: old best_time stayed 3.40282e+38; fixed guard throws                                                   |
 | autotuner              | model-level duplicate candidate   | block_sizes [128,128], grid_sizes [64]: two visits for one distinct pair; not deduplicated, best result unaffected                              |
 | autotuner              | historical damaged cache          | block_size=abc / time_ms=nan: old constructor threw / kept NaN; fixed skips fields and keeps 256/64 (commit `d8740c4`)                          |
-| checkpoint             | historical huge prefix            | actual blob 9 bytes (1 payload), declared prefix 2^63 trusted for allocation; fixed requires declared == actual-8 (commit `35abd24`)            |
-| checkpoint             | historical empty manifest         | zero tensors -> old memcpy(nonnull, null, 0) UB; fixed skips the copy when the vector is empty (commit `35555f0`)                               |
-| checkpoint             | historical missing checksums      | checksums present but payload hash differs: old load accepted; fixed rejects (commit `91a4c76`)                                                 |
 | graph/bfs+pr           | historical one-level BFS          | K=path 0->1->2->3: old level=1, visited=2, dist2/dist3=-1; fixed level=3, visited=4 (commit `2befaba`)                                          |
 | graph/bfs+pr           | historical PageRank validation    | damping=1, tolerance=0, max_iterations=0 accepted; fixed throws (commit `410385f`)                                                              |
 | graph/bfs+pr           | historical delta-vs-itself        | old `compute_pagerank_delta(ranks,ranks)` returned 0 and converged in 1 iteration regardless of graph (commit `2befaba`)                        |
 | graph/bfs+pr           | historical rank_at OOB            | num_vertices=4, rank_at(4) read past the array; fixed throws (commit `7cb28e6`)                                                                 |
-| comm/recovery          | historical delay order            | old clamp-before-jitter: 500ms max, 400ms base, attempt6 -> up to 750ms; fixed grow-clamp-subtract -> <=500ms                                   |
 | production/graph-exec  | historical recapture launch       | pre-`f37d3cc`: end_capture left instantiated true with exec null; launch reached with exec_live=false                                           |
 | production/graph-exec  | historical graph leak             | old second `end_capture` leaked the previous graph: leaked_graphs=1, graphs_freed=0; fixed frees it (commit `43e730d`)                          |
 | production/graph-exec  | historical parameter bound        | old `update_param(64)` grew params_count to 65 > MAX_PARAMS=64; fixed throws (commit `bc63bda`)                                                 |
@@ -1120,479 +1134,457 @@ Known counterexamples and their actual numbers:
 | observability/stats    | model-level zero duration         | positive bytes with elapsed_ms=0 divides by zero in the bandwidth formula; unguarded                                                            |
 | observability/stats    | historical DDR factor             | peak omitted the x2 DDR factor, reporting 968.5 instead of 2039 GB/s on A100; fixed doubles peak (`cb4b7d1`)                                    |
 | distributed/ring       | historical empty shard/NaN        | local_seq=0 launched a zero grid and running_l=0 finalized by 1/0 -> NaN; fixed skips both (`9f3506e`)                                          |
-| fft/plan               | historical double->float          | make_fft_plan<double> returned a single-precision R2C plan; fixed selects D2Z (`38f1a67`)                                                       |
-| fft/plan               | historical 2D/3D complex          | ComplexToReal/ComplexToComplex rejected at rank 2/3; fixed accepts all types (`3e57b32`)                                                        |
-| fft/plan               | model-level size overflow         | nx=ny=nz=INT_MAX pass per-dim checks but size_=INT_MAX^3 overflows size_t                                                                       |
 | quantize/activation    | historical empty grid             | n=0 launched a zero-sized grid (invalid configuration); fixed returns before launch                                                             |
 Full result table (the same rows printed by `verify.py`):
 
-| component                  | check                                                                                            | kind           | expected | actual | result |
-| -------------------------- | ------------------------------------------------------------------------------------------------ | -------------- | -------- | ------ | ------ |
-| preemption                 | non-positive extension is refused and changes nothing                                            | proof          | unsat    | unsat  | PASS   |
-| preemption                 | positive extension while active adds exactly dt                                                  | proof          | unsat    | unsat  | PASS   |
-| preemption                 | only a reset or extend_timeout changes the budget                                                | proof          | unsat    | unsat  | PASS   |
-| preemption                 | budget and remaining time are non-negative (given cfg >= 0)                                      | proof          | unsat    | unsat  | PASS   |
-| preemption                 | elapsed time only decreases remaining time                                                       | proof          | unsat    | unsat  | PASS   |
-| preemption                 | effective request_shutdown resets budget to config                                               | proof          | unsat    | unsat  | PASS   |
-| preemption                 | request_shutdown during a round is ignored                                                       | proof          | unsat    | unsat  | PASS   |
-| preemption                 | shutdown() during a live round does not reset state                                              | proof          | unsat    | unsat  | PASS   |
-| preemption                 | phase stays in the declared ShutdownPhase range                                                  | proof          | unsat    | unsat  | PASS   |
-| preemption                 | a requested shutdown reaches Complete                                                            | witness        | sat      | sat    | PASS   |
-| preemption                 | pre-fix: extend_timeout(1s - 14s) shrinks 14s to 1s                                              | counterexample | sat      | sat    | PASS   |
-| preemption                 | fixed replay: the same call is refused and leaves 14s                                            | counterexample | sat      | sat    | PASS   |
-| preemption                 | pre-fix: stored budget 14s shrinks to 1s                                                         | counterexample | sat      | sat    | PASS   |
-| preemption                 | sanity: pre-fix model violates the refusal property                                              | sanity         | sat      | sat    | PASS   |
-| preemption                 | sanity: off-by-one model violates exact extension                                                | sanity         | sat      | sat    | PASS   |
-| error/retry                | attempts never exceed max_attempts                                                               | proof          | unsat    | unsat  | PASS   |
-| error/retry                | the loop cannot still be running at the cap                                                      | proof          | unsat    | unsat  | PASS   |
-| error/retry                | each executed attempt increments the count by one                                                | proof          | unsat    | unsat  | PASS   |
-| error/retry                | an open circuit does not count as an attempt                                                     | proof          | unsat    | unsat  | PASS   |
-| error/retry                | execute() resets the attempt count (zero cap exits at once)                                      | proof          | unsat    | unsat  | PASS   |
-| error/retry                | a retry loop positive distance to the cap shrinks                                                | proof          | unsat    | unsat  | PASS   |
-| error/retry                | no reachable running state has no enabled loop step                                              | reachability   | unsat    | unsat  | PASS   |
-| error/retry                | all-failure run stops after max_attempts                                                         | witness        | sat      | sat    | PASS   |
-| error/retry                | max_attempts == 0 throws without an attempt                                                      | witness        | sat      | sat    | PASS   |
-| error/retry                | computed backoff is non-decreasing between failures                                              | proof          | unsat    | unsat  | PASS   |
-| error/retry                | computed backoff respects max_delay                                                              | proof          | unsat    | unsat  | PASS   |
-| error/retry                | sleep stays within the jittered delay                                                            | proof          | unsat    | unsat  | PASS   |
-| error/retry                | sleep never exceeds max_delay                                                                    | proof          | unsat    | unsat  | PASS   |
-| error/retry                | default config sleeps 100/200/400/800 ms                                                         | witness        | sat      | sat    | PASS   |
-| error/retry                | known limitation: jittered sleeps are not monotone                                               | counterexample | sat      | sat    | PASS   |
-| error/retry                | known historical bug: calculate_backoff(0) returned 50 ms                                        | counterexample | sat      | sat    | PASS   |
-| error/retry                | fixed calculate_backoff rejects attempt < 1                                                      | proof          | unsat    | unsat  | PASS   |
-| error/retry                | sanity: off-by-one loop exceeds max_attempts                                                     | sanity         | sat      | sat    | PASS   |
-| error/timeout              | remaining time never increases as the clock advances                                             | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | expired is monotone while the operation stays tracked                                            | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | an expired operation reports zero remaining                                                      | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | start sets deadline and reports the requested timeout                                            | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | the watchdog reports an operation at most once                                                   | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | the watchdog reports only expired operations                                                     | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | documented boundary: remaining 0 but not expired                                                 | witness        | sat      | sat    | PASS   |
-| error/timeout              | a watchdog pass reports the expired operation once                                               | witness        | sat      | sat    | PASS   |
-| error/timeout              | active count is non-negative and at most max_concurrent                                          | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | count equals accepted starts minus tracked ends                                                  | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | next_id stays positive and is returned on acceptance                                             | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | a refused start leaves count and id untouched                                                    | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | an accepted start increments count and returns the old id                                        | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | ending an unknown id is a no-op                                                                  | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | balanced start/end pairs return the count to zero                                                | reachability   | unsat    | unsat  | PASS   |
-| error/timeout              | three start/end pairs leave active_count() == 0                                                  | witness        | sat      | sat    | PASS   |
-| error/timeout              | refusal at the cap does not grow the active count                                                | witness        | sat      | sat    | PASS   |
-| error/timeout              | child remaining time never exceeds parent remaining time                                         | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | a zero child timeout inherits the parent's remaining time                                        | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | parent and child remaining times only decrease                                                   | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | an expired parent forces the child to expire too                                                 | proof          | unsat    | unsat  | PASS   |
-| error/timeout              | pre-fix: child(5000ms) outlives parent(50ms)                                                     | counterexample | sat      | sat    | PASS   |
-| error/timeout              | fixed replay: child is capped at the parent's 50ms                                               | counterexample | sat      | sat    | PASS   |
-| error/timeout              | fixed: zero-timeout child inherits 49ms from a 50ms parent                                       | witness        | sat      | sat    | PASS   |
-| error/timeout              | sanity: refusal-incrementing model breaks the count bound                                        | sanity         | sat      | sat    | PASS   |
-| error/timeout              | sanity: pre-fix model breaks parent propagation                                                  | sanity         | sat      | sat    | PASS   |
-| memory/pool                | allocated bytes equal the sum of live allocations                                                | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | allocated + available equals the block capacity                                                  | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | allocation sizes, offsets and counters stay in range                                             | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | every live allocation lies inside an allocated block                                             | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | block offsets cover their live allocations                                                       | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | live allocations never overlap                                                                   | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | releasing everything returns the whole capacity                                                  | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | available space is capacity minus live bytes plus holes                                          | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | allocate moves exactly the requested bytes                                                       | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | deallocate releases the recorded size, not the reported one                                      | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | a stale or unknown pointer is a no-op                                                            | proof          | unsat    | unsat  | PASS   |
-| memory/pool                | all released: allocated 0, full capacity available                                               | witness        | sat      | sat    | PASS   |
-| memory/pool                | double release of an unknown pointer is a no-op                                                  | witness        | sat      | sat    | PASS   |
-| memory/pool                | historical rewind bug: two live allocations share a range                                        | counterexample | sat      | sat    | PASS   |
-| memory/pool                | sanity: rewind model violates non-overlap                                                        | sanity         | sat      | sat    | PASS   |
-| memory/pool                | historical caller-size bug (Int model -8; C++ size_t wraps to 2^64-8)                            | counterexample | sat      | sat    | PASS   |
-| memory/pool                | sanity: caller-size model breaks the allocation sum                                              | sanity         | sat      | sat    | PASS   |
-| streaming/evict            | lowest importance, then lowest sequence id, is chosen first                                      | proof          | unsat    | unsat  | PASS   |
-| streaming/evict            | eviction stops only after freeing the requested blocks                                           | proof          | unsat    | unsat  | PASS   |
-| streaming/evict            | equal weights keep a deterministic sequence-id order                                             | proof          | unsat    | unsat  | PASS   |
-| streaming/evict            | an unweighted candidate uses the default importance                                              | proof          | unsat    | unsat  | PASS   |
-| nccl/context               | successful initialize leaves the context initialized                                             | proof          | unsat    | unsat  | PASS   |
-| nccl/context               | failed initialize leaves it uninitialized                                                        | proof          | unsat    | unsat  | PASS   |
-| nccl/context               | shutdown clears initialized and rank                                                             | proof          | unsat    | unsat  | PASS   |
-| nccl/context               | rank is either -1 or in [0,8)                                                                    | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | allocated + free blocks equals total_blocks                                                      | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | block counters never leave [0, total_blocks]                                                     | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | allocated blocks equal the sequences' held blocks                                                | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | used_memory is allocated_blocks * block_memory_size                                              | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | request and failure counters stay non-negative                                                   | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | a successful allocate moves exactly k blocks                                                     | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | eviction moves exactly one block                                                                 | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | free releases exactly the sequence's blocks (prefix caching on)                                  | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | free of a missing id is a no-op                                                                  | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | a refused oversized request changes no counts                                                    | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | prefix on: second free of a freed sequence is a no-op                                            | witness        | sat      | sat    | PASS   |
-| memory/kvcache             | exhaustion: oversized request is refused, counters conserved                                     | witness        | sat      | sat    | PASS   |
-| memory/kvcache             | historical pre-8704f06: prefix-off double free exceeds total_blocks                              | counterexample | sat      | sat    | PASS   |
-| memory/kvcache             | sanity: historical prefix-off double free breaks the counter bounds                              | sanity         | sat      | sat    | PASS   |
-| memory/kvcache             | current prefix-off: second free is a miss and counters stay valid                                | witness        | sat      | sat    | PASS   |
-| memory/kvcache             | refcount: allocated + free equals total_blocks                                                   | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | refcount: allocated equals physically in-use blocks                                              | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | refcount: every sequence reference points to an in-use block                                     | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | refcount: free count and free-list pushes are consistent                                         | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | historical pre-8704f06: freeing a fork freed the source's shared block                           | counterexample | sat      | sat    | PASS   |
-| memory/kvcache             | sanity: historical refcount model breaks holder validity                                         | sanity         | sat      | sat    | PASS   |
-| memory/kvcache             | fragmentation: largest free run matches the block layout                                         | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | fragmentation: num_free_blocks matches the free blocks                                           | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | fragmentation: ratio, average and zero-free case agree                                           | proof          | unsat    | unsat  | PASS   |
-| memory/kvcache             | historical fragmentation bug: two free blocks reported as one                                    | counterexample | sat      | sat    | PASS   |
-| memory/kvcache             | fixed fragmentation: used/free/free/used reports 32 tokens                                       | witness        | sat      | sat    | PASS   |
-| memory/kvcache             | sanity: old fragmentation scan breaks the largest-run invariant                                  | sanity         | sat      | sat    | PASS   |
-| inference/sched            | continuous: sequence counters equal the state sets                                               | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | continuous: no sequence state skips or is referenced after free                                  | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | continuous: batch and pending sets are disjoint and bounded                                      | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | continuous: active batch never exceeds max_batch_size                                            | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | continuous: completion moves the id out of the batch                                             | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | continuous: free removes every scheduler reference                                               | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | static: sequence counters equal the state sets                                                   | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | static: no sequence state skips or is referenced after free                                      | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | static: batch and pending sets are disjoint and bounded                                          | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | static: active batch never exceeds max_batch_size                                                | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | static: completion moves the id out of the batch                                                 | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | static: free removes every scheduler reference                                                   | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | static: compose does not grow a non-empty cohort                                                 | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | historical static bug: batch stays empty and pending grows                                       | counterexample | sat      | sat    | PASS   |
-| inference/sched            | fixed static batching admits its first cohort                                                    | witness        | sat      | sat    | PASS   |
-| inference/sched            | continuous batching refills a completed slot                                                     | witness        | sat      | sat    | PASS   |
-| inference/sched            | sanity: old static path leaves requests pending                                                  | sanity         | sat      | sat    | PASS   |
-| inference/sched            | decode: reported length equals the BlockManager token count                                      | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | decode: each token advances by exactly one and stops at max                                      | proof          | unsat    | unsat  | PASS   |
-| inference/sched            | sanity: old token path never reaches completion                                                  | sanity         | sat      | sat    | PASS   |
-| inference/sched            | historical token bug: 3 calls leave count 0, never finished                                      | counterexample | sat      | sat    | PASS   |
-| inference/sched            | fixed decode: 3 tokens finish the sequence                                                       | witness        | sat      | sat    | PASS   |
-| inference/block            | live sequences have unique block-table slots                                                     | proof          | unsat    | unsat  | PASS   |
-| inference/block            | KV blocks are conserved and never negative                                                       | proof          | unsat    | unsat  | PASS   |
-| inference/block            | table length is blocks(num_tokens)..blocks(max_tokens)                                           | proof          | unsat    | unsat  | PASS   |
-| inference/block            | a published table fits its GPU slot                                                              | proof          | unsat    | unsat  | PASS   |
-| inference/block            | create allocates exactly table blocks                                                            | proof          | unsat    | unsat  | PASS   |
-| inference/block            | free returns exactly the sequence's blocks                                                       | proof          | unsat    | unsat  | PASS   |
-| inference/block            | append stays within max_tokens                                                                   | proof          | unsat    | unsat  | PASS   |
-| inference/block            | freeing everything recovers the slot and KV pools                                                | proof          | unsat    | unsat  | PASS   |
-| inference/block            | historical slot bug: create reuses a live block-table slot                                       | counterexample | sat      | sat    | PASS   |
-| inference/block            | sanity: old slot counter double-books an index                                                   | sanity         | sat      | sat    | PASS   |
-| inference/block            | fixed slot pool reuses the freed index instead of a live one                                     | witness        | sat      | sat    | PASS   |
-| inference/block            | historical block-table overrun: 3-block table published into 2-block slot                        | counterexample | sat      | sat    | PASS   |
-| inference/block            | sanity: old forward publication breaks the slot bound                                            | sanity         | sat      | sat    | PASS   |
-| inference/block            | fixed publication accepts a table that fits its slot                                             | witness        | sat      | sat    | PASS   |
-| inference/block            | freeing all sequences restores the slot and KV pools                                             | witness        | sat      | sat    | PASS   |
-| memory/stream              | prefetch queue: requests = pending + completed                                                   | proof          | unsat    | unsat  | PASS   |
-| memory/stream              | prefetch queue: sync_prefetch drains every pending request                                       | proof          | unsat    | unsat  | PASS   |
-| memory/stream              | prefetch queue: disabled prefetch is a no-op                                                     | proof          | unsat    | unsat  | PASS   |
-| memory/stream              | queue witness: two prefetches then sync clears the queue                                         | witness        | sat      | sat    | PASS   |
-| memory/stream              | eviction: fixed path frees at least the requested blocks                                         | proof          | unsat    | unsat  | PASS   |
-| memory/stream              | eviction: fixed path keeps free in [0, total]                                                    | proof          | unsat    | unsat  | PASS   |
-| memory/stream              | sanity: old eviction breaks the request guarantee                                                | sanity         | sat      | sat    | PASS   |
-| memory/stream              | historical eviction bug: requesting 1 block with no weights frees 0                              | counterexample | sat      | sat    | PASS   |
-| memory/stream              | fixed eviction witness: whole-sequence overshoot frees 3 for a 1-block request                   | witness        | sat      | sat    | PASS   |
-| memory/stream              | should_evict_async matches free/total < 10%                                                      | proof          | unsat    | unsat  | PASS   |
-| memory/stream              | threshold witness: 0/8 free requests eviction                                                    | witness        | sat      | sat    | PASS   |
-| memory/lifecycle           | defragment while any allocation is live changes nothing                                          | proof          | unsat    | unsat  | PASS   |
-| memory/lifecycle           | clear zeroes the pool even when a cudaFree fails                                                 | proof          | unsat    | unsat  | PASS   |
-| memory/lifecycle           | release_noexcept zeroes the pool and never reports an error                                      | proof          | unsat    | unsat  | PASS   |
-| memory/lifecycle           | the destructor releases without throwing                                                         | proof          | unsat    | unsat  | PASS   |
-| memory/lifecycle           | the destructor never reaches std::terminate                                                      | proof          | unsat    | unsat  | PASS   |
-| memory/lifecycle           | one owner per block and one owner per allocation                                                 | proof          | unsat    | unsat  | PASS   |
-| memory/lifecycle           | clear witness: one block, 3000 live bytes, all counters reset                                    | witness        | sat      | sat    | PASS   |
-| memory/lifecycle           | release_noexcept witness: a failing cudaFree still releases every block                          | witness        | sat      | sat    | PASS   |
-| memory/lifecycle           | defragment witness: with nothing live it does not reallocate the empty block                     | witness        | sat      | sat    | PASS   |
-| memory/lifecycle           | destructor witness: a failing cudaFree in teardown does not terminate                            | witness        | sat      | sat    | PASS   |
-| memory/lifecycle           | historical defragment bug: stale pointer and 4096 phantom free bytes in a 1000-byte block        | counterexample | sat      | sat    | PASS   |
-| memory/lifecycle           | historical clear bug: the first failing cudaFree leaks the rest and keeps the counters           | counterexample | sat      | sat    | PASS   |
-| memory/lifecycle           | historical destructor bug: a failing cudaFree calls std::terminate                               | counterexample | sat      | sat    | PASS   |
-| memory/lifecycle           | sanity: pre-fix defragment violates the capacity invariant                                       | sanity         | sat      | sat    | PASS   |
-| memory/lifecycle           | sanity: pre-fix clear violates the post-clear zero state                                         | sanity         | sat      | sat    | PASS   |
-| memory/lifecycle           | sanity: pre-fix destructor reaches std::terminate                                                | sanity         | sat      | sat    | PASS   |
-| memory/move                | move construction transfers the pool and empties the source                                      | proof          | unsat    | unsat  | PASS   |
-| memory/move                | move construction releases no block                                                              | proof          | unsat    | unsat  | PASS   |
-| memory/move                | move assignment releases the destination once and takes the source                               | proof          | unsat    | unsat  | PASS   |
-| memory/move                | every block has one owner or has been released once                                              | proof          | unsat    | unsat  | PASS   |
-| memory/move                | self move assignment changes nothing                                                             | proof          | unsat    | unsat  | PASS   |
-| memory/move                | the destructor releases only the blocks the pool still owns                                      | proof          | unsat    | unsat  | PASS   |
-| memory/move                | move witness: destination owns the 3000 live bytes, deallocates and releases once                | witness        | sat      | sat    | PASS   |
-| memory/move                | move assignment witness: the old destination block is released exactly once                      | witness        | sat      | sat    | PASS   |
-| memory/move                | moved-from destructor witness: it releases nothing the destination owns                          | witness        | sat      | sat    | PASS   |
-| memory/move                | historical move bug: destination reports hits=0 misses=0 peak=0 and the default failure policy   | counterexample | sat      | sat    | PASS   |
-| memory/move                | sanity: self move assignment without the guard frees the live allocation                         | sanity         | sat      | sat    | PASS   |
-| memory/move                | sanity: pre-fix move violates the transfer invariant                                             | sanity         | sat      | sat    | PASS   |
-| memory/move                | sanity: unguarded self move breaks the no-op invariant                                           | sanity         | sat      | sat    | PASS   |
-| memory/buffer              | a non-empty buffer owns exactly one live block and an empty buffer owns none                     | proof          | unsat    | unsat  | PASS   |
-| memory/buffer              | a failed resize leaves the buffer exactly as it was                                              | proof          | unsat    | unsat  | PASS   |
-| memory/buffer              | a successful resize publishes one new live block and releases the old one once                   | proof          | unsat    | unsat  | PASS   |
-| memory/buffer              | move construction transfers ownership and releases nothing                                       | proof          | unsat    | unsat  | PASS   |
-| memory/buffer              | move assignment releases the destination block once and takes the source                         | proof          | unsat    | unsat  | PASS   |
-| memory/buffer              | self move assignment changes nothing                                                             | proof          | unsat    | unsat  | PASS   |
-| memory/buffer              | release transfers the block to the caller without freeing it                                     | proof          | unsat    | unsat  | PASS   |
-| memory/buffer              | the destructor frees exactly the block the buffer owns                                           | proof          | unsat    | unsat  | PASS   |
-| memory/buffer              | failed resize witness: the 16-element buffer survives the exception                              | witness        | sat      | sat    | PASS   |
-| memory/buffer              | move witness: construction transfers the block, destruction releases it once                     | witness        | sat      | sat    | PASS   |
-| memory/buffer              | release witness: an ignored release leaves the block to the caller                               | witness        | sat      | sat    | PASS   |
-| memory/buffer              | historical resize bug: the failed resize frees the old block, then the destructor frees it again | counterexample | sat      | sat    | PASS   |
-| memory/buffer              | sanity: self move assignment without the guard frees the buffer                                  | sanity         | sat      | sat    | PASS   |
-| memory/buffer              | sanity: pre-fix resize violates the failed-resize invariant                                      | sanity         | sat      | sat    | PASS   |
-| memory/buffer              | sanity: unguarded self move breaks the no-op invariant                                           | sanity         | sat      | sat    | PASS   |
-| memory/unique              | each non-null pointer owns exactly one live block and a null one owns none                       | proof          | unsat    | unsat  | PASS   |
-| memory/unique              | move construction transfers ownership without freeing                                            | proof          | unsat    | unsat  | PASS   |
-| memory/unique              | move assignment releases the destination once and takes the source                               | proof          | unsat    | unsat  | PASS   |
-| memory/unique              | self move assignment changes nothing                                                             | proof          | unsat    | unsat  | PASS   |
-| memory/unique              | release hands the block to the caller without freeing it                                         | proof          | unsat    | unsat  | PASS   |
-| memory/unique              | reset frees the old pointer once and owns the new one                                            | proof          | unsat    | unsat  | PASS   |
-| memory/unique              | the destructor frees exactly the block the pointer owns                                          | proof          | unsat    | unsat  | PASS   |
-| memory/unique              | move witness: ownership survives a move chain and is freed exactly once                          | witness        | sat      | sat    | PASS   |
-| memory/unique              | release witness: the caller can complete the hand-off with cudaFree                              | witness        | sat      | sat    | PASS   |
-| memory/unique              | release witness: ignoring the returned pointer leaks the block (documented in 70df2f2)           | witness        | sat      | sat    | PASS   |
-| memory/unique              | sanity: self move assignment without the guard frees the owned block                             | sanity         | sat      | sat    | PASS   |
-| memory/unique              | sanity: unguarded self move breaks the no-op invariant                                           | sanity         | sat      | sat    | PASS   |
-| fft/plan                   | all four transform types map to their cuFFT counterpart                                          | proof          | unsat    | unsat  | PASS   |
-| fft/plan                   | 1D plan rejects zero and narrows only after the INT_MAX check                                    | proof          | unsat    | unsat  | PASS   |
-| fft/plan                   | model-level: 3D size product can exceed size_t                                                   | counterexample | sat      | sat    | PASS   |
-| fft/plan                   | 1D rank/batch and element count are consistent                                                   | proof          | unsat    | unsat  | PASS   |
-| fft/plan                   | 2D rank/batch and element count are consistent                                                   | proof          | unsat    | unsat  | PASS   |
-| fft/plan                   | 3D rank/batch and element count are consistent                                                   | proof          | unsat    | unsat  | PASS   |
-| fft/plan                   | historical 38f1a67: double requests returned a float plan                                        | counterexample | sat      | sat    | PASS   |
-| fft/plan                   | historical 3e57b32: 2D/3D rejected complex transform types                                       | counterexample | sat      | sat    | PASS   |
-| quantize/activation        | empty activation makes no launch; non-empty launches once                                        | proof          | unsat    | unsat  | PASS   |
-| quantize/activation        | activation grid covers every element                                                             | proof          | unsat    | unsat  | PASS   |
-| quantize/activation        | historical empty tensor launched a zero grid                                                     | counterexample | sat      | sat    | PASS   |
-| quantize/activation        | leaky ReLU alpha is passed through unchanged                                                     | proof          | unsat    | unsat  | PASS   |
-| quantize/fp8               | E4M3 subnormal decode uses the 2^-9 step                                                         | proof          | unsat    | unsat  | PASS   |
-| quantize/fp8               | E5M2 subnormal 0x01 decodes to 2^-16                                                             | proof          | unsat    | unsat  | PASS   |
-| quantize/fp8               | historical pre-a9999f2: E5M2 0x01 decoded 2.5x too large                                         | counterexample | sat      | sat    | PASS   |
-| quantize/fp8               | historical: pre-c7dc74f E4M3 decoded 0x01 as 0.0087890625                                        | counterexample | sat      | sat    | PASS   |
-| quantize/fp8               | special bit patterns decode to +/-inf and NaN                                                    | proof          | unsat    | unsat  | PASS   |
-| quantize/fp8               | zero and negative zero decode to signed FP zero                                                  | proof          | unsat    | unsat  | PASS   |
-| quantize/fp8               | E4M3 finite codes stay below 480                                                                 | proof          | unsat    | unsat  | PASS   |
-| quantize/fp8               | E5M2 finite codes stay below 114688                                                              | proof          | unsat    | unsat  | PASS   |
-| quantize/fp8               | E4M3 exp_field=15 finite codes exceed MAX_NORMAL                                                 | proof          | unsat    | unsat  | PASS   |
-| quantize/fp8               | historical pre-a9999f2: E5M2 subnormal encode sets exponent bits                                 | counterexample | sat      | sat    | PASS   |
-| quantize/fp8               | sanity: pre-c7dc74f E4M3 decoder breaks the subnormal spec                                       | sanity         | sat      | sat    | PASS   |
-| quantize/int8              | quantized code is clamped to [-127, 127]                                                         | proof          | unsat    | unsat  | PASS   |
-| quantize/int8              | in-range values round to within half a scale                                                     | proof          | unsat    | unsat  | PASS   |
-| quantize/int8              | out-of-range ratios saturate at the int8 limits                                                  | proof          | unsat    | unsat  | PASS   |
-| quantize/int8              | a ratio of zero maps to code zero                                                                | proof          | unsat    | unsat  | PASS   |
-| quantize/int8              | ties round to even (__float2int_rn convention)                                                   | proof          | unsat    | unsat  | PASS   |
-| quantize/int8              | fixed dequantize is within scale/2 of the input                                                  | proof          | unsat    | unsat  | PASS   |
-| quantize/int8              | zero point dequantizes back to the zero point                                                    | proof          | unsat    | unsat  | PASS   |
-| quantize/int8              | historical asymmetric dequantize bug: (q+zp)*scale                                               | counterexample | sat      | sat    | PASS   |
-| quantize/int8              | fixed asymmetric witness: v=0.25, scale=1/254, zp=0.5                                            | witness        | sat      | sat    | PASS   |
-| pipeline                   | valid pipeline counts produce a bubble in [0,100)                                                | proof          | unsat    | unsat  | PASS   |
-| pipeline                   | one stage has no bubble                                                                          | proof          | unsat    | unsat  | PASS   |
-| pipeline                   | more microbatches never increase the bubble                                                      | proof          | unsat    | unsat  | PASS   |
-| pipeline                   | historical 8ae64c7: M=0 reports a 100% bubble                                                    | counterexample | sat      | sat    | PASS   |
-| pipeline                   | historical 8ae64c7: K=-2 reports 0% while running nothing                                        | counterexample | sat      | sat    | PASS   |
-| pipeline                   | recommended microbatches is at least 4K and 16                                                   | proof          | unsat    | unsat  | PASS   |
-| pipeline                   | 1F1B covers every (stage,microbatch) forward and backward                                        | proof          | unsat    | unsat  | PASS   |
-| pipeline                   | historical 8638fcc: old 1F1B drops pairs                                                         | counterexample | sat      | sat    | PASS   |
-| pipeline                   | fixed 1F1B witness: 4 forward and 4 backward pairs                                               | witness        | sat      | sat    | PASS   |
-| pipeline                   | ping/pong buffers are both live or both released                                                 | proof          | unsat    | unsat  | PASS   |
-| pipeline                   | double swap returns to ping and destructor frees both                                            | witness        | sat      | sat    | PASS   |
-| pipeline                   | historical cef01b8: failed pong allocation leaks ping (transition)                               | counterexample | sat      | sat    | PASS   |
-| pipeline                   | historical 8ae64c7: unprofiled gaps were averaged as zero                                        | counterexample | sat      | sat    | PASS   |
-| nccl/topology              | allreduce selects CollNet exactly for IB/RDMA >= 64 MiB                                          | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | allreduce selects Tree exactly for >= 32 MiB below CollNet                                       | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | allreduce stays on Ring below 32 MiB                                                             | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | broadcast selects Tree only for >8 ranks and >32 MiB                                             | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | allgather selects Tree only for >8 ranks and >32 MiB                                             | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | historical allgather bug: Ring for 33 MiB with 9 workers                                         | counterexample | sat      | sat    | PASS   |
-| nccl/topology              | select_best_nic returns a NIC of minimal preference rank                                         | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | historical NIC bug: RDMA port with no speed loses to 10GbE veth                                  | counterexample | sat      | sat    | PASS   |
-| nccl/topology              | communicator split partitions the rank set                                                       | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | historical communicator counts stayed at one                                                     | counterexample | sat      | sat    | PASS   |
-| nccl/topology              | group depth is zero on every path                                                                | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | queued operations never run more than once                                                       | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | execute runs the queue once or reports a failure                                                 | proof          | unsat    | unsat  | PASS   |
-| nccl/topology              | historical group bug: failed execute leaves depth 1                                              | counterexample | sat      | sat    | PASS   |
-| nccl/topology              | fixed group failure still closes the group                                                       | witness        | sat      | sat    | PASS   |
-| nccl/topology              | sanity: old group model violates depth zero                                                      | sanity         | sat      | sat    | PASS   |
-| nccl/topology              | destructor drains every queued operation once                                                    | witness        | sat      | sat    | PASS   |
-| observability/timeline     | record kinds and the open stack agree                                                            | proof          | unsat    | unsat  | PASS   |
-| observability/timeline     | fixed exporter emits no E records                                                                | proof          | unsat    | unsat  | PASS   |
-| observability/timeline     | end_event closes exactly the top open record                                                     | proof          | unsat    | unsat  | PASS   |
-| observability/timeline     | export is a complete snapshot and keeps zero durations                                           | proof          | unsat    | unsat  | PASS   |
-| observability/timeline     | clear resets the stack and the process id                                                        | proof          | unsat    | unsat  | PASS   |
-| observability/timeline     | nested begin/end pairs become complete records                                                   | witness        | sat      | sat    | PASS   |
-| observability/timeline     | historical 185ce21: every record is an unpaired E                                                | counterexample | sat      | sat    | PASS   |
-| observability/timeline     | historical 4b75ac7: zero-duration export omits dur                                               | counterexample | sat      | sat    | PASS   |
-| observability/timeline     | repeated end with an empty stack is a no-op                                                      | witness        | sat      | sat    | PASS   |
-| observability/timeline     | clear restores the real process id                                                               | witness        | sat      | sat    | PASS   |
-| observability/timeline     | sanity: old clear keeps the overridden pid                                                       | sanity         | sat      | sat    | PASS   |
-| observability/timeline     | sanity: old clear violates the reset invariant                                                   | sanity         | sat      | sat    | PASS   |
-| quantize/calib             | calibration scale is positive and at least 1e-6                                                  | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | asymmetric zero point is finite and inside the int8 grid                                         | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | constant symmetric sample round-trips within half a step                                         | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | asymmetric calibration round-trips within half a scale                                           | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | historical 88416d2: zero-range MSE search runs no candidate                                      | counterexample | sat      | sat    | PASS   |
-| quantize/calib             | histogram percentile is accepted exactly in (0,100]                                              | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | historical percentile validation bug: -10 and 150 accepted                                       | counterexample | sat      | sat    | PASS   |
-| quantize/calib             | historical 2f07ae6: channel_dim 2 accepted for rank 2                                            | counterexample | sat      | sat    | PASS   |
-| quantize/calib             | inner extent product is checked against INT_MAX                                                  | proof          | unsat    | unsat  | PASS   |
-| quantize/calib             | historical afb9c34: 2x100000x100000 overflows the int stride                                     | counterexample | sat      | sat    | PASS   |
-| quantize/calib             | historical 9b78f6d: empty input was accepted                                                     | counterexample | sat      | sat    | PASS   |
-| autotuner                  | search best is the minimum measured time, never FLT_MAX                                          | proof          | unsat    | unsat  | PASS   |
-| autotuner                  | best time never increases from a measurement                                                     | proof          | unsat    | unsat  | PASS   |
-| autotuner                  | historical: zero measurements returned the FLT_MAX sentinel                                      | counterexample | sat      | sat    | PASS   |
-| autotuner                  | model-level: duplicate candidate pairs are measured twice                                        | counterexample | sat      | sat    | PASS   |
-| autotuner                  | cache load hits exactly when the key was saved                                                   | proof          | unsat    | unsat  | PASS   |
-| autotuner                  | cache witness: saved value loads back                                                            | witness        | sat      | sat    | PASS   |
-| autotuner                  | cache witness: missing key is a miss                                                             | witness        | sat      | sat    | PASS   |
-| autotuner                  | cache witness: overwrite keeps one entry with the new value                                      | witness        | sat      | sat    | PASS   |
-| autotuner                  | cache clear removes every entry                                                                  | witness        | sat      | sat    | PASS   |
-| autotuner                  | historical d8740c4: malformed cache field threw from constructor                                 | counterexample | sat      | sat    | PASS   |
-| inference/sampling         | effective top-k is at most vocab_size and at least 1                                             | proof          | unsat    | unsat  | PASS   |
-| inference/sampling         | top_p accepts exactly (0,1]                                                                      | proof          | unsat    | unsat  | PASS   |
-| inference/sampling         | historical temperature=0 made probabilities NaN                                                  | counterexample | sat      | sat    | PASS   |
-| inference/sampling         | top_p=1 keeps all k candidates; p<1 keeps a prefix                                               | proof          | unsat    | unsat  | PASS   |
-| inference/beam             | live hypothesis count never exceeds max_beams                                                    | proof          | unsat    | unsat  | PASS   |
-| inference/beam             | decode iterations are max_length-prompt_length                                                   | proof          | unsat    | unsat  | PASS   |
-| inference/beam             | historical max_beams=0 returned an empty successful search                                       | counterexample | sat      | sat    | PASS   |
-| inference/beam             | finished beams and KV forks stay within beam budget                                              | proof          | unsat    | unsat  | PASS   |
-| checkpoint                 | every accepted field range is inside the blob                                                    | proof          | unsat    | unsat  | PASS   |
-| checkpoint                 | a length prefix must equal the real payload size                                                 | proof          | unsat    | unsat  | PASS   |
-| checkpoint                 | historical 35abd24: a huge declared prefix was trusted                                           | counterexample | sat      | sat    | PASS   |
-| checkpoint                 | a truncated tensor record cannot decode                                                          | proof          | unsat    | unsat  | PASS   |
-| checkpoint                 | an empty model payload decodes to zero tensors                                                   | witness        | sat      | sat    | PASS   |
-| checkpoint                 | historical 35555f0: empty manifest passed null to memcpy                                         | counterexample | sat      | sat    | PASS   |
-| checkpoint                 | present checksums must match before a load is accepted                                           | proof          | unsat    | unsat  | PASS   |
-| checkpoint                 | historical 91a4c76: missing checksums accepted every payload                                     | counterexample | sat      | sat    | PASS   |
-| checkpoint                 | a legacy manifest without checksums is accepted                                                  | witness        | sat      | sat    | PASS   |
-| checkpoint                 | manifest line count is five header lines plus checksums                                          | proof          | unsat    | unsat  | PASS   |
-| checkpoint                 | a failed decode leaves the caller's maps untouched                                               | proof          | unsat    | unsat  | PASS   |
-| checkpoint                 | failed load witness: caller maps keep their old values                                           | witness        | sat      | sat    | PASS   |
-| device/cublas              | a live handle is destroyed at most once                                                          | proof          | unsat    | unsat  | PASS   |
-| device/cublas              | failed construction leaves no live handle                                                        | proof          | unsat    | unsat  | PASS   |
-| device/cublas              | normal construct/destroy frees exactly once                                                      | witness        | sat      | sat    | PASS   |
-| production/priority-stream | stored streams never exceed 2*pool_size                                                          | proof          | unsat    | unsat  | PASS   |
-| production/priority-stream | cleanup empties every pool and destroys stored streams                                           | proof          | unsat    | unsat  | PASS   |
-| production/priority-stream | cleanup is idempotent when pools are empty                                                       | proof          | unsat    | unsat  | PASS   |
-| production/priority-stream | historical double-release: duplicate entries cause double destroy                                | counterexample | sat      | sat    | PASS   |
-| graph/bfs+pr               | BFS distances stay in [-1, n-1] and visited is bounded                                           | proof          | unsat    | unsat  | PASS   |
-| graph/bfs+pr               | BFS completes the four-level path before halting                                                 | proof          | unsat    | unsat  | PASS   |
-| graph/bfs+pr               | BFS witness: path 0-1-2-3 gives distances 0/1/2/3                                                | witness        | sat      | sat    | PASS   |
-| graph/bfs+pr               | historical 2befaba: old BFS stops after level 1                                                  | counterexample | sat      | sat    | PASS   |
-| graph/bfs+pr               | PageRank accepts exactly damping in [0,1), tol>0, max_iter>0                                     | proof          | unsat    | unsat  | PASS   |
-| graph/bfs+pr               | historical 410385f: damping=1 accepted without validation                                        | counterexample | sat      | sat    | PASS   |
-| graph/bfs+pr               | PageRank runs at most max_iterations updates                                                     | proof          | unsat    | unsat  | PASS   |
-| graph/bfs+pr               | historical 2befaba: delta against itself converged in one iteration                              | counterexample | sat      | sat    | PASS   |
-| graph/bfs+pr               | a zero-vertex PageRank returns an empty result without iterating                                 | witness        | sat      | sat    | PASS   |
-| graph/bfs+pr               | historical 7cb28e6: rank_at accepted the out-of-range index                                      | counterexample | sat      | sat    | PASS   |
-| graph/bfs+pr               | top_k clamps the request to the result size                                                      | proof          | unsat    | unsat  | PASS   |
-| comm/recovery              | circuit failure count stays non-negative and open time is valid                                  | proof          | unsat    | unsat  | PASS   |
-| comm/recovery              | reset closes the circuit and clears failures                                                     | proof          | unsat    | unsat  | PASS   |
-| comm/recovery              | window expiry closes the circuit and clears failures                                             | proof          | unsat    | unsat  | PASS   |
-| comm/recovery              | five consecutive failures open the circuit                                                       | witness        | sat      | sat    | PASS   |
-| comm/recovery              | an open circuit expires after the 60s window                                                     | witness        | sat      | sat    | PASS   |
-| comm/recovery              | current retry delay never exceeds max_delay                                                      | proof          | unsat    | unsat  | PASS   |
-| comm/recovery              | current retry delay is never negative                                                            | proof          | unsat    | unsat  | PASS   |
-| comm/recovery              | historical delay bug: clamp-before-jitter exceeds max_delay                                      | counterexample | sat      | sat    | PASS   |
-| comm/recovery              | InvalidArgument and InternalError are permanent                                                  | proof          | unsat    | unsat  | PASS   |
-| comm/recovery              | permanent errors are never retried                                                               | proof          | unsat    | unsat  | PASS   |
-| comm/recovery              | network errors are transient and recoverable                                                     | proof          | unsat    | unsat  | PASS   |
-| comm/recovery              | timeout severity depends on the intermittent detail                                              | proof          | unsat    | unsat  | PASS   |
-| production/graph-exec      | graph/exec handle-count bookkeeping is consistent (abstraction)                                  | proof          | unsat    | unsat  | PASS   |
-| production/graph-exec      | end_capture clears instantiated together with exec                                               | proof          | unsat    | unsat  | PASS   |
-| production/graph-exec      | parameter slots stay within MAX_PARAMS                                                           | proof          | unsat    | unsat  | PASS   |
-| production/graph-exec      | update_param grows the slot vector exactly to index+1                                            | proof          | unsat    | unsat  | PASS   |
-| production/graph-exec      | reset clears flags/params and recreates the graph                                                | proof          | unsat    | unsat  | PASS   |
-| production/graph-exec      | historical pre-f37d3cc: recapture leaves a launchable instantiated flag                          | counterexample | sat      | sat    | PASS   |
-| production/graph-exec      | historical 43e730d: end_capture leaks the previous graph                                         | counterexample | sat      | sat    | PASS   |
-| production/graph-exec      | historical bc63bda: update_param(64) grows past MAX_PARAMS                                       | counterexample | sat      | sat    | PASS   |
-| production/graph-exec      | capture/instantiate/launch/reset/destruct lifecycle witness                                      | witness        | sat      | sat    | PASS   |
-| production/graph-exec      | sanity: old capture end leaks a graph                                                            | sanity         | sat      | sat    | PASS   |
-| production/graph-exec      | sanity: historical recapture state breaks the end-capture invariant                              | sanity         | sat      | sat    | PASS   |
-| production/graph-exec      | sanity: old parameter path breaks MAX_PARAMS                                                     | sanity         | sat      | sat    | PASS   |
-| memory/defrag              | defrag is a no-op while any allocation is live                                                   | proof          | unsat    | unsat  | PASS   |
-| memory/defrag              | historical eb4937c: offset>0 loop never reclaimed                                                | counterexample | sat      | sat    | PASS   |
-| memory/defrag              | shrunk block size equals high_water used bytes                                                   | proof          | unsat    | unsat  | PASS   |
-| memory/defrag              | total_available is recomputed from shrunken block sizes                                          | proof          | unsat    | unsat  | PASS   |
-| mesh/lifecycle             | first initialize sets initialized and count                                                      | witness        | sat      | sat    | PASS   |
-| mesh/lifecycle             | initialize is idempotent (runs at most once)                                                     | proof          | unsat    | unsat  | PASS   |
-| mesh/lifecycle             | initialized device count is at least one                                                         | proof          | unsat    | unsat  | PASS   |
-| mesh/lifecycle             | repeated initialize does not rebuild counts                                                      | proof          | unsat    | unsat  | PASS   |
-| memory_error               | telemetry counts conserve total = critical + recoverable                                         | proof          | unsat    | unsat  | PASS   |
-| memory_error               | at most one error callback is registered                                                         | proof          | unsat    | unsat  | PASS   |
-| memory_error               | reset_telemetry clears all error counters                                                        | proof          | unsat    | unsat  | PASS   |
-| memory_error               | telemetry witness: critical+warning and callback replace/unregister                              | witness        | sat      | sat    | PASS   |
-| memory_error               | health thresholds accept exactly 0 <= warning < critical <= 1                                    | proof          | unsat    | unsat  | PASS   |
-| memory_error               | historical f41524d: inverted/zero thresholds were accepted                                       | counterexample | sat      | sat    | PASS   |
-| memory_error               | health check interval must be positive                                                           | proof          | unsat    | unsat  | PASS   |
-| memory_error               | historical f41524d: zero check interval was accepted                                             | counterexample | sat      | sat    | PASS   |
-| memory_error               | unmeasured device is not healthy                                                                 | proof          | unsat    | unsat  | PASS   |
-| memory_error               | historical 4bae3e2: unmeasured device reported healthy                                           | counterexample | sat      | sat    | PASS   |
-| memory_opt/accum           | constructor throw path: max_steps=0 sets error and constructs no object                          | witness        | sat      | sat    | PASS   |
-| memory_opt/accum           | every add increments count and adds its value to the sum                                         | proof          | unsat    | unsat  | PASS   |
-| memory_opt/accum           | changing step does not reset the accumulated sum                                                 | proof          | unsat    | unsat  | PASS   |
-| memory_opt/accum           | reset clears step/count/sum/has_gradients                                                        | proof          | unsat    | unsat  | PASS   |
-| memory_opt/accum           | historical: step-change reset kept only the last gradient                                        | counterexample | sat      | sat    | PASS   |
-| memory_opt/accum           | readiness witness: two adds at max_steps=2 are ready                                             | witness        | sat      | sat    | PASS   |
-| memory_opt/compression     | copy writes exactly input bytes and updates cumulative original bytes                            | proof          | unsat    | unsat  | PASS   |
-| memory_opt/compression     | codec writes its reported size and updates cumulative original bytes                             | proof          | unsat    | unsat  | PASS   |
-| memory_opt/compression     | refused compression writes nothing and still counts original bytes                               | proof          | unsat    | unsat  | PASS   |
-| memory_opt/compression     | ratio witness: cumulative 8 original / 6 compressed = 4/3                                        | witness        | sat      | sat    | PASS   |
-| memory_opt/compression     | refusal keeps the previous ratio (source does not call record)                                   | witness        | sat      | sat    | PASS   |
-| memory/metrics             | successful sample sets used=total-available                                                      | proof          | unsat    | unsat  | PASS   |
-| memory/metrics             | successful sample computes utilization from used/total                                           | proof          | unsat    | unsat  | PASS   |
-| memory/metrics             | failed get_metrics throws and returns no snapshot                                                | witness        | sat      | sat    | PASS   |
-| memory/health-thresholds   | invalid threshold path sets error and keeps source defaults                                      | witness        | sat      | sat    | PASS   |
-| memory/health-thresholds   | configured thresholds stay inside the warning band                                               | proof          | unsat    | unsat  | PASS   |
-| memory/health-thresholds   | observed utilization maps to Healthy/Warning/Critical                                            | proof          | unsat    | unsat  | PASS   |
-| memory/health-thresholds   | warning witness: 0.8 maps to Warning, still healthy                                              | witness        | sat      | sat    | PASS   |
-| memory/health-thresholds   | historical pre-f41524d: inverted thresholds make Warning unreachable                             | counterexample | sat      | sat    | PASS   |
-| multinode/config           | accepted NodeConfig has positive node count and in-range ranks                                   | proof          | unsat    | unsat  | PASS   |
-| multinode/config           | historical zero local_size aborted on integer division                                           | counterexample | sat      | sat    | PASS   |
-| multinode/config           | initialization is idempotent while initialized                                                   | proof          | unsat    | unsat  | PASS   |
-| multinode/config           | failed init releases streams and stays uninitialized                                             | proof          | unsat    | unsat  | PASS   |
-| multinode/config           | reset after failure can initialize again                                                         | witness        | sat      | sat    | PASS   |
-| memory/prefetch            | prefetch clamp yields 1..prefetch_ahead_blocks                                                   | proof          | unsat    | unsat  | PASS   |
-| memory/prefetch            | model-level: duplicate prefetch ids are not coalesced                                            | counterexample | sat      | sat    | PASS   |
-| memory/prefetch            | sync removes every queued prefetch                                                               | proof          | unsat    | unsat  | PASS   |
-| memory/prefetch            | async eviction triggers below a 10% free ratio                                                   | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | peer matrix has exactly n x n entries                                                            | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | valid devices can access themselves                                                              | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | out-of-range peer queries are false                                                              | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | single-device mesh is 1x1 with self access                                                       | proof          | unsat    | unsat  | PASS   |
-| mesh/device                | empty mesh has no peer entries                                                                   | proof          | unsat    | unsat  | PASS   |
-| tools/timeline             | active/event counts never go negative                                                            | proof          | unsat    | unsat  | PASS   |
-| tools/timeline             | each paired begin/end records exactly one event                                                  | proof          | unsat    | unsat  | PASS   |
-| tools/timeline             | clear resets active and event counts                                                             | proof          | unsat    | unsat  | PASS   |
-| tools/timeline             | nested events pair down to one recorded event each                                               | witness        | sat      | sat    | PASS   |
-| optimizer                  | moment capacity never shrinks; copy_to uses the exact capacity                                   | proof          | unsat    | unsat  | PASS   |
-| optimizer                  | step rejects 0/negative and grows capacity to n                                                  | proof          | unsat    | unsat  | PASS   |
-| optimizer                  | historical d8a6e29: step 0 was accepted and wrote NaN                                            | counterexample | sat      | sat    | PASS   |
-| optimizer                  | AdamW bias factor 1-beta^step is in (0,1] for steps 1..5                                         | proof          | unsat    | unsat  | PASS   |
-| optimizer                  | historical a56a31d: double bias correction shrinks the step twice                                | counterexample | sat      | sat    | PASS   |
-| optimizer                  | a partial moment restore below capacity is rejected                                              | proof          | unsat    | unsat  | PASS   |
-| optimizer                  | historical stale-tail restore: n < capacity would leave a stale tail                             | counterexample | sat      | sat    | PASS   |
-| optimizer                  | resume must continue the optimizer step at K+1                                                   | proof          | unsat    | unsat  | PASS   |
-| optimizer                  | historical wrong resume: continuing at K repeats the last step                                   | counterexample | sat      | sat    | PASS   |
-| optimizer                  | moment witness: step grows, copy exact, zero-size reset, larger grow                             | witness        | sat      | sat    | PASS   |
-| observability/stats        | kernel stats: min <= avg <= max and total = avg * invocations                                    | proof          | unsat    | unsat  | PASS   |
-| observability/stats        | kernel stats witness: zero duration then 10us                                                    | witness        | sat      | sat    | PASS   |
-| observability/stats        | historical 729129b/1ca9c00: unknown/untimed kernel leaked DBL_MAX                                | counterexample | sat      | sat    | PASS   |
-| observability/stats        | an untimed launch-only entry has no duration                                                     | proof          | unsat    | unsat  | PASS   |
-| observability/stats        | non-zero transfer duration gives a non-negative GB/s rate                                        | proof          | unsat    | unsat  | PASS   |
-| observability/stats        | model-level: zero elapsed gives a non-finite bandwidth                                           | counterexample | sat      | sat    | PASS   |
-| observability/stats        | DDR double-pumping factor doubles the theoretical peak                                           | proof          | unsat    | unsat  | PASS   |
-| observability/stats        | historical cb4b7d1: omitting the DDR factor halved peak bandwidth                                | counterexample | sat      | sat    | PASS   |
-| observability/stats        | directional peak estimates are non-negative and d2d >= h2d                                       | proof          | unsat    | unsat  | PASS   |
-| distributed/ring           | empty shard has zero blocks; non-empty shard at least one                                        | proof          | unsat    | unsat  | PASS   |
-| distributed/ring           | block grid covers every local query row                                                          | proof          | unsat    | unsat  | PASS   |
-| distributed/ring           | historical 9f3506e: empty-shard init launched a zero grid                                        | counterexample | sat      | sat    | PASS   |
-| distributed/ring           | query/key/value sizes divide exactly into local rows                                             | proof          | unsat    | unsat  | PASS   |
-| distributed/ring           | three ring steps send twice and finalize once                                                    | proof          | unsat    | unsat  | PASS   |
-| distributed/ring           | ring witness: 3 blocks, 2 sends, 1 finalize                                                      | witness        | sat      | sat    | PASS   |
-| distributed/ring           | finalize does not divide by a zero normalizer                                                    | proof          | unsat    | unsat  | PASS   |
-| distributed/ring           | historical 9f3506e: zero normalizer produced NaN                                                 | counterexample | sat      | sat    | PASS   |
-| production/health          | model-level: inject_once arms every subsequent call, not one                                     | counterexample | sat      | sat    | PASS   |
-| production/health          | model-level: random probability outside [0,1] is unvalidated                                     | counterexample | sat      | sat    | PASS   |
-| production/health          | disabled injector never fires                                                                    | proof          | unsat    | unsat  | PASS   |
-| production/health          | reset clears counts and re-enables injection                                                     | proof          | unsat    | unsat  | PASS   |
-| production/health          | health snapshot used = total - free                                                              | proof          | unsat    | unsat  | PASS   |
-| production/health          | historical 1a01e81: used reported free memory                                                    | counterexample | sat      | sat    | PASS   |
-| production/health          | error count increments and reset returns to zero                                                 | proof          | unsat    | unsat  | PASS   |
-| production/health          | memory-pressure CAS never exceeds its limit                                                      | proof          | unsat    | unsat  | PASS   |
-| async/pinned               | pinned object is either live with size>0 or empty with size 0                                    | proof          | unsat    | unsat  | PASS   |
-| async/pinned               | failed reset leaves the object empty (no stale handle)                                           | witness        | sat      | sat    | PASS   |
-| async/pinned               | release transfers ownership and empties the wrapper                                              | witness        | sat      | sat    | PASS   |
+| component                  | check                                                                                              | kind           | expected | actual | result |
+| -------------------------- | -------------------------------------------------------------------------------------------------- | -------------- | -------- | ------ | ------ |
+| preemption                 | non-positive extension is refused and changes nothing                                              | proof          | unsat    | unsat  | PASS   |
+| preemption                 | positive extension while active adds exactly dt                                                    | proof          | unsat    | unsat  | PASS   |
+| preemption                 | only a reset or extend_timeout changes the budget                                                  | proof          | unsat    | unsat  | PASS   |
+| preemption                 | budget and remaining time are non-negative (given cfg >= 0)                                        | proof          | unsat    | unsat  | PASS   |
+| preemption                 | elapsed time only decreases remaining time                                                         | proof          | unsat    | unsat  | PASS   |
+| preemption                 | effective request_shutdown resets budget to config                                                 | proof          | unsat    | unsat  | PASS   |
+| preemption                 | request_shutdown during a round is ignored                                                         | proof          | unsat    | unsat  | PASS   |
+| preemption                 | shutdown() during a live round does not reset state                                                | proof          | unsat    | unsat  | PASS   |
+| preemption                 | phase stays in the declared ShutdownPhase range                                                    | proof          | unsat    | unsat  | PASS   |
+| preemption                 | a requested shutdown reaches Complete                                                              | witness        | sat      | sat    | PASS   |
+| preemption                 | pre-fix: extend_timeout(1s - 14s) shrinks 14s to 1s                                                | counterexample | sat      | sat    | PASS   |
+| preemption                 | fixed replay: the same call is refused and leaves 14s                                              | counterexample | sat      | sat    | PASS   |
+| preemption                 | pre-fix: stored budget 14s shrinks to 1s                                                           | counterexample | sat      | sat    | PASS   |
+| preemption                 | sanity: pre-fix model violates the refusal property                                                | sanity         | sat      | sat    | PASS   |
+| preemption                 | sanity: off-by-one model violates exact extension                                                  | sanity         | sat      | sat    | PASS   |
+| error/retry                | attempts never exceed max_attempts                                                                 | proof          | unsat    | unsat  | PASS   |
+| error/retry                | the loop cannot still be running at the cap                                                        | proof          | unsat    | unsat  | PASS   |
+| error/retry                | each executed attempt increments the count by one                                                  | proof          | unsat    | unsat  | PASS   |
+| error/retry                | an open circuit does not count as an attempt                                                       | proof          | unsat    | unsat  | PASS   |
+| error/retry                | execute() resets the attempt count (zero cap exits at once)                                        | proof          | unsat    | unsat  | PASS   |
+| error/retry                | a retry loop positive distance to the cap shrinks                                                  | proof          | unsat    | unsat  | PASS   |
+| error/retry                | all-failure run stops after max_attempts                                                           | witness        | sat      | sat    | PASS   |
+| error/retry                | max_attempts == 0 throws without an attempt                                                        | witness        | sat      | sat    | PASS   |
+| error/retry                | computed backoff is non-decreasing between failures                                                | proof          | unsat    | unsat  | PASS   |
+| error/retry                | computed backoff respects max_delay                                                                | proof          | unsat    | unsat  | PASS   |
+| error/retry                | sleep stays within the jittered delay                                                              | proof          | unsat    | unsat  | PASS   |
+| error/retry                | sleep never exceeds max_delay                                                                      | proof          | unsat    | unsat  | PASS   |
+| error/retry                | default config sleeps 100/200/400/800 ms                                                           | witness        | sat      | sat    | PASS   |
+| error/retry                | known limitation: jittered sleeps are not monotone                                                 | counterexample | sat      | sat    | PASS   |
+| error/retry                | sanity: off-by-one loop exceeds max_attempts                                                       | sanity         | sat      | sat    | PASS   |
+| error/timeout              | remaining time never increases as the clock advances                                               | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | expired is monotone while the operation stays tracked                                              | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | an expired operation reports zero remaining                                                        | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | start (timeout >= 0) sets deadline and reports the requested timeout                               | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | the watchdog reports an operation at most once                                                     | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | the watchdog reports only expired operations                                                       | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | documented boundary: remaining 0 but not expired                                                   | witness        | sat      | sat    | PASS   |
+| error/timeout              | a watchdog pass reports the expired operation once                                                 | witness        | sat      | sat    | PASS   |
+| error/timeout              | active count is non-negative and at most max_concurrent                                            | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | count equals accepted starts minus tracked ends                                                    | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | next_id stays positive and is returned on acceptance                                               | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | a refused start leaves count and id untouched                                                      | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | an accepted start increments count and returns the old id                                          | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | ending an unknown id is a no-op                                                                    | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | balanced start/end pairs return the count to zero                                                  | reachability   | unsat    | unsat  | PASS   |
+| error/timeout              | three start/end pairs leave active_count() == 0                                                    | witness        | sat      | sat    | PASS   |
+| error/timeout              | refusal at the cap does not grow the active count                                                  | witness        | sat      | sat    | PASS   |
+| error/timeout              | child remaining time never exceeds parent remaining time                                           | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | a zero child timeout inherits the parent's remaining time                                          | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | parent and child remaining times only decrease                                                     | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | an expired parent forces the child to expire too                                                   | proof          | unsat    | unsat  | PASS   |
+| error/timeout              | pre-fix: child(5000ms) outlives parent(50ms)                                                       | counterexample | sat      | sat    | PASS   |
+| error/timeout              | fixed replay: child is capped at the parent's 50ms                                                 | counterexample | sat      | sat    | PASS   |
+| error/timeout              | fixed: zero-timeout child inherits 49ms from a 50ms parent                                         | witness        | sat      | sat    | PASS   |
+| error/timeout              | sanity: refusal-incrementing model breaks the count bound                                          | sanity         | sat      | sat    | PASS   |
+| error/timeout              | sanity: pre-fix model breaks parent propagation                                                    | sanity         | sat      | sat    | PASS   |
+| memory/pool                | allocated bytes equal the sum of live allocations                                                  | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | allocated + available equals the block capacity                                                    | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | allocation sizes, offsets and counters stay in range                                               | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | every live allocation lies inside an allocated block                                               | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | block offsets cover their live allocations                                                         | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | live allocations never overlap                                                                     | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | releasing everything returns the whole capacity                                                    | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | available space is capacity minus live bytes plus holes                                            | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | allocate moves exactly the requested bytes                                                         | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | deallocate releases the recorded size, not the reported one                                        | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | a stale or unknown pointer is a no-op                                                              | proof          | unsat    | unsat  | PASS   |
+| memory/pool                | all released: allocated 0, full capacity available                                                 | witness        | sat      | sat    | PASS   |
+| memory/pool                | double release of an unknown pointer is a no-op                                                    | witness        | sat      | sat    | PASS   |
+| memory/pool                | historical rewind bug: two live allocations share a range                                          | counterexample | sat      | sat    | PASS   |
+| memory/pool                | sanity: rewind model violates non-overlap                                                          | sanity         | sat      | sat    | PASS   |
+| memory/pool                | historical caller-size bug (Int model -8; C++ size_t wraps to 2^64-8)                              | counterexample | sat      | sat    | PASS   |
+| memory/pool                | sanity: caller-size model breaks the allocation sum                                                | sanity         | sat      | sat    | PASS   |
+| streaming/evict            | lowest importance, then lowest sequence id, is chosen first                                        | proof          | unsat    | unsat  | PASS   |
+| streaming/evict            | eviction stops only after freeing the requested blocks                                             | proof          | unsat    | unsat  | PASS   |
+| streaming/evict            | equal weights keep a deterministic sequence-id order                                               | proof          | unsat    | unsat  | PASS   |
+| streaming/evict            | an unweighted candidate uses the default importance                                                | proof          | unsat    | unsat  | PASS   |
+| nccl/context               | successful initialize leaves the context initialized                                               | proof          | unsat    | unsat  | PASS   |
+| nccl/context               | failed initialize leaves it uninitialized                                                          | proof          | unsat    | unsat  | PASS   |
+| nccl/context               | shutdown clears initialized and rank                                                               | proof          | unsat    | unsat  | PASS   |
+| nccl/context               | rank is either -1 or in [0,8)                                                                      | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | allocated + free blocks equals total_blocks                                                        | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | block counters never leave [0, total_blocks]                                                       | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | allocated blocks equal the sequences' held blocks                                                  | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | used_memory is allocated_blocks * block_memory_size                                                | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | request and failure counters stay non-negative                                                     | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | a successful allocate moves exactly k blocks                                                       | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | eviction moves exactly one block                                                                   | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | free releases exactly the sequence's blocks (prefix caching on)                                    | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | free of a missing id is a no-op                                                                    | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | a refused oversized request changes no counts                                                      | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | prefix on: second free of a freed sequence is a no-op                                              | witness        | sat      | sat    | PASS   |
+| memory/kvcache             | exhaustion: oversized request is refused, counters conserved                                       | witness        | sat      | sat    | PASS   |
+| memory/kvcache             | historical pre-8704f06: prefix-off double free exceeds total_blocks                                | counterexample | sat      | sat    | PASS   |
+| memory/kvcache             | sanity: historical prefix-off double free breaks the counter bounds                                | sanity         | sat      | sat    | PASS   |
+| memory/kvcache             | current prefix-off: second free is a miss and counters stay valid                                  | witness        | sat      | sat    | PASS   |
+| memory/kvcache             | refcount: allocated + free equals total_blocks                                                     | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | refcount: allocated equals physically in-use blocks                                                | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | refcount: every sequence reference points to an in-use block                                       | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | refcount: free count and free-list pushes are consistent                                           | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | historical pre-8704f06: freeing a fork freed the source's shared block                             | counterexample | sat      | sat    | PASS   |
+| memory/kvcache             | sanity: historical refcount model breaks holder validity                                           | sanity         | sat      | sat    | PASS   |
+| memory/kvcache             | fragmentation: largest free run matches the block layout                                           | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | fragmentation: num_free_blocks matches the free blocks                                             | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | fragmentation: ratio, average and zero-free case agree                                             | proof          | unsat    | unsat  | PASS   |
+| memory/kvcache             | historical fragmentation bug: two free blocks reported as one                                      | counterexample | sat      | sat    | PASS   |
+| memory/kvcache             | fixed fragmentation: used/free/free/used reports 32 tokens                                         | witness        | sat      | sat    | PASS   |
+| memory/kvcache             | sanity: old fragmentation scan breaks the largest-run invariant                                    | sanity         | sat      | sat    | PASS   |
+| inference/sched            | continuous: sequence counters equal the state sets                                                 | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | continuous: no sequence state skips or is referenced after free                                    | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | continuous: batch and pending sets are disjoint and bounded                                        | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | continuous: active batch never exceeds max_batch_size                                              | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | continuous: completion moves the id out of the batch                                               | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | continuous: free removes every scheduler reference                                                 | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | static: sequence counters equal the state sets                                                     | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | static: no sequence state skips or is referenced after free                                        | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | static: batch and pending sets are disjoint and bounded                                            | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | static: active batch never exceeds max_batch_size                                                  | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | static: completion moves the id out of the batch                                                   | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | static: free removes every scheduler reference                                                     | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | static: compose does not grow a non-empty cohort                                                   | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | historical static bug: batch stays empty and pending grows                                         | counterexample | sat      | sat    | PASS   |
+| inference/sched            | fixed static batching admits its first cohort                                                      | witness        | sat      | sat    | PASS   |
+| inference/sched            | continuous batching refills a completed slot                                                       | witness        | sat      | sat    | PASS   |
+| inference/sched            | sanity: old static path leaves requests pending                                                    | sanity         | sat      | sat    | PASS   |
+| inference/sched            | decode: reported length equals the BlockManager token count                                        | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | decode: each token advances by exactly one and stops at max                                        | proof          | unsat    | unsat  | PASS   |
+| inference/sched            | sanity: old token path never reaches completion                                                    | sanity         | sat      | sat    | PASS   |
+| inference/sched            | historical token bug: 3 calls leave count 0, never finished                                        | counterexample | sat      | sat    | PASS   |
+| inference/sched            | fixed decode: 3 tokens finish the sequence                                                         | witness        | sat      | sat    | PASS   |
+| inference/block            | live sequences have unique block-table slots                                                       | proof          | unsat    | unsat  | PASS   |
+| inference/block            | KV blocks are conserved and never negative                                                         | proof          | unsat    | unsat  | PASS   |
+| inference/block            | table length is blocks(num_tokens)..blocks(max_tokens)                                             | proof          | unsat    | unsat  | PASS   |
+| inference/block            | a published table fits its GPU slot                                                                | proof          | unsat    | unsat  | PASS   |
+| inference/block            | create allocates exactly table blocks                                                              | proof          | unsat    | unsat  | PASS   |
+| inference/block            | free returns exactly the sequence's blocks                                                         | proof          | unsat    | unsat  | PASS   |
+| inference/block            | append stays within max_tokens                                                                     | proof          | unsat    | unsat  | PASS   |
+| inference/block            | freeing everything recovers the slot and KV pools                                                  | proof          | unsat    | unsat  | PASS   |
+| inference/block            | historical slot bug: create reuses a live block-table slot                                         | counterexample | sat      | sat    | PASS   |
+| inference/block            | sanity: old slot counter double-books an index                                                     | sanity         | sat      | sat    | PASS   |
+| inference/block            | fixed slot pool reuses the freed index instead of a live one                                       | witness        | sat      | sat    | PASS   |
+| inference/block            | historical block-table overrun: 3-block table published into 2-block slot                          | counterexample | sat      | sat    | PASS   |
+| inference/block            | sanity: old forward publication breaks the slot bound                                              | sanity         | sat      | sat    | PASS   |
+| inference/block            | fixed publication accepts a table that fits its slot                                               | witness        | sat      | sat    | PASS   |
+| inference/block            | freeing all sequences restores the slot and KV pools                                               | witness        | sat      | sat    | PASS   |
+| memory/stream              | prefetch queue: requests = pending + completed                                                     | proof          | unsat    | unsat  | PASS   |
+| memory/stream              | prefetch queue: sync_prefetch drains every pending request                                         | proof          | unsat    | unsat  | PASS   |
+| memory/stream              | prefetch queue: disabled prefetch is a no-op                                                       | proof          | unsat    | unsat  | PASS   |
+| memory/stream              | queue witness: two prefetches then sync clears the queue                                           | witness        | sat      | sat    | PASS   |
+| memory/stream              | eviction: fixed path frees at least the requested blocks                                           | proof          | unsat    | unsat  | PASS   |
+| memory/stream              | eviction: fixed path keeps free in [0, total]                                                      | proof          | unsat    | unsat  | PASS   |
+| memory/stream              | sanity: old eviction breaks the request guarantee                                                  | sanity         | sat      | sat    | PASS   |
+| memory/stream              | historical eviction bug: requesting 1 block with no weights frees 0                                | counterexample | sat      | sat    | PASS   |
+| memory/stream              | fixed eviction witness: whole-sequence overshoot frees 3 for a 1-block request                     | witness        | sat      | sat    | PASS   |
+| memory/stream              | should_evict_async matches free/total < 10%                                                        | proof          | unsat    | unsat  | PASS   |
+| memory/stream              | threshold witness: 0/8 free requests eviction                                                      | witness        | sat      | sat    | PASS   |
+| memory/stream              | historical weighted branch frees the scored sequence only (abstract)                               | witness        | sat      | sat    | PASS   |
+| memory/lifecycle           | defragment while any allocation is live changes nothing                                            | proof          | unsat    | unsat  | PASS   |
+| memory/lifecycle           | clear zeroes the pool even when a cudaFree fails                                                   | proof          | unsat    | unsat  | PASS   |
+| memory/lifecycle           | release_noexcept zeroes the pool and never reports an error                                        | proof          | unsat    | unsat  | PASS   |
+| memory/lifecycle           | the destructor releases without throwing                                                           | proof          | unsat    | unsat  | PASS   |
+| memory/lifecycle           | the destructor never reaches std::terminate                                                        | proof          | unsat    | unsat  | PASS   |
+| memory/lifecycle           | one owner per block and one owner per allocation                                                   | proof          | unsat    | unsat  | PASS   |
+| memory/lifecycle           | clear witness: one block, 3000 live bytes, all counters reset                                      | witness        | sat      | sat    | PASS   |
+| memory/lifecycle           | release_noexcept witness: a failing cudaFree still releases every block                            | witness        | sat      | sat    | PASS   |
+| memory/lifecycle           | defragment witness: with nothing live it does not reallocate the empty block                       | witness        | sat      | sat    | PASS   |
+| memory/lifecycle           | destructor witness: a failing cudaFree in teardown does not terminate                              | witness        | sat      | sat    | PASS   |
+| memory/lifecycle           | historical defragment bug: stale pointer and 4096 phantom free bytes in a 1000-byte block          | counterexample | sat      | sat    | PASS   |
+| memory/lifecycle           | historical clear bug: the first failing cudaFree leaks the rest and keeps the counters             | counterexample | sat      | sat    | PASS   |
+| memory/lifecycle           | historical destructor bug: a failing cudaFree calls std::terminate                                 | counterexample | sat      | sat    | PASS   |
+| memory/lifecycle           | sanity: pre-fix defragment violates the capacity invariant                                         | sanity         | sat      | sat    | PASS   |
+| memory/lifecycle           | sanity: pre-fix clear violates the post-clear zero state                                           | sanity         | sat      | sat    | PASS   |
+| memory/lifecycle           | sanity: pre-fix destructor reaches std::terminate                                                  | sanity         | sat      | sat    | PASS   |
+| memory/move                | move construction transfers the pool and empties the source                                        | proof          | unsat    | unsat  | PASS   |
+| memory/move                | move construction releases no block                                                                | proof          | unsat    | unsat  | PASS   |
+| memory/move                | move assignment releases the destination once and takes the source                                 | proof          | unsat    | unsat  | PASS   |
+| memory/move                | every block has one owner or has been released once                                                | proof          | unsat    | unsat  | PASS   |
+| memory/move                | self move assignment changes nothing                                                               | proof          | unsat    | unsat  | PASS   |
+| memory/move                | the destructor releases only the blocks the pool still owns                                        | proof          | unsat    | unsat  | PASS   |
+| memory/move                | move witness: destination owns the 3000 live bytes, deallocates and releases once                  | witness        | sat      | sat    | PASS   |
+| memory/move                | move assignment witness: the old destination block is released exactly once                        | witness        | sat      | sat    | PASS   |
+| memory/move                | moved-from destructor witness: it releases nothing the destination owns                            | witness        | sat      | sat    | PASS   |
+| memory/move                | historical move bug: destination reports hits=0 misses=0 peak=0 and the default failure policy     | counterexample | sat      | sat    | PASS   |
+| memory/move                | sanity: self move assignment without the guard frees the live allocation                           | sanity         | sat      | sat    | PASS   |
+| memory/move                | sanity: pre-fix move violates the transfer invariant                                               | sanity         | sat      | sat    | PASS   |
+| memory/move                | sanity: unguarded self move breaks the no-op invariant                                             | sanity         | sat      | sat    | PASS   |
+| memory/buffer              | a non-empty buffer owns exactly one live block and an empty buffer owns none                       | proof          | unsat    | unsat  | PASS   |
+| memory/buffer              | a failed resize leaves the buffer exactly as it was                                                | proof          | unsat    | unsat  | PASS   |
+| memory/buffer              | a successful resize publishes one new live block and releases the old one once                     | proof          | unsat    | unsat  | PASS   |
+| memory/buffer              | move construction transfers ownership and releases nothing                                         | proof          | unsat    | unsat  | PASS   |
+| memory/buffer              | move assignment releases the destination block once and takes the source                           | proof          | unsat    | unsat  | PASS   |
+| memory/buffer              | self move assignment changes nothing                                                               | proof          | unsat    | unsat  | PASS   |
+| memory/buffer              | release transfers the block to the caller without freeing it                                       | proof          | unsat    | unsat  | PASS   |
+| memory/buffer              | the destructor frees exactly the block the buffer owns                                             | proof          | unsat    | unsat  | PASS   |
+| memory/buffer              | failed resize witness: the 16-element buffer survives the exception                                | witness        | sat      | sat    | PASS   |
+| memory/buffer              | move witness: construction transfers the block, destruction releases it once                       | witness        | sat      | sat    | PASS   |
+| memory/buffer              | release witness (non-empty): an ignored release leaves the block to the caller                     | witness        | sat      | sat    | PASS   |
+| memory/buffer              | historical resize bug: the failed resize frees the old block, then the destructor frees it again   | counterexample | sat      | sat    | PASS   |
+| memory/buffer              | sanity: self move assignment without the guard frees the buffer                                    | sanity         | sat      | sat    | PASS   |
+| memory/buffer              | sanity: pre-fix resize violates the failed-resize invariant                                        | sanity         | sat      | sat    | PASS   |
+| memory/buffer              | sanity: unguarded self move breaks the no-op invariant                                             | sanity         | sat      | sat    | PASS   |
+| memory/unique              | each non-null pointer owns exactly one live block and a null one owns none                         | proof          | unsat    | unsat  | PASS   |
+| memory/unique              | move construction transfers ownership without freeing                                              | proof          | unsat    | unsat  | PASS   |
+| memory/unique              | move assignment releases the destination once and takes the source                                 | proof          | unsat    | unsat  | PASS   |
+| memory/unique              | self move assignment changes nothing                                                               | proof          | unsat    | unsat  | PASS   |
+| memory/unique              | release hands the block to the caller without freeing it                                           | proof          | unsat    | unsat  | PASS   |
+| memory/unique              | reset frees the old pointer once and owns the new one                                              | proof          | unsat    | unsat  | PASS   |
+| memory/unique              | the destructor frees exactly the block the pointer owns                                            | proof          | unsat    | unsat  | PASS   |
+| memory/unique              | move witness: ownership survives a move chain and is freed exactly once                            | witness        | sat      | sat    | PASS   |
+| memory/unique              | release witness (non-empty): the caller can complete the hand-off with cudaFree                    | witness        | sat      | sat    | PASS   |
+| memory/unique              | release witness (non-empty): ignoring the returned pointer leaks the block (documented in 70df2f2) | witness        | sat      | sat    | PASS   |
+| memory/unique              | sanity: self move assignment without the guard frees the owned block                               | sanity         | sat      | sat    | PASS   |
+| memory/unique              | sanity: unguarded self move breaks the no-op invariant                                             | sanity         | sat      | sat    | PASS   |
+| fft/plan                   | valid plans map each transform type to its cuFFT tag and rank 1..3                                 | proof          | unsat    | unsat  | PASS   |
+| fft/plan                   | zero-length 1D plan reaches the error state                                                        | witness        | sat      | sat    | PASS   |
+| quantize/activation        | empty activation launches no kernel but still receives alpha                                       | witness        | sat      | sat    | PASS   |
+| quantize/activation        | non-empty activation launches once and preserves alpha                                             | witness        | sat      | sat    | PASS   |
+| quantize/fp8               | E4M3 subnormal decode uses the 2^-9 step                                                           | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8               | E5M2 subnormal 0x01 decodes to 2^-16                                                               | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8               | historical pre-a9999f2: E5M2 0x01 decoded 2.5x too large                                           | counterexample | sat      | sat    | PASS   |
+| quantize/fp8               | historical: pre-c7dc74f E4M3 decoded 0x01 as 0.0087890625                                          | counterexample | sat      | sat    | PASS   |
+| quantize/fp8               | special bit patterns decode to +/-inf and NaN                                                      | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8               | zero and negative zero decode to signed FP zero                                                    | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8               | E4M3 finite codes stay below 480                                                                   | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8               | E5M2 finite codes stay below 114688                                                                | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8               | E4M3 exp_field=15 finite codes exceed MAX_NORMAL                                                   | proof          | unsat    | unsat  | PASS   |
+| quantize/fp8               | historical pre-a9999f2: E5M2 subnormal encode sets exponent bits                                   | counterexample | sat      | sat    | PASS   |
+| quantize/fp8               | sanity: pre-c7dc74f E4M3 decoder breaks the subnormal spec                                         | sanity         | sat      | sat    | PASS   |
+| quantize/int8              | quantized code is clamped to [-127, 127]                                                           | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/int8              | in-range values round to within half a scale                                                       | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/int8              | out-of-range ratios saturate at the int8 limits                                                    | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/int8              | a ratio of zero maps to code zero                                                                  | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/int8              | ties round to even (__float2int_rn convention)                                                     | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/int8              | fixed dequantize is within scale/2 of the input                                                    | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/int8              | zero point dequantizes back to the zero point                                                      | arithmetic     | unsat    | unsat  | PASS   |
+| quantize/int8              | fixed asymmetric witness: v=0.25, scale=1/254, zp=0.5                                              | witness        | sat      | sat    | PASS   |
+| pipeline                   | valid pipeline counts produce a bubble in [0,100)                                                  | proof          | unsat    | unsat  | PASS   |
+| pipeline                   | one stage has no bubble                                                                            | proof          | unsat    | unsat  | PASS   |
+| pipeline                   | more microbatches never increase the bubble                                                        | proof          | unsat    | unsat  | PASS   |
+| pipeline                   | historical 8ae64c7: M=0 reports a 100% bubble                                                      | counterexample | sat      | sat    | PASS   |
+| pipeline                   | historical 8ae64c7: K=-2 reports 0% while running nothing                                          | counterexample | sat      | sat    | PASS   |
+| pipeline                   | recommended microbatches is at least 4K and 16                                                     | proof          | unsat    | unsat  | PASS   |
+| pipeline                   | 1F1B covers every (stage,microbatch) forward and backward                                          | proof          | unsat    | unsat  | PASS   |
+| pipeline                   | historical 8638fcc: old 1F1B drops pairs                                                           | counterexample | sat      | sat    | PASS   |
+| pipeline                   | fixed 1F1B witness: 4 forward and 4 backward pairs                                                 | witness        | sat      | sat    | PASS   |
+| pipeline                   | ping/pong buffers are both live or both released                                                   | proof          | unsat    | unsat  | PASS   |
+| pipeline                   | double swap returns to ping and destructor frees both                                              | witness        | sat      | sat    | PASS   |
+| pipeline                   | historical cef01b8: failed pong allocation leaks ping (transition)                                 | counterexample | sat      | sat    | PASS   |
+| pipeline                   | historical 8ae64c7: unprofiled gaps were averaged as zero                                          | counterexample | sat      | sat    | PASS   |
+| nccl/topology              | allreduce selects CollNet exactly for IB/RDMA >= 64 MiB                                            | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | allreduce selects Tree exactly for >= 32 MiB below CollNet                                         | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | allreduce stays on Ring below 32 MiB                                                               | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | broadcast selects Tree only for >8 ranks and >32 MiB                                               | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | allgather selects Tree only for >8 ranks and >32 MiB                                               | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | historical allgather bug: Ring for 33 MiB with 9 workers                                           | counterexample | sat      | sat    | PASS   |
+| nccl/topology              | select_best_nic returns a NIC of minimal preference rank                                           | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | historical NIC bug: RDMA port with no speed loses to 10GbE veth                                    | counterexample | sat      | sat    | PASS   |
+| nccl/topology              | communicator split partitions the rank set                                                         | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | historical communicator counts stayed at one                                                       | counterexample | sat      | sat    | PASS   |
+| nccl/topology              | group depth is zero on every path                                                                  | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | queued operations never run more than once                                                         | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | execute runs the queue once or reports a failure                                                   | proof          | unsat    | unsat  | PASS   |
+| nccl/topology              | historical group bug: failed execute leaves depth 1                                                | counterexample | sat      | sat    | PASS   |
+| nccl/topology              | fixed group failure still closes the group                                                         | witness        | sat      | sat    | PASS   |
+| nccl/topology              | sanity: old group model violates depth zero                                                        | sanity         | sat      | sat    | PASS   |
+| nccl/topology              | destructor drains every queued operation once                                                      | witness        | sat      | sat    | PASS   |
+| observability/timeline     | record kinds and the open stack agree                                                              | proof          | unsat    | unsat  | PASS   |
+| observability/timeline     | fixed exporter emits no E records                                                                  | proof          | unsat    | unsat  | PASS   |
+| observability/timeline     | end_event closes exactly the top open record                                                       | proof          | unsat    | unsat  | PASS   |
+| observability/timeline     | export is a complete snapshot and keeps zero durations                                             | proof          | unsat    | unsat  | PASS   |
+| observability/timeline     | clear resets the stack and the process id                                                          | proof          | unsat    | unsat  | PASS   |
+| observability/timeline     | nested begin/end pairs become complete records                                                     | witness        | sat      | sat    | PASS   |
+| observability/timeline     | historical 185ce21: every record is an unpaired E                                                  | counterexample | sat      | sat    | PASS   |
+| observability/timeline     | historical 4b75ac7: zero-duration export omits dur                                                 | counterexample | sat      | sat    | PASS   |
+| observability/timeline     | repeated end with an empty stack is a no-op                                                        | witness        | sat      | sat    | PASS   |
+| observability/timeline     | clear restores the real process id                                                                 | witness        | sat      | sat    | PASS   |
+| observability/timeline     | sanity: old clear keeps the overridden pid                                                         | sanity         | sat      | sat    | PASS   |
+| observability/timeline     | sanity: old clear violates the reset invariant                                                     | sanity         | sat      | sat    | PASS   |
+| quantize/calib             | calibration scale is positive and at least 1e-6                                                    | proof          | unsat    | unsat  | PASS   |
+| quantize/calib             | asymmetric zero point is finite and inside the int8 grid                                           | proof          | unsat    | unsat  | PASS   |
+| quantize/calib             | constant symmetric sample round-trips within half a step                                           | proof          | unsat    | unsat  | PASS   |
+| quantize/calib             | asymmetric calibration round-trips within half a scale                                             | proof          | unsat    | unsat  | PASS   |
+| quantize/calib             | historical 88416d2: zero-range MSE search runs no candidate                                        | counterexample | sat      | sat    | PASS   |
+| quantize/calib             | histogram percentile is accepted exactly in (0,100]                                                | proof          | unsat    | unsat  | PASS   |
+| quantize/calib             | historical percentile validation bug: -10 and 150 accepted                                         | counterexample | sat      | sat    | PASS   |
+| quantize/calib             | historical 2f07ae6: channel_dim 2 accepted for rank 2                                              | counterexample | sat      | sat    | PASS   |
+| quantize/calib             | inner extent product is checked against INT_MAX                                                    | proof          | unsat    | unsat  | PASS   |
+| quantize/calib             | historical afb9c34: 2x100000x100000 overflows the int stride                                       | counterexample | sat      | sat    | PASS   |
+| quantize/calib             | historical 9b78f6d: empty input was accepted                                                       | counterexample | sat      | sat    | PASS   |
+| autotuner                  | search best is the minimum measured time, never FLT_MAX                                            | proof          | unsat    | unsat  | PASS   |
+| autotuner                  | best time never increases from a measurement                                                       | proof          | unsat    | unsat  | PASS   |
+| autotuner                  | historical: zero measurements returned the FLT_MAX sentinel                                        | counterexample | sat      | sat    | PASS   |
+| autotuner                  | model-level: duplicate candidate pairs are measured twice                                          | counterexample | sat      | sat    | PASS   |
+| autotuner                  | cache load hits exactly when the key was saved                                                     | proof          | unsat    | unsat  | PASS   |
+| autotuner                  | cache witness: saved value loads back                                                              | witness        | sat      | sat    | PASS   |
+| autotuner                  | cache witness: missing key is a miss                                                               | witness        | sat      | sat    | PASS   |
+| autotuner                  | cache witness: overwrite keeps one entry with the new value                                        | witness        | sat      | sat    | PASS   |
+| autotuner                  | cache clear removes every entry                                                                    | witness        | sat      | sat    | PASS   |
+| autotuner                  | historical d8740c4: malformed cache field threw from constructor                                   | counterexample | sat      | sat    | PASS   |
+| inference/sampling         | effective top-k is at most vocab_size and at least 1                                               | proof          | unsat    | unsat  | PASS   |
+| inference/sampling         | top_p accepts exactly (0,1]                                                                        | proof          | unsat    | unsat  | PASS   |
+| inference/sampling         | historical temperature=0 made probabilities NaN                                                    | counterexample | sat      | sat    | PASS   |
+| inference/sampling         | top_p=1 keeps all k candidates; p<1 keeps a prefix                                                 | proof          | unsat    | unsat  | PASS   |
+| inference/beam             | live hypothesis count never exceeds max_beams                                                      | proof          | unsat    | unsat  | PASS   |
+| inference/beam             | decode iterations are max_length-prompt_length                                                     | proof          | unsat    | unsat  | PASS   |
+| inference/beam             | historical max_beams=0 returned an empty successful search                                         | counterexample | sat      | sat    | PASS   |
+| inference/beam             | finished beams and KV forks stay within beam budget                                                | proof          | unsat    | unsat  | PASS   |
+| checkpoint                 | successful decode never leaves the declared payload                                                | proof          | unsat    | unsat  | PASS   |
+| checkpoint                 | prefix mismatch sets the decoder error state                                                       | witness        | sat      | sat    | PASS   |
+| checkpoint                 | truncated tensor transitions into the error state                                                  | witness        | sat      | sat    | PASS   |
+| checkpoint                 | checksum mismatch transitions into the error state                                                 | witness        | sat      | sat    | PASS   |
+| checkpoint                 | empty payload decodes zero tensors and accepts                                                     | witness        | sat      | sat    | PASS   |
+| device/cublas              | a live handle is destroyed at most once                                                            | proof          | unsat    | unsat  | PASS   |
+| device/cublas              | failed construction leaves no live handle                                                          | proof          | unsat    | unsat  | PASS   |
+| device/cublas              | normal construct/destroy frees exactly once                                                        | witness        | sat      | sat    | PASS   |
+| production/priority-stream | stored streams never exceed 2*pool_size                                                            | proof          | unsat    | unsat  | PASS   |
+| production/priority-stream | cleanup empties every pool and destroys stored streams                                             | proof          | unsat    | unsat  | PASS   |
+| production/priority-stream | cleanup is idempotent when pools are empty                                                         | proof          | unsat    | unsat  | PASS   |
+| production/priority-stream | historical double-release: duplicate entries cause double destroy                                  | counterexample | sat      | sat    | PASS   |
+| graph/bfs+pr               | BFS distances stay in [-1, n-1] and visited is bounded                                             | proof          | unsat    | unsat  | PASS   |
+| graph/bfs+pr               | BFS completes the four-level path before halting                                                   | proof          | unsat    | unsat  | PASS   |
+| graph/bfs+pr               | BFS witness: path 0-1-2-3 gives distances 0/1/2/3                                                  | witness        | sat      | sat    | PASS   |
+| graph/bfs+pr               | historical 2befaba: old BFS stops after level 1                                                    | counterexample | sat      | sat    | PASS   |
+| graph/bfs+pr               | PageRank accepts exactly damping in [0,1), tol>0, max_iter>0                                       | proof          | unsat    | unsat  | PASS   |
+| graph/bfs+pr               | historical 410385f: damping=1 accepted without validation                                          | counterexample | sat      | sat    | PASS   |
+| graph/bfs+pr               | PageRank runs at most max_iterations updates                                                       | proof          | unsat    | unsat  | PASS   |
+| graph/bfs+pr               | historical 2befaba: delta against itself converged in one iteration                                | counterexample | sat      | sat    | PASS   |
+| graph/bfs+pr               | a zero-vertex PageRank returns an empty result without iterating                                   | witness        | sat      | sat    | PASS   |
+| graph/bfs+pr               | historical 7cb28e6: rank_at accepted the out-of-range index                                        | counterexample | sat      | sat    | PASS   |
+| graph/bfs+pr               | top_k clamps the request to the result size                                                        | proof          | unsat    | unsat  | PASS   |
+| comm/recovery              | circuit failure count stays non-negative and open time is valid                                    | proof          | unsat    | unsat  | PASS   |
+| comm/recovery              | reset closes the circuit and clears failures                                                       | proof          | unsat    | unsat  | PASS   |
+| comm/recovery              | window expiry closes the circuit and clears failures                                               | proof          | unsat    | unsat  | PASS   |
+| comm/recovery              | five consecutive failures open the circuit                                                         | witness        | sat      | sat    | PASS   |
+| comm/recovery              | an open circuit expires after the 60s window                                                       | witness        | sat      | sat    | PASS   |
+| comm/recovery              | current retry delay never exceeds max_delay (Real arithmetic)                                      | arithmetic     | unsat    | unsat  | PASS   |
+| comm/recovery              | current retry delay is never negative (Real arithmetic)                                            | arithmetic     | unsat    | unsat  | PASS   |
+| comm/recovery              | InvalidArgument and InternalError are permanent                                                    | proof          | unsat    | unsat  | PASS   |
+| comm/recovery              | permanent errors are never retried                                                                 | proof          | unsat    | unsat  | PASS   |
+| comm/recovery              | network errors are transient and recoverable                                                       | proof          | unsat    | unsat  | PASS   |
+| comm/recovery              | timeout severity depends on the intermittent detail                                                | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec      | graph/exec handle-count bookkeeping is consistent (abstraction)                                    | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec      | end_capture clears instantiated together with exec                                                 | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec      | parameter slots stay within MAX_PARAMS                                                             | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec      | update_param grows the slot vector exactly to index+1                                              | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec      | reset clears flags/params and recreates the graph                                                  | proof          | unsat    | unsat  | PASS   |
+| production/graph-exec      | historical pre-f37d3cc: recapture leaves a launchable instantiated flag                            | counterexample | sat      | sat    | PASS   |
+| production/graph-exec      | historical 43e730d: end_capture leaks the previous graph                                           | counterexample | sat      | sat    | PASS   |
+| production/graph-exec      | historical bc63bda: update_param(64) grows past MAX_PARAMS                                         | counterexample | sat      | sat    | PASS   |
+| production/graph-exec      | capture/instantiate/launch/reset/destruct lifecycle witness                                        | witness        | sat      | sat    | PASS   |
+| production/graph-exec      | sanity: old capture end leaks a graph                                                              | sanity         | sat      | sat    | PASS   |
+| production/graph-exec      | sanity: historical recapture state breaks the end-capture invariant                                | sanity         | sat      | sat    | PASS   |
+| production/graph-exec      | sanity: old parameter path breaks MAX_PARAMS                                                       | sanity         | sat      | sat    | PASS   |
+| memory/defrag              | defrag is a no-op while any allocation is live                                                     | proof          | unsat    | unsat  | PASS   |
+| memory/defrag              | historical eb4937c: offset>0 loop never reclaimed                                                  | counterexample | sat      | sat    | PASS   |
+| memory/defrag              | shrunk block size equals high_water used bytes                                                     | proof          | unsat    | unsat  | PASS   |
+| memory/defrag              | total_available is recomputed from shrunken block sizes                                            | proof          | unsat    | unsat  | PASS   |
+| mesh/lifecycle             | first initialize sets initialized and count                                                        | witness        | sat      | sat    | PASS   |
+| mesh/lifecycle             | initialize is idempotent (runs at most once)                                                       | proof          | unsat    | unsat  | PASS   |
+| mesh/lifecycle             | initialized device count is at least one                                                           | proof          | unsat    | unsat  | PASS   |
+| mesh/lifecycle             | repeated initialize does not rebuild counts                                                        | proof          | unsat    | unsat  | PASS   |
+| memory_error               | telemetry counts conserve total = critical + recoverable                                           | proof          | unsat    | unsat  | PASS   |
+| memory_error               | at most one error callback is registered                                                           | proof          | unsat    | unsat  | PASS   |
+| memory_error               | reset_telemetry clears all error counters                                                          | proof          | unsat    | unsat  | PASS   |
+| memory_error               | telemetry witness: critical+warning and callback replace/unregister                                | witness        | sat      | sat    | PASS   |
+| memory_error               | health thresholds accept exactly 0 <= warning < critical <= 1                                      | proof          | unsat    | unsat  | PASS   |
+| memory_error               | historical f41524d: inverted/zero thresholds were accepted                                         | counterexample | sat      | sat    | PASS   |
+| memory_error               | health check interval must be positive                                                             | proof          | unsat    | unsat  | PASS   |
+| memory_error               | historical f41524d: zero check interval was accepted                                               | counterexample | sat      | sat    | PASS   |
+| memory_error               | unmeasured device is not healthy                                                                   | proof          | unsat    | unsat  | PASS   |
+| memory_error               | historical 4bae3e2: unmeasured device reported healthy                                             | counterexample | sat      | sat    | PASS   |
+| memory_opt/accum           | constructor throw path: max_steps=0 sets error and constructs no object                            | witness        | sat      | sat    | PASS   |
+| memory_opt/accum           | every add increments count and adds its value to the sum                                           | proof          | unsat    | unsat  | PASS   |
+| memory_opt/accum           | changing step does not reset the accumulated sum                                                   | proof          | unsat    | unsat  | PASS   |
+| memory_opt/accum           | reset clears step/count/sum/has_gradients                                                          | proof          | unsat    | unsat  | PASS   |
+| memory_opt/accum           | historical: step-change reset kept only the last gradient                                          | counterexample | sat      | sat    | PASS   |
+| memory_opt/accum           | readiness witness: two adds at max_steps=2 are ready                                               | witness        | sat      | sat    | PASS   |
+| memory_opt/compression     | copy writes exactly input bytes and updates cumulative original bytes                              | proof          | unsat    | unsat  | PASS   |
+| memory_opt/compression     | codec writes its reported size and updates cumulative original bytes                               | proof          | unsat    | unsat  | PASS   |
+| memory_opt/compression     | refused compression writes nothing and still counts original bytes                                 | proof          | unsat    | unsat  | PASS   |
+| memory_opt/compression     | ratio witness: cumulative 8 original / 6 compressed = 4/3                                          | witness        | sat      | sat    | PASS   |
+| memory_opt/compression     | refusal keeps the previous ratio (source does not call record)                                     | witness        | sat      | sat    | PASS   |
+| memory/metrics             | successful sample sets used=total-available                                                        | proof          | unsat    | unsat  | PASS   |
+| memory/metrics             | successful sample computes utilization from used/total                                             | proof          | unsat    | unsat  | PASS   |
+| memory/metrics             | failed get_metrics throws and returns no snapshot                                                  | witness        | sat      | sat    | PASS   |
+| memory/health-thresholds   | invalid threshold path sets error and keeps source defaults                                        | witness        | sat      | sat    | PASS   |
+| memory/health-thresholds   | configured thresholds stay inside the warning band                                                 | proof          | unsat    | unsat  | PASS   |
+| memory/health-thresholds   | observed utilization maps to Healthy/Warning/Critical                                              | proof          | unsat    | unsat  | PASS   |
+| memory/health-thresholds   | warning witness: 0.8 maps to Warning, still healthy                                                | witness        | sat      | sat    | PASS   |
+| memory/health-thresholds   | historical pre-f41524d: inverted thresholds make Warning unreachable                               | counterexample | sat      | sat    | PASS   |
+| multinode/config           | accepted NodeConfig has positive node count and in-range ranks                                     | proof          | unsat    | unsat  | PASS   |
+| multinode/config           | historical zero local_size aborted on integer division                                             | counterexample | sat      | sat    | PASS   |
+| multinode/config           | initialization is idempotent while initialized                                                     | proof          | unsat    | unsat  | PASS   |
+| multinode/config           | failed init releases streams and stays uninitialized                                               | proof          | unsat    | unsat  | PASS   |
+| multinode/config           | reset after failure can initialize again                                                           | witness        | sat      | sat    | PASS   |
+| memory/prefetch            | prefetch clamp yields 1..prefetch_ahead_blocks                                                     | proof          | unsat    | unsat  | PASS   |
+| memory/prefetch            | model-level: duplicate prefetch ids are not coalesced                                              | counterexample | sat      | sat    | PASS   |
+| memory/prefetch            | sync removes every queued prefetch                                                                 | proof          | unsat    | unsat  | PASS   |
+| memory/prefetch            | async eviction triggers below a 10% free ratio                                                     | proof          | unsat    | unsat  | PASS   |
+| mesh/device                | peer matrix has exactly n x n entries                                                              | proof          | unsat    | unsat  | PASS   |
+| mesh/device                | valid devices can access themselves                                                                | proof          | unsat    | unsat  | PASS   |
+| mesh/device                | out-of-range peer queries are false                                                                | proof          | unsat    | unsat  | PASS   |
+| mesh/device                | single-device mesh is 1x1 with self access                                                         | proof          | unsat    | unsat  | PASS   |
+| mesh/device                | empty mesh has no peer entries                                                                     | proof          | unsat    | unsat  | PASS   |
+| tools/timeline             | active/event counts never go negative                                                              | proof          | unsat    | unsat  | PASS   |
+| tools/timeline             | each paired begin/end records exactly one event                                                    | proof          | unsat    | unsat  | PASS   |
+| tools/timeline             | clear resets active and event counts                                                               | proof          | unsat    | unsat  | PASS   |
+| tools/timeline             | nested events pair down to one recorded event each                                                 | witness        | sat      | sat    | PASS   |
+| optimizer                  | moment capacity never shrinks; copy_to uses the exact capacity                                     | proof          | unsat    | unsat  | PASS   |
+| optimizer                  | step rejects 0/negative and grows capacity to n                                                    | proof          | unsat    | unsat  | PASS   |
+| optimizer                  | historical d8a6e29: step 0 was accepted and wrote NaN                                              | counterexample | sat      | sat    | PASS   |
+| optimizer                  | AdamW bias factor 1-beta^step is in (0,1] for steps 1..5                                           | proof          | unsat    | unsat  | PASS   |
+| optimizer                  | historical a56a31d: double bias correction shrinks the step twice                                  | counterexample | sat      | sat    | PASS   |
+| optimizer                  | a partial moment restore below capacity is rejected                                                | proof          | unsat    | unsat  | PASS   |
+| optimizer                  | historical stale-tail restore: n < capacity would leave a stale tail                               | counterexample | sat      | sat    | PASS   |
+| optimizer                  | resume must continue the optimizer step at K+1                                                     | proof          | unsat    | unsat  | PASS   |
+| optimizer                  | historical wrong resume: continuing at K repeats the last step                                     | counterexample | sat      | sat    | PASS   |
+| optimizer                  | moment witness: step grows, copy exact, zero-size reset, larger grow                               | witness        | sat      | sat    | PASS   |
+| observability/stats        | kernel stats: min <= avg <= max and total = avg * invocations                                      | proof          | unsat    | unsat  | PASS   |
+| observability/stats        | kernel stats witness: zero duration then 10us                                                      | witness        | sat      | sat    | PASS   |
+| observability/stats        | historical 729129b/1ca9c00: unknown/untimed kernel leaked DBL_MAX                                  | counterexample | sat      | sat    | PASS   |
+| observability/stats        | an untimed launch-only entry has no duration                                                       | proof          | unsat    | unsat  | PASS   |
+| observability/stats        | non-zero transfer duration gives a non-negative GB/s rate                                          | proof          | unsat    | unsat  | PASS   |
+| observability/stats        | model-level: zero elapsed gives a non-finite bandwidth                                             | counterexample | sat      | sat    | PASS   |
+| observability/stats        | DDR double-pumping factor doubles the theoretical peak                                             | proof          | unsat    | unsat  | PASS   |
+| observability/stats        | historical cb4b7d1: omitting the DDR factor halved peak bandwidth                                  | counterexample | sat      | sat    | PASS   |
+| observability/stats        | directional peak estimates are non-negative and d2d >= h2d                                         | proof          | unsat    | unsat  | PASS   |
+| distributed/ring           | empty shard has zero blocks; non-empty shard at least one                                          | proof          | unsat    | unsat  | PASS   |
+| distributed/ring           | block grid covers every local query row                                                            | proof          | unsat    | unsat  | PASS   |
+| distributed/ring           | historical 9f3506e: empty-shard init launched a zero grid                                          | counterexample | sat      | sat    | PASS   |
+| distributed/ring           | query/key/value sizes divide exactly into local rows                                               | proof          | unsat    | unsat  | PASS   |
+| distributed/ring           | three ring steps send twice and finalize once                                                      | proof          | unsat    | unsat  | PASS   |
+| distributed/ring           | ring witness: 3 blocks, 2 sends, 1 finalize                                                        | witness        | sat      | sat    | PASS   |
+| distributed/ring           | finalize does not divide by a zero normalizer                                                      | proof          | unsat    | unsat  | PASS   |
+| distributed/ring           | historical 9f3506e: zero normalizer produced NaN                                                   | counterexample | sat      | sat    | PASS   |
+| production/health          | model-level: inject_once arms every subsequent call, not one                                       | counterexample | sat      | sat    | PASS   |
+| production/health          | model-level: random probability outside [0,1] is unvalidated                                       | counterexample | sat      | sat    | PASS   |
+| production/health          | disabled injector never fires                                                                      | proof          | unsat    | unsat  | PASS   |
+| production/health          | reset clears counts and re-enables injection                                                       | proof          | unsat    | unsat  | PASS   |
+| production/health          | health snapshot used = total - free                                                                | proof          | unsat    | unsat  | PASS   |
+| production/health          | historical 1a01e81: used reported free memory                                                      | counterexample | sat      | sat    | PASS   |
+| production/health          | error count increments and reset returns to zero                                                   | proof          | unsat    | unsat  | PASS   |
+| production/health          | memory-pressure CAS never exceeds its limit                                                        | proof          | unsat    | unsat  | PASS   |
+| async/pinned               | pinned object is either live with size>0 or empty with size 0                                      | proof          | unsat    | unsat  | PASS   |
+| async/pinned               | failed reset leaves the object empty (no stale handle)                                             | witness        | sat      | sat    | PASS   |
+| async/pinned               | release transfers ownership and empties the wrapper                                                | witness        | sat      | sat    | PASS   |
 
 ## Limitations
 
@@ -1714,11 +1706,14 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   any free slot rather than the exact LIFO `free_indices_.back()`. The real
   `cudaMemcpyAsync`/event path is not modelled -- the model checks the length
   guard that protects the slot, not device memory.
-- **StreamingCache scope.** The queue is a counter; eviction tracks free/
-  allocated blocks, not sequence identities or importance ordering, and a fixed
-  eviction can overshoot the request because whole sequences are freed. The 10%
-  threshold is modelled as `10*free < total` for integer block counts; negative
-  `num_tokens_ahead` and the exact float rounding are not modelled.
+- **StreamingCache scope.** The queue is a counter and its
+  `requests/completed/pending` identities are **model ghost counters**, not
+  members of the source class. Eviction tracks free/allocated blocks, not
+  sequence identities or importance ordering, and fixed eviction can overshoot
+  because whole sequences are freed. The old weighted branch is an abstract
+  one-sequence replay (`freed_blocks`), not the full old queue. The 10% threshold
+  is `10*free < total` for integer counts; negative `num_tokens_ahead` and exact
+  float rounding are not modelled.
 - **No reset API.** None of `Scheduler`, `BlockManager` or
   `StreamingCacheManager` exposes a `reset()`. The models prove the equivalent
   empty/all-freed recovery instead (counters zero, KV and slot pools restored,
@@ -1731,10 +1726,17 @@ the runtime. Read every proof as "within the bound and the abstraction below".
   and signaling/quiet NaN payload distinctions are not modelled. The historical
   E5M2 probe output is pre-`a9999f2` and was not rebuilt against current
   headers; it makes no current-source claim.
-- **INT8 scope.** The model uses the quantization ratio and exact
-  `Real`/`Int` arithmetic; it assumes `scale > 0` (the calibrator's contract) and
-  does not model zero/negative scales, float last-bit rounding at a tie,
-  `__float2int_rn` overflow behavior, or the histogram/percentile calibrator.
+- **Retry/checkpoint/FFT scope.** Retry has no liveness claim and no historical
+  backoff replay; its delay rows are arithmetic. Checkpoint is a byte-offset
+  decoder transition system, not serialized bytes/SHA-256/C++ map moves. FFT
+  plan creation/launch are branch abstractions, not cuFFT execution; `size_t`
+  overflow is a documented limitation, not a proof.
+- **INT8 scope.** The rows are **arithmetic/formula constraints**, not proofs
+  about the compiled CUDA kernel. The model uses the quantization ratio and
+  exact `Real`/`Int` arithmetic; it assumes `scale > 0` (the calibrator's
+  contract) and does not model zero/negative scales, float last-bit rounding at
+  a tie, `__float2int_rn` overflow behavior, or the histogram/percentile
+  calibrator.
   The calibrated kernel's `[min,max] -> [-127,127]` mapping is documented but
   only its inverse error bound is checked in the shared `QuantizationParams`
   path.
@@ -1820,14 +1822,14 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/pool_lifecycle.py`      | `MemoryPool` defragment/clear/release/destructor lifecycle and move ownership models                                                   |
 | `formal/ownership.py`           | `Buffer<T>` resize/move/release and `unique_ptr<T>` move/release/reset ownership models                                                |
 | `formal/fp8.py`                 | FP8 E4M3/E5M2 decode and branch-level encode models, special values and historical carries                                             |
-| `formal/int8_quant.py`          | INT8 round/clamp/dequantize arithmetic and the old asymmetric inverse                                                                  |
+| `formal/int8_quant.py`          | INT8 round/clamp/dequantize formula checks (arithmetic category, no kernel/history replay)                                             |
 | `probes/fp8_probe.cpp`          | host probe that reproduces the E5M2 subnormal findings with the real header                                                            |
 | `formal/pipeline.py`            | PipelineScheduler bubble/coverage, ActivationBuffer and StageBalance models                                                            |
 | `formal/nccl_topology.py`       | collective/NIC selection, communicator counts and NcclGroupHandle depth                                                                |
 | `formal/timeline.py`            | TimelineExporter begin/end/export and clear/reset model                                                                                |
 | `formal/calibrator.py`          | MinMax/Histogram/MSE/PerChannel scale, zero-point and shape invariants                                                                 |
 | `formal/autotuner.py`           | Autotuner best/min search, cache consistency and malformed-cache history                                                               |
-| `formal/checkpoint.py`          | checkpoint manifest/payload bounds, checksums and transactional load                                                                   |
+| `formal/checkpoint.py`          | byte-offset checkpoint decoder transitions (prefix, tensor-bounds, checksum)                                                           |
 | `formal/graph.py`               | BFS path frontier/level invariants and PageRank options/iteration bounds                                                               |
 | `formal/comm_recovery.py`       | comm circuit breaker, retry-delay bounds and error classification                                                                      |
 | `formal/graph_executor.py`      | production GraphExecutor ownership, recapture/launch refusal and parameter slots                                                       |
@@ -1835,7 +1837,7 @@ the runtime. Read every proof as "within the bound and the abstraction below".
 | `formal/optimizer.py`           | AdamW step/bias correction and moment checkpoint state                                                                                 |
 | `formal/observability.py`       | bandwidth/kernel-stat accounting                                                                                                       |
 | `formal/ring_attention.py`      | ring-attention block/step/shard arithmetic                                                                                             |
-| `formal/fft_activation.py`      | FFT plan type/size mapping and FP8 activation launch arithmetic                                                                        |
+| `formal/fft_activation.py`      | FFT plan-creation transition and FP8 activation launch transition                                                                      |
 | `formal/memory_defrag_mesh.py`  | MemoryPool defrag accounting and DeviceMesh init lifecycle                                                                             |
 | `formal/mesh_timeline.py`       | DeviceMesh peer matrix and TimelineVisualizer event pairing                                                                            |
 | `formal/nccl_importance.py`     | importance-ordered eviction and NcclContext lifecycle                                                                                  |

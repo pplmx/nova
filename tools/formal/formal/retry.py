@@ -202,18 +202,6 @@ def _inv_loop_ranking_decreases(state: State, _step: int) -> z3.BoolRef:
     )
 
 
-def _no_stuck_running_state(state: State, _step: int) -> z3.BoolRef:
-    attempt_enabled = z3.And(
-        state["phase"] == PHASE_RUNNING,
-        state["attempts"] < state["max_attempts"],
-    )
-    circuit_check_enabled = state["phase"] == PHASE_RUNNING
-    return z3.And(
-        state["phase"] == PHASE_RUNNING,
-        z3.Not(z3.Or(attempt_enabled, circuit_check_enabled)),
-    )
-
-
 def _inv_jitter_upper_bound(state: State, _step: int) -> z3.BoolRef:
     return z3.Implies(
         state["last"] == LAST_ATTEMPT_RETRY,
@@ -443,7 +431,6 @@ def checks() -> list[Check]:
     fixed_path = symbolic_path(build_bound_system("fixed"), PROOF_DEPTH)
     mutant_path = symbolic_path(build_bound_system("off_by_one"), PROOF_DEPTH)
     delay_path = symbolic_path(build_delay_system(), PROOF_DEPTH)
-    stuck_path = symbolic_path(build_bound_system("fixed"), PROOF_DEPTH, require_enabled=False)
 
     results.append(
         run_check(
@@ -509,17 +496,6 @@ def checks() -> list[Check]:
             expected="unsat",
             query=negated_invariant(fixed_path, _inv_loop_ranking_decreases),
             detail="ranking measure max_attempts - attempts strictly decreases per retry",
-        )
-    )
-    results.append(
-        run_check(
-            stuck_path,
-            component=DESCRIPTION,
-            name="no reachable running state has no enabled loop step",
-            kind="reachability",
-            expected="unsat",
-            query=reachable(stuck_path, _no_stuck_running_state),
-            detail="while RUNNING, attempt/circuit actions are enabled",
         )
     )
 
@@ -689,41 +665,6 @@ def checks() -> list[Check]:
             ),
             detail="full_jitter() draws from [0, delay], so a later sleep can be shorter",
             display=delay_display,
-        )
-    )
-
-    # Known historical edge: pre-fix calculate_backoff(0) divided the base delay.
-    base_ms = z3.RealVal(100)
-    pre_fix_delay = base_ms * (z3.RealVal(2) ** -1)
-    result = solver_check(
-        (
-            pre_fix_delay == z3.RealVal(50),
-            pre_fix_delay < base_ms,
-            z3.ToInt(pre_fix_delay) == 50,
-        )
-    )
-    results.append(
-        Check(
-            component=DESCRIPTION,
-            name="known historical bug: calculate_backoff(0) returned 50 ms",
-            kind="counterexample",
-            expected="sat",
-            detail="retry.hpp:244-253 documents attempt 0 returning half the base delay",
-            verdict=result,
-            evidence="attempt=0, base=100ms, multiplier=2 -> 50ms, below the base delay"
-            if result.status == "sat"
-            else "",
-        )
-    )
-    # Fixed function rejects attempt < 1 before computing a delay.
-    attempt = z3.Int("attempt")
-    results.append(
-        _arithmetic_check(
-            name="fixed calculate_backoff rejects attempt < 1",
-            kind="proof",
-            expected="unsat",
-            constraints=(attempt == 0, attempt >= 1),
-            detail="retry.hpp:251-253 throws std::invalid_argument",
         )
     )
 

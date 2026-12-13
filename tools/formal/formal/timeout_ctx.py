@@ -588,7 +588,7 @@ def checks() -> list[Check]:
         run_check(
             op_path,
             component=DESCRIPTION,
-            name="start sets deadline and reports the requested timeout",
+            name="start (timeout >= 0) sets deadline and reports the requested timeout",
             kind="proof",
             expected="unsat",
             query=negated_invariant(op_path, _op_start_exact),

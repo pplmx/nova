@@ -66,7 +66,7 @@ class Check:
 
     component: str
     name: str
-    kind: Literal["proof", "counterexample", "sanity", "reachability", "witness"]
+    kind: Literal["proof", "counterexample", "sanity", "reachability", "witness", "arithmetic"]
     expected: Literal["sat", "unsat"]
     detail: str
     verdict: Verdict
@@ -379,7 +379,7 @@ def run_check(
     *,
     component: str,
     name: str,
-    kind: Literal["proof", "counterexample", "sanity", "reachability", "witness"],
+    kind: Literal["proof", "counterexample", "sanity", "reachability", "witness", "arithmetic"],
     expected: Literal["sat", "unsat"],
     query: z3.BoolRef | None,
     detail: str = "",

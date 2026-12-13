@@ -195,6 +195,7 @@ def _summary(checks: Sequence[Check]) -> int:
     known = [check for check in checks if check.kind == "counterexample"]
     sanity = [check for check in checks if check.kind == "sanity"]
     witnesses = [check for check in checks if check.kind in ("witness", "reachability")]
+    arithmetic = [check for check in checks if check.kind == "arithmetic"]
     passed_proofs = [check for check in proofs if check.passed]
     passed_sanity = [check for check in sanity if check.passed]
 
@@ -203,6 +204,7 @@ def _summary(checks: Sequence[Check]) -> int:
     print(f"bounded proofs (UNSAT expected):        {len(passed_proofs)}/{len(proofs)} passed")
     print(f"known counterexamples reproduced (SAT): {sum(c.passed for c in known)}/{len(known)}")
     print(f"reachability / witness checks:          {sum(c.passed for c in witnesses)}/{len(witnesses)}")
+    print(f"arithmetic/formula constraints:         {sum(c.passed for c in arithmetic)}/{len(arithmetic)}")
     print(f"harness sanity mutants reported SAT:    {len(passed_sanity)}/{len(sanity)}")
     print(f"total checks:                           {total - len(failed)}/{total} passed")
 

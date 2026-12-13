@@ -21,49 +21,49 @@ The first command finds 540 definitions (513 unique file+name candidates); the s
 | not modelled                                         | 352   | no bounded model; concrete reason in table                                                 |
 | total candidates                                     | 513   | unique file+name class/struct definitions                                                  |
 
-**Formal check totals:** 35 modules, **465/465 checks** — 273 bounded proofs, 83 known counterexamples, 76 witnesses/reachability checks, 33 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
+**Formal check totals:** 35 modules, **446/446 checks** — 251 bounded proofs, 73 known counterexamples, 80 witnesses/reachability checks, 9 arithmetic/formula constraints, 33 sanity mutants. The per-module rows below sum to those totals (witnesses+reachability are grouped as the harness reports them).
 
 **Proofs are not universal.** Bounded depths, fixed graph/rank sizes and arithmetic abstractions are stated in each module docstring and in `README.md` limits; nothing here proves all possible invariants of a class.
 
 ## Per-module counts (from `verify.py`)
 
-| module                | file                            | total | proofs | counterexamples | witnesses+reachability | sanity |
-| --------------------- | ------------------------------- | ----- | ------ | --------------- | ---------------------- | ------ |
-| `preemption`          | `formal/preemption.py`          | 15    | 9      | 3               | 1                      | 2      |
-| `retry`               | `formal/retry.py`               | 18    | 11     | 2               | 4                      | 1      |
-| `timeout_ctx`         | `formal/timeout_ctx.py`         | 26    | 16     | 2               | 6                      | 2      |
-| `memory_pool`         | `formal/memory_pool.py`         | 17    | 11     | 2               | 2                      | 2      |
-| `nccl_importance`     | `formal/nccl_importance.py`     | 8     | 8      | 0               | 0                      | 0      |
-| `kv_cache`            | `formal/kv_cache.py`            | 27    | 17     | 3               | 4                      | 3      |
-| `inference_scheduler` | `formal/inference_scheduler.py` | 22    | 15     | 2               | 3                      | 2      |
-| `inference_block`     | `formal/inference_block.py`     | 15    | 8      | 2               | 3                      | 2      |
-| `streaming_cache`     | `formal/streaming_cache.py`     | 11    | 6      | 1               | 3                      | 1      |
-| `pool_lifecycle`      | `formal/pool_lifecycle.py`      | 29    | 12     | 4               | 7                      | 6      |
-| `ownership`           | `formal/ownership.py`           | 27    | 15     | 1               | 6                      | 5      |
-| `fft_activation`      | `formal/fft_activation.py`      | 12    | 8      | 4               | 0                      | 0      |
-| `fp8`                 | `formal/fp8.py`                 | 11    | 7      | 3               | 0                      | 1      |
-| `int8_quant`          | `formal/int8_quant.py`          | 9     | 7      | 1               | 1                      | 0      |
-| `pipeline`            | `formal/pipeline.py`            | 13    | 6      | 5               | 2                      | 0      |
-| `nccl_topology`       | `formal/nccl_topology.py`       | 17    | 10     | 4               | 2                      | 1      |
-| `timeline`            | `formal/timeline.py`            | 12    | 5      | 2               | 3                      | 2      |
-| `calibrator`          | `formal/calibrator.py`          | 11    | 6      | 5               | 0                      | 0      |
-| `autotuner`           | `formal/autotuner.py`           | 10    | 3      | 3               | 4                      | 0      |
-| `beam_sampling`       | `formal/beam_sampling.py`       | 8     | 6      | 2               | 0                      | 0      |
-| `checkpoint`          | `formal/checkpoint.py`          | 12    | 6      | 3               | 3                      | 0      |
-| `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0      |
-| `graph`               | `formal/graph.py`               | 11    | 5      | 4               | 2                      | 0      |
-| `comm_recovery`       | `formal/comm_recovery.py`       | 12    | 9      | 1               | 2                      | 0      |
-| `graph_executor`      | `formal/graph_executor.py`      | 12    | 5      | 3               | 1                      | 3      |
-| `memory_defrag_mesh`  | `formal/memory_defrag_mesh.py`  | 8     | 6      | 1               | 1                      | 0      |
-| `memory_error`        | `formal/memory_error.py`        | 10    | 6      | 3               | 1                      | 0      |
-| `memory_opt`          | `formal/memory_opt.py`          | 11    | 6      | 1               | 4                      | 0      |
-| `metrics_health`      | `formal/metrics_health.py`      | 8     | 4      | 1               | 3                      | 0      |
-| `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0      |
-| `mesh_timeline`       | `formal/mesh_timeline.py`       | 9     | 8      | 0               | 1                      | 0      |
-| `optimizer`           | `formal/optimizer.py`           | 10    | 5      | 4               | 1                      | 0      |
-| `observability`       | `formal/observability.py`       | 9     | 5      | 3               | 1                      | 0      |
-| `ring_attention`      | `formal/ring_attention.py`      | 8     | 5      | 2               | 1                      | 0      |
-| `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2                      | 0      |
+| module                | file                            | total | proofs | counterexamples | witnesses+reachability | arithmetic | sanity |
+| --------------------- | ------------------------------- | ----- | ------ | --------------- | ---------------------- | ---------- | ------ |
+| `preemption`          | `formal/preemption.py`          | 15    | 9      | 3               | 1                      | 0          | 2      |
+| `retry`               | `formal/retry.py`               | 15    | 10     | 1               | 3                      | 0          | 1      |
+| `timeout_ctx`         | `formal/timeout_ctx.py`         | 26    | 16     | 2               | 6                      | 0          | 2      |
+| `memory_pool`         | `formal/memory_pool.py`         | 17    | 11     | 2               | 2                      | 0          | 2      |
+| `nccl_importance`     | `formal/nccl_importance.py`     | 8     | 8      | 0               | 0                      | 0          | 0      |
+| `kv_cache`            | `formal/kv_cache.py`            | 27    | 17     | 3               | 4                      | 0          | 3      |
+| `inference_scheduler` | `formal/inference_scheduler.py` | 22    | 15     | 2               | 3                      | 0          | 2      |
+| `inference_block`     | `formal/inference_block.py`     | 15    | 8      | 2               | 3                      | 0          | 2      |
+| `streaming_cache`     | `formal/streaming_cache.py`     | 12    | 6      | 1               | 4                      | 0          | 1      |
+| `pool_lifecycle`      | `formal/pool_lifecycle.py`      | 29    | 12     | 4               | 7                      | 0          | 6      |
+| `ownership`           | `formal/ownership.py`           | 27    | 15     | 1               | 6                      | 0          | 5      |
+| `fft_activation`      | `formal/fft_activation.py`      | 4     | 1      | 0               | 3                      | 0          | 0      |
+| `fp8`                 | `formal/fp8.py`                 | 11    | 7      | 3               | 0                      | 0          | 1      |
+| `int8_quant`          | `formal/int8_quant.py`          | 8     | 0      | 0               | 1                      | 7          | 0      |
+| `pipeline`            | `formal/pipeline.py`            | 13    | 6      | 5               | 2                      | 0          | 0      |
+| `nccl_topology`       | `formal/nccl_topology.py`       | 17    | 10     | 4               | 2                      | 0          | 1      |
+| `timeline`            | `formal/timeline.py`            | 12    | 5      | 2               | 3                      | 0          | 2      |
+| `calibrator`          | `formal/calibrator.py`          | 11    | 6      | 5               | 0                      | 0          | 0      |
+| `autotuner`           | `formal/autotuner.py`           | 10    | 3      | 3               | 4                      | 0          | 0      |
+| `beam_sampling`       | `formal/beam_sampling.py`       | 8     | 6      | 2               | 0                      | 0          | 0      |
+| `checkpoint`          | `formal/checkpoint.py`          | 5     | 1      | 0               | 4                      | 0          | 0      |
+| `cublas_priority`     | `formal/cublas_priority.py`     | 7     | 5      | 1               | 1                      | 0          | 0      |
+| `graph`               | `formal/graph.py`               | 11    | 5      | 4               | 2                      | 0          | 0      |
+| `comm_recovery`       | `formal/comm_recovery.py`       | 11    | 7      | 0               | 2                      | 2          | 0      |
+| `graph_executor`      | `formal/graph_executor.py`      | 12    | 5      | 3               | 1                      | 0          | 3      |
+| `memory_defrag_mesh`  | `formal/memory_defrag_mesh.py`  | 8     | 6      | 1               | 1                      | 0          | 0      |
+| `memory_error`        | `formal/memory_error.py`        | 10    | 6      | 3               | 1                      | 0          | 0      |
+| `memory_opt`          | `formal/memory_opt.py`          | 11    | 6      | 1               | 4                      | 0          | 0      |
+| `metrics_health`      | `formal/metrics_health.py`      | 8     | 4      | 1               | 3                      | 0          | 0      |
+| `multinode_cache`     | `formal/multinode_cache.py`     | 9     | 6      | 2               | 1                      | 0          | 0      |
+| `mesh_timeline`       | `formal/mesh_timeline.py`       | 9     | 8      | 0               | 1                      | 0          | 0      |
+| `optimizer`           | `formal/optimizer.py`           | 10    | 5      | 4               | 1                      | 0          | 0      |
+| `observability`       | `formal/observability.py`       | 9     | 5      | 3               | 1                      | 0          | 0      |
+| `ring_attention`      | `formal/ring_attention.py`      | 8     | 5      | 2               | 1                      | 0          | 0      |
+| `production_async`    | `formal/production_async.py`    | 11    | 6      | 3               | 2                      | 0          | 0      |
 
 ## Singleton declarations
 
@@ -671,6 +671,18 @@ The independent audit in `AUDIT.md` found these model-level issues; all are addr
 - pipeline: ActivationBuffer has allocation-success and pong-failure transitions; the old_leak failure is a transition, not an initial state.
 - fp8: docstring/README describe current E5M2 branches; unmodelled E4M3 carry/subnormal encoder history is no longer claimed.
 - README/COVERAGE counts regenerated to 465/273/83/76/33.
+
+## Round 29 AUDIT_2 remediation
+
+High-risk fake-proof rows were removed or rewritten:
+
+- retry: vacuous liveness row removed; literal `calculate_backoff(0)`/rejection rows removed; no liveness claim.
+- checkpoint: arithmetic/definitional rows and literal history replaced by a byte-offset decoder transition system (5 checks: one bounds proof, four error/empty witnesses).
+- fft_activation: tautological mapping/zero/alpha rows replaced by plan-creation and launch transitions (4 checks); unbounded-Int overflow row removed and documented as a limitation.
+- streaming_cache: old weighted branch now frees `freed_blocks`, not the whole pool; queue identities are labelled abstract ghost bookkeeping; weighted witness added.
+- timeout/ownership: negative timeout, cancellation, empty release, count-0 constructor and reset-from-live/arbitrary-pointer paths are explicit README limitations; qualifying proof names added.
+- comm_recovery/int8_quant: historical literal rows removed; comm delay and INT8 formula rows are classified as arithmetic constraints, not source proofs.
+- Counts regenerated: 446 checks, 251 proofs, 73 counterexamples, 80 witnesses/reachability, 9 arithmetic constraints, 33 sanity.
 
 ## Highest-value next candidates
 

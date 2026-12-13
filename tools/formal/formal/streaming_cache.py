@@ -28,6 +28,10 @@ evicted, so the model allows any increase between ``n`` and ``total - free``; th
 is the guarantee the code's caller can rely on.  The old path is represented by
 "free nothing when no sequence has an explicit weight", which is the minimal
 counterexample from commit ``c37dbdd``.
+
+The queue counters ``requests/completed/pending`` are model ghost state, not
+members of the source class (which only keeps ``pending_prefetch_``); they are
+labelled abstract-queue bookkeeping and are not a source-queue proof.
 """
 
 from __future__ import annotations
@@ -185,11 +189,16 @@ def build_eviction_system(variant: Literal["fixed", "old"] = "fixed") -> Transit
         )
 
     def evict_old(state: State, params: dict[str, Any]) -> dict[str, Any]:
-        # Old weighted path: only explicitly scored sequences are candidates;
-        # with no scored sequence the call frees nothing and returns success.
+        # Abstract old weighted path: a weighted sequence frees its own block
+        # run, not the whole pool; with no scored sequence nothing is freed.
+        freed = params["freed_blocks"]
         return successor(
             state,
-            free=z3.If(state["weighted"], state["total"], state["free"]),
+            free=z3.If(
+                state["weighted"],
+                z3.If(state["free"] + freed <= state["total"], state["free"] + freed, state["total"]),
+                state["free"],
+            ),
             last=z3.IntVal(EVICT_LAST_OLD),
             last_n=params["n"],
         )
@@ -219,8 +228,8 @@ def build_eviction_system(variant: Literal["fixed", "old"] = "fixed") -> Transit
         system.add_action(
             "evict",
             evict_old,
-            guard=lambda _state, params: params["n"] >= 0,
-            params=(("n", z3.IntSort()),),
+            guard=lambda _state, params: z3.And(params["n"] >= 0, params["freed_blocks"] >= 0),
+            params=(("n", z3.IntSort()), ("freed_blocks", z3.IntSort())),
         )
     return system
 
@@ -428,7 +437,7 @@ def checks() -> list[Check]:
     )
     old_evict_run = concrete_path(
         build_eviction_system("old"),
-        [("evict", {"n": 1})],
+        [("evict", {"n": 1, "freed_blocks": 0})],
         extra=(z3.Bool("has_weighted_sequence") == z3.BoolVal(False),),
     )
     results.append(
@@ -514,6 +523,27 @@ def checks() -> list[Check]:
                 f"total={_state_value(threshold_run, model, -1, 'total')}, "
                 f"async={_state_value(threshold_run, model, -1, 'async')}"
             ),
+        )
+    )
+    weighted_run = concrete_path(
+        build_eviction_system("old"),
+        [("allocate", {"k": 2}), ("evict", {"n": 1, "freed_blocks": 2})],
+        extra=(z3.Bool("has_weighted_sequence") == z3.BoolVal(True),),
+    )
+    results.append(
+        run_check(
+            weighted_run,
+            component=DESCRIPTION,
+            name="historical weighted branch frees the scored sequence only (abstract)",
+            kind="witness",
+            expected="sat",
+            query=z3.And(
+                weighted_run.states[-1]["free"] == 4,
+                weighted_run.states[-1]["total"] == 4,
+            ),
+            detail="old ranked sequences; model frees freed_blocks, not all total blocks",
+            display=eviction_display,
+            evidence=lambda _model: "2 allocated + 2 scored blocks -> free 4; not all 4 merely because a weight exists",
         )
     )
     return results

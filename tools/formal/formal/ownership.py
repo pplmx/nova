@@ -727,7 +727,7 @@ def buffer_checks() -> list[Check]:
         run_check(
             release_leak,
             component=DESCRIPTION_BUFFER,
-            name="release witness: an ignored release leaves the block to the caller",
+            name="release witness (non-empty): an ignored release leaves the block to the caller",
             kind="witness",
             expected="sat",
             query=z3.And(
@@ -1279,7 +1279,7 @@ def unique_checks() -> list[Check]:
         run_check(
             release_transfer,
             component=DESCRIPTION_UNIQUE,
-            name="release witness: the caller can complete the hand-off with cudaFree",
+            name="release witness (non-empty): the caller can complete the hand-off with cudaFree",
             kind="witness",
             expected="sat",
             query=z3.And(
@@ -1307,7 +1307,7 @@ def unique_checks() -> list[Check]:
         run_check(
             ignored_release,
             component=DESCRIPTION_UNIQUE,
-            name="release witness: ignoring the returned pointer leaks the block (documented in 70df2f2)",
+            name="release witness (non-empty): ignoring the returned pointer leaks the block (documented in 70df2f2)",
             kind="witness",
             expected="sat",
             query=z3.And(

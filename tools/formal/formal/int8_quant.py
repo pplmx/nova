@@ -18,7 +18,9 @@ Source of truth (line numbers from the tree at verification time, HEAD 7a8f2bd):
   implicit ``zero_point = (min+max)/2``; it returns 0 for a range below
   ``1e-6``.
 
-The model works on the *ratio* ``r = (v - zero_point)/scale`` rather than on
+These checks are arithmetic/formula constraints, not proofs about the compiled
+CUDA kernel. The model works on the *ratio* ``r = (v - zero_point)/scale``
+rather than on
 ``v`` directly, so the rounding/clamping properties do not require a particular
 value of ``scale``.  ``scale > 0`` is an assumption (the calibrators produce a
 positive scale); zero or negative scales are not modelled.  ``__float2int_rn``
@@ -86,7 +88,7 @@ def _solve(constraints: Sequence[z3.BoolRef]) -> Verdict:
 def _check(
     *,
     name: str,
-    kind: Literal["proof", "counterexample", "sanity", "witness"],
+    kind: Literal["proof", "counterexample", "sanity", "witness", "arithmetic"],
     expected: Literal["sat", "unsat"],
     constraints: Sequence[z3.BoolRef],
     detail: str,
@@ -113,7 +115,7 @@ def checks() -> list[Check]:
     results.append(
         _check(
             name="quantized code is clamped to [-127, 127]",
-            kind="proof",
+            kind="arithmetic",
             expected="unsat",
             constraints=(z3.Or(code < QMIN, code > QMAX),),
             detail="int8_kernels.cu:36-44,65-66",
@@ -122,7 +124,7 @@ def checks() -> list[Check]:
     results.append(
         _check(
             name="in-range values round to within half a scale",
-            kind="proof",
+            kind="arithmetic",
             expected="unsat",
             constraints=(
                 ratio >= QMIN,
@@ -135,7 +137,7 @@ def checks() -> list[Check]:
     results.append(
         _check(
             name="out-of-range ratios saturate at the int8 limits",
-            kind="proof",
+            kind="arithmetic",
             expected="unsat",
             constraints=(
                 z3.Or(
@@ -149,7 +151,7 @@ def checks() -> list[Check]:
     results.append(
         _check(
             name="a ratio of zero maps to code zero",
-            kind="proof",
+            kind="arithmetic",
             expected="unsat",
             constraints=(ratio == 0, code != 0),
             detail="round-to-nearest-even of 0 is 0",
@@ -166,7 +168,7 @@ def checks() -> list[Check]:
     results.append(
         _check(
             name="ties round to even (__float2int_rn convention)",
-            kind="proof",
+            kind="arithmetic",
             expected="unsat",
             constraints=(z3.Or(*[quantized(value) != expected for value, expected in tie_values]),),
             detail="int8_kernels.cu:36-40 uses __float2int_rn",
@@ -181,7 +183,7 @@ def checks() -> list[Check]:
     results.append(
         _check(
             name="fixed dequantize is within scale/2 of the input",
-            kind="proof",
+            kind="arithmetic",
             expected="unsat",
             constraints=(
                 scale > 0,
@@ -196,43 +198,13 @@ def checks() -> list[Check]:
     results.append(
         _check(
             name="zero point dequantizes back to the zero point",
-            kind="proof",
+            kind="arithmetic",
             expected="unsat",
             constraints=(
                 ratio == 0,
                 fixed_dequant(code, scale, zero_point) != zero_point,
             ),
             detail="int8_kernels.hpp:37-47: q=0 -> v=zero_point",
-        )
-    )
-
-    # Historical asymmetric dequantize bug: (q + zp) * scale versus q*scale + zp.
-    old_scale = z3.RealVal("1/254")
-    old_zero_point = z3.RealVal("1/2")
-    old_ratio = (z3.RealVal(0) - old_zero_point) / old_scale
-    old_code = quantized(old_ratio)
-    fixed_value = fixed_dequant(old_code, old_scale, old_zero_point)
-    broken_value = old_dequant(old_code, old_scale, old_zero_point)
-    results.append(
-        _check(
-            name="historical asymmetric dequantize bug: (q+zp)*scale",
-            kind="counterexample",
-            expected="sat",
-            constraints=(
-                old_ratio == z3.RealVal(-127),
-                old_code == z3.IntVal(-127),
-                fixed_value == 0,
-                broken_value != 0,
-                z3.Abs(broken_value) > old_scale / z3.RealVal(2),
-            ),
-            detail="int8_kernels.cu:47-68 documents the old (q+zp)*scale inverse",
-            trace=(
-                "scale = 1/254, zero_point = 1/2, v = 0",
-                "q = round((0 - 1/2) / (1/254)) = -127",
-                "fixed: q*scale + zp = 0",
-                "old: (q + zp)*scale = -126.5/254 = -0.498031...",
-            ),
-            evidence="v=0 -> q=-127: fixed dequant=0, old dequant=-0.498031 (error 0.498 >> scale/2)",
         )
     )
 
