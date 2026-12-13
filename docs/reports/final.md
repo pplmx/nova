@@ -154,6 +154,11 @@ graph sizes, and the README states the limits per module.
   invalid memory accesses or leaks. The only reported errors were intentional
   injected allocation failures and tests that deliberately pass invalid graph or
   capture handles. This is targeted sanitizer work, not a full-suite run.
+  `--tool initcheck` on the SpMV output-initialisation tests reports 0 errors
+  with the two output memsets in place; commenting both out reproduces 2
+  uninitialized-read errors while the tests still pass. That measured pair is
+  why the SpMV initialisation row is classified sanitizer-only rather than
+  property-covered.
 - Speedup gate: the latest full gate run measured 55.9x / 528.8x / 2013.5x; all
   above their thresholds. Earlier pinned runs measured 11.5-15.2x / 525-543x /
   2070-2095x; the spread is shared-machine baseline variance, reported in

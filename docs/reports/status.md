@@ -107,6 +107,11 @@ product regression. A one-visible-device run also fails
 MultiNodeContextTest.ValidMultiNodeConfigurationIsAccepted because that test
 requires local_size 2; that is an environment requirement, not a product bug.
 
+`compute-sanitizer --tool initcheck` on the SpMV output-initialisation tests
+reports 0 errors with the two output memsets in place and 2 uninitialized-read
+errors when both are commented out (the tests still pass); that is the measured
+basis for treating the SpMV initialisation row as sanitizer-only.
+
 Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
 109 pool/memory tests, 157 quantization tests, and 395/395 properties.
 
