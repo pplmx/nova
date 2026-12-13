@@ -17618,6 +17618,63 @@ namespace {
 #endif
     }
 
+    // 8498d33c6f: compact() built the block remap by reading back the bookkeeping vector it
+    // had already rewritten. A block that moved made std::find return end(), and
+    // end() - begin() == size() indexed one past the last element. A normal build reads the
+    // adjacent heap word and continues, which is why the fix commit calls the defect ASan-only.
+    // The observation point is a separate executable compiled with the libstdc++ debug
+    // containers, which abort on that subscript; this property execs it and requires a normal
+    // exit with status 0 and no terminating signal.
+    bool KvCompactionNeverReadsPastBookkeeping(RandomGenerator& gen) {
+        (void)gen;
+#if !defined(__linux__)
+        // The probe needs fork/exec.
+        return true;
+#elif !defined(NOVA_KV_GUARD_PROBE)
+        // A CMake build of property_fixes must provide the probe path; without it the property
+        // would pass without observing anything.
+        return false;
+#else
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            execl(NOVA_KV_GUARD_PROBE, NOVA_KV_GUARD_PROBE, static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        // The probe allocates 1 KiB and returns, so the bounded wait only guards against a hang
+        // in the driver: it reports the failure instead of blocking the suite on it.
+        int status = 0;
+        for (int waits = 0; waits < 600; ++waits) {
+            const pid_t done = waitpid(child, &status, WNOHANG);
+            if (done == child) {
+                const bool exited = WIFEXITED(status);
+                const bool signaled = WIFSIGNALED(status);
+                const int exit_code = exited ? WEXITSTATUS(status) : -1;
+                if (!exited || exit_code != 0 || signaled) {
+                    std::cout << "[PROP-KV-COMPACT-NO-OUT-OF-BOUNDS] probe exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                              << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
+                    return false;
+                }
+                return true;
+            }
+            if (done < 0) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+        std::cout << "[PROP-KV-COMPACT-NO-OUT-OF-BOUNDS] probe did not exit within 60s\n";
+        return false;
+#endif
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -18265,6 +18322,7 @@ namespace {
          PriorityStreamAcquireReportsCreateFailure,
          "74cab1746c",
          4},
+        {"PROP-KV-COMPACT-NO-OUT-OF-BOUNDS", "compaction never reads its block bookkeeping past the last entry", KvCompactionNeverReadsPastBookkeeping, "8498d33c6f", 1},
     };
 
     struct ManifestRow {

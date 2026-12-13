@@ -393,6 +393,15 @@ add_test(NAME property.priority.stream.create_failure
         $<TARGET_FILE:property_fixes>
 )
 
+# 8498d33c6f: compact() indexed its bookkeeping vector one past the end while remapping the
+# sequences. The property forks kv_allocator_guard_probe, built with the libstdc++ debug
+# containers, which abort exactly on that subscript; it requires a normal exit with status 0.
+add_test(NAME property.kv.guard
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-KV-COMPACT-NO-OUT-OF-BOUNDS
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
@@ -409,6 +418,25 @@ add_custom_target(run_property_tests
     COMMAND property_numerical $<TARGET_FILE:property_numerical> ${SEED}
     DEPENDS property_mathematical property_algorithmic property_numerical
     COMMENT "Running property tests with seed ${SEED}"
+)
+
+# 8498d33c6f's compact() out-of-bounds read is ASan-only in a normal build, so property_fixes
+# cannot observe it in-process. This separate executable runs the sequence against libstdc++'s
+# debug containers, whose operator[] asserts the subscript. It is a target of its own because
+# _GLIBCXX_DEBUG changes the container ABI and must not leak into property_fixes; the property
+# execs it and requires a clean exit.
+add_executable(kv_allocator_guard_probe
+    ${PROPERTY_TESTS_DIR}/kv_allocator_guard_probe.cpp
+)
+target_link_libraries(kv_allocator_guard_probe PRIVATE CUDA::cudart)
+target_include_directories(kv_allocator_guard_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${PROPERTY_TESTS_DIR}
+)
+target_compile_options(kv_allocator_guard_probe PRIVATE -std=c++23)
+target_compile_definitions(kv_allocator_guard_probe PRIVATE
+    _GLIBCXX_DEBUG
+    _GLIBCXX_DEBUG_PEDANTIC
 )
 
 # Properties derived from fixed defects, plus the manifest coverage gate. Built with the
@@ -431,9 +459,10 @@ target_compile_options(property_fixes PRIVATE -std=c++23)
 target_compile_definitions(property_fixes PRIVATE
     NOVA_FIX_MANIFEST_PATH="${PROPERTY_TESTS_DIR}/fix_manifest.tsv"
     NOVA_BENCHMARK_BIN="$<TARGET_FILE:nova>"
+    NOVA_KV_GUARD_PROBE="$<TARGET_FILE:kv_allocator_guard_probe>"
 )
-# That property only runs the binary, so building property_fixes must build it too.
-add_dependencies(property_fixes nova)
+# Those properties only run the binaries, so building property_fixes must build them too.
+add_dependencies(property_fixes nova kv_allocator_guard_probe)
 
 # The ownership and error-propagation properties need to make a specific CUDA allocation, event,
 # copy, synchronize or device-memory query fail; tests/cuda_alloc_injection.h provides that through
