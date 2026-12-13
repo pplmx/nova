@@ -15374,6 +15374,32 @@ namespace {
         return failed_query_is_not_reported && query_works;
     }
 
+    // 207a2b083a: MeshStreams::initialize created one stream/event per device and left the
+    // calling thread on the last device it touched, so every later allocation or kernel from
+    // that thread landed there. The caller's device must be restored.
+    bool MeshStreamsRestoresCallerDevice(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        int original = 0;
+        CUDA_CHECK(cudaGetDevice(&original));
+        CUDA_CHECK(cudaSetDevice(0));
+        auto& streams = cuda::distributed::MeshStreams::instance();
+        streams.reset();
+        streams.initialize(count);
+        int after = 0;
+        CUDA_CHECK(cudaGetDevice(&after));
+        streams.reset();
+        CUDA_CHECK(cudaSetDevice(original));
+        return after == 0;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -15884,6 +15910,7 @@ namespace {
         {"PROP-CALIBRATOR-SYNC-FAILURE-REPORT", "calibrators report a failed synchronize or histogram memset", CalibratorsReportSyncAndMemsetFailures, "39158f7ead", 12},
         {"PROP-TIMELINE-CLEAR-DESTROY-FAILURE", "clear reports a failed event destroy and keeps the handle releasable", TimelineClearReportsAFailedEventDestroy, "abcf498521", 20},
         {"PROP-BFS-SYNC-FAILURE-REPORT", "bfs reports a failed stream synchronize", BfsReportsAFailedSynchronize, "20c37f92e0", 12},
+        {"PROP-MESHSTREAMS-RESTORES-CALLER-DEVICE", "MeshStreams initialize restores the caller's device", MeshStreamsRestoresCallerDevice, "207a2b083a", 4},
         {"PROP-SSSP-SYNC-FAILURE-REPORT", "delta_stepping reports a failed synchronization", SsspReportsAFailedSynchronize, "4303fb04b6", 12},
         {"PROP-HEALTH-MONITOR-SKIPS-FAILED-QUERY",
          "the device health monitor skips a device whose memory query failed",

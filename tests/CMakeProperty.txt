@@ -42,6 +42,17 @@ target_compile_options(property_numerical PRIVATE -std=c++23)
 
 add_test(NAME property.numerical COMMAND property_numerical)
 
+# Row 207a2b08 needs at least two visible devices. The main property entry
+# re-execs with one device for the single-GPU paths; this entry runs the one
+# multi-device property with multiple devices visible and skips itself when the
+# machine has fewer than two.
+add_test(NAME property.multigpu
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-MESHSTREAMS-RESTORES-CALLER-DEVICE
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
