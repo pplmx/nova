@@ -195,6 +195,24 @@ add_test(NAME property.nccl.group
         $<TARGET_FILE:property_fixes>
 )
 
+# 9af463774a's ordering defect is invisible in the results: an all-reduce issued after
+# ncclGroupEnd() still succeeds and still produces the reduced values, so execute()'s status and
+# the buffers cannot tell it from a collective issued inside the group. The property uses the
+# wrapped NCCL group depth: it resets the seam's counters, runs one rank per visible device with a
+# GroupHandle all-reduce, requires execute() to succeed and the stream to synchronize, and then
+# requires that no all-reduce was observed at depth <= 0. The multi-GPU allowance is needed because
+# the default property entry re-execs with one visible device, and it skips itself when fewer than
+# two devices are visible. Its default path runs the probe in a forked child because NCCL
+# communicator initialization is itself a collective that can block; this filtered entry runs it
+# in-process and fails when an operation is issued outside the group, execute() reports an error or
+# the synchronize fails.
+add_test(NAME property.nccl.group.inside
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-NCCL-GROUP-COLLECTIVES-INSIDE-GROUP
+        $<TARGET_FILE:property_fixes>
+)
+
 # The checked synchronize in HierarchicalAllReduce::all_reduce also lives in a
 # NOVA_NCCL_ENABLED branch, so the default build returns true without exercising it and
 # the entry is registered unconditionally for the NCCL build. The property initializes a
@@ -436,7 +454,10 @@ add_dependencies(property_fixes nova)
 # released the cache instead of leaking it to process exit. cudaStreamCreateWithPriority is wrapped
 # here only too: PriorityStreamPool::acquire() creates through the priority variant, which the plain
 # cudaStreamCreate arm never sees, and the property that fails it needs exactly that entry point to
-# reach the unchecked return.
+# reach the unchecked return. ncclGroupStart, ncclGroupEnd and ncclAllReduce are wrapped here only
+# as well: a collective issued after ncclGroupEnd() still succeeds and still returns the reduced
+# values, so the depth at the collective call is the only way a property can observe that
+# NcclGroupHandle::execute_internal() issued its operations inside the group.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -461,6 +482,9 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=memcpy"
     "LINKER:--wrap=cublasCreate_v2"
     "LINKER:--wrap=cublasDestroy_v2"
+    "LINKER:--wrap=ncclGroupStart"
+    "LINKER:--wrap=ncclGroupEnd"
+    "LINKER:--wrap=ncclAllReduce"
 )
 add_test(NAME property_fixes COMMAND property_fixes)
 

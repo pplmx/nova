@@ -14750,6 +14750,106 @@ namespace {
 #endif
     }
 
+    // 9af463774a: execute_internal() called ncclGroupEnd() BEFORE the loop that issues the queued
+    // collectives, so the group was already closed when each all-reduce was launched and the batch
+    // degenerated into a sequence of independent calls. The order is invisible in the results: a
+    // collective issued outside a group still succeeds and still produces the reduced values, so
+    // neither execute()'s status nor a buffer comparison can tell the two orders apart (the unit
+    // test next to the class says as much). The observation therefore has to be at the API
+    // boundary: property_fixes is linked with --wrap for ncclGroupStart/ncclGroupEnd/ncclAllReduce,
+    // the two group calls maintain a per-thread depth counter, and the wrapper counts every
+    // all-reduce it sees at depth <= 0. The pre-fix order produces at least one such call; the
+    // fixed order keeps all of them between the start and end calls.
+    //
+    // The probe runs one rank per visible device and pins the rest of the contract too: execute()
+    // has to report success and the stream has to synchronize, so a failure caused by a broken
+    // communicator cannot masquerade as an ordering defect. NCCL group state is per thread, and
+    // the pre-fix enumeration can hand a collective to a group that another rank closes, so the
+    // default path runs the probe in a forked child where a hang or a fault is a failed property
+    // instead of a stuck suite.
+#if NOVA_NCCL_ENABLED
+
+    bool NcclGroupCollectivesIssuedInsideGroupProbe(RandomGenerator& gen) {
+        (void)gen;
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda::mesh::DeviceMesh& mesh = cuda::mesh::DeviceMesh::instance();
+        mesh.initialize();
+        cuda::nccl::NcclContext context;
+        context.initialize();
+        if (!context.initialized() || !context.has_nccl() || context.device_count() < 2) {
+            context.destroy();
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        const int device_count = context.device_count();
+        constexpr size_t kCount = 64;
+        std::atomic<bool> every_rank_executed {true};
+
+        // The counters only observe what happens from here on; initializing the context and the
+        // mesh above is setup, not the order under test.
+        cuda_test::reset_nccl_group_counters();
+        cuda::distributed::test::run_per_rank(device_count, [&](int device) {
+            cudaStream_t stream = nullptr;
+            CUDA_CHECK(cudaStreamCreate(&stream));
+            cuda::memory::Buffer<float> send(kCount);
+            cuda::memory::Buffer<float> recv(kCount);
+            const std::vector<float> host_send(kCount, static_cast<float>(device + 1));
+            send.copy_from(host_send.data(), kCount);
+            {
+                cuda::nccl::NcclGroupHandle group(context, stream);
+                group.add_all_reduce(send.data(), recv.data(), kCount, ncclFloat32, ncclSum);
+                if (!group.execute().ok()) {
+                    every_rank_executed.store(false, std::memory_order_release);
+                }
+            }
+            // execute() already synchronizes internally; repeating it here is the property's own
+            // requirement that the collective completed before the rank leaves.
+            const cudaError_t sync_status = cudaStreamSynchronize(stream);
+            if (sync_status != cudaSuccess) {
+                (void)cudaGetLastError();
+                every_rank_executed.store(false, std::memory_order_release);
+            }
+            (void)cudaStreamDestroy(stream);
+        });
+
+        // Read only after every rank has joined: the counter is process-global because the ranks
+        // are threads, and a rank that read it early would race the others.
+        const int outside_group = cuda_test::nccl_collectives_outside_group();
+        context.destroy();
+        (void)cudaGetLastError();
+        if (!every_rank_executed.load(std::memory_order_acquire) || outside_group != 0) {
+            std::fprintf(stderr,
+                         "[PROP-NCCL-GROUP-COLLECTIVES-INSIDE-GROUP] every rank executed ok=%d, all-reduces observed outside the group=%d\n",
+                         static_cast<int>(every_rank_executed.load(std::memory_order_acquire)),
+                         outside_group);
+            return false;
+        }
+        return true;
+    }
+
+    bool NcclGroupCollectivesIssuedInsideGroup(RandomGenerator& gen) {
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return NcclGroupCollectivesIssuedInsideGroupProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-NCCL-GROUP-COLLECTIVES-INSIDE-GROUP");
+    }
+
+#else
+
+    bool NcclGroupCollectivesIssuedInsideGroup(RandomGenerator& gen) {
+        // The start/end pair lives in execute_internal()'s NOVA_NCCL_ENABLED branch, so a build
+        // without NCCL has no group order to observe.
+        (void)gen;
+        return true;
+    }
+
+#endif
+
     // 6c5cf3d601: DistributedMatmul cached one cuBLAS handle per device and never released them,
     // so the multi-GPU path leaked the handles until process exit. Nothing in the API reports a
     // handle's liveness, and a cuBLAS handle is not a heap allocation: ASan says nothing, and
@@ -18097,6 +18197,11 @@ namespace {
          "concurrently live group handles execute their own all-reduce before execute() returns",
          NcclGroupHandlesExecuteIndependently,
          "6cd71f53fc",
+         1},
+        {"PROP-NCCL-GROUP-COLLECTIVES-INSIDE-GROUP",
+         "NcclGroupHandle issues every queued collective between ncclGroupStart and ncclGroupEnd",
+         NcclGroupCollectivesIssuedInsideGroup,
+         "9af463774a",
          1},
         {"PROP-HIERARCHICAL-ALLREDUCE-REPORTS-SYNC-FAILURE",
          "HierarchicalAllReduce reports a failed cudaStreamSynchronize",

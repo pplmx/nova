@@ -2,6 +2,9 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#if NOVA_NCCL_ENABLED
+#include <nccl.h>
+#endif
 
 #include <atomic>
 #include <new>
@@ -45,6 +48,17 @@ extern "C" cudaError_t __real_cudaStreamCreateWithPriority(cudaStream_t* stream,
 // links this translation unit too.
 extern "C" cublasStatus_t __real_cublasCreate_v2(cublasHandle_t* handle) __attribute__((weak));
 extern "C" cublasStatus_t __real_cublasDestroy_v2(cublasHandle_t handle) __attribute__((weak));
+// The NCCL group seam is in property_fixes' link options only: nova-tests links this translation
+// unit without --wrap for these symbols, so the __real references are weak for the same reason as
+// the three above. The seam observes the order ncclGroupStart/ncclGroupEnd/collective calls happen
+// in; a collective after the group closed still succeeds and still yields the right values, so
+// nothing else can report that order.
+#if NOVA_NCCL_ENABLED
+extern "C" ncclResult_t __real_ncclGroupStart() __attribute__((weak));
+extern "C" ncclResult_t __real_ncclGroupEnd() __attribute__((weak));
+extern "C" ncclResult_t __real_ncclAllReduce(const void* sendbuff, void* recvbuff, size_t count, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream)
+    __attribute__((weak));
+#endif
 
 namespace {
 
@@ -130,6 +144,15 @@ namespace {
     std::atomic<int> g_null_memcpy_attempts {0};
     std::atomic<int> g_cublas_create_attempts {0};
     std::atomic<int> g_cublas_destroy_attempts {0};
+
+#if NOVA_NCCL_ENABLED
+    /// NCCL's group depth is per thread (the same state ncclGroupStart/End maintain per thread
+    /// inside NCCL), and each rank of the multi-device probe is a thread of its own, so this arm is
+    /// thread_local. The outside-group count below is process-global because the probe reads one
+    /// sum after every rank has joined.
+    thread_local int g_nccl_group_depth = 0;
+    std::atomic<int> g_nccl_collectives_outside_group {0};
+#endif
 
 }  // namespace
 
@@ -392,6 +415,31 @@ extern "C" void* __wrap_memcpy(void* dst, const void* src, size_t size) {
     }
     return __real_memcpy(dst, src, size);
 }
+
+#if NOVA_NCCL_ENABLED
+// NCCL group-depth seam. NcclGroupHandle::execute_internal() has to issue its queued collectives
+// between ncclGroupStart() and ncclGroupEnd(); the pre-fix order called ncclGroupEnd() first, which
+// closed an empty group and issued every collective unbatched. Both orders return success and
+// compute the same values, so the depth at the collective call is the only observable difference.
+extern "C" ncclResult_t __wrap_ncclGroupStart() {
+    ++g_nccl_group_depth;
+    return __real_ncclGroupStart();
+}
+
+extern "C" ncclResult_t __wrap_ncclGroupEnd() {
+    if (g_nccl_group_depth > 0) {
+        --g_nccl_group_depth;
+    }
+    return __real_ncclGroupEnd();
+}
+
+extern "C" ncclResult_t __wrap_ncclAllReduce(const void* sendbuff, void* recvbuff, size_t count, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream) {
+    if (g_nccl_group_depth <= 0) {
+        g_nccl_collectives_outside_group.fetch_add(1, std::memory_order_relaxed);
+    }
+    return __real_ncclAllReduce(sendbuff, recvbuff, count, datatype, op, comm, stream);
+}
+#endif
 
 namespace cuda_test {
 
@@ -800,6 +848,29 @@ namespace cuda_test {
     void reset_cublas_attempts() {
         g_cublas_create_attempts.store(0, std::memory_order_relaxed);
         g_cublas_destroy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int nccl_group_depth() {
+#if NOVA_NCCL_ENABLED
+        return g_nccl_group_depth;
+#else
+        return 0;
+#endif
+    }
+
+    int nccl_collectives_outside_group() {
+#if NOVA_NCCL_ENABLED
+        return g_nccl_collectives_outside_group.load(std::memory_order_relaxed);
+#else
+        return 0;
+#endif
+    }
+
+    void reset_nccl_group_counters() {
+#if NOVA_NCCL_ENABLED
+        g_nccl_group_depth = 0;
+        g_nccl_collectives_outside_group.store(0, std::memory_order_relaxed);
+#endif
     }
 
 }  // namespace cuda_test

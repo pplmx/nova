@@ -366,4 +366,27 @@ namespace cuda_test {
     /// Zeroes the null-memcpy counter. Call immediately before the code under test.
     void reset_null_memcpy_attempts();
 
+    /// NCCL group nesting depth the wrappers have seen for the calling thread.
+    ///
+    /// NCCL keeps its group state per thread: ncclGroupStart() raises the depth, ncclGroupEnd()
+    /// lowers it, and collectives issued at depth zero run unbatched. This seam exists because the
+    /// two orders are indistinguishable from their results: an all-reduce issued after
+    /// ncclGroupEnd() still succeeds and still produces the reduced values, so no NcclResult and no
+    /// buffer comparison can tell "inside the group" from "after the group". Only property_fixes
+    /// passes --wrap for ncclGroupStart/ncclGroupEnd/ncclAllReduce, so the wrappers are inert in
+    /// nova-tests and the counter stays zero there.
+    int nccl_group_depth();
+
+    /// All-reduce calls the wrapper observed at group depth <= 0 since the last reset.
+    ///
+    /// Process-global rather than per-thread because the probe runs one rank per thread and reads
+    /// the single sum after every rank has joined. A count above zero means at least one collective
+    /// was issued after the group closed -- the pre-fix order in
+    /// NcclGroupHandle::execute_internal(), which called ncclGroupEnd() before the loop that
+    /// queues the collectives.
+    int nccl_collectives_outside_group();
+
+    /// Zeroes the NCCL group depth and the outside-group counter. Call before the code under test.
+    void reset_nccl_group_counters();
+
 }  // namespace cuda_test
