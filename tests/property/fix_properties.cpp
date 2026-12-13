@@ -14972,6 +14972,95 @@ namespace {
 #endif
     }
 
+    // 6c84803997: the collectives document "returns NcclResult, never throws", but they resolved
+    // their communicator with current_comm() inside the operation, and that call throws when the
+    // calling thread's device is not in the context's group. The throw therefore escaped a
+    // no-throw API; it is reachable from NcclGroupHandle::~NcclGroupHandle during unwinding,
+    // where it terminates. NcclAllReduce::all_reduce_async and NcclAllGather::all_gather_async
+    // resolve the communicator up front now and convert the throw into an error NcclResult that
+    // names the device/group condition; the collective is never issued.
+    //
+    // The probe builds an explicit two-device group {0,1} and then selects device 2, which is
+    // visible but outside that group. Buffers and stream are null on purpose: current_comm()
+    // must fail before any of them is touched, so an implementation that reached the collective
+    // would fault here instead of passing. It needs three visible devices, and a build without
+    // NCCL compiles the whole collective body out.
+#if NOVA_NCCL_ENABLED
+
+    bool NcclCollectiveNeverThrowsProbe(RandomGenerator& gen) {
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 3) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        int original_device = 0;
+        if (cudaGetDevice(&original_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        cuda::nccl::NcclContextConfig config;
+        config.device_ids = {0, 1};
+        cuda::nccl::NcclContext context(config);
+        if (!context.initialized() || !context.has_nccl()) {
+            context.destroy();
+            (void)cudaGetLastError();
+            return true;
+        }
+
+        const size_t count = static_cast<size_t>(gen.Uniform<int>(1, 64));
+        bool passed = true;
+        CUDA_CHECK(cudaSetDevice(2));
+
+        // A failure that names the condition is the contract; the exact code is
+        // ncclInvalidArgument and the message carries current_comm as the failed expression.
+        const auto rejects_the_outside_device = [](const char* operation, const cuda::nccl::NcclResult& result) {
+            const bool named = result.error_message.find("Device not in NCCL group") != std::string::npos && result.error_message.find("current_comm") != std::string::npos;
+            std::cout << "[PROP-NCCL-COLLECTIVE-NEVER-THROWS] group={0,1} device=2 " << operation << " code=" << static_cast<int>(result.code) << " message=\""
+                      << result.error_message << "\"\n";
+            return !result.ok() && result.code == ncclInvalidArgument && named;
+        };
+
+        try {
+            const cuda::nccl::NcclResult all_reduce = cuda::nccl::NcclAllReduce(context).all_reduce_async(nullptr, nullptr, count, ncclFloat32, ncclSum, nullptr);
+            const bool all_reduce_rejected = rejects_the_outside_device("all_reduce_async", all_reduce);
+            passed = all_reduce_rejected;
+        } catch (const std::exception& error) {
+            // The old behaviour: the throw escaped the no-throw API.
+            std::cout << "[PROP-NCCL-COLLECTIVE-NEVER-THROWS] all_reduce_async threw: " << error.what() << "\n";
+            passed = false;
+        }
+        try {
+            const cuda::nccl::NcclResult all_gather = cuda::nccl::NcclAllGather(context).all_gather_async(nullptr, nullptr, count, ncclFloat32, nullptr);
+            // Evaluate the second collective even when the first one failed, so the report
+            // names every path that broke instead of stopping at the first.
+            const bool all_gather_rejected = rejects_the_outside_device("all_gather_async", all_gather);
+            passed = passed && all_gather_rejected;
+        } catch (const std::exception& error) {
+            std::cout << "[PROP-NCCL-COLLECTIVE-NEVER-THROWS] all_gather_async threw: " << error.what() << "\n";
+            passed = false;
+        }
+
+        CUDA_CHECK(cudaSetDevice(original_device));
+        context.destroy();
+        (void)cudaGetLastError();
+        return passed;
+    }
+
+#endif
+
+    bool NcclCollectiveNeverThrows(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        return NcclCollectiveNeverThrowsProbe(gen);
+#else
+        // Both collective bodies live inside the NOVA_NCCL_ENABLED branch of
+        // nccl_all_reduce.cpp / nccl_all_gather.cpp, so a build without NCCL has no
+        // current_comm() call to throw and nothing to convert.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
     // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
     // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
@@ -17326,6 +17415,11 @@ namespace {
          "TensorParallelMatmul resolves its rank through a non-contiguous NCCL group",
          TensorParallelRankResolvesThroughTheGroup,
          "2137cea963",
+         1},
+        {"PROP-NCCL-COLLECTIVE-NEVER-THROWS",
+         "NCCL collectives return an error NcclResult instead of throwing when the device is outside the group",
+         NcclCollectiveNeverThrows,
+         "6c84803997",
          1},
     };
 

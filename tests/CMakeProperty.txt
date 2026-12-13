@@ -208,6 +208,22 @@ add_test(NAME property.nccl.tp.rank
         $<TARGET_FILE:property_fixes>
 )
 
+# NcclAllReduce's and NcclAllGather's no-throw NcclResult contract also lives in the
+# NOVA_NCCL_ENABLED branch, so the default build returns true without exercising it and the
+# entry is registered unconditionally for the NCCL build. The property initializes an explicit
+# NcclContext over the two-device group {0,1}, selects device 2 (visible but outside that
+# group), and requires all_reduce_async and all_gather_async to return an error NcclResult
+# naming the device/group condition instead of throwing. The multi-GPU allowance is needed
+# because the default property entry re-execs with a single visible device, and it skips itself
+# when fewer than three devices are visible; the null buffers and stream are never touched
+# because current_comm() fails first. A regression fails the entry with the escaped exception.
+add_test(NAME property.nccl.nothrow
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-NCCL-COLLECTIVE-NEVER-THROWS
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
