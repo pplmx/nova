@@ -10,7 +10,7 @@ report or command that holds the detail.
 | -------------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Make it 100x faster                                | **Achieved on the sort path**           | Odd-even sort over the original implementation: 542.5x at 1024 and 2094.5x at 16384 elements; the earlier end-to-end run on a quiet GPU measured about 497x and 5,800x at 1024/65536. Reduce is 15.2x steady state (285x-827x when the driver allocator is on its slow path). |
 | Delete half the codebase without breaking anything | **Not achieved; safe limit documented** | 588 net lines deleted (24 files) with no production behaviour or executed-test change. The defensible candidate set is 5,374 code lines (4.1%); 50% is mathematically unreachable while the 70,415 baseline test lines stay.                                                  |
-| Turn every fixed bug into a property test          | **382 of 467 product defects mapped**   | 376 registered properties, each mutation-verified against its pre-fix source; the strict gate reports the remaining 85 rows.                                                                                                                                                  |
+| Turn every fixed bug into a property test          | **382 of 467 product defects mapped**   | 377 registered properties, each mutation-verified against its pre-fix source; the strict gate reports the remaining 85 rows.                                                                                                                                                  |
 | Find all implicit invariants, prove or refute them | **453 bounded checks over 34 modules**  | 266 bounded proofs, 86 reproduced counterexamples, 69 witness/reachability checks, 32 sanity mutants; 513 candidates are inventoried as 36 modelled, 122 partial and 355 not modelled.                                                                                        |
 
 ## 1. Speed
@@ -73,7 +73,7 @@ CUDA_VISIBLE_DEVICES=4 ./build-ninja/bin/property_fixes 12345
 ctest -R property
 ```
 
-Result: 376/376 at the recorded seeds in both the Debug body (NCCL off) and the
+Result: 377/377 at the recorded seeds in both the Debug body (NCCL off) and the
 NCCL-enabled Release build. The strict coverage gate still fails by design and
 names the 85-row gap:
 
@@ -87,8 +87,8 @@ no black-box difference, 8 compile/link contracts, 7 races, 2 very-large-VRAM,
 2 exit-status cases, 2 practically unobservable "feasible" rows, 2 outside the
 harness, 1 missing MPI seam and 1 manifest anomaly. None is counted as covered.
 
-Six product defects were found by later work rather than by reading history, and
-all six are fixed and property-covered:
+Seven product defects were found by later work rather than by reading history, and
+all seven are fixed and property-covered:
 
 - KV-cache repeated free / fork double release (`8704f06`);
 - `merge_prefix_blocks` losing fork ownership (`723c1dc`);
@@ -96,7 +96,9 @@ all six are fixed and property-covered:
 - `MemoryPool::defragment()` never reclaiming (`19f0481`);
 - FP8 E5M2 subnormal decode/encode (`a9999f2`);
 - `ErrorInjector::inject_once` injecting forever and `inject_random` accepting
-  rates outside [0,1] (`e3d52ff`).
+  rates outside [0,1] (`e3d52ff`);
+- `GraphExecutor` keeping `instantiated_` true after `end_capture()` released the
+  executable, so `launch()` called `cudaGraphLaunch(nullptr)` (`f37d3cc`).
 
 ## 4. Formal checks
 
@@ -125,7 +127,7 @@ graph sizes, and the README states the limits per module.
 - Debug full suite: **zero failures** over 2,863 ctest entries, run serially with
   `CUDA_VISIBLE_DEVICES=4,5,6,7` while other tenants held GPUs 0-3 (latest run
   ended 2026-12-13 12:49 CST).
-- Property suites: 376/376 in Debug and in the NCCL-enabled Release build;
+- Property suites: 377/377 in Debug and in the NCCL-enabled Release build;
   `ctest -R property` 4/4 in both.
 - Release targeted tests (sort/reduce/pool/FP8/INT8/error): 235 passed, 13
   skipped (multi-GPU), 0 failed; the Release tree is `NOVA_ENABLE_NCCL=ON`.

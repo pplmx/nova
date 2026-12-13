@@ -8,7 +8,7 @@ report that carries its reproduction command.
 | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | 100x faster                     | Sort: 497x at 1024 elements, about 1,800x at 16384 and 5,800x at 65536 (odd-even path); bitonic 16384/65536 gain 6.8x/6.1x from the cooperative kernel. Reduce: 11.5x steady state, 285x-827x on the allocator's slow path. | The cooperative path covers inputs up to about 220,000 elements; larger inputs fall back to per-stage launches.           |
 | Delete half the code            | 588 net code/test lines removed across 24 file edits (Batches 0, D1/D2, D3), no test target removed, build and affected suites green.                                                                                       | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
-| Every fixed bug a property test | 376 properties; 382 of 467 product fixes are closed in the manifest, 85 remain; every property is mutation-verified against its pre-fix source.                                                                             | 85 defects, 13 property categories, about 8 harnesses.                                                                    |
+| Every fixed bug a property test | 377 properties; 382 of 467 product fixes are closed in the manifest, 85 remain; every property is mutation-verified against its pre-fix source.                                                                             | 85 defects, 13 property categories, about 8 harnesses.                                                                    |
 | Formal invariants               | 453/453 checks over thirty-four real modules; 266 bounded proofs, 86 known counterexamples, 69 witnesses, 32 sanity mutants.                                                                                                | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
 
 ## What the two performance results actually mean
@@ -39,14 +39,14 @@ least 5,457 test lines. `docs/reports/dead_code.md` inventories every candidate:
 - Deleting tests to reach a line target would lower coverage, not prove the
   product still works. The report keeps that out of the safe number.
 
-The current tracked source tree is 146,009 lines, not below the baseline: the
+The current tracked source tree is 146,052 lines, not below the baseline: the
 property suite and its manifest add more lines than the deletion batches removed.
 A negative net number requires executing Tier B/C, which is an API
 decision rather than a cleanup.
 
 ## How the property coverage grows
 
-`tests/property/fix_properties.cpp` holds 376 properties; `fix_manifest.tsv` maps
+`tests/property/fix_properties.cpp` holds 377 properties; `fix_manifest.tsv` maps
 all 565 historical fix commits and records which executable property closes each
 product-behaviour row. The default gate reports 382/467 and passes when every
 named property is registered. With `NOVA_PROPERTY_REQUIRE_FULL=1` the remaining
@@ -108,7 +108,7 @@ requires local_size 2; that is an environment requirement, not a product bug.
 Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
 109 pool/memory tests, 157 quantization tests, and 105/105 properties.
 
-The property suite (`property_fixes`) runs 376/376 with "Manifest: 382/565 fix
+The property suite (`property_fixes`) runs 377/377 with "Manifest: 382/565 fix
 commits and 382/467 product defects mapped". The formal project runs 453/453 checks. `tools/formal/COVERAGE.md` maps 513
 class/struct candidates (30 modelled, 122 partial, 361 not modelled with reasons).
 The speedup gate passes with 12.5x for reduce (threshold 10x) and 537.9x / 2012.5x

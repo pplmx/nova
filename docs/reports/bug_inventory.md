@@ -637,7 +637,7 @@ ones need the same treatment after their grouped representatives are re-read.
 
 ## 9. Defects found after this inventory
 
-Six product defects were found by later work rather than by reading history. All are fixed and
+Seven product defects were found by later work rather than by reading history. All are fixed and
 have executable properties; none has a fix commit in the enumerated history, so the manifest
 does not carry a row for them (the properties still appear in the coverage gate with a
 `found-...` fixed-by marker).
@@ -649,6 +649,7 @@ does not carry a row for them (the properties still appear in the coverage gate 
 | `bitonicSort` padded floating-point arrays with zero                                                  | optimizing the sort path: the old per-stage launches hid the wrong result behind a correct integer path | `bitonicSort<float>` over 1000 values in [1, 37] returned 888 wrong entries, zeros where the positives belonged                                                                     | `PROP-BITONIC-FLOAT-PADDING`                                    |
 | `MemoryPool::defragment()` never reclaimed anything                                                   | the bounded MemoryPool lifecycle model in `tools/formal/formal/pool_lifecycle.py`                       | every state the live-allocation guard allows had `offset == 0`, so the shrink loop never ran; the unreachable body also left `Block::size` at the old capacity                      | `PROP-MEMORY-POOL-DEFRAG`                                       |
 | FP8 E5M2 subnormal decode/encode did not follow the layout                                            | the bounded FP8 model in `tools/formal/formal/fp8.py` and its host probe                                | `from_bits(0x01)` decoded 3.8147e-05 instead of 1.5259e-05; `FP8E5M2(2^-16)` encoded 0x10 and decoded 32x too large                                                                 | `PROP-FP8-E5M2-SUBNORMAL`                                       |
+| GraphExecutor kept `instantiated_` true after `end_capture()` released the executable                 | the independent model audit in `tools/formal/AUDIT.md`, then the real class                             | `is_instantiated()` reported a live executable that did not exist; `launch()` skipped its guard and called `cudaGraphLaunch(nullptr)`                                               | `PROP-GRAPH-EXECUTOR-RECAPTURE-CLEARS`                          |
 | `ErrorInjector::inject_once` never stopped injecting and `inject_random` accepted rates outside [0,1] | the bounded production model in `tools/formal/formal/production_async.py`                               | first `should_inject()` fired, all later ones did too; `inject_random(2.0)` behaved as always-inject, negative rates as never                                                       | `PROP-ERROR-INJECTION-ONCE`, `PROP-ERROR-INJECTION-PROBABILITY` |
 
 The KV fix makes `free()` erase the sequence unconditionally, decrement exactly one reference per
