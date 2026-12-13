@@ -66,6 +66,7 @@
 #include <cuda/quantize/quantize_tensor.hpp>
 #include <cuda/memory_error/memory_error_handler.h>
 #include <cuda/memory_opt/memory_optimizer.h>
+#include <cuda/mesh/device_mesh.h>
 #include <cuda/mpi/mpi_context.h>
 #include <cuda/multinode/multi_node_context.h>
 #include <cuda/production/error_injection.h>
@@ -14272,6 +14273,52 @@ namespace {
 #endif
     }
 
+    // bfb9e80fcb: the mesh path of NcclContext::initialize() filled device_count_ and device_ids_
+    // and then never created the per-device streams or communicators, so a context reporting
+    // initialized() and device_count() had nothing to issue a collective on. The mesh path must
+    // create one communicator per visible device and report itself usable. NCCL communicator
+    // initialization is itself a collective that can block, so the probe runs in a forked child:
+    // a hang or a fault in the driver is observable as a failed property instead of taking the
+    // suite down.
+#if NOVA_NCCL_ENABLED
+
+    bool NcclContextMeshInitializesCommsProbe(RandomGenerator& gen) {
+        (void)gen;
+        int visible_devices = 0;
+        if (cudaGetDeviceCount(&visible_devices) != cudaSuccess || visible_devices < 2) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        cuda::mesh::DeviceMesh& mesh = cuda::mesh::DeviceMesh::instance();
+        mesh.initialize();
+        cuda::nccl::NcclContext context;
+        context.initialize();
+        bool usable = context.initialized() && context.has_nccl() && context.device_count() >= 2 && context.device_count() == mesh.device_count();
+        for (int device = 0; usable && device < context.device_count(); ++device) {
+            usable = context.get_comm(device) != nullptr;
+        }
+        context.destroy();
+        (void)cudaGetLastError();
+        return usable;
+    }
+
+#endif
+
+    bool NcclContextMeshInitializesComms(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return NcclContextMeshInitializesCommsProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-NCCL-CONTEXT-MESH-INITIALIZES-COMMS");
+#else
+        // The communicator creation lives in the NOVA_NCCL_ENABLED branch of
+        // create_streams_and_comms(), so a build without NCCL has no communicator to check: the
+        // mesh path only reports a device count there.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
     // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
     // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
@@ -16601,6 +16648,7 @@ namespace {
          SequenceParallelRejectsABrokenComm,
          "aa890ea44f",
          1},
+        {"PROP-NCCL-CONTEXT-MESH-INITIALIZES-COMMS", "the mesh NcclContext path creates one communicator per visible device", NcclContextMeshInitializesComms, "bfb9e80fcb", 1},
     };
 
     struct ManifestRow {

@@ -112,6 +112,21 @@ add_test(NAME property.nccl.comm
         $<TARGET_FILE:property_fixes>
 )
 
+# The mesh path of NcclContext::initialize() also lives in a NOVA_NCCL_ENABLED branch, so the
+# default build returns true without exercising it and the entry is registered unconditionally for
+# the NCCL build. The property initializes DeviceMesh and a default NcclContext, then requires one
+# non-null communicator per visible device; it needs the multi-GPU allowance because the default
+# property entry re-execs with a single visible device, and it skips itself when fewer than two
+# devices are visible. Its default path runs the probe in a forked child so a hanging or faulting
+# NCCL initialization cannot take the suite down; this filtered entry runs it in-process and fails
+# on a missing communicator or a wrong count.
+add_test(NAME property.nccl.mesh
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_ALLOW_MULTI_GPU=1
+        NOVA_PROPERTY_FILTER=PROP-NCCL-CONTEXT-MESH-INITIALIZES-COMMS
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
