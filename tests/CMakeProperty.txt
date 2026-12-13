@@ -413,6 +413,19 @@ add_test(NAME property.kv.guard
         $<TARGET_FILE:property_fixes>
 )
 
+# 5d72c8a796: get_health_snapshot() queried cudaGetDeviceProperties into a local cudaDeviceProp it
+# never read, behind an `if` that assigned utilization_percent = 0.0f either way -- the query cost
+# a driver round-trip and the field is the same literal zero whether it succeeds or fails. The
+# property counts the queries through the injection seam and requires the snapshot to issue none;
+# the pre-fix tail issued one. cuda_runtime_api.h maps the public name onto
+# cudaGetDeviceProperties_v2, which is the symbol the link option above wraps. A GPU is required;
+# without one the property returns true.
+add_test(NAME property.health.noquery
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-HEALTH-SNAPSHOT-SKIPS-DISCARDED-PROPERTY-QUERY
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical
@@ -498,6 +511,10 @@ add_dependencies(property_fixes nova kv_allocator_guard_probe)
 # as well: a collective issued after ncclGroupEnd() still succeeds and still returns the reduced
 # values, so the depth at the collective call is the only way a property can observe that
 # NcclGroupHandle::execute_internal() issued its operations inside the group.
+# cudaGetDeviceProperties_v2 is wrapped here only as well: cuda_runtime_api.h maps the public
+# cudaGetDeviceProperties name onto that versioned symbol, and the property that the health
+# snapshot must not query properties it discards can observe nothing else -- the guarded field is
+# the same zero either way.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -519,6 +536,7 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaGetDeviceCount"
     "LINKER:--wrap=cudaGetDevice"
     "LINKER:--wrap=cudaGraphDestroy"
+    "LINKER:--wrap=cudaGetDeviceProperties_v2"
     "LINKER:--wrap=memcpy"
     "LINKER:--wrap=cublasCreate_v2"
     "LINKER:--wrap=cublasDestroy_v2"

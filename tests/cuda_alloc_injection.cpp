@@ -32,6 +32,10 @@ extern "C" cudaError_t __real_cudaGetDevice(int* device);
 // Weak because only property_fixes passes --wrap=cudaGraphDestroy; nova-tests links this same
 // translation unit without that flag and must not need a __real definition it cannot get.
 extern "C" cudaError_t __real_cudaGraphDestroy(cudaGraph_t graph) __attribute__((weak));
+// cuda_runtime_api.h maps the public cudaGetDeviceProperties name onto the versioned
+// cudaGetDeviceProperties_v2 symbol, so the wrapper and the link option both name _v2. Only
+// property_fixes passes that flag, so the reference is weak like the ones around it.
+extern "C" cudaError_t __real_cudaGetDeviceProperties_v2(cudaDeviceProp* prop, int device) __attribute__((weak));
 // Same reason: --wrap=memcpy is in property_fixes' link options only. The wrapper is inert unless
 // the linker routes memcpy through it, and nova-tests never calls __wrap_memcpy.
 extern "C" void* __real_memcpy(void* dst, const void* src, size_t size) __attribute__((weak));
@@ -115,6 +119,11 @@ namespace {
 
     /// Allocations from the wrapper that have not been released.
     thread_local int g_live_allocations = 0;
+
+    /// cudaGetDeviceProperties, counted per thread. The call the property forbids happens inside
+    /// the snapshot on the caller's thread; a query from a sampling thread is a different call and
+    /// must not decide that property, so this counter stays out of the process-global block below.
+    thread_local int g_device_properties_attempts = 0;
 
     /// The arms below are process-global rather than thread_local: the guarded call can run on a
     /// thread the library owns. DeviceHealthMonitor samples devices from its own thread in
@@ -394,6 +403,11 @@ extern "C" cudaError_t __wrap_cudaGetDevice(int* device) {
 extern "C" cudaError_t __wrap_cudaGraphDestroy(cudaGraph_t graph) {
     g_graph_destroy_attempts.fetch_add(1, std::memory_order_relaxed);
     return __real_cudaGraphDestroy(graph);
+}
+
+extern "C" cudaError_t __wrap_cudaGetDeviceProperties_v2(cudaDeviceProp* prop, int device) {
+    ++g_device_properties_attempts;
+    return __real_cudaGetDeviceProperties_v2(prop, device);
 }
 
 extern "C" cublasStatus_t __wrap_cublasCreate_v2(cublasHandle_t* handle) {
@@ -827,6 +841,14 @@ namespace cuda_test {
 
     void reset_graph_destroy_attempts() {
         g_graph_destroy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int device_properties_attempts() {
+        return g_device_properties_attempts;
+    }
+
+    void reset_device_properties_attempts() {
+        g_device_properties_attempts = 0;
     }
 
     int null_memcpy_attempts() {

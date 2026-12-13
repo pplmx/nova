@@ -347,6 +347,24 @@ namespace cuda_test {
     /// before the code under test when both counts are the observation.
     void reset_cublas_attempts();
 
+    /// cudaGetDeviceProperties calls attempted since the last reset.
+    ///
+    /// A function that queries a device property and discards the answer pays for a driver
+    /// round-trip and reports nothing. The field such a query used to guard was the same literal
+    /// zero whether the query succeeded or failed, so no result of the call can reveal it; the
+    /// property that requires HealthMonitor::get_health_snapshot() to issue no query counts the
+    /// calls here. cuda_runtime_api.h maps the public cudaGetDeviceProperties name onto the
+    /// versioned cudaGetDeviceProperties_v2 symbol, so both the wrapper and property_fixes' link
+    /// option name _v2. Only property_fixes passes the wrap, so the __real reference is declared
+    /// weak and nova-tests, which links this translation unit without the flag, still links.
+    ///
+    /// Counted per thread: the call the property forbids is the one the snapshot makes on the
+    /// caller's thread, and a query from a sampling thread must not decide the property.
+    int device_properties_attempts();
+
+    /// Zeroes the cudaGetDeviceProperties counter. Call immediately before the code under test.
+    void reset_device_properties_attempts();
+
     /// std::memcpy calls seen with a null source or destination and a zero count, since the last
     /// reset.
     ///

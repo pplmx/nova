@@ -9,10 +9,10 @@ namespace cuda::production {
 
     struct HealthMetrics {
         uint32_t device_id;
-        /// Assigned the literal 0.0f by get_health_snapshot(), inside an
-        /// `if (cudaGetDeviceProperties(...) == cudaSuccess)` whose branch does nothing else. No
-        /// SM-occupancy query exists in this function, so the figure is not a measurement that
-        /// happens to be zero.
+        /// Assigned the literal 0.0f by get_health_snapshot(). The function makes no
+        /// cudaGetDeviceProperties call and has no SM-occupancy query, so the figure is not a
+        /// measurement that happens to be zero; a discarded property query used to sit here and
+        /// was removed.
         float utilization_percent;
         float memory_used_mb;
         float memory_total_mb;

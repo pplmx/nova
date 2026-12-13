@@ -17722,6 +17722,28 @@ namespace {
         return true;
     }
 
+    // 5d72c8a796: get_health_snapshot() queried cudaGetDeviceProperties into a local cudaDeviceProp
+    // it never read, behind an `if` that assigned utilization_percent = 0.0f either way. The query
+    // cost a driver round-trip and changed nothing: the field is the same literal zero when the
+    // query fails. No snapshot result can reveal the call, so the property counts it through the
+    // injection seam and requires zero; the pre-fix tail issued one.
+    bool HealthSnapshotSkipsDiscardedPropertyQuery(RandomGenerator& gen) {
+        (void)gen;
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::production::HealthMonitor monitor;
+        cuda_test::reset_device_properties_attempts();
+        (void)monitor.get_health_snapshot();
+        const int attempts = cuda_test::device_properties_attempts();
+        if (attempts != 0) {
+            std::cout << "[PROP-HEALTH-SNAPSHOT-SKIPS-DISCARDED-PROPERTY-QUERY] get_health_snapshot() issued " << attempts
+                      << " cudaGetDeviceProperties call(s) whose answer it discards\n";
+            return false;
+        }
+        return true;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -18371,6 +18393,11 @@ namespace {
          "74cab1746c",
          4},
         {"PROP-KV-COMPACT-NO-OUT-OF-BOUNDS", "compaction never reads its block bookkeeping past the last entry", KvCompactionNeverReadsPastBookkeeping, "8498d33c6f", 1},
+        {"PROP-HEALTH-SNAPSHOT-SKIPS-DISCARDED-PROPERTY-QUERY",
+         "a health snapshot does not query device properties it discards",
+         HealthSnapshotSkipsDiscardedPropertyQuery,
+         "5d72c8a796",
+         4},
     };
 
     struct ManifestRow {
