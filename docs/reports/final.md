@@ -57,7 +57,7 @@ consequences instead of pretending the arithmetic works.
 ## 3. Properties
 
 `tests/property/fix_properties.cpp` has 376 properties and
-`tests/property/fix_manifest.tsv` maps 383 of 467 product defects (383 of 565
+`tests/property/fix_manifest.tsv` maps 384 of 467 product defects (384 of 565
 total fix commits). Every property was checked by restoring its pre-fix
 expression and observing exactly that property fail; crash, hang and deadlock
 cases run through a child-process watchdog, and injected failures are disarmed by
@@ -75,16 +75,16 @@ CUDA_VISIBLE_DEVICES=4 ./build-ninja/bin/property_fixes 12345
 ctest -R property
 ```
 
-Result: 378/378 at the recorded seeds in both the Debug body (NCCL off) and the
+Result: 379/379 at the recorded seeds in both the Debug body (NCCL off) and the
 NCCL-enabled Release build. The strict coverage gate still fails by design and
-names the 84-row gap:
+names the 83-row gap:
 
 ```sh
 NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes 12345
 ```
 
 `docs/reports/property_gaps.md` classifies every remaining row and its evidence.
-The 84 are 23 multi-GPU/NCCL-only, 17 stale at HEAD, 10 sanitizer-only, 10 with
+The 83 are 22 multi-GPU/NCCL-only, 17 stale at HEAD, 10 sanitizer-only, 10 with
 no black-box difference, 8 compile/link contracts, 7 races, 2 very-large-VRAM,
 2 exit-status cases, 2 practically unobservable "feasible" rows, 2 outside the
 harness, 1 manifest anomaly. None is counted as covered.
@@ -127,15 +127,18 @@ graph sizes, and the README states the limits per module.
 
 ## Verification state
 
-- Debug full suite: **zero failures** over 2,863 ctest entries, run serially with
+- Debug full suite: **zero failures** over the 2,863 entries present at the last
+  full run (the current list is 2,864 after `property.multigpu`; its 5/5 property
+  run is green), run serially with
   `CUDA_VISIBLE_DEVICES=6,7` while other tenants held GPUs 0-3 (latest run ended
   2026-12-13 14:35 CST).
-- Property suites: 378/378 in Debug and in the NCCL-enabled Release build;
+- Property suites: 379/379 in Debug and in the NCCL-enabled Release build;
   `ctest -R property` 4/4 in both.
-- Release full suite: **zero failures** over 2,863 ctest entries with
+- Release full suite: **zero failures** over the 2,863 entries present at that run
+  (same one-test caveat) with
   `NOVA_ENABLE_NCCL=ON` (2026-12-13 16:32, GPUs 2-3). The earlier targeted filter
   (sort/reduce/pool/FP8/INT8/error/GraphExecutor) ran 261 tests, 248 passed, 13
-  skipped, 0 failed; Release property_fixes is 378/378.
+  skipped, 0 failed; Release property_fixes is 379/379.
 - Two `compute-sanitizer --tool memcheck` passes - the full property suite plus a
   300-test allocator/async subset, and a high-risk kernel subset
   (sparse/Krylov/quantization/FP8/attention/checkpoint/graph/signal) - reported no
