@@ -65,7 +65,7 @@ comments that the estimates above do not:
 | 0 + D1/D2 |    11 |               390 | `nova-tests`, `nova_benchmarks`, `property_fixes` build; affected filter 210 passed / 4 skipped                                                                                                                       |
 | D3        |    13 |               198 | header self-containment 172 checked / 0 failed; affected filter (*Error*, *Sparse*, *Nvtx*, *Device*, *Compress*, *MultiNode*, *Beam*, *KVCache*, *Performance*, *Flash*, *Timeout*) 571 passed; property_fixes 20/20 |
 
-The tracked source tree is 148,296 lines (baseline 129,916): the property suite
+The tracked source tree is 148,362 lines (baseline 129,916): the property suite
 and manifest still add more than these batches remove. The remaining candidates
 are Tier B (3,125) and Tier C (1,721), both of which need an API/coverage
 decision rather than a dead-code check.
