@@ -25,7 +25,7 @@ modules, audited for whether each row actually proves what it claims. Each topic
 report states its measurement conditions, reproduction commands and explicit
 non-claims. Run the main gates with
 `CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh`; add
-`NOVA_FULL_SUITE=1` for the 2,883-entry serial suite.
+`NOVA_FULL_SUITE=1` for the 2,887-entry serial suite.
 
 ## Quick Start
 
