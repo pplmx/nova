@@ -99,6 +99,19 @@ add_test(NAME property.nccl.pipeline
         $<TARGET_FILE:property_fixes>
 )
 
+# The sequence-parallel fail-fast guard also lives in a NOVA_NCCL_ENABLED branch, so the default
+# build returns true without exercising it and the entry is registered unconditionally for the
+# NCCL build. The property forges a broken (never-initialised) NcclContext and a fake non-null
+# comm, then requires the guard's runtime_error before any NCCL call; no multi-GPU allowance is
+# needed because the guard fires before a collective is issued. The property's default path runs
+# the probe in a forked child so a regression cannot take the suite down; this filtered entry runs
+# it in-process and fails on a wrong exception or a crash.
+add_test(NAME property.nccl.comm
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-SEQUENCE-PARALLEL-REJECTS-BROKEN-COMM
+        $<TARGET_FILE:property_fixes>
+)
+
 # Combined property test target
 add_custom_target(property_all
     COMMAND property_mathematical

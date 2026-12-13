@@ -14199,6 +14199,79 @@ namespace {
 #endif
     }
 
+    // aa890ea44f: gather_kv / scatter_output / all_reduce_sequence used config.comm without
+    // consulting the owning NcclContext, so a config still pointing at a communicator a prior
+    // collective had aborted went straight into a raw NCCL call on the dead handle — undefined,
+    // observed as a SEGV in the ring-abort multi-GPU test. The context's health is now checked
+    // before the first NCCL call and the documented recovery (re-initialize) is named.
+    //
+    // The broken state is modelled with a never-initialised NcclContext (has_nccl() false), which
+    // is exactly what the owning context reports after an aborted collective, and a non-null fake
+    // comm, because touching that fake inside NCCL is what the guard must prevent. The probe runs
+    // in a forked child: without the guard the body calls NCCL with the fake handle and dies in
+    // the driver, which must be observable as a failed property instead of terminating the suite.
+#if NOVA_NCCL_ENABLED
+
+    bool SequenceParallelRejectsABrokenCommProbe(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::distributed::SequenceParallelAttention;
+        using cuda::distributed::SequenceParallelConfig;
+
+        cuda::nccl::NcclContext broken;
+        SequenceParallelConfig config;
+        config.num_model_parallel_gpus = 2;
+        config.sequence_parallel_size = 2;
+        config.world_size = 2;
+        config.rank = 0;
+        config.comm = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+        config.nccl_context = &broken;
+
+        const size_t count = static_cast<size_t>(gen.Uniform<int>(1, 8));
+        cuda::memory::Buffer<float> local_k(count);
+        cuda::memory::Buffer<float> local_v(count);
+        cuda::memory::Buffer<float> gathered_k;
+        cuda::memory::Buffer<float> gathered_v;
+        const std::vector<float> host(count, 0.5f);
+        local_k.copy_from(host.data(), host.size());
+        local_v.copy_from(host.data(), host.size());
+        cuda::stream::Stream stream;
+        SequenceParallelAttention attention(config);
+
+        try {
+            attention.gather_kv(gathered_k, gathered_v, local_k, local_v, stream);
+        } catch (const std::runtime_error& error) {
+            // Only the fail-fast guard answers here, and its message must name both the broken
+            // context and the documented re-initialize recovery so the caller can act on it.
+            (void)cudaGetLastError();
+            return MessageContains(error, "broken") && MessageContains(error, "re-initialize");
+        } catch (...) {
+            // Another exception type (or an NCCL argument error from the fake handle) means the
+            // broken context was not rejected before the collective, which is the defect.
+            (void)cudaGetLastError();
+            return false;
+        }
+        (void)cudaGetLastError();
+        return false;
+    }
+
+#endif
+
+    bool SequenceParallelRejectsABrokenComm(RandomGenerator& gen) {
+#if NOVA_NCCL_ENABLED
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return SequenceParallelRejectsABrokenCommProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-SEQUENCE-PARALLEL-REJECTS-BROKEN-COMM");
+#else
+        // check_comm_healthy only exists in the NCCL branch, so a build without NCCL compiles the
+        // guard out and there is no dead communicator to reject in the first place.
+        (void)gen;
+        return true;
+#endif
+    }
+
     // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
     // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
     // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
@@ -16522,6 +16595,11 @@ namespace {
          "PipelineCommunicators reports a failed device-count query",
          PipelineCommunicatorsReportsAFailedDeviceCount,
          "4ab02f39bd",
+         1},
+        {"PROP-SEQUENCE-PARALLEL-REJECTS-BROKEN-COMM",
+         "sequence-parallel collectives refuse a broken owning NcclContext before touching its dead comm",
+         SequenceParallelRejectsABrokenComm,
+         "aa890ea44f",
          1},
     };
 
