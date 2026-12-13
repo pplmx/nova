@@ -153,6 +153,7 @@ namespace {
 #include <image/sobel_edge.h>
 #include <parallel/histogram.h>
 #include <parallel/sort.h>
+#include <parallel/scan.h>
 #include <cuda/raytrace/primitives.h>
 
 #include <algorithm>
@@ -2381,6 +2382,23 @@ namespace {
     private:
         std::map<std::string, std::vector<char>> files_;
         std::set<std::string> directories_;
+    };
+
+    // Records the largest single read a checkpoint load asks the backend for. A load that trusts
+    // the blob's own length prefix asks for that many bytes; one that sizes its read from the
+    // backend-reported length never reads past the blob.
+    class RecordingCheckpointBackend : public InMemoryBackend {
+    public:
+        void read(const std::string& path, void* data, size_t size) override {
+            largest_read_ = std::max(largest_read_, size);
+            InMemoryBackend::read(path, data, size);
+        }
+
+        size_t largest_read() const { return largest_read_; }
+        void reset_largest_read() { largest_read_ = 0; }
+
+    private:
+        size_t largest_read_ = 0;
     };
 
     class ScopedTempDir {
@@ -14327,6 +14345,553 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-HEALTH-MONITOR-CALLBACK-OUTSIDE-LOCK");
     }
 
+    // fa6dde49b3: exclusiveScan()/inclusiveScan()/exclusiveScanOptimized() launched a fixed
+    // 1024-thread block with whatever size they were handed, so a request above MAX_SCAN_SIZE
+    // silently scanned only the first MAX_SCAN_SIZE elements and reported success, while an empty
+    // request still launched. All three entry points now refuse an oversized request with
+    // ScanSizeException and return without launching for an empty one.
+    bool ScanValidatesItsSizeBoundary(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::algo::exclusiveScan;
+        using cuda::algo::exclusiveScanOptimized;
+        using cuda::algo::inclusiveScan;
+        // Capacity for an oversized request too: the pre-fix kernels kept their 1024 threads but
+        // still read the buffers, so the probe must not rely on a mutant being out of bounds to
+        // observe the missing guard.
+        const size_t capacity = MAX_SCAN_SIZE + 4096;
+        cuda::memory::Buffer<int> input(capacity);
+        cuda::memory::Buffer<int> exclusive(capacity);
+        cuda::memory::Buffer<int> inclusive(capacity);
+        cuda::memory::Buffer<int> optimized(capacity);
+        std::vector<int> host(capacity);
+        for (int& value : host) {
+            value = gen.Uniform<int>(-40, 40);
+        }
+        input.copy_from(host.data(), host.size());
+
+        const size_t size = gen.Uniform<size_t>(1, MAX_SCAN_SIZE);
+        std::vector<int> expected_exclusive(size);
+        std::vector<int> expected_inclusive(size);
+        int running = 0;
+        for (size_t i = 0; i < size; ++i) {
+            expected_exclusive[i] = running;
+            running += host[i];
+            expected_inclusive[i] = running;
+        }
+        exclusiveScan(input, exclusive, size);
+        inclusiveScan(input, inclusive, size);
+        exclusiveScanOptimized(input, optimized, size);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<int> got_exclusive(size);
+        std::vector<int> got_inclusive(size);
+        std::vector<int> got_optimized(size);
+        exclusive.copy_to(got_exclusive.data(), size);
+        inclusive.copy_to(got_inclusive.data(), size);
+        optimized.copy_to(got_optimized.data(), size);
+        if (got_exclusive != expected_exclusive || got_inclusive != expected_inclusive || got_optimized != expected_exclusive) {
+            return false;
+        }
+
+        // An empty request is a no-op: it must not write the destination it was handed.
+        const int sentinel = gen.Uniform<int>(1, 1000);
+        std::vector<int> one(1, sentinel);
+        cuda::memory::Buffer<int> sentinel_buffer(1);
+        sentinel_buffer.copy_from(one.data(), one.size());
+        exclusiveScan(input, sentinel_buffer, 0);
+        inclusiveScan(input, sentinel_buffer, 0);
+        exclusiveScanOptimized(input, sentinel_buffer, 0);
+        std::vector<int> unchanged(1, 0);
+        sentinel_buffer.copy_to(unchanged.data(), 1);
+        if (unchanged[0] != sentinel) {
+            return false;
+        }
+
+        // A request above MAX_SCAN_SIZE is refused by name instead of being truncated.
+        const size_t oversized = MAX_SCAN_SIZE + gen.Uniform<size_t>(1, 4096);
+        try {
+            exclusiveScan(input, exclusive, oversized);
+            return false;
+        } catch (const ScanSizeException&) {}
+        try {
+            inclusiveScan(input, inclusive, oversized);
+            return false;
+        } catch (const ScanSizeException&) {}
+        try {
+            exclusiveScanOptimized(input, optimized, oversized);
+            return false;
+        } catch (const ScanSizeException&) {}
+        (void)cudaGetLastError();
+        return true;
+    }
+
+    // 8bdd0b07b2: free() took the allocator's non-recursive mutex and then called
+    // merge_prefix_blocks(), which takes the same mutex again, so releasing a sequence with
+    // prefix caching enabled self-deadlocked. The release path no longer re-enters the lock (and
+    // the mutex is recursive). The probe runs in a child process so a pre-fix hang is reported as
+    // a failed property instead of a suite that never returns.
+    bool KvPrefixCachingFreeDoesNotDeadlockProbe(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::memory::KVCacheAllocatorConfig config;
+        config.num_layers = 1;
+        config.num_heads = 1;
+        config.head_dim = gen.Uniform<int>(4, 16);
+        config.block_size_tokens = 16;
+        config.num_blocks = 4;
+        config.enable_prefix_caching = true;
+        config.enable_sink_separation = false;
+        cuda::memory::KVCacheAllocator allocator(config);
+
+        const int64_t sequence = gen.Uniform<int64_t>(1, 1000);
+        if (allocator.allocate(sequence, 16).size() != 1) {
+            return false;
+        }
+        allocator.free(sequence);
+        cuda::memory::KVCacheStats stats = allocator.get_stats();
+        if (stats.allocated_blocks != 0 || stats.free_blocks != config.num_blocks || !allocator.get_blocks(sequence).empty()) {
+            return false;
+        }
+
+        // A second release is a no-op, and the released block is usable again.
+        allocator.free(sequence);
+        if (allocator.allocate(sequence, 16).size() != 1) {
+            return false;
+        }
+        stats = allocator.get_stats();
+        return stats.allocated_blocks == 1 && stats.free_blocks == config.num_blocks - 1;
+    }
+
+    bool KvPrefixCachingFreeDoesNotDeadlock(RandomGenerator& gen) {
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return KvPrefixCachingFreeDoesNotDeadlockProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-KV-PREFIX-FREE-NO-DEADLOCK");
+    }
+
+    // 2015210e2d: compute_minmax() called cudaMalloc for its temporary device copy without
+    // checking the result and then copied into the null pointer without checking that either, so
+    // the refused allocation surfaced only as the pending cudaErrorInvalidValue of the copy. The
+    // allocation is checked now (and owned by a unique_ptr): the refusal must be reported as a
+    // CudaException, leave no pending error behind and release what it had taken.
+    bool MinMaxCalibrationReportsAFailedAllocation(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const size_t count = gen.Uniform<size_t>(16, 256);
+        std::vector<float> data(count);
+        for (float& value : data) {
+            value = gen.UniformFloat<float>(-8.0f, 8.0f);
+        }
+        nova::quantize::MinMaxCalibrator calibrator(gen.Uniform<int>(0, 1) != 0);
+        bool threw = false;
+        cudaError_t pending = cudaSuccess;
+        (void)cudaGetLastError();
+        cuda_test::reset_allocation_count();
+        {
+            // The host pointer forces the host-to-device copy, whose buffer is the first device
+            // allocation compute_minmax() takes.
+            FailAllocations arm(0);
+            try {
+                (void)calibrator.calibrate(data.data(), count, nullptr);
+            } catch (const cuda::device::CudaException&) {
+                threw = true;
+            } catch (...) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            // A checked failure must not leave an earlier, silently ignored one on the error
+            // channel for the next caller.
+            pending = cudaGetLastError();
+        }
+        const int live = cuda_test::live_allocation_count();
+        cuda_test::reset_allocation_count();
+        return threw && pending == cudaSuccess && live == 0;
+    }
+
+    // ec1d4f1dbc: SyncBatchNorm::backward() allocated its centered/normalized working buffers and
+    // never filled them, reused saved_var_ as both the saved variance and the variance gradient,
+    // and evaluated the d_mean/d_input formulas with the wrong variance, so every gradient it
+    // produced was wrong. The three gradients are compared here against the batch-norm backward
+    // formulas evaluated on the host.
+    bool SyncBatchNormBackwardMatchesHostReference(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::neural::SyncBatchNorm;
+        const int features = gen.Uniform<int>(1, 4);
+        const int batch = gen.Uniform<int>(1, 3);
+        int spatial = gen.Uniform<int>(1, 8);
+        if (batch * spatial == 1) {
+            spatial = 2;
+        }
+        const size_t count = static_cast<size_t>(batch) * static_cast<size_t>(features) * static_cast<size_t>(spatial);
+        const float eps = 1e-5f;
+        const float inv_n = 1.0f / static_cast<float>(batch * spatial);
+        SyncBatchNorm norm(features, eps);
+
+        std::vector<float> input(count);
+        std::vector<float> d_output(count);
+        for (float& value : input) {
+            value = gen.UniformFloat<float>(-1.5f, 1.5f);
+        }
+        for (float& value : d_output) {
+            value = gen.UniformFloat<float>(-1.0f, 1.0f);
+        }
+        std::vector<float> gamma(features);
+        std::vector<float> beta(features);
+        std::vector<float> mean(features, 0.0f);
+        std::vector<float> variance(features, 0.0f);
+        for (int f = 0; f < features; ++f) {
+            gamma[f] = gen.UniformFloat<float>(0.5f, 1.5f);
+            beta[f] = gen.UniformFloat<float>(-0.5f, 0.5f);
+        }
+        // The backward formulas drop the sum(x - mean) term as identically zero, which holds only
+        // for the real per-channel batch mean, so the saved statistics are computed here from the
+        // input and handed back through the mutable accessors.
+        for (int f = 0; f < features; ++f) {
+            double sum = 0.0;
+            for (int b = 0; b < batch; ++b) {
+                for (int s = 0; s < spatial; ++s) {
+                    sum += input[static_cast<size_t>((b * features + f) * spatial + s)];
+                }
+            }
+            mean[f] = static_cast<float>(sum * inv_n);
+            double squares = 0.0;
+            for (int b = 0; b < batch; ++b) {
+                for (int s = 0; s < spatial; ++s) {
+                    const double centered = input[static_cast<size_t>((b * features + f) * spatial + s)] - mean[f];
+                    squares += centered * centered;
+                }
+            }
+            variance[f] = static_cast<float>(squares * inv_n);
+        }
+
+        cuda::memory::Buffer<float> input_device(count);
+        cuda::memory::Buffer<float> d_output_device(count);
+        cuda::memory::Buffer<float> d_input_device(count);
+        cuda::memory::Buffer<float> d_gamma_device(features);
+        cuda::memory::Buffer<float> d_beta_device(features);
+        input_device.copy_from(input.data(), count);
+        d_output_device.copy_from(d_output.data(), count);
+        CUDA_CHECK(cudaMemcpy(norm.mutable_saved_mean(), mean.data(), features * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(norm.mutable_saved_var(), variance.data(), features * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(norm.mutable_gamma(), gamma.data(), features * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(norm.mutable_beta(), beta.data(), features * sizeof(float), cudaMemcpyHostToDevice));
+        norm.backward(input_device.data(), d_output_device.data(), d_input_device.data(), d_gamma_device.data(), d_beta_device.data(), batch, spatial);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<float> got_input(count);
+        std::vector<float> got_gamma(features);
+        std::vector<float> got_beta(features);
+        d_input_device.copy_to(got_input.data(), count);
+        d_gamma_device.copy_to(got_gamma.data(), features);
+        d_beta_device.copy_to(got_beta.data(), features);
+
+        std::vector<float> want_input(count);
+        for (int f = 0; f < features; ++f) {
+            const double inv_std = 1.0 / std::sqrt(static_cast<double>(variance[f]) + eps);
+            double sum_dxnorm_centered = 0.0;
+            double sum_dxnorm = 0.0;
+            for (int b = 0; b < batch; ++b) {
+                for (int s = 0; s < spatial; ++s) {
+                    const size_t index = static_cast<size_t>((b * features + f) * spatial + s);
+                    const double centered = input[index] - mean[f];
+                    const double dxnorm = d_output[index] * gamma[f];
+                    sum_dxnorm_centered += dxnorm * centered;
+                    sum_dxnorm += dxnorm;
+                }
+            }
+            const double d_var = sum_dxnorm_centered * -0.5 * std::pow(static_cast<double>(variance[f]) + eps, -1.5);
+            const double d_mean = -inv_std * sum_dxnorm;
+            double d_gamma = 0.0;
+            double d_beta = 0.0;
+            for (int b = 0; b < batch; ++b) {
+                for (int s = 0; s < spatial; ++s) {
+                    const size_t index = static_cast<size_t>((b * features + f) * spatial + s);
+                    const double centered = input[index] - mean[f];
+                    const double dxnorm = d_output[index] * gamma[f];
+                    want_input[index] = static_cast<float>(dxnorm * inv_std + d_var * 2.0 * centered * inv_n + d_mean * inv_n);
+                    d_gamma += d_output[index] * centered * inv_std;
+                    d_beta += d_output[index];
+                }
+            }
+            if (!RelativeClose(got_gamma[f], d_gamma, 2e-4) || !RelativeClose(got_beta[f], d_beta, 2e-4)) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (!RelativeClose(got_input[i], want_input[i], 2e-4)) {
+                return false;
+            }
+        }
+        (void)cudaGetLastError();
+        return true;
+    }
+
+    // a8334d1b4d: forward_training() mean-centred its activation with subtract_mean_kernel() and
+    // then normalize_kernel() subtracted the saved mean AGAIN, so the single-GPU output was
+    // (x - 2*mean)/std*gamma + beta instead of (x - mean)/std*gamma + beta. The multi-GPU half of
+    // that commit needs several ranks; the latent single-device half is checked here against a
+    // host reference built from the statistics the forward itself saved.
+    bool SyncBatchNormForwardMatchesHostReference(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::neural::SyncBatchNorm;
+        const int features = gen.Uniform<int>(1, 4);
+        const int batch = gen.Uniform<int>(1, 3);
+        const int spatial = gen.Uniform<int>(2, 8);
+        const size_t count = static_cast<size_t>(batch) * static_cast<size_t>(features) * static_cast<size_t>(spatial);
+        const float eps = 1e-5f;
+        SyncBatchNorm norm(features, eps);
+
+        // A per-channel offset keeps every channel's mean away from zero, which is the case the
+        // double subtraction changes.
+        std::vector<float> input(count);
+        std::vector<float> gamma(features);
+        std::vector<float> beta(features);
+        for (int f = 0; f < features; ++f) {
+            const float offset = gen.UniformFloat<float>(1.0f, 4.0f) * (gen.Uniform<int>(0, 1) != 0 ? 1.0f : -1.0f);
+            gamma[f] = gen.UniformFloat<float>(0.5f, 1.5f);
+            beta[f] = gen.UniformFloat<float>(-0.5f, 0.5f);
+            for (int b = 0; b < batch; ++b) {
+                for (int s = 0; s < spatial; ++s) {
+                    input[static_cast<size_t>((b * features + f) * spatial + s)] = offset + gen.UniformFloat<float>(-1.0f, 1.0f);
+                }
+            }
+        }
+
+        cuda::memory::Buffer<float> input_device(count);
+        cuda::memory::Buffer<float> output_device(count);
+        input_device.copy_from(input.data(), count);
+        CUDA_CHECK(cudaMemcpy(norm.mutable_gamma(), gamma.data(), features * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(norm.mutable_beta(), beta.data(), features * sizeof(float), cudaMemcpyHostToDevice));
+        norm.forward_training(input_device.data(), output_device.data(), batch, spatial);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        std::vector<float> output(count);
+        std::vector<float> mean(features);
+        std::vector<float> variance(features);
+        output_device.copy_to(output.data(), count);
+        CUDA_CHECK(cudaMemcpy(mean.data(), norm.mutable_saved_mean(), features * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(variance.data(), norm.mutable_saved_var(), features * sizeof(float), cudaMemcpyDeviceToHost));
+
+        for (int f = 0; f < features; ++f) {
+            const double inv_std = 1.0 / std::sqrt(static_cast<double>(variance[f]) + eps);
+            for (int b = 0; b < batch; ++b) {
+                for (int s = 0; s < spatial; ++s) {
+                    const size_t index = static_cast<size_t>((b * features + f) * spatial + s);
+                    const double want = (input[index] - mean[f]) * inv_std * gamma[f] + beta[f];
+                    if (!RelativeClose(output[index], want, 2e-4)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        (void)cudaGetLastError();
+        return true;
+    }
+
+    // 35abd24eec: load_checkpoint() read an 8-byte length prefix out of model.bin and used it to
+    // size the allocation and the read before anything validated it, so a corrupted or hostile
+    // blob could claim more payload than it holds and drive a huge reservation. The prefix is
+    // checked against the backend-reported blob length now: a mismatch is refused, and the backend
+    // is never asked for more bytes than the blob actually contains.
+    bool CheckpointLoadRejectsAMismatchedLengthPrefix(RandomGenerator& gen) {
+        using nova::checkpoint::CheckpointManager;
+
+        auto backend = std::make_shared<RecordingCheckpointBackend>();
+        CheckpointManager& manager = CheckpointManager::instance();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(8);
+
+        const int step = gen.Uniform<int>(1, 100000);
+        std::vector<float> weights(static_cast<size_t>(gen.Uniform<int>(1, 8)));
+        for (float& value : weights) {
+            value = gen.UniformFloat<float>(-100.0f, 100.0f);
+        }
+        const std::map<std::string, std::vector<float>> model {{"w0", weights}};
+        const std::map<std::string, std::vector<float>> optimizer {{"m0", {0.25f}}};
+        manager.save_checkpoint(step, model, optimizer);
+
+        const std::string directory = "ckpt_" + std::to_string(step);
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        if (!manager.load_checkpoint(directory, loaded_model, loaded_optimizer) || loaded_model != model || loaded_optimizer != optimizer) {
+            return false;
+        }
+
+        // Rewrite only the 8-byte prefix of both blobs, leaving their payloads intact, and claim
+        // more payload bytes than either blob holds. The claim is bounded to 1 MiB on purpose:
+        // what is being detected is that the prefix sized the read at all, and a terabyte claim
+        // would only measure how long the pre-fix body spends zero-filling the reservation.
+        const std::string model_blob = directory + "/model.bin";
+        const std::string optimizer_blob = directory + "/optimizer.bin";
+        const size_t largest_blob = std::max(backend->size(model_blob), backend->size(optimizer_blob));
+        for (const std::string& blob_path : {model_blob, optimizer_blob}) {
+            std::vector<char> blob(backend->size(blob_path));
+            if (blob.size() <= sizeof(size_t)) {
+                return false;
+            }
+            backend->read(blob_path, blob.data(), blob.size());
+            const size_t payload = blob.size() - sizeof(size_t);
+            const size_t claimed = payload + (size_t {1} << 10) + gen.Uniform<size_t>(0, 1 << 20);
+            std::memcpy(blob.data(), &claimed, sizeof(size_t));
+            backend->write(blob_path, blob.data(), blob.size());
+        }
+
+        loaded_model.clear();
+        loaded_optimizer.clear();
+        backend->reset_largest_read();
+        const bool loaded = manager.load_checkpoint(directory, loaded_model, loaded_optimizer);
+        // A load must never ask the backend for more bytes than the blob actually holds: the
+        // accepted length comes from the backend, not from the file's own prefix.
+        return !loaded && backend->largest_read() <= largest_blob;
+    }
+
+    // eb4937c571: defragment() freed each used block and allocated a shrunk replacement, which
+    // moved the memory every pointer the pool had handed out refers to; allocation_map_ kept the
+    // old addresses, so the caller's pointer was dangling and deallocate() could not find it. The
+    // operation is defined only with no live allocation; while one is live it must change nothing.
+    bool DefragmentRefusesWhileAnAllocationIsLive(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        cuda::memory::MemoryPool::Config config;
+        config.block_size = 4096;
+        config.max_blocks = 2;
+        config.preallocate = false;
+        cuda::memory::MemoryPool pool(config);
+
+        const size_t size = gen.Uniform<size_t>(128, 1000) * 4;
+        void* pointer = pool.allocate(size);
+        if (pointer == nullptr) {
+            return false;
+        }
+        std::vector<float> pattern(size / sizeof(float));
+        for (float& value : pattern) {
+            value = gen.UniformFloat<float>(-100.0f, 100.0f);
+        }
+        if (cudaMemcpy(pointer, pattern.data(), size, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+
+        const size_t available_before = pool.total_available();
+        const size_t live_before = pool.num_allocations();
+        pool.defragment();
+        if (pool.total_available() != available_before || pool.num_allocations() != live_before) {
+            return false;
+        }
+
+        // The caller's pointer must still name the bytes it wrote.
+        std::vector<float> read_back(pattern.size(), 0.0f);
+        if (cudaMemcpy(read_back.data(), pointer, size, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (read_back != pattern) {
+            return false;
+        }
+        pool.deallocate(pointer, size);
+        return pool.num_allocations() == 0;
+    }
+
+    // eecbea70f1: PipelineScheduler validated microbatch_size in its constructor and then stored it
+    // in a private field nothing could read, while its two siblings both had accessors. The three
+    // accessors must report the shape the object was built with.
+    bool PipelineSchedulerReportsItsMicrobatchSize(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int stages = gen.Uniform<int>(1, 8);
+        const int microbatches = gen.Uniform<int>(1, 8);
+        // Deliberately different from num_microbatches, so an accessor that returns the sibling
+        // field instead of its own cannot pass.
+        const int microbatch_size = microbatches + gen.Uniform<int>(1, 63);
+        cuda::pipeline::PipelineScheduler scheduler(UninitialisedNcclContext(), stages, microbatches, microbatch_size);
+        return scheduler.num_stages() == stages && scheduler.num_microbatches() == microbatches && scheduler.microbatch_size() == microbatch_size;
+    }
+
+    // 5cef807229: TransformerBlock::forward() bounded batch * seq but then computed
+    // `m * hidden_` in int and handed it to elementwise_add() as the element count. A shape whose
+    // product wraps came back negative, the grid was skipped and the call reported success with
+    // the output never written. The count is checked in 64 bits before the scratch allocation and
+    // refused by name.
+    bool TransformerBlockRefusesAnOverflowingElementCount(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        using cuda::neural::TransformerBlock;
+        const int hidden = 4096;
+        TransformerBlock block(UninitialisedNcclContext(), hidden, 32, 128, hidden);
+        const int batch = gen.Uniform<int>(1, 2);
+        // batch * seq still fits an int; seq * hidden overflows it.
+        const int seq = static_cast<int>(std::numeric_limits<int>::max() / hidden) + gen.Uniform<int>(1, 100);
+        try {
+            block.forward(nullptr, nullptr, batch, seq);
+            (void)cudaGetLastError();
+            return false;
+        } catch (const std::invalid_argument& error) {
+            (void)cudaGetLastError();
+            return MessageContains(error, "TransformerBlock") && MessageContains(error, "hidden");
+        } catch (...) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+
+    // 36884ce58a: ScopedErrorInjection's destructor threw a CudaException, and a destructor is
+    // implicitly noexcept, so an injected error became std::terminate. The error is surfaced
+    // eagerly from the constructor and stored for get_injected_error()/was_injected() instead.
+    // The probe runs in a child process: the pre-fix body terminates rather than failing an
+    // assertion, and only the exit status can report that.
+    bool ScopedErrorInjectionReportsWithoutThrowingProbe(RandomGenerator& gen) {
+        using cuda::production::ErrorInjector;
+        using cuda::production::ErrorTarget;
+        using cuda::production::ScopedErrorInjection;
+
+        const cudaError_t error = (gen.Uniform<int>(0, 1) != 0) ? cudaErrorMemoryAllocation : cudaErrorLaunchFailure;
+        ErrorInjector injector;
+        injector.reset();
+        injector.inject_once(ErrorTarget::Allocation, error);
+
+        bool constructor_reported = false;
+        try {
+            ScopedErrorInjection scope(injector, ErrorTarget::Allocation, error);
+            (void)scope;
+        } catch (const cuda::device::CudaException& failure) {
+            constructor_reported = failure.error() == error;
+        } catch (...) {
+            return false;
+        }
+        if (!constructor_reported) {
+            return false;
+        }
+
+        // The one-shot injection is spent: an inert scope reports no injection and destroys
+        // quietly.
+        ScopedErrorInjection inert(injector, ErrorTarget::Allocation, error);
+        return !inert.was_injected() && inert.get_injected_error() == cudaSuccess;
+    }
+
+    bool ScopedErrorInjectionReportsWithoutThrowing(RandomGenerator& gen) {
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return ScopedErrorInjectionReportsWithoutThrowingProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-ERROR-INJECTION-DTOR-NO-THROW");
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -14802,6 +15367,36 @@ namespace {
          "the comm health monitor invokes its callback outside the state lock",
          HealthMonitorInvokesCallbackOutsideTheLock,
          "69907c22ae",
+         1},
+        {"PROP-SCAN-SIZE-BOUNDARY", "scan refuses an oversized request and treats an empty one as a no-op", ScanValidatesItsSizeBoundary, "fa6dde49b3", 8},
+        {"PROP-KV-PREFIX-FREE-NO-DEADLOCK", "freeing a prefix-caching sequence does not deadlock", KvPrefixCachingFreeDoesNotDeadlock, "8bdd0b07b2", 1},
+        {"PROP-MINMAX-ALLOC-FAILURE-REPORTED",
+         "compute_minmax reports a refused temporary allocation and keeps nothing",
+         MinMaxCalibrationReportsAFailedAllocation,
+         "2015210e2d",
+         6},
+        {"PROP-SYNCBN-BACKWARD-MATCHES-REFERENCE",
+         "SyncBatchNorm backward matches the batch-norm gradients on the host",
+         SyncBatchNormBackwardMatchesHostReference,
+         "ec1d4f1dbc",
+         4},
+        {"PROP-SYNCBN-FORWARD-MATCHES-REFERENCE", "SyncBatchNorm forward normalizes with the mean it saved", SyncBatchNormForwardMatchesHostReference, "a8334d1b4d", 4},
+        {"PROP-CKPT-BLOB-PREFIX-REJECTED",
+         "a checkpoint blob whose length prefix disagrees with its size is refused",
+         CheckpointLoadRejectsAMismatchedLengthPrefix,
+         "35abd24eec",
+         6},
+        {"PROP-DEFRAG-REFUSES-LIVE-POINTERS", "defragment changes nothing while an allocation is live", DefragmentRefusesWhileAnAllocationIsLive, "eb4937c571", 10},
+        {"PROP-PIPELINE-MICROBATCH-ACCESSOR", "microbatch_size reads back the validated construction value", PipelineSchedulerReportsItsMicrobatchSize, "eecbea70f1", 20},
+        {"PROP-TRANSFORMERBLOCK-REJECTS-HIDDEN-OVERFLOW",
+         "TransformerBlock refuses a rows*hidden count that does not fit an int",
+         TransformerBlockRefusesAnOverflowingElementCount,
+         "5cef807229",
+         4},
+        {"PROP-ERROR-INJECTION-DTOR-NO-THROW",
+         "ScopedErrorInjection reports from construction and its destructor never throws",
+         ScopedErrorInjectionReportsWithoutThrowing,
+         "36884ce58a",
          1},
     };
 
