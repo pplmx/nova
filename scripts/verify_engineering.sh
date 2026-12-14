@@ -6,7 +6,7 @@
 #   * the bounded formal checks (uv project under tools/formal)
 #   * the speedup gate against the original baseline binary
 #
-# The full 2,863-entry ctest suite takes about 40 minutes and is opt-in with
+# The full ctest suite takes about 40 minutes and is opt-in with
 # NOVA_FULL_SUITE=1. Pin CUDA_VISIBLE_DEVICES to idle devices before invoking:
 # the speed gate's reduce case is sensitive to another tenant's allocations, and
 # the property suite re-execs with one visible device for the single-GPU paths.

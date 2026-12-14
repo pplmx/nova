@@ -310,7 +310,9 @@ The v2.x release adds production features for inference and scientific computing
 
 ## Testing
 
-Run `ctest -N` in the build directory for the current number of registered tests.
+Run `ctest -N` in the build directory for the current number of registered tests, or
+`python3 scripts/property_state.py build-ninja` for the manifest mapping and a stale-
+binary check.
 The suites are:
 
 ```sh
