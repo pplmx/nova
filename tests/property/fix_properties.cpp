@@ -18280,6 +18280,62 @@ namespace {
 #endif
     }
 
+    // 59d724ec65: watchdog_loop() spun on `while (watchdog_running_)`, the only read of that flag,
+    // and took no lock; start/stop/reset wrote it under mutex_, and the field was a plain bool. The
+    // ordinary build shows nothing: the loop exits either way, and property_fixes itself is not
+    // instrumented for it. The observation point is a separate ThreadSanitizer executable that
+    // compiles src/cuda/error/timeout.cpp into itself, starts the watchdog and then alternates
+    // starts and resets while tracking operations; TSan reports the read/write pair on the pre-fix
+    // code and the process exits 66. This property execs it and requires a normal exit with status
+    // 0 and no terminating signal.
+    bool TimeoutWatchdogNeverRacesUnderConcurrency(RandomGenerator& gen) {
+        (void)gen;
+#if !defined(__linux__)
+        // The probe needs fork/exec, and its TSan runtime is a Linux build here.
+        return true;
+#elif !defined(NOVA_TIMEOUT_TSAN_PROBE)
+        // A CMake build of property_fixes must provide the probe path; without it the property
+        // would pass without observing anything.
+        return false;
+#else
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            execl(NOVA_TIMEOUT_TSAN_PROBE, NOVA_TIMEOUT_TSAN_PROBE, static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        // The probe runs the start/reset cycle for about a second, so the bounded wait only guards
+        // against a hang in the sanitizer runtime: it reports the failure instead of blocking the
+        // suite on it.
+        int status = 0;
+        for (int waits = 0; waits < 600; ++waits) {
+            const pid_t done = waitpid(child, &status, WNOHANG);
+            if (done == child) {
+                const bool exited = WIFEXITED(status);
+                const bool signaled = WIFSIGNALED(status);
+                const int exit_code = exited ? WEXITSTATUS(status) : -1;
+                if (!exited || exit_code != 0 || signaled) {
+                    std::cout << "[PROP-TIMEOUT-WATCHDOG-NO-TSAN-RACE] probe exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                              << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
+                    return false;
+                }
+                return true;
+            }
+            if (done < 0) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+        std::cout << "[PROP-TIMEOUT-WATCHDOG-NO-TSAN-RACE] probe did not exit within 60s\n";
+        return false;
+#endif
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -18957,6 +19013,11 @@ namespace {
          "device health monitor setter access is race-free against the monitor loop: ThreadSanitizer reports no data race",
          DeviceHealthMonitorNeverRacesUnderConcurrency,
          "0269538dfd",
+         1},
+        {"PROP-TIMEOUT-WATCHDOG-NO-TSAN-RACE",
+         "the watchdog exit flag is race-free between reset and watchdog_loop: ThreadSanitizer reports no data race",
+         TimeoutWatchdogNeverRacesUnderConcurrency,
+         "59d724ec65",
          1},
     };
 
