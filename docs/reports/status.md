@@ -93,8 +93,8 @@ proof about the compiled binary.
 
 ## Verification state
 
-Full Debug suite (`ctest -j1`): **zero failures** on the current 2,895-entry
-list, finished 2026-12-14 08:05 CST with `CUDA_VISIBLE_DEVICES=4,5`. Earlier
+Full Debug suite (`ctest -j1`): **zero failures** on the current 2,896-entry
+list, finished 2026-12-14 09:26 CST with `CUDA_VISIBLE_DEVICES=4,5`. Earlier
 attempts on the 2,880/2,883/2,889 lists were contaminated by tenant growth on the
 chosen pair (one or a handful of CUDA OOM failures); every such failure passed
 when rerun alone, and the clean runs used an idle pair. The serial run is the

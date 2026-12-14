@@ -134,8 +134,8 @@ graph sizes, and the README states the limits per module.
 
 ## Verification state
 
-- Debug full suite: **zero failures** over the current 2,895 entries, run
-  serially with `CUDA_VISIBLE_DEVICES=4,5` (latest run ended 2026-12-14 08:05
+- Debug full suite: **zero failures** over the current 2,896 entries, run
+  serially with `CUDA_VISIBLE_DEVICES=4,5` (latest run ended 2026-12-14 09:26
   CST). Earlier attempts at 2,880/2,883/2,889 were contaminated by tenant growth
   on the chosen pair; every failure was a CUDA OOM and passed when rerun alone.
   The current run is the authoritative serial result.
