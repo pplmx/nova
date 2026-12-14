@@ -493,6 +493,30 @@ target_compile_definitions(kv_allocator_guard_probe PRIVATE
     _GLIBCXX_DEBUG_PEDANTIC
 )
 
+# 980bde46f8: circuit_breaker's state_, failure_count_, success_count_ and last_failure_time_ were
+# read and written from every thread without a lock. A normal run cannot see that -- the fields are
+# word-sized, so the race only loses updates -- and property_fixes is not instrumented for it
+# either. The observation point is a ThreadSanitizer executable that compiles
+# src/cuda/error/retry.cpp into itself: linking the ordinary library would leave the racing accesses
+# uninstrumented and report nothing. The property execs this probe and requires a clean exit. The
+# target needs the TSan runtime, which is Linux with GCC (or Clang) here; elsewhere the property is
+# not registered and the source is not built.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(circuit_breaker_tsan_probe
+        ${PROPERTY_TESTS_DIR}/circuit_breaker_tsan_probe.cpp
+        ${CMAKE_SOURCE_DIR}/src/cuda/error/retry.cpp
+    )
+    target_include_directories(circuit_breaker_tsan_probe PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${PROPERTY_TESTS_DIR}
+    )
+    target_compile_options(circuit_breaker_tsan_probe PRIVATE -std=c++23 -fsanitize=thread -g -O1)
+    target_link_options(circuit_breaker_tsan_probe PRIVATE -fsanitize=thread)
+    # The generator expression needs the target to exist, so property_fixes' definition and
+    # dependency are set from this variable below, inside a matching guard.
+    set(NOVA_CIRCUIT_TSAN_PROBE_BIN "$<TARGET_FILE:circuit_breaker_tsan_probe>")
+endif()
+
 # Properties derived from fixed defects, plus the manifest coverage gate. Built with the
 # same custom-main convention as the three suites above.
 add_executable(property_fixes
@@ -526,10 +550,18 @@ target_compile_definitions(property_fixes PRIVATE
     NOVA_SCAN_TESTS_BIN="$<TARGET_FILE:nova-tests>"
     NOVA_COMPUTE_SANITIZER="${COMPUTE_SANITIZER}"
 )
+if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
+    target_compile_definitions(property_fixes PRIVATE
+        NOVA_CIRCUIT_TSAN_PROBE="${NOVA_CIRCUIT_TSAN_PROBE_BIN}"
+    )
+endif()
 # Those properties only run the binaries, so building property_fixes must build them too. The
 # sanitizer probes need nova-tests itself, because racecheck instruments that executable and the
 # gtest cases the probes filter, not this one.
 add_dependencies(property_fixes nova nova-tests kv_allocator_guard_probe)
+if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
+    add_dependencies(property_fixes circuit_breaker_tsan_probe)
+endif()
 
 # The ownership and error-propagation properties need to make a specific CUDA allocation, event,
 # copy, synchronize or device-memory query fail; tests/cuda_alloc_injection.h provides that through
@@ -592,6 +624,17 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cusparseSpMV"
 )
 add_test(NAME property_fixes COMMAND property_fixes)
+
+# 980bde46f8: the circuit-breaker data races are visible only to ThreadSanitizer, which is why the
+# property execs the dedicated probe above instead of driving the breaker in this process. The
+# pre-fix code trips TSan and exits 66; the property requires a clean exit.
+if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
+    add_test(NAME property.circuit.tsan
+        COMMAND ${CMAKE_COMMAND} -E env
+            NOVA_PROPERTY_FILTER=PROP-CIRCUIT-BREAKER-NO-TSAN-RACE
+            $<TARGET_FILE:property_fixes>
+    )
+endif()
 
 # The SpMV output-initialisation property needs nothing but one device, but a filtered entry keeps
 # the seam exercised even when the coverage gate above reports the remaining rows as reporting-only.
