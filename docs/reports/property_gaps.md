@@ -1,25 +1,14 @@
-# Property Coverage Gaps: Classifying the 113 Unmapped Product-Behavior Rows
+# Property Coverage Gaps: The Historical 113-Row Classification
 
-Analysis of `tests/property/fix_manifest.tsv` at HEAD `391a016`. The 113-row
-classification below is the historical state; as of `c495e7d` the manifest maps
-415/467, so 61 of these rows have since been mapped (11 invariant-level mappings in
-`acc8d3a`; 9 new properties plus row 108 in `fbf6bf4`; 6 new properties after new
-injection seams in `96a8ce5`; row 036 in `72e5ea5`; row 031 in `5e9548c`; row 101 in `ac36fc4`; row 100 in `d0210a9`; row 055 in `727812e`; rows 020 and 074 in `426fede`; row 054 in `94a2585`; row 077 in `d63c3c6`; row 033 in `4aeceb0`; row 053 in `d950b91`; row 043 in `cfb04d5`; row 106 in `b019b9c`; row 019 in `d06f375`; row 048 in `5cf2021`; row 047 in `add7262`; row 044 in `ffe8806`; row 042 in `fa8a5e3`; row 050 in `bc9ca74`; row 052 in `a6b9ae8`; row 068 in `99da98f`; row 104 in `52c152f`;
-row 070 in `180fccc`;
-row 087 in `ba61205`;
-row 021 in `6948bfa`;
-row 072 in `37a779d`;
-row 038 in `36bdf03`;
-row 084 in `b6ef047`;
-row 071 in `9052692`;
-row 088 in `ff6777a`;
-row 111 in `8028f17`;
-row 107 in `e684b0f`;
-row 073 in `6325eba`;
-row 059 in `c495e7d`).
-This report is read-only with
-respect to the tree: it did not build, run ctest, modify product code or modify
-`tests/property`. The only file written is this report.
+Analysis of `tests/property/fix_manifest.tsv` at commit `391a016`. The 113-row
+classification below is the historical state at that commit. Rows mapped since
+then are recorded in the manifest itself; current counts are derived from the
+property suite's output or from
+`awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv`.
+This report does not maintain a current mapped fraction.
+
+This report is read-only with respect to the tree: it did not build, run ctest,
+modify product code or modify `tests/property`.
 
 ## 1. Summary
 

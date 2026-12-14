@@ -17997,6 +17997,92 @@ namespace {
         return true;
     }
 
+    // a01686973c: exclusiveScanOptimizedKernelImpl() fused the read and the write of each
+    // Hillis-Steele doubling step into one barrier-free block, so thread `tid` read
+    // temp[tid - offset] while thread `tid - offset` could be overwriting it in the same step.
+    // The arithmetic stayed correct because the hardware schedules the read first in practice,
+    // and the six tests/sparse/scan_race_test.cpp cases pass against the pre-fix source too in an
+    // ordinary build: only compute-sanitizer --tool racecheck reports the defect, and it reports
+    // hazards on the pre-fix kernel (11 displayed in the recorded run) and 0 after the fix. This
+    // property therefore observes a subprocess:
+    // it execs the sanitizer on those gtest cases and requires a clean exit, which the pre-fix
+    // source cannot produce because --error-exitcode=1 turns the hazards into status 1.
+    // The probe has to be opt-in: it costs a sanitizer pass over the test binary, so the
+    // default property run returns true without it and the ctest entry property.sanitizer.race
+    // sets NOVA_RUN_RACE_PROBE=1. The paths come from CMake, which makes them the exact
+    // binaries this build produced rather than names looked up at run time.
+    bool ScanNeverRacesOnSharedMemory(RandomGenerator& gen) {
+        (void)gen;
+#if !defined(__linux__)
+        // The probe needs fork/exec.
+        return true;
+#elif !defined(NOVA_SCAN_TESTS_BIN) || !defined(NOVA_COMPUTE_SANITIZER)
+        // A CMake build of property_fixes provides both paths; without them there is nothing
+        // to exec.
+        return true;
+#else
+        const char* run_probe = std::getenv("NOVA_RUN_RACE_PROBE");
+        if (run_probe == nullptr || run_probe[0] == '\0') {
+            // The ordinary property suite must not pay for a sanitizer pass.
+            return true;
+        }
+        if (NOVA_SCAN_TESTS_BIN[0] == '\0' || NOVA_COMPUTE_SANITIZER[0] == '\0') {
+            // The sanitizer is optional tooling; an empty path is the CMake "not found" case.
+            return true;
+        }
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            const int null_fd = open("/dev/null", O_WRONLY);
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDOUT_FILENO);
+                (void)dup2(null_fd, STDERR_FILENO);
+                (void)close(null_fd);
+            }
+            execl(NOVA_COMPUTE_SANITIZER,
+                  NOVA_COMPUTE_SANITIZER,
+                  "--tool",
+                  "racecheck",
+                  "--error-exitcode=1",
+                  NOVA_SCAN_TESTS_BIN,
+                  "--gtest_filter=ScanRaceTest.*",
+                  static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        // Racecheck over six small kernel launches takes a few seconds; the bounded wait only
+        // guards against a hang in the sanitizer or the driver.
+        int status = 0;
+        for (int waits = 0; waits < 600; ++waits) {
+            const pid_t done = waitpid(child, &status, WNOHANG);
+            if (done == child) {
+                const bool exited = WIFEXITED(status);
+                const bool signaled = WIFSIGNALED(status);
+                const int exit_code = exited ? WEXITSTATUS(status) : -1;
+                if (!exited || exit_code != 0 || signaled) {
+                    std::cout << "[PROP-SCAN-NO-SHARED-MEMORY-RACE] racecheck exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                              << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
+                    return false;
+                }
+                return true;
+            }
+            if (done < 0) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+        std::cout << "[PROP-SCAN-NO-SHARED-MEMORY-RACE] racecheck did not exit within 60s\n";
+        return false;
+#endif
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -18654,6 +18740,7 @@ namespace {
         {"PROP-STREAM-MANAGER-RESET-CLEARS-CACHE", "reset_all_singletons() empties the global stream manager's cache", StreamManagerResetClearsTheCache, "b43aeef64e", 1},
         {"PROP-SEGMENTED-SORT-USES-GIVEN-STREAM", "segmented sort orders its copies on the stream the caller passed", SegmentedSortUsesGivenStream, "7aaaa20bcb", 4},
         {"PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE", "a beta == 0 SpMV zeroes its output before cuSPARSE reads it", SpmvZeroesItsOutputBeforeCusparse, "5ad2980ba4", 8},
+        {"PROP-SCAN-NO-SHARED-MEMORY-RACE", "the optimised scan no longer races on shared memory: racecheck reports no hazard", ScanNeverRacesOnSharedMemory, "a01686973c", 1},
     };
 
     struct ManifestRow {

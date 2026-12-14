@@ -16,16 +16,17 @@ A production-ready CUDA library for sparse matrix operations, neural network inf
 ## Engineering results
 
 The measured results and their limits are consolidated in
-[docs/reports/final.md](docs/reports/final.md): odd-even sort runs 512-543x at
-1024 elements and 2009-2095x at 16384 over the original implementation across
-five pinned-GPU runs; 588 net lines were deleted with the 50% target shown to
-be unreachable while the test tree stays; 415 of 467 historical product defects
-have executable properties; and the formal suite has 374 bounded checks over 34
-modules, audited for whether each row actually proves what it claims. Each topic
-report states its measurement conditions, reproduction commands and explicit
-non-claims. Run the main gates with
-`CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh`; add
-`NOVA_FULL_SUITE=1` for the 2,893-entry serial suite.
+[docs/reports/final.md](docs/reports/final.md): odd-even sort is roughly 500x at
+1024 elements and 2,000x at 16384 over the original implementation on pinned A100
+runs; 588 net lines were deleted with the 50% target shown to be unreachable
+while the test tree stays; the property suite maps the historical fixes it can
+observe to mutation-verified properties, with the rest classified in
+[docs/reports/property_gaps.md](docs/reports/property_gaps.md); and the formal
+suite has 374 bounded checks over 34 modules, audited for whether each row proves
+what it claims. Each topic report states its measurement conditions, reproduction
+commands and explicit non-claims. Run the main gates with
+`CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh`; set
+`NOVA_FULL_SUITE=1` to include the full serial suite.
 
 ## Quick Start
 
@@ -309,7 +310,8 @@ The v2.x release adds production features for inference and scientific computing
 
 ## Testing
 
-**2896 registered tests across multiple test suites:**
+Run `ctest -N` in the build directory for the current number of registered tests.
+The suites are:
 
 ```sh
 # Full test suite

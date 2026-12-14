@@ -4,12 +4,12 @@ Snapshot after the second working round. Numbers are measured on this machine
 (8 x A100-SXM4-80GB, driver 595.45.04, CUDA 12.9) and each one links to the
 report that carries its reproduction command.
 
-| Goal                            | Current evidence                                                                                                                                                                                                            | Gap                                                                                                                       |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| 100x faster                     | Sort: 497x at 1024 elements, about 1,800x at 16384 and 5,800x at 65536 (odd-even path); bitonic 16384/65536 gain 6.8x/6.1x from the cooperative kernel. Reduce: 11.5x steady state, 285x-827x on the allocator's slow path. | The cooperative path covers inputs up to about 220,000 elements; larger inputs fall back to per-stage launches.           |
-| Delete half the code            | 588 net code/test lines removed across 24 file edits (Batches 0, D1/D2, D3), no test target removed, build and affected suites green.                                                                                       | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
-| Every fixed bug a property test | 411 properties; 415 of 467 product fixes are closed in the manifest, 52 remain; every property is mutation-verified against its pre-fix source.                                                                             | 52 defects, 13 property categories, about 8 harnesses.                                                                    |
-| Formal invariants               | 374/374 checks over thirty-four modules (41 components); 202 bounded proofs, 41 known counterexamples, 80 witnesses, 18 arithmetic constraints, 33 sanity mutants.                                                          | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
+| Goal                            | Current evidence                                                                                                                                                                                                                                      | Gap                                                                                                                       |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| 100x faster                     | Sort: hundreds of times faster at 1024 and over a thousand times at larger sizes on pinned A100 runs; reduce: above 10x steady state, hundreds of times on the allocator's slow path. Exact runs and conditions are in `docs/reports/performance.md`. | The cooperative path covers inputs up to about 220,000 elements; larger inputs fall back to per-stage launches.           |
+| Delete half the code            | 588 net code/test lines removed across 24 file edits (Batches 0, D1/D2, D3), no test target removed, build and affected suites green.                                                                                                                 | 5,374 defensible lines exist (4.1%); 50% is arithmetically impossible while keeping the tests and public API (see below). |
+| Every fixed bug a property test | Each mapped historical fix has a property that was mutation-verified against its pre-fix source; the unmapped rows are classified in `docs/reports/property_gaps.md`. The strict gate exists for when the manifest is complete.                       | Structural rows remain; the gap report gives the per-row reason.                                                          |
+| Formal invariants               | 374/374 checks over thirty-four modules (41 components); 202 bounded proofs, 41 known counterexamples, 80 witnesses, 18 arithmetic constraints, 33 sanity mutants.                                                                                    | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
 
 ## What the two performance results actually mean
 
@@ -39,18 +39,19 @@ least 5,457 test lines. `docs/reports/dead_code.md` inventories every candidate:
 - Deleting tests to reach a line target would lower coverage, not prove the
   product still works. The report keeps that out of the safe number.
 
-The current tracked source tree is 149,638 lines, not below the baseline: the
-property suite and its manifest add more lines than the deletion batches removed.
-A negative net number requires executing Tier B/C, which is an API
-decision rather than a cleanup.
+The tracked source tree is larger than the baseline: the property suite and its
+manifest add more lines than the deletion batches removed. A negative net number
+requires executing Tier B/C, which is an API decision rather than a cleanup.
 
 ## How the property coverage grows
 
-`tests/property/fix_properties.cpp` holds 411 properties; `fix_manifest.tsv` maps
-all 565 historical fix commits and records which executable property closes each
-product-behaviour row. The default gate reports 415/467 and passes when every
-named property is registered. With `NOVA_PROPERTY_REQUIRE_FULL=1` the remaining
-52 rows fail the gate, so partial coverage cannot be mistaken for completion.
+`tests/property/fix_properties.cpp` holds the registered properties;
+`fix_manifest.tsv` maps historical fix commits and records which executable
+property closes each product-behaviour row. The default gate passes when every
+named property is registered. With `NOVA_PROPERTY_REQUIRE_FULL=1` the gate fails
+on rows that are still unmapped, so partial coverage cannot be mistaken for
+completion. Current counts are derived from the manifest and printed by the
+property suite.
 
 Every property is checked the hard way: the fix commit (or the exact pre-fix
 expression, where a later refactor rewrote the lines) is restored, the target is
@@ -93,13 +94,12 @@ proof about the compiled binary.
 
 ## Verification state
 
-Full Debug suite (`ctest -j1`): **zero failures** on the current 2,896-entry
-list, finished 2026-12-14 09:26 CST with `CUDA_VISIBLE_DEVICES=4,5`. Earlier
-attempts on the 2,880/2,883/2,889 lists were contaminated by tenant growth on the
-chosen pair (one or a handful of CUDA OOM failures); every such failure passed
-when rerun alone, and the clean runs used an idle pair. The serial run is the
-authoritative result; it covers the cooperative sort, the defragment/FP8/
-ErrorInjector fixes and all 404 properties. The occupancy error-consumption
+Full Debug suite (`ctest -j1`): **zero failures**, latest run finished
+2026-12-14 09:26 CST with `CUDA_VISIBLE_DEVICES=4,5`. Earlier attempts on the
+same tree were contaminated by tenant growth on the chosen pair (CUDA OOM
+failures); every such failure passed when rerun alone, and the clean runs used an
+idle pair. The serial run is the authoritative result; it covers the cooperative
+sort, the defragment/FP8/ErrorInjector fixes and all registered properties. The occupancy error-consumption
 property was also made crash-free (it used a stack pointer as a kernel handle;
 now a real kernel with a non-positive block size). A parallel `-j4` run had four
 failures, all device-memory observation on a shared machine, and all four passed
@@ -111,7 +111,7 @@ requires local_size 2; that is an environment requirement, not a product bug.
 Even the property suite needs headroom: with other tenants holding all eight GPUs
 down to about 10 GB free, a full `ctest -R property` run can OOM in
 `PROP-TRANSFORMER-BLOCK-STEP-ROWS`; the same property passes on an idle pair or
-once memory is released, and the direct seeded run is 398/398 under the same
+once memory is released, and a direct seeded run passes under the same
 pressure. Run the suite on an idle pair.
 
 `compute-sanitizer --tool initcheck` on the SpMV output-initialisation tests
@@ -120,17 +120,15 @@ errors when both are commented out (the tests still pass); that is the measured
 basis for treating the SpMV initialisation row as sanitizer-only.
 
 Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
-109 pool/memory tests, 157 quantization tests, and 402/402 properties.
+109 pool/memory tests, 157 quantization tests, and the full property suite.
 
-The property suite (`property_fixes`) runs 411/411 with "Manifest: 415/565 fix
-commits and 415/467 product defects mapped". The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
+The property suite (`property_fixes`) runs every registered property and prints
+the manifest mapping; a non-zero exit means a named property failed or a mapped
+row lost its property. The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
 class/struct candidates (31 modelled, 122 partial, 360 not modelled with reasons).
-Release full suite (`ctest -j1`): **zero failures** on the current 2,909-entry
-list, finished 2026-12-14 10:04 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL
-enabled. Earlier attempts on GPU 2/3 hit CUDA OOM in unrelated tests while
+Release full suite (`ctest -j1`): **zero failures**, latest run finished
+2026-12-14 10:04 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL enabled. Earlier attempts on GPU 2/3 hit CUDA OOM in unrelated tests while
 another tenant held most of that pair's memory; those tests passed alone, and
-the clean runs used the idle pair. The speedup gate passes on pinned free GPUs with
-11.3-55.9x for reduce (threshold 10x) and 512-543x / 2009-2095x for odd-even
-sort at 1024 / 16384
-(threshold 100x). The spread is the shared machine; both runs are in
-`performance.md`.
+the clean runs used the idle pair. The speedup gate passes on pinned free GPUs;
+the measured ratios, ranges and machine conditions are in
+`docs/reports/performance.md`.

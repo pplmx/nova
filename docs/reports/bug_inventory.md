@@ -104,22 +104,25 @@ all tested in the same commit, while the older window is dominated by ERROR-PROP
 
 ### Executable coverage so far
 
-`executable_test` is currently filled for **415 of 467** product defects (415 of the 565 fix commits):
+`executable_test` is filled for the rows the property suite can observe; the rest
+are classified in `docs/reports/property_gaps.md`:
 
 ```sh
-awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # 415
-NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # exits 1, names the 52-row gap
+awk -F'\t' 'NR>1 && $8!=""{n++} END{print n}' tests/property/fix_manifest.tsv   # current mapped rows
+NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes                   # names any unmapped rows
 ```
 
-The 18 product fixes that have no test at all are the first batch below. The suite now contains
-376 properties. The 11 added in the second batch cover escaping/serialisation (5), classification
-(3), accounting (1) and input guards (2); the 16 added in the third batch cover state machines and
-lifecycle (timeout scoped operation, notify-once, degrade reset, registry reset), accounting and
-units (pool cap, compression stats, bandwidth peaks, trace metadata), numeric formulas (natural
-cubic spline, small-n spline, zero intervals), grid/input validation and recovery hints. The 13
-added in the fourth batch cover FFT helper guards, FP8 nearest-rounding, RCM permutation/offset
-mapping, ILU fail-fast, speculative feature flags and replay bounds, BVH node capacity, CSR
-in-degree/adjacency weights, checkpoint blob paths and file-backend persistence, preemption
+The product fixes with no test at all are listed first below. The suite now
+contains the properties described by batch; the early batches cover
+escaping/serialisation, classification, accounting and input guards; later ones
+cover state machines and lifecycle (timeout scoped operation, notify-once,
+degrade reset, registry reset), accounting and units (pool cap, compression
+stats, bandwidth peaks, trace metadata), numeric formulas (natural cubic spline,
+small-n spline, zero intervals), grid/input validation and recovery hints. The
+next batch covers FFT helper guards, FP8 nearest-rounding, RCM permutation/offset
+mapping, ILU fail-fast, speculative feature flags and replay bounds, BVH node
+capacity, CSR in-degree/adjacency weights, checkpoint blob paths and file-backend
+persistence, preemption
 checkpoint truthfulness, and signal convolution guards. The 16 added in the fifth batch use the
 --wrap allocation/event/copy harness for ownership and error-propagation fixes (BFS/PageRank/
 calibrator/SyncBatchNorm buffers, sampled/segmented sort, binary search, positional encoding,
