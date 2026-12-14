@@ -221,7 +221,8 @@ Last run on this machine, against the original baseline binary and with the coop
 sort in place, through `scripts/verify_engineering.sh` on GPU 2: reduce 11.8x (PASS at 10x),
 odd-even 1024 543.0x, odd-even 16384 2079.5x (both PASS at 100x). Earlier pinned
 runs measured 11.5x/524.9x/2069.7x and 15.2x/542.5x/2094.5x; a later full gate
-run on GPU 4/5 measured 55.9x/528.8x/2013.5x, all still PASS. In that run the
+run on GPU 4/5 measured 55.9x/528.8x/2013.5x, and the final run after the property
+work measured 11.3x/512.9x/2009.5x; all still PASS. In the 55.9x run the
 reduce baseline was 1502 us versus 422 us in the pinned runs, so the ratio spread
 is baseline-side shared-machine variance, not a code change. The report keeps the
 range rather than one run. The run used `CUDA_VISIBLE_DEVICES=4` while other tenants held
