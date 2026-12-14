@@ -18392,6 +18392,65 @@ namespace {
 #endif
     }
 
+    // 5f22e19bd5: request_shutdown() ran the begin -> checkpoint -> finalize sequence on a detached
+    // std::thread, so nothing waited for that worker. The process could then destroy the
+    // ShutdownCoordinator singleton -- and with it shutdown_cv -- while the worker was still inside
+    // finalize_shutdown() calling notify_all() on it. The ordinary build shows nothing: the teardown
+    // happens after main() returns, and property_fixes itself is not instrumented for it. The
+    // observation point is a separate ThreadSanitizer executable that compiles
+    // src/cuda/preemption/preemption_handler.cpp into itself, requests one shutdown, lets the
+    // worker reach finalize_shutdown(), and returns from main() so the singleton teardown runs; TSan
+    // reports the pthread_cond_destroy/pthread_cond_broadcast pair on the pre-fix code (or the
+    // destroyed condvar takes the worker down). This property execs it and requires a normal exit
+    // with status 0 and no terminating signal.
+    bool ShutdownDetachedWorkerNeverUsesDestroyedCondvar(RandomGenerator& gen) {
+        (void)gen;
+#if !defined(__linux__)
+        // The probe needs fork/exec, and its TSan runtime is a Linux build here.
+        return true;
+#elif !defined(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE)
+        // A CMake build of property_fixes must provide the probe path; without it the property
+        // would pass without observing anything.
+        return false;
+#else
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            execl(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE, NOVA_SHUTDOWN_DETACHED_TSAN_PROBE, static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        // The probe sleeps for 100ms before tearing the singleton down, so the bounded wait only
+        // guards against a hang in the sanitizer runtime: it reports the failure instead of
+        // blocking the suite on it.
+        int status = 0;
+        for (int waits = 0; waits < 600; ++waits) {
+            const pid_t done = waitpid(child, &status, WNOHANG);
+            if (done == child) {
+                const bool exited = WIFEXITED(status);
+                const bool signaled = WIFSIGNALED(status);
+                const int exit_code = exited ? WEXITSTATUS(status) : -1;
+                if (!exited || exit_code != 0 || signaled) {
+                    std::cout << "[PROP-SHUTDOWN-DETACHED-WORKER-NO-USE-AFTER-FREE] probe exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                              << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
+                    return false;
+                }
+                return true;
+            }
+            if (done < 0) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+        std::cout << "[PROP-SHUTDOWN-DETACHED-WORKER-NO-USE-AFTER-FREE] probe did not exit within 60s\n";
+        return false;
+#endif
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -19079,6 +19138,11 @@ namespace {
          "the shutdown stage callback is race-free against set_stage_callback: ThreadSanitizer reports no data race",
          ShutdownStageCallbackNeverRacesUnderConcurrency,
          "d302987ef5",
+         1},
+        {"PROP-SHUTDOWN-DETACHED-WORKER-NO-USE-AFTER-FREE",
+         "the detached shutdown worker no longer uses shutdown_cv after the singleton destroys it: ThreadSanitizer reports no data race",
+         ShutdownDetachedWorkerNeverUsesDestroyedCondvar,
+         "5f22e19bd5",
          1},
     };
 

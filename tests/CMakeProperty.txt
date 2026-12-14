@@ -618,6 +618,32 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_SHUTDOWN_TSAN_PROBE_BIN "$<TARGET_FILE:shutdown_stage_tsan_probe>")
 endif()
 
+# 5f22e19bd5: request_shutdown() ran the begin -> checkpoint -> finalize sequence on a detached
+# std::thread, and no member held the handle. The destructor therefore destroyed shutdown_cv with
+# no way to wait for the worker, which could still be inside finalize_shutdown() calling
+# notify_all() on it. Like the races above it is invisible to a normal run and property_fixes is
+# not instrumented for it. The observation point is a ThreadSanitizer executable that compiles
+# src/cuda/preemption/preemption_handler.cpp into itself; linking the ordinary library would leave
+# the racing accesses uninstrumented and report nothing. The property execs this probe and
+# requires a clean exit. The target needs the TSan runtime, which is Linux with GCC (or Clang)
+# here; elsewhere the property is not registered and the source is not built.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(shutdown_detached_tsan_probe
+        ${PROPERTY_TESTS_DIR}/shutdown_detached_tsan_probe.cpp
+        ${CMAKE_SOURCE_DIR}/src/cuda/preemption/preemption_handler.cpp
+    )
+    target_include_directories(shutdown_detached_tsan_probe PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${PROPERTY_TESTS_DIR}
+    )
+    # preemption_handler.cpp pulls in nothing but the preemption header and POSIX headers, so the
+    # target needs no CUDA library.
+    target_compile_options(shutdown_detached_tsan_probe PRIVATE -std=c++23 -fsanitize=thread -g -O1)
+    target_link_options(shutdown_detached_tsan_probe PRIVATE -fsanitize=thread)
+    # As above, the generator expression needs the target to exist.
+    set(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN "$<TARGET_FILE:shutdown_detached_tsan_probe>")
+endif()
+
 # Properties derived from fixed defects, plus the manifest coverage gate. Built with the
 # same custom-main convention as the three suites above.
 add_executable(property_fixes
@@ -676,6 +702,11 @@ if(NOVA_SHUTDOWN_TSAN_PROBE_BIN)
         NOVA_SHUTDOWN_TSAN_PROBE="${NOVA_SHUTDOWN_TSAN_PROBE_BIN}"
     )
 endif()
+if(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN)
+    target_compile_definitions(property_fixes PRIVATE
+        NOVA_SHUTDOWN_DETACHED_TSAN_PROBE="${NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN}"
+    )
+endif()
 # Those properties only run the binaries, so building property_fixes must build them too. The
 # sanitizer probes need nova-tests itself, because racecheck instruments that executable and the
 # gtest cases the probes filter, not this one.
@@ -694,6 +725,9 @@ if(NOVA_TIMEOUT_TSAN_PROBE_BIN)
 endif()
 if(NOVA_SHUTDOWN_TSAN_PROBE_BIN)
     add_dependencies(property_fixes shutdown_stage_tsan_probe)
+endif()
+if(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN)
+    add_dependencies(property_fixes shutdown_detached_tsan_probe)
 endif()
 
 # The ownership and error-propagation properties need to make a specific CUDA allocation, event,
@@ -809,6 +843,18 @@ if(NOVA_SHUTDOWN_TSAN_PROBE_BIN)
     add_test(NAME property.shutdown.tsan
         COMMAND ${CMAKE_COMMAND} -E env
             NOVA_PROPERTY_FILTER=PROP-SHUTDOWN-STAGE-CALLBACK-NO-TSAN-RACE
+            $<TARGET_FILE:property_fixes>
+    )
+endif()
+
+# 5f22e19bd5: the detached shutdown worker's use-after-free is visible only to ThreadSanitizer,
+# which is why the property execs the dedicated probe above instead of driving the coordinator in
+# this process. The pre-fix code trips TSan (or dies with the condvar destroyed under the worker);
+# the property requires a clean exit.
+if(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN)
+    add_test(NAME property.shutdown.detached.tsan
+        COMMAND ${CMAKE_COMMAND} -E env
+            NOVA_PROPERTY_FILTER=PROP-SHUTDOWN-DETACHED-WORKER-NO-USE-AFTER-FREE
             $<TARGET_FILE:property_fixes>
     )
 endif()
