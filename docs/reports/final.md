@@ -141,8 +141,8 @@ graph sizes, and the README states the limits per module.
   The current run is the authoritative serial result.
 - Property suites: 411/411 in Debug and in the NCCL-enabled Release build;
   `ctest -R property` is 30/30 in Debug, and the Release NCCL filters pass.
-- Release full suite: **zero failures** over the current 2,908 entries,
-  finished 2026-12-14 08:31 CST with `NOVA_ENABLE_NCCL=ON` and
+- Release full suite: **zero failures** over the current 2,909 entries,
+  finished 2026-12-14 10:04 CST with `NOVA_ENABLE_NCCL=ON` and
   `CUDA_VISIBLE_DEVICES=4,5`. Earlier attempts on GPUs 2-3 hit CUDA OOM in
   unrelated tests while another tenant held most of that pair's memory; those
   tests passed alone. The earlier targeted filter
