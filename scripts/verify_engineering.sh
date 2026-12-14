@@ -36,6 +36,7 @@ fi
 
 echo "== property suite =="
 cmake --build "${build_dir}" --target property_fixes -j "$(nproc)"
+python3 "${repo_root}/scripts/property_state.py" "${build_dir}"
 "${build_dir}/bin/property_fixes" "${seed}"
 
 echo "== property ctest entry =="
