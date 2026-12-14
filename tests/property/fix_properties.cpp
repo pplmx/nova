@@ -18629,6 +18629,75 @@ namespace {
 #endif
     }
 
+    // 2547029895: KVCacheAllocator::append() looked its sequence up in sequence_blocks_ once and
+    // then called evict(), which erases the entry when it pops the last block of the sequence it
+    // is evicting -- and append() may be appending to exactly that sequence. Everything after the
+    // call then read the freed hash node. The ordinary build reads the adjacent heap word and
+    // continues, which is why the fix commit calls the defect ASan-only, and property_fixes is not
+    // instrumented for it. The observation point is a separate AddressSanitizer executable that
+    // drives the public sequence from the fix commit's report; on the pre-fix append() it reports
+    // heap-use-after-free and exits non-zero. This property execs it and requires a normal exit
+    // with status 0 and no terminating signal.
+    bool KvAppendNeverUsesFreedIterator(RandomGenerator& gen) {
+        (void)gen;
+#if !defined(__linux__)
+        // The probe needs fork/exec, and its ASan runtime is a Linux build here.
+        return true;
+#elif !defined(NOVA_KV_APPEND_ASAN_PROBE)
+        // A CMake build of property_fixes must provide the probe path; without it the property
+        // would pass without observing anything.
+        return false;
+#else
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            // The probe allocates its blocks with cudaMalloc, and with ASan's default shadow
+            // layout that call fails with "out of memory" on this driver; detect_leaks=0 keeps
+            // the CUDA runtime's own allocations out of LeakSanitizer's report. The options are
+            // appended so a caller's settings survive except where these two override them.
+            std::string options;
+            if (const char* inherited = std::getenv("ASAN_OPTIONS"); inherited != nullptr) {
+                options = std::string(inherited) + ":";
+            }
+            options += "detect_leaks=0:protect_shadow_gap=0";
+            (void)setenv("ASAN_OPTIONS", options.c_str(), 1);
+            execl(NOVA_KV_APPEND_ASAN_PROBE, NOVA_KV_APPEND_ASAN_PROBE, static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        // The probe allocates four blocks and returns, so the bounded wait only guards against a
+        // hang in the sanitizer runtime: it reports the failure instead of blocking the suite on it.
+        int status = 0;
+        for (int waits = 0; waits < 600; ++waits) {
+            const pid_t done = waitpid(child, &status, WNOHANG);
+            if (done == child) {
+                const bool exited = WIFEXITED(status);
+                const bool signaled = WIFSIGNALED(status);
+                const int exit_code = exited ? WEXITSTATUS(status) : -1;
+                if (!exited || exit_code != 0 || signaled) {
+                    std::cout << "[PROP-KV-APPEND-NO-USE-AFTER-FREE] probe exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                              << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
+                    return false;
+                }
+                return true;
+            }
+            if (done < 0) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+        std::cout << "[PROP-KV-APPEND-NO-USE-AFTER-FREE] probe did not exit within 60s\n";
+        return false;
+#endif
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -19336,6 +19405,11 @@ namespace {
          "MemoryPool::num_allocations() is race-free against concurrent allocate/deallocate: ThreadSanitizer reports no data race",
          MemoryPoolAccessorNeverRaces,
          "f93a649595",
+         1},
+        {"PROP-KV-APPEND-NO-USE-AFTER-FREE",
+         "KVCacheAllocator::append() no longer reads sequence_blocks_ through the iterator evict() invalidated: AddressSanitizer reports no use-after-free",
+         KvAppendNeverUsesFreedIterator,
+         "2547029895",
          1},
     };
 

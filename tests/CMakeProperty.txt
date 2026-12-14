@@ -736,6 +736,29 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_MEMORY_POOL_TSAN_PROBE_BIN "$<TARGET_FILE:memory_pool_tsan_probe>")
 endif()
 
+# 2547029895: KVCacheAllocator::append() read sequence_blocks_ through an iterator that evict()
+# can invalidate -- evict() erases the sequence whose last block it pops, and append() may be
+# appending to exactly that sequence. A normal build reads the adjacent heap word and continues,
+# which is why the fix commit calls the defect ASan-only, and property_fixes is not instrumented
+# for it. The observation point is an AddressSanitizer executable; the allocator is header-only and
+# takes its blocks from cudaMalloc, so the target needs the CUDA runtime and the sanitizer runtime,
+# which is Linux with GCC or Clang here. Elsewhere the property is not registered and the source is
+# not built.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(kv_append_asan_probe
+        ${PROPERTY_TESTS_DIR}/kv_append_asan_probe.cpp
+    )
+    target_include_directories(kv_append_asan_probe PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${PROPERTY_TESTS_DIR}
+    )
+    target_link_libraries(kv_append_asan_probe PRIVATE CUDA::cudart)
+    target_compile_options(kv_append_asan_probe PRIVATE -std=c++23 -fsanitize=address -g -O1)
+    target_link_options(kv_append_asan_probe PRIVATE -fsanitize=address)
+    # As above, the generator expression needs the target to exist.
+    set(NOVA_KV_APPEND_ASAN_PROBE_BIN "$<TARGET_FILE:kv_append_asan_probe>")
+endif()
+
 # Properties derived from fixed defects, plus the manifest coverage gate. Built with the
 # same custom-main convention as the three suites above.
 add_executable(property_fixes
@@ -814,6 +837,11 @@ if(NOVA_MEMORY_POOL_TSAN_PROBE_BIN)
         NOVA_MEMORY_POOL_TSAN_PROBE="${NOVA_MEMORY_POOL_TSAN_PROBE_BIN}"
     )
 endif()
+if(NOVA_KV_APPEND_ASAN_PROBE_BIN)
+    target_compile_definitions(property_fixes PRIVATE
+        NOVA_KV_APPEND_ASAN_PROBE="${NOVA_KV_APPEND_ASAN_PROBE_BIN}"
+    )
+endif()
 # Those properties only run the binaries, so building property_fixes must build them too. The
 # sanitizer probes need nova-tests itself, because racecheck instruments that executable and the
 # gtest cases the probes filter, not this one.
@@ -844,6 +872,9 @@ if(NOVA_MESH_TSAN_PROBE_BIN)
 endif()
 if(NOVA_MEMORY_POOL_TSAN_PROBE_BIN)
     add_dependencies(property_fixes memory_pool_tsan_probe)
+endif()
+if(NOVA_KV_APPEND_ASAN_PROBE_BIN)
+    add_dependencies(property_fixes kv_append_asan_probe)
 endif()
 
 # The ownership and error-propagation properties need to make a specific CUDA allocation, event,
@@ -1004,6 +1035,19 @@ if(NOVA_MEMORY_POOL_TSAN_PROBE_BIN)
     add_test(NAME property.memory_pool.tsan
         COMMAND ${CMAKE_COMMAND} -E env
             NOVA_PROPERTY_FILTER=PROP-MEMORY-POOL-NO-TSAN-ACCESSOR-RACE
+            $<TARGET_FILE:property_fixes>
+    )
+endif()
+
+# 2547029895: the append() use-after-free is visible only to AddressSanitizer, which is why the
+# property execs the dedicated probe above instead of driving the allocator in this process. The
+# pre-fix append() reads the freed hash node and exits 1 with the ASan report; the property
+# requires a clean exit.
+if(NOVA_KV_APPEND_ASAN_PROBE_BIN)
+    add_test(NAME property.kv_append.asan
+        COMMAND ${CMAKE_COMMAND} -E env
+            ASAN_OPTIONS=detect_leaks=0
+            NOVA_PROPERTY_FILTER=PROP-KV-APPEND-NO-USE-AFTER-FREE
             $<TARGET_FILE:property_fixes>
     )
 endif()
