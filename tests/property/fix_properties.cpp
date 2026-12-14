@@ -17876,6 +17876,127 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-STREAM-MANAGER-RESET-CLEARS-CACHE");
     }
 
+    // 5ad2980ba4: spmv_impl() and spmv_transpose_impl() handed cuSPARSE a y buffer nothing had
+    // written. beta == 0 makes that harmless for the answer -- cuSPARSE overwrites y -- but the
+    // vector_scalar_multiply fast path it picks for small matrices loads y before scaling it by
+    // beta, so compute-sanitizer --tool initcheck reported 22 uninitialised reads across the
+    // sparse suites. The fix clears y before the call and changes no result, so a normal build
+    // could not observe the defect at all. This property poisons the fresh output allocation with
+    // 0xFF and has the wrapped cusparseSpMV read y back on entry: the pre-fix code forwards the
+    // poison to the memset-free call, the fixed code forwards zeros. The result comparison keeps
+    // the property honest about the forward still computing the product.
+    class ScopedSpmvOutputCheck {
+    public:
+        ScopedSpmvOutputCheck() {
+            cuda_test::reset_spmv_output_check();
+            cuda_test::set_spmv_output_check(true);
+        }
+        ~ScopedSpmvOutputCheck() { cuda_test::set_spmv_output_check(false); }
+
+        ScopedSpmvOutputCheck(const ScopedSpmvOutputCheck&) = delete;
+        ScopedSpmvOutputCheck& operator=(const ScopedSpmvOutputCheck&) = delete;
+    };
+
+    class ScopedPoisonAllocations {
+    public:
+        ScopedPoisonAllocations() { cuda_test::set_poison_allocations(true); }
+        ~ScopedPoisonAllocations() { cuda_test::set_poison_allocations(false); }
+
+        ScopedPoisonAllocations(const ScopedPoisonAllocations&) = delete;
+        ScopedPoisonAllocations& operator=(const ScopedPoisonAllocations&) = delete;
+    };
+
+    bool SpmvZeroesItsOutputBeforeCusparse(RandomGenerator& gen) {
+        if (!CudaDeviceIsPresent()) {
+            return true;
+        }
+        const int n = gen.Uniform<int>(1, 4);
+
+        // A full diagonal makes every product nonzero for the positive x below, so the value check
+        // distinguishes "the output was overwritten" from "the output was never written".
+        std::vector<float> values;
+        std::vector<int> row_offsets {0};
+        std::vector<int> col_indices;
+        for (int row = 0; row < n; ++row) {
+            for (int col = 0; col < n; ++col) {
+                if (row == col || gen.Uniform<int>(0, 3) == 0) {
+                    values.push_back(gen.UniformFloat<float>(0.5f, 2.0f));
+                    col_indices.push_back(col);
+                }
+            }
+            row_offsets.push_back(static_cast<int>(values.size()));
+        }
+        std::vector<float> x(static_cast<size_t>(n));
+        for (float& value : x) {
+            value = gen.UniformFloat<float>(0.5f, 2.0f);
+        }
+        std::vector<double> expected(static_cast<size_t>(n), 0.0);
+        for (int row = 0; row < n; ++row) {
+            for (int k = row_offsets[static_cast<size_t>(row)]; k < row_offsets[static_cast<size_t>(row) + 1]; ++k) {
+                expected[static_cast<size_t>(row)] += static_cast<double>(values[static_cast<size_t>(k)]) * x[static_cast<size_t>(col_indices[static_cast<size_t>(k)])];
+            }
+        }
+        const nova::sparse::SparseMatrix<float> matrix = nova::sparse::SparseMatrix<float>::FromHostData(values, row_offsets, col_indices, n, n);
+        cuda::memory::Buffer<float> d_x(static_cast<size_t>(n));
+        std::optional<cuda::memory::Buffer<float>> d_y;
+        {
+            // The pre-fix code passed exactly this: a fresh cudaMalloc nobody had written to.
+            ScopedPoisonAllocations poison;
+            d_y.emplace(static_cast<size_t>(n));
+        }
+
+        // A property that cannot see its own precondition must fail, not pass vacuously: read the
+        // bytes back and require that the poison arm really filled the allocation.
+        std::vector<unsigned char> poison_bytes(static_cast<size_t>(n) * sizeof(float));
+        const cudaError_t poison_read = cudaMemcpy(poison_bytes.data(), d_y->data(), poison_bytes.size(), cudaMemcpyDeviceToHost);
+        if (poison_read != cudaSuccess) {
+            std::cout << "[PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE] could not read the fresh output buffer back: " << cudaGetErrorString(poison_read) << "\n";
+            (void)cudaGetLastError();
+            return false;
+        }
+        for (const unsigned char byte : poison_bytes) {
+            if (byte != 0xFF) {
+                std::cout
+                    << "[PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE] the poison arm did not fill the fresh output buffer, so the property cannot observe the uninitialised read\n";
+                return false;
+            }
+        }
+
+        d_x.copy_from(x.data(), x.size());
+        {
+            ScopedSpmvOutputCheck check;
+            nova::sparse::spmv(matrix, d_x.data(), d_y->data());
+        }
+        const int checks = cuda_test::spmv_output_checks();
+        const int violations = cuda_test::spmv_output_violations();
+        const int64_t elements = cuda_test::spmv_output_elements();
+        cuda_test::reset_spmv_output_check();
+        if (checks != 1) {
+            std::cout << "[PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE] the wrapped cusparseSpMV observed " << checks
+                      << " beta == 0 call(s), expected exactly 1; the probe is not intercepting the call\n";
+            return false;
+        }
+        if (elements != n) {
+            std::cout << "[PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE] the wrapper saw " << elements << " output element(s), expected " << n << "\n";
+            return false;
+        }
+        if (violations != 0) {
+            std::cout << "[PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE] " << violations << " beta == 0 call(s) reached cuSPARSE with a non-zero y: the output was not initialised\n";
+            return false;
+        }
+        std::vector<float> actual(static_cast<size_t>(n));
+        d_y->copy_to(actual.data(), actual.size());
+        for (int row = 0; row < n; ++row) {
+            const double tolerance = 1e-4 * std::max(1.0, std::abs(expected[static_cast<size_t>(row)]));
+            if (std::abs(static_cast<double>(actual[static_cast<size_t>(row)]) - expected[static_cast<size_t>(row)]) > tolerance) {
+                std::cout << "[PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE] y[" << row << "]=" << actual[static_cast<size_t>(row)] << ", expected "
+                          << expected[static_cast<size_t>(row)] << "\n";
+                return false;
+            }
+        }
+        return true;
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -18532,6 +18653,7 @@ namespace {
          4},
         {"PROP-STREAM-MANAGER-RESET-CLEARS-CACHE", "reset_all_singletons() empties the global stream manager's cache", StreamManagerResetClearsTheCache, "b43aeef64e", 1},
         {"PROP-SEGMENTED-SORT-USES-GIVEN-STREAM", "segmented sort orders its copies on the stream the caller passed", SegmentedSortUsesGivenStream, "7aaaa20bcb", 4},
+        {"PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE", "a beta == 0 SpMV zeroes its output before cuSPARSE reads it", SpmvZeroesItsOutputBeforeCusparse, "5ad2980ba4", 8},
     };
 
     struct ManifestRow {

@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <cusparse.h>
 #if NOVA_NCCL_ENABLED
 #include <nccl.h>
 #endif
@@ -9,6 +10,7 @@
 #include <atomic>
 #include <new>
 #include <cstdlib>
+#include <vector>
 
 // Provided by the linker for each --wrap=cudaMalloc that a library links against.
 extern "C" cudaError_t __real_cudaMalloc(void** ptr, size_t size);
@@ -52,6 +54,20 @@ extern "C" cudaError_t __real_cudaStreamCreateWithPriority(cudaStream_t* stream,
 // links this translation unit too.
 extern "C" cublasStatus_t __real_cublasCreate_v2(cublasHandle_t* handle) __attribute__((weak));
 extern "C" cublasStatus_t __real_cublasDestroy_v2(cublasHandle_t handle) __attribute__((weak));
+// cuSPARSE's SpMV is wrapped by property_fixes only: the property that requires a beta == 0 SpMV
+// to zero its output before cuSPARSE reads it copies y back on entry. nova-tests links this same
+// translation unit without that flag, so the reference is weak for the same reason as the three
+// above.
+extern "C" cusparseStatus_t __real_cusparseSpMV(cusparseHandle_t handle,
+                                                cusparseOperation_t op_a,
+                                                const void* alpha,
+                                                cusparseConstSpMatDescr_t mat_a,
+                                                cusparseConstDnVecDescr_t vec_x,
+                                                const void* beta,
+                                                cusparseDnVecDescr_t vec_y,
+                                                cudaDataType compute_type,
+                                                cusparseSpMVAlg_t alg,
+                                                void* external_buffer) __attribute__((weak));
 // The NCCL group seam is in property_fixes' link options only: nova-tests links this translation
 // unit without --wrap for these symbols, so the __real references are weak for the same reason as
 // the three above. The seam observes the order ncclGroupStart/ncclGroupEnd/collective calls happen
@@ -162,6 +178,17 @@ namespace {
     std::atomic<int> g_cublas_create_attempts {0};
     std::atomic<int> g_cublas_destroy_attempts {0};
 
+    /// Fresh device allocations made while this is set are filled with 0xFF, so a buffer a caller
+    /// hands to a library without writing it cannot be mistaken for one that was zeroed.
+    thread_local bool g_poison_allocations = false;
+
+    /// The cusparseSpMV output probe. Per thread like the allocation arms: SpMV runs on the caller's
+    /// thread, and calls from a library-owned thread are different calls.
+    thread_local bool g_spmv_output_check_armed = false;
+    thread_local int g_spmv_output_checks = 0;
+    thread_local int g_spmv_output_violations = 0;
+    thread_local int64_t g_spmv_output_elements = 0;
+
 #if NOVA_NCCL_ENABLED
     /// NCCL's group depth is per thread (the same state ncclGroupStart/End maintain per thread
     /// inside NCCL), and each rank of the multi-device probe is a thread of its own, so this arm is
@@ -170,6 +197,81 @@ namespace {
     thread_local int g_nccl_group_depth = 0;
     std::atomic<int> g_nccl_collectives_outside_group {0};
 #endif
+
+    /// Bytes per element for the value types the SpMV probe can inspect; 0 means "not inspectable".
+    size_t spmv_element_bytes(cudaDataType type) {
+        switch (type) {
+            case CUDA_R_16F:
+            case CUDA_R_16BF:
+                return 2;
+            case CUDA_R_32F:
+            case CUDA_R_32I:
+                return 4;
+            case CUDA_R_64F:
+                return 8;
+            default:
+                return 0;
+        }
+    }
+
+    /// True when the call's beta makes it an overwrite: cuSPARSE promises not to read the incoming
+    /// y when beta is zero, whatever its fast path does internally.
+    bool spmv_beta_is_zero(cudaDataType compute_type, const void* beta) {
+        if (beta == nullptr) {
+            return false;
+        }
+        switch (compute_type) {
+            case CUDA_R_32F:
+                return *static_cast<const float*>(beta) == 0.0f;
+            case CUDA_R_64F:
+                return *static_cast<const double*>(beta) == 0.0;
+            default:
+                return false;
+        }
+    }
+
+    /// Reads y back before the forward and counts it as a violation when any incoming element is
+    /// nonzero. Failure to inspect also counts as a violation: the check could not establish the
+    /// invariant, so the property must fail rather than pass on an unobserved call.
+    void observe_spmv_output(cudaDataType compute_type, const void* beta, cusparseDnVecDescr_t vec_y) {
+        if (!spmv_beta_is_zero(compute_type, beta)) {
+            return;
+        }
+        int64_t elements = 0;
+        void* values = nullptr;
+        cudaDataType value_type = CUDA_R_32F;
+        if (cusparseDnVecGet(vec_y, &elements, &values, &value_type) != CUSPARSE_STATUS_SUCCESS) {
+            // Not counted as observed: the property requires at least one observation, so a probe
+            // that cannot reach the descriptor fails the property instead of passing it.
+            return;
+        }
+        ++g_spmv_output_checks;
+        g_spmv_output_elements = elements;
+        const size_t element_bytes = spmv_element_bytes(value_type);
+        if (element_bytes == 0) {
+            ++g_spmv_output_violations;
+            return;
+        }
+        if (elements <= 0) {
+            return;
+        }
+        if (values == nullptr) {
+            ++g_spmv_output_violations;
+            return;
+        }
+        std::vector<unsigned char> bytes(static_cast<size_t>(elements) * element_bytes);
+        if (__real_cudaMemcpy(bytes.data(), values, bytes.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ++g_spmv_output_violations;
+            return;
+        }
+        for (const unsigned char byte : bytes) {
+            if (byte != 0) {
+                ++g_spmv_output_violations;
+                return;
+            }
+        }
+    }
 
 }  // namespace
 
@@ -184,6 +286,14 @@ extern "C" cudaError_t __wrap_cudaMalloc(void** ptr, size_t size) {
     const cudaError_t status = __real_cudaMalloc(ptr, size);
     if (status == cudaSuccess) {
         ++g_live_allocations;
+        if (g_poison_allocations && ptr != nullptr && *ptr != nullptr && size > 0) {
+            // The fill is an observation aid, not a new failure mode: a failed fill leaves the
+            // allocation usable and the property that relies on the poison checks the bytes it
+            // actually got before it asserts anything.
+            if (__real_cudaMemset(*ptr, 0xFF, size) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
     }
     return status;
 }
@@ -420,6 +530,22 @@ extern "C" cudaError_t __wrap_cudaGraphDestroy(cudaGraph_t graph) {
 extern "C" cudaError_t __wrap_cudaGetDeviceProperties_v2(cudaDeviceProp* prop, int device) {
     ++g_device_properties_attempts;
     return __real_cudaGetDeviceProperties_v2(prop, device);
+}
+
+extern "C" cusparseStatus_t __wrap_cusparseSpMV(cusparseHandle_t handle,
+                                                cusparseOperation_t op_a,
+                                                const void* alpha,
+                                                cusparseConstSpMatDescr_t mat_a,
+                                                cusparseConstDnVecDescr_t vec_x,
+                                                const void* beta,
+                                                cusparseDnVecDescr_t vec_y,
+                                                cudaDataType compute_type,
+                                                cusparseSpMVAlg_t alg,
+                                                void* external_buffer) {
+    if (g_spmv_output_check_armed) {
+        observe_spmv_output(compute_type, beta, vec_y);
+    }
+    return __real_cusparseSpMV(handle, op_a, alpha, mat_a, vec_x, beta, vec_y, compute_type, alg, external_buffer);
 }
 
 extern "C" cublasStatus_t __wrap_cublasCreate_v2(cublasHandle_t* handle) {
@@ -925,6 +1051,33 @@ namespace cuda_test {
         g_nccl_group_depth = 0;
         g_nccl_collectives_outside_group.store(0, std::memory_order_relaxed);
 #endif
+    }
+
+    void set_poison_allocations(bool armed) {
+        g_poison_allocations = armed;
+    }
+
+    void set_spmv_output_check(bool armed) {
+        g_spmv_output_check_armed = armed;
+    }
+
+    void reset_spmv_output_check() {
+        g_spmv_output_check_armed = false;
+        g_spmv_output_checks = 0;
+        g_spmv_output_violations = 0;
+        g_spmv_output_elements = 0;
+    }
+
+    int spmv_output_checks() {
+        return g_spmv_output_checks;
+    }
+
+    int spmv_output_violations() {
+        return g_spmv_output_violations;
+    }
+
+    int64_t spmv_output_elements() {
+        return g_spmv_output_elements;
     }
 
 }  // namespace cuda_test

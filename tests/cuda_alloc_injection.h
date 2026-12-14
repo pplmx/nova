@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cuda_runtime.h>
 
 /**
@@ -429,5 +430,48 @@ namespace cuda_test {
 
     /// Zeroes the NCCL group depth and the outside-group counter. Call before the code under test.
     void reset_nccl_group_counters();
+
+    // ---------------------------------------------------------------------------------------------
+    // Output-initialisation probe: poison fresh allocations and observe what cuSPARSE reads.
+    //
+    // Some entries promise to overwrite a caller-provided buffer and then read it anyway.
+    // nova::sparse::spmv() is one: with beta == 0 cuSPARSE overwrites y, but the
+    // vector_scalar_multiply fast path it picks for small matrices loads y before scaling it by
+    // beta, so a fresh cudaMalloc handed straight to it is read uninitialised. The fix is a memset
+    // that changes no result, which leaves compute-sanitizer --tool initcheck as the only old
+    // observation. The two arms below make the read visible in a normal build:
+    //
+    //   set_poison_allocations(true) fills every device allocation that succeeds from now on with
+    //   0xFF bytes, so a buffer nobody wrote to cannot pass for zeroed;
+    //   set_spmv_output_check(true) makes the wrapped cusparseSpMV copy y back before forwarding
+    //   and count the nonzero elements it finds. A beta == 0 call promises to overwrite y, so no
+    //   incoming element may be nonzero.
+    //
+    // Both arms are per-thread and every property disarms them through RAII. The readback runs on
+    // the default stream before the forward, so a property must use a synchronous entry point:
+    // spmv_async() queues the memset on its own stream and the readback would not be ordered
+    // against it.
+    // ---------------------------------------------------------------------------------------------
+
+    /// Fills every succeeding device allocation on this thread with 0xFF while armed. Any caller
+    /// that expects zero-filled device memory gets a recognisable non-zero pattern instead.
+    void set_poison_allocations(bool armed);
+
+    /// Arms the wrapped cusparseSpMV output check on this thread. Only property_fixes passes
+    /// --wrap=cusparseSpMV, so in nova-tests the wrapper is never called and the counters stay 0.
+    void set_spmv_output_check(bool armed);
+
+    /// Disarms the output check and zeroes its counters/element record.
+    void reset_spmv_output_check();
+
+    /// beta == 0 cusparseSpMV calls the wrapper observed while armed.
+    int spmv_output_checks();
+
+    /// Observed calls whose incoming y held at least one nonzero element, or could not be inspected.
+    /// Zero is the property: every one of those calls promised to overwrite y.
+    int spmv_output_violations();
+
+    /// Element count of the y vector seen by the most recent observed call; 0 before the first one.
+    int64_t spmv_output_elements();
 
 }  // namespace cuda_test

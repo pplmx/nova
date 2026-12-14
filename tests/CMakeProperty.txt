@@ -544,7 +544,10 @@ add_dependencies(property_fixes nova kv_allocator_guard_probe)
 # cudaGetDeviceProperties_v2 is wrapped here only as well: cuda_runtime_api.h maps the public
 # cudaGetDeviceProperties name onto that versioned symbol, and the property that the health
 # snapshot must not query properties it discards can observe nothing else -- the guarded field is
-# the same zero either way.
+# the same zero either way. cusparseSpMV is wrapped here only as well: a beta == 0 SpMV promises to
+# overwrite its output, yet cuSPARSE's small-matrix fast path reads it first. The memset that keeps
+# that read initialised changes no result, so compute-sanitizer --tool initcheck is the only old
+# observation; the wrapper's readback of y is what makes the defect visible in a normal build.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -573,7 +576,16 @@ target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=ncclGroupStart"
     "LINKER:--wrap=ncclGroupEnd"
     "LINKER:--wrap=ncclAllReduce"
+    "LINKER:--wrap=cusparseSpMV"
 )
 add_test(NAME property_fixes COMMAND property_fixes)
+
+# The SpMV output-initialisation property needs nothing but one device, but a filtered entry keeps
+# the seam exercised even when the coverage gate above reports the remaining rows as reporting-only.
+add_test(NAME property.spmv.init
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE
+        $<TARGET_FILE:property_fixes>
+)
 
 message(STATUS "Property-based test targets configured")
