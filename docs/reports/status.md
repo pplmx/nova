@@ -125,8 +125,8 @@ Targeted gates are green as well: 149 Release tests (sort/reduce/pool/FP8/INT8),
 The property suite (`property_fixes`) runs 410/410 with "Manifest: 414/565 fix
 commits and 414/467 product defects mapped". The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
 class/struct candidates (31 modelled, 122 partial, 360 not modelled with reasons).
-Release full suite (`ctest -j1`): **zero failures** on the current 2,904-entry
-list, finished 2026-12-14 05:52 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL
+Release full suite (`ctest -j1`): **zero failures** on the current 2,908-entry
+list, finished 2026-12-14 08:31 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL
 enabled. Earlier attempts on GPU 2/3 hit CUDA OOM in unrelated tests while
 another tenant held most of that pair's memory; those tests passed alone, and
 the clean runs used the idle pair. The speedup gate passes on pinned free GPUs with
