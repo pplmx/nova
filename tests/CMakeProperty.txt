@@ -541,6 +541,32 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_DEFRAG_TSAN_PROBE_BIN "$<TARGET_FILE:defragmenter_tsan_probe>")
 endif()
 
+# 0269538dfd: DeviceHealthMonitor's monitor loop read check_interval, both memory thresholds and
+# health_callback on every pass while the three setters assigned those fields with no
+# synchronisation, so every set_* call raced the running loop. Like the two races above it is
+# invisible to a normal run: a stale interval or threshold only changes the health value the
+# monitor reports, and property_fixes is not instrumented for it. The observation point is a
+# ThreadSanitizer executable that compiles src/cuda/memory_error/memory_error_handler.cpp into
+# itself; linking the ordinary library would leave the racing accesses uninstrumented and report
+# nothing. The property execs this probe and requires a clean exit. The target needs the TSan
+# runtime, which is Linux with GCC (or Clang) here; elsewhere the property is not registered and
+# the source is not built.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(device_health_tsan_probe
+        ${PROPERTY_TESTS_DIR}/device_health_tsan_probe.cpp
+        ${CMAKE_SOURCE_DIR}/src/cuda/memory_error/memory_error_handler.cpp
+    )
+    target_include_directories(device_health_tsan_probe PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${PROPERTY_TESTS_DIR}
+    )
+    target_link_libraries(device_health_tsan_probe PRIVATE CUDA::cudart)
+    target_compile_options(device_health_tsan_probe PRIVATE -std=c++23 -fsanitize=thread -g -O1)
+    target_link_options(device_health_tsan_probe PRIVATE -fsanitize=thread)
+    # As above, the generator expression needs the target to exist.
+    set(NOVA_HEALTH_TSAN_PROBE_BIN "$<TARGET_FILE:device_health_tsan_probe>")
+endif()
+
 # Properties derived from fixed defects, plus the manifest coverage gate. Built with the
 # same custom-main convention as the three suites above.
 add_executable(property_fixes
@@ -584,6 +610,11 @@ if(NOVA_DEFRAG_TSAN_PROBE_BIN)
         NOVA_DEFRAG_TSAN_PROBE="${NOVA_DEFRAG_TSAN_PROBE_BIN}"
     )
 endif()
+if(NOVA_HEALTH_TSAN_PROBE_BIN)
+    target_compile_definitions(property_fixes PRIVATE
+        NOVA_HEALTH_TSAN_PROBE="${NOVA_HEALTH_TSAN_PROBE_BIN}"
+    )
+endif()
 # Those properties only run the binaries, so building property_fixes must build them too. The
 # sanitizer probes need nova-tests itself, because racecheck instruments that executable and the
 # gtest cases the probes filter, not this one.
@@ -593,6 +624,9 @@ if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
 endif()
 if(NOVA_DEFRAG_TSAN_PROBE_BIN)
     add_dependencies(property_fixes defragmenter_tsan_probe)
+endif()
+if(NOVA_HEALTH_TSAN_PROBE_BIN)
+    add_dependencies(property_fixes device_health_tsan_probe)
 endif()
 
 # The ownership and error-propagation properties need to make a specific CUDA allocation, event,
@@ -675,6 +709,17 @@ if(NOVA_DEFRAG_TSAN_PROBE_BIN)
     add_test(NAME property.defrag.tsan
         COMMAND ${CMAKE_COMMAND} -E env
             NOVA_PROPERTY_FILTER=PROP-MEMORY-DEFRAGMENTER-NO-TSAN-RACE
+            $<TARGET_FILE:property_fixes>
+    )
+endif()
+
+# 0269538dfd: the DeviceHealthMonitor setter/monitor race is visible only to ThreadSanitizer, which
+# is why the property execs the dedicated probe above instead of driving the monitor in this
+# process. The pre-fix code trips TSan and exits 66; the property requires a clean exit.
+if(NOVA_HEALTH_TSAN_PROBE_BIN)
+    add_test(NAME property.health.tsan
+        COMMAND ${CMAKE_COMMAND} -E env
+            NOVA_PROPERTY_FILTER=PROP-DEVICE-HEALTH-MONITOR-NO-TSAN-RACE
             $<TARGET_FILE:property_fixes>
     )
 endif()
