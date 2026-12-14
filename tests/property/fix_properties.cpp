@@ -18572,6 +18572,63 @@ namespace {
 #endif
     }
 
+    // f93a649595: MemoryPool::num_allocations() returned allocation_map_.size() without taking the
+    // mutex that allocate() and deallocate() hold while they insert into and erase from that map.
+    // The ordinary build shows nothing -- the count is a plausible integer either way -- and
+    // property_fixes itself is not instrumented for it. The observation point is a separate
+    // ThreadSanitizer executable that compiles src/memory/memory_pool.cpp into itself, has two
+    // threads allocate and release small buffers while two others sample num_allocations(), and
+    // reports the unlocked read against the map's insert/erase traffic; on the pre-fix accessor it
+    // exits 66. This property execs it and requires a normal exit with status 0 and no terminating
+    // signal.
+    bool MemoryPoolAccessorNeverRaces(RandomGenerator& gen) {
+        (void)gen;
+#if !defined(__linux__)
+        // The probe needs fork/exec, and its TSan runtime is a Linux build here.
+        return true;
+#elif !defined(NOVA_MEMORY_POOL_TSAN_PROBE)
+        // A CMake build of property_fixes must provide the probe path; without it the property
+        // would pass without observing anything.
+        return false;
+#else
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            execl(NOVA_MEMORY_POOL_TSAN_PROBE, NOVA_MEMORY_POOL_TSAN_PROBE, static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        // The probe runs a bounded number of allocate/release pairs, so the bounded wait only
+        // guards against a hang in the sanitizer runtime: it reports the failure instead of
+        // blocking the suite on it.
+        int status = 0;
+        for (int waits = 0; waits < 600; ++waits) {
+            const pid_t done = waitpid(child, &status, WNOHANG);
+            if (done == child) {
+                const bool exited = WIFEXITED(status);
+                const bool signaled = WIFSIGNALED(status);
+                const int exit_code = exited ? WEXITSTATUS(status) : -1;
+                if (!exited || exit_code != 0 || signaled) {
+                    std::cout << "[PROP-MEMORY-POOL-NO-TSAN-ACCESSOR-RACE] probe exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                              << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
+                    return false;
+                }
+                return true;
+            }
+            if (done < 0) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+        std::cout << "[PROP-MEMORY-POOL-NO-TSAN-ACCESSOR-RACE] probe did not exit within 60s\n";
+        return false;
+#endif
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -19274,6 +19331,11 @@ namespace {
          "concurrent DeviceMesh::initialize() calls are race-free: ThreadSanitizer reports no data race",
          DeviceMeshInitializeNeverRaces,
          "a02ac90906",
+         1},
+        {"PROP-MEMORY-POOL-NO-TSAN-ACCESSOR-RACE",
+         "MemoryPool::num_allocations() is race-free against concurrent allocate/deallocate: ThreadSanitizer reports no data race",
+         MemoryPoolAccessorNeverRaces,
+         "f93a649595",
          1},
     };
 
