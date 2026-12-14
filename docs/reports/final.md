@@ -8,7 +8,7 @@ report or command that holds the detail.
 
 | Objective                                          | Status                                  | Evidence                                                                                                                                                                                                                                                                                                                            |
 | -------------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Make it 100x faster                                | **Achieved on the sort path**           | Odd-even sort over the original implementation: 525-543x at 1024 and 2013-2095x at 16384 elements across four pinned-GPU runs; the latest gate run measured 55.9x/528.8x/2013.5x, all above their thresholds. Reduce is 11.5-15.2x steady state on the earlier baselines (285x-827x when the driver allocator is on its slow path). |
+| Make it 100x faster                                | **Achieved on the sort path**           | Odd-even sort over the original implementation: 512-543x at 1024 and 2009-2095x at 16384 elements across five pinned-GPU runs; the latest gate run measured 11.3x/512.9x/2009.5x, all above their thresholds. Reduce is 11.5-15.2x steady state on the earlier baselines (285x-827x when the driver allocator is on its slow path). |
 | Delete half the codebase without breaking anything | **Not achieved; safe limit documented** | 588 net lines deleted (24 files) with no production behaviour or executed-test change. The defensible candidate set is 5,374 code lines (4.1%); 50% is mathematically unreachable while the baseline test lines stay.                                                                                                               |
 | Turn every fixed bug into a property test          | **415 of 467 product defects mapped**   | 411 registered properties (one is an unmapped release-validity audit invariant), each mutation-verified against its pre-fix source; the strict gate reports the remaining 52 rows; the gap report maps 61 of its 113 historical rows and classifies the rest.                                                                       |
 | Find all implicit invariants, prove or refute them | **374 bounded checks over 34 modules**  | 202 bounded proofs, 41 reproduced counterexamples, 80 witness/reachability checks, 18 arithmetic constraints, 33 sanity mutants; 513 candidates are inventoried as 31 modelled, 122 partial and 360 not modelled.                                                                                                                   |
@@ -159,9 +159,9 @@ graph sizes, and the README states the limits per module.
   uninitialized-read errors while the tests still pass. That measured pair is
   why the SpMV initialisation row is classified sanitizer-only rather than
   property-covered.
-- Speedup gate: the latest full gate run measured 55.9x / 528.8x / 2013.5x; all
-  above their thresholds. Earlier pinned runs measured 11.5-15.2x / 525-543x /
-  2070-2095x; the spread is shared-machine baseline variance, reported in
+- Speedup gate: the latest full gate run measured 11.3x / 512.9x / 2009.5x; all
+  above their thresholds. Earlier pinned runs measured 11.5-55.9x / 525-543x /
+  2013-2095x; the spread is shared-machine baseline variance, reported in
   `docs/reports/performance.md`.
 - The only uncommitted file in the workspace is an external
   `.pre-commit-config.yaml` revision bump that predates this work; it is not part

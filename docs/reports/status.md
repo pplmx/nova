@@ -130,7 +130,7 @@ list, finished 2026-12-14 10:04 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL
 enabled. Earlier attempts on GPU 2/3 hit CUDA OOM in unrelated tests while
 another tenant held most of that pair's memory; those tests passed alone, and
 the clean runs used the idle pair. The speedup gate passes on pinned free GPUs with
-11.5-55.9x for reduce (threshold 10x) and 525-543x / 2013-2095x for odd-even
+11.3-55.9x for reduce (threshold 10x) and 512-543x / 2009-2095x for odd-even
 sort at 1024 / 16384
 (threshold 100x). The spread is the shared machine; both runs are in
 `performance.md`.

@@ -16,9 +16,9 @@ A production-ready CUDA library for sparse matrix operations, neural network inf
 ## Engineering results
 
 The measured results and their limits are consolidated in
-[docs/reports/final.md](docs/reports/final.md): odd-even sort runs 525-543x at
-1024 elements and 2013-2095x at 16384 over the original implementation across
-four pinned-GPU runs; 588 net lines were deleted with the 50% target shown to
+[docs/reports/final.md](docs/reports/final.md): odd-even sort runs 512-543x at
+1024 elements and 2009-2095x at 16384 over the original implementation across
+five pinned-GPU runs; 588 net lines were deleted with the 50% target shown to
 be unreachable while the test tree stays; 415 of 467 historical product defects
 have executable properties; and the formal suite has 374 bounded checks over 34
 modules, audited for whether each row actually proves what it claims. Each topic
