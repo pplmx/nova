@@ -10,7 +10,7 @@ report or command that holds the detail.
 | -------------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Make it 100x faster                                | **Achieved on the sort path**           | Odd-even sort over the original implementation: 525-543x at 1024 and 2013-2095x at 16384 elements across four pinned-GPU runs; the latest gate run measured 55.9x/528.8x/2013.5x, all above their thresholds. Reduce is 11.5-15.2x steady state on the earlier baselines (285x-827x when the driver allocator is on its slow path). |
 | Delete half the codebase without breaking anything | **Not achieved; safe limit documented** | 588 net lines deleted (24 files) with no production behaviour or executed-test change. The defensible candidate set is 5,374 code lines (4.1%); 50% is mathematically unreachable while the baseline test lines stay.                                                                                                               |
-| Turn every fixed bug into a property test          | **414 of 467 product defects mapped**   | 410 registered properties (one is an unmapped release-validity audit invariant), each mutation-verified against its pre-fix source; the strict gate reports the remaining 53 rows; the gap report maps 60 of its 113 historical rows and classifies the rest.                                                                       |
+| Turn every fixed bug into a property test          | **415 of 467 product defects mapped**   | 411 registered properties (one is an unmapped release-validity audit invariant), each mutation-verified against its pre-fix source; the strict gate reports the remaining 52 rows; the gap report maps 61 of its 113 historical rows and classifies the rest.                                                                       |
 | Find all implicit invariants, prove or refute them | **374 bounded checks over 34 modules**  | 202 bounded proofs, 41 reproduced counterexamples, 80 witness/reachability checks, 18 arithmetic constraints, 33 sanity mutants; 513 candidates are inventoried as 31 modelled, 122 partial and 360 not modelled.                                                                                                                   |
 
 ## 1. Speed
@@ -57,7 +57,7 @@ consequences instead of pretending the arithmetic works.
 ## 3. Properties
 
 `tests/property/fix_properties.cpp` has 376 properties and
-`tests/property/fix_manifest.tsv` maps 414 of 467 product defects (414 of 565
+`tests/property/fix_manifest.tsv` maps 415 of 467 product defects (415 of 565
 total fix commits). Every property was checked by restoring its pre-fix
 expression and observing exactly that property fail; crash, hang and deadlock
 cases run through a child-process watchdog, and injected failures are disarmed by
@@ -75,7 +75,7 @@ CUDA_VISIBLE_DEVICES=4 ./build-ninja/bin/property_fixes 12345
 ctest -R property
 ```
 
-Result: 410/410 at the recorded seeds in both the Debug body (NCCL off) and the
+Result: 411/411 at the recorded seeds in both the Debug body (NCCL off) and the
 NCCL-enabled Release build. Eleven properties (the PipelineCommunicators NCCL path, the SequenceParallel
 broken-comm fail-fast, NcclContext mesh comms, interleaved NcclGroup handles,
 HierarchicalAllReduce sync failure, SyncBatchNorm multi-GPU global batch,
@@ -84,14 +84,14 @@ collective no-throw contract, TP attention head divisibility and ring attention
 on an aborted communicator) are compiled only in the NCCL build:
 Debug returns true behind the guard, Release executes and mutation-verifies them,
 so those rows' evidence is Release-only by design. The strict coverage gate still fails by design and
-names the 53-row gap:
+names the 52-row gap:
 
 ```sh
 NOVA_PROPERTY_REQUIRE_FULL=1 ./build-ninja/bin/property_fixes 12345
 ```
 
 `docs/reports/property_gaps.md` classifies every remaining row and its evidence.
-The 53 are 1 multi-GPU/NCCL-only, 18 stale at HEAD, 6 sanitizer-only, 7 with
+The 52 are 1 multi-GPU/NCCL-only, 18 stale at HEAD, 5 sanitizer-only, 7 with
 no black-box difference, 8 compile/link contracts, 7 races, 2 very-large-VRAM,
 1 exit-status case, 1 practically unobservable "feasible" row, 1 outside the
 harness, 1 manifest anomaly. None is counted as covered.
@@ -139,7 +139,7 @@ graph sizes, and the README states the limits per module.
   CST). Earlier attempts at 2,880/2,883/2,889 were contaminated by tenant growth
   on the chosen pair; every failure was a CUDA OOM and passed when rerun alone.
   The current run is the authoritative serial result.
-- Property suites: 410/410 in Debug and in the NCCL-enabled Release build;
+- Property suites: 411/411 in Debug and in the NCCL-enabled Release build;
   `ctest -R property` is 30/30 in Debug, and the Release NCCL filters pass.
 - Release full suite: **zero failures** over the current 2,908 entries,
   finished 2026-12-14 08:31 CST with `NOVA_ENABLE_NCCL=ON` and
@@ -147,7 +147,7 @@ graph sizes, and the README states the limits per module.
   unrelated tests while another tenant held most of that pair's memory; those
   tests passed alone. The earlier targeted filter
   (sort/reduce/pool/FP8/INT8/error/GraphExecutor) ran 261 tests, 248 passed, 13
-  skipped, 0 failed; Release property_fixes is 410/410.
+  skipped, 0 failed; Release property_fixes is 411/411.
 - Two `compute-sanitizer --tool memcheck` passes - the full property suite plus a
   300-test allocator/async subset, and a high-risk kernel subset
   (sparse/Krylov/quantization/FP8/attention/checkpoint/graph/signal) - reported no

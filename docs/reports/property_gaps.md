@@ -1,8 +1,8 @@
 # Property Coverage Gaps: Classifying the 113 Unmapped Product-Behavior Rows
 
 Analysis of `tests/property/fix_manifest.tsv` at HEAD `391a016`. The 113-row
-classification below is the historical state; as of `6325eba` the manifest maps
-414/467, so 60 of these rows have since been mapped (11 invariant-level mappings in
+classification below is the historical state; as of `c495e7d` the manifest maps
+415/467, so 61 of these rows have since been mapped (11 invariant-level mappings in
 `acc8d3a`; 9 new properties plus row 108 in `fbf6bf4`; 6 new properties after new
 injection seams in `96a8ce5`; row 036 in `72e5ea5`; row 031 in `5e9548c`; row 101 in `ac36fc4`; row 100 in `d0210a9`; row 055 in `727812e`; rows 020 and 074 in `426fede`; row 054 in `94a2585`; row 077 in `d63c3c6`; row 033 in `4aeceb0`; row 053 in `d950b91`; row 043 in `cfb04d5`; row 106 in `b019b9c`; row 019 in `d06f375`; row 048 in `5cf2021`; row 047 in `add7262`; row 044 in `ffe8806`; row 042 in `fa8a5e3`; row 050 in `bc9ca74`; row 052 in `a6b9ae8`; row 068 in `99da98f`; row 104 in `52c152f`;
 row 070 in `180fccc`;
@@ -15,7 +15,8 @@ row 071 in `9052692`;
 row 088 in `ff6777a`;
 row 111 in `8028f17`;
 row 107 in `e684b0f`;
-row 073 in `6325eba`).
+row 073 in `6325eba`;
+row 059 in `c495e7d`).
 This report is read-only with
 respect to the tree: it did not build, run ctest, modify product code or modify
 `tests/property`. The only file written is this report.
@@ -60,7 +61,7 @@ visible devices, and gdb confirmed the destructor ran during
 `cuEventDestroy_v2` SIGSEGV is therefore host/driver-dependent and cannot be
 counted as covered here; the probe was reverted.
 
-Readiness totals: **15 feasible now** (11 `O` + 4 `C`), **11 already covered** (`D`, mapping only), **8 need a build gate** (`P`), **61 structurally hard** (23 `M` + 10 `S` + 7 `R` + 2 `V` + 7 `U1` + 10 `U2` + 2 `H`), and **18 not applicable at HEAD** (17 `X` + 1 `A`). Mapping the 11 `D` rows and writing the 15 feasible properties would leave 87 rows: 61 structurally hard, 18 not applicable and 8 build-gate. As of `6325eba`, 60 of the 113 are mapped.
+Readiness totals: **15 feasible now** (11 `O` + 4 `C`), **11 already covered** (`D`, mapping only), **8 need a build gate** (`P`), **61 structurally hard** (23 `M` + 10 `S` + 7 `R` + 2 `V` + 7 `U1` + 10 `U2` + 2 `H`), and **18 not applicable at HEAD** (17 `X` + 1 `A`). Mapping the 11 `D` rows and writing the 15 feasible properties would leave 87 rows: 61 structurally hard, 18 not applicable and 8 build-gate. As of `c495e7d`, 61 of the 113 are mapped.
 
 ## 2. Method and evidence base
 
