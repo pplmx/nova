@@ -94,8 +94,7 @@ proof about the compiled binary.
 
 ## Verification state
 
-Full Debug suite (`ctest -j1`): **zero failures**, latest run finished
-2026-12-14 09:26 CST with `CUDA_VISIBLE_DEVICES=4,5`. Earlier attempts on the
+Full Debug suite (`ctest -j1`): **zero failures** with `CUDA_VISIBLE_DEVICES=4,5`. Earlier attempts on the
 same tree were contaminated by tenant growth on the chosen pair (CUDA OOM
 failures); every such failure passed when rerun alone, and the clean runs used an
 idle pair. The serial run is the authoritative result; it covers the cooperative
@@ -126,8 +125,8 @@ The property suite (`property_fixes`) runs every registered property and prints
 the manifest mapping; a non-zero exit means a named property failed or a mapped
 row lost its property. The formal project runs 374/374 checks. `tools/formal/COVERAGE.md` maps 513
 class/struct candidates (31 modelled, 122 partial, 360 not modelled with reasons).
-Release full suite (`ctest -j1`): **zero failures**, latest run finished
-2026-12-14 10:04 CST with `CUDA_VISIBLE_DEVICES=4,5` and NCCL enabled. Earlier attempts on GPU 2/3 hit CUDA OOM in unrelated tests while
+Release full suite (`ctest -j1`): **zero failures** with `CUDA_VISIBLE_DEVICES=4,5`
+and NCCL enabled. Earlier attempts on GPU 2/3 hit CUDA OOM in unrelated tests while
 another tenant held most of that pair's memory; those tests passed alone, and
 the clean runs used the idle pair. The speedup gate passes on pinned free GPUs;
 the measured ratios, ranges and machine conditions are in
