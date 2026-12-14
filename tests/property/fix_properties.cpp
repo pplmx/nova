@@ -18698,6 +18698,38 @@ namespace {
 #endif
     }
 
+    // found-2026-12-14-audit: set_config(false) used to clear watchdog_threads_ while
+    // holding mutex_. Each jthread join can wait for a watchdog that has passed the loop
+    // condition and is blocked in check_timeouts() on the same mutex -- the joiner holds the
+    // lock the worker needs. Toggling watchdog_enabled repeatedly reaches it; the probe runs
+    // under alarm() so a deadlock fails the property instead of hanging the suite.
+    bool TimeoutConfigDisableDoesNotDeadlockProbe(RandomGenerator& gen) {
+        (void)gen;
+#ifdef __linux__
+        alarm(10);
+#endif
+        auto& manager = nova::error::timeout_manager::instance();
+        nova::error::timeout_config config;
+        config.watchdog_enabled = true;
+        config.watchdog_interval = std::chrono::milliseconds(1);
+        manager.set_config(config);
+        for (int i = 0; i < 2000; ++i) {
+            config.watchdog_enabled = (i % 2) == 0;
+            manager.set_config(config);
+        }
+#ifdef __linux__
+        alarm(0);
+#endif
+        return true;
+    }
+
+    bool TimeoutConfigDisableDoesNotDeadlock(RandomGenerator& gen) {
+        if (std::getenv("NOVA_PROPERTY_FILTER") != nullptr) {
+            return TimeoutConfigDisableDoesNotDeadlockProbe(gen);
+        }
+        return PropertyPassesInAChildProcess("PROP-TIMEOUT-CONFIG-DISABLE-NO-DEADLOCK");
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -19410,6 +19442,11 @@ namespace {
          "KVCacheAllocator::append() no longer reads sequence_blocks_ through the iterator evict() invalidated: AddressSanitizer reports no use-after-free",
          KvAppendNeverUsesFreedIterator,
          "2547029895",
+         1},
+        {"PROP-TIMEOUT-CONFIG-DISABLE-NO-DEADLOCK",
+         "disabling the watchdog joins workers only after releasing the mutex they need",
+         TimeoutConfigDisableDoesNotDeadlock,
+         "found-2026-12-14-audit",
          1},
     };
 

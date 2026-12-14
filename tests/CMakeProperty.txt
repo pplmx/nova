@@ -1052,6 +1052,15 @@ if(NOVA_KV_APPEND_ASAN_PROBE_BIN)
     )
 endif()
 
+# found-2026-12-14-audit: a watchdog worker can be blocked in check_timeouts() waiting for
+# mutex_ while set_config(false) joins it. The filtered property toggles enabled/disabled under
+# alarm(); the pre-fix code deadlocks and the alarm fails the process.
+add_test(NAME property.timeout.config
+    COMMAND ${CMAKE_COMMAND} -E env
+        NOVA_PROPERTY_FILTER=PROP-TIMEOUT-CONFIG-DISABLE-NO-DEADLOCK
+        $<TARGET_FILE:property_fixes>
+)
+
 # The SpMV output-initialisation property needs nothing but one device, but a filtered entry keeps
 # the seam exercised even when the coverage gate above reports the remaining rows as reporting-only.
 add_test(NAME property.spmv.init

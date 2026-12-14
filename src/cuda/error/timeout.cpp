@@ -123,18 +123,28 @@ namespace nova::error {
     }
 
     void timeout_manager::set_config(const timeout_config& config) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        default_timeout_ = config.default_timeout;
-        max_concurrent_ = config.max_concurrent_operations;
-        watchdog_interval_ms_ = config.watchdog_interval.count();
+        // Move the watchdog handles out under the state lock, then join them after
+        // releasing it. Clearing the vector in place joins each jthread while mutex_ is
+        // held; a watchdog that has already passed the loop condition can be blocked in
+        // check_timeouts() waiting for that same mutex, so the join waits on a thread
+        // that waits on the joiner. The deadlock is reachable by toggling
+        // watchdog_enabled repeatedly and was observed in the regression probe.
+        std::vector<std::jthread> threads_to_join;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            default_timeout_ = config.default_timeout;
+            max_concurrent_ = config.max_concurrent_operations;
+            watchdog_interval_ms_ = config.watchdog_interval.count();
 
-        if (config.watchdog_enabled && watchdog_threads_.empty()) {
-            watchdog_running_ = true;
-            watchdog_threads_.emplace_back([this]() { watchdog_loop(); });
-        } else if (!config.watchdog_enabled) {
-            watchdog_running_ = false;
-            watchdog_threads_.clear();
+            if (config.watchdog_enabled && watchdog_threads_.empty()) {
+                watchdog_running_ = true;
+                watchdog_threads_.emplace_back([this]() { watchdog_loop(); });
+            } else if (!config.watchdog_enabled) {
+                watchdog_running_ = false;
+                threads_to_join.swap(watchdog_threads_);
+            }
         }
+        threads_to_join.clear();
     }
 
     timeout_config timeout_manager::get_config() const {
