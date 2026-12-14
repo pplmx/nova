@@ -517,6 +517,30 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_CIRCUIT_TSAN_PROBE_BIN "$<TARGET_FILE:circuit_breaker_tsan_probe>")
 endif()
 
+# 3aad3411e1: MemoryDefragmenter pushed into, erased from, sorted and iterated blocks_ from every
+# method with no lock at all. Like the circuit-breaker race above it is invisible to a normal run:
+# a torn block list only reports a wrong fragmentation number, and property_fixes is not
+# instrumented for it. The observation point is a ThreadSanitizer executable that compiles
+# src/cuda/memory_opt/memory_optimizer.cpp into itself; linking the ordinary library would report
+# nothing because the racing accesses would be uninstrumented. The property execs this probe and
+# requires a clean exit. The target needs the TSan runtime, which is Linux with GCC (or Clang)
+# here; elsewhere the property is not registered and the source is not built.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(defragmenter_tsan_probe
+        ${PROPERTY_TESTS_DIR}/defragmenter_tsan_probe.cpp
+        ${CMAKE_SOURCE_DIR}/src/cuda/memory_opt/memory_optimizer.cpp
+    )
+    target_include_directories(defragmenter_tsan_probe PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${PROPERTY_TESTS_DIR}
+    )
+    target_link_libraries(defragmenter_tsan_probe PRIVATE CUDA::cudart)
+    target_compile_options(defragmenter_tsan_probe PRIVATE -std=c++23 -fsanitize=thread -g -O1)
+    target_link_options(defragmenter_tsan_probe PRIVATE -fsanitize=thread)
+    # As above, the generator expression needs the target to exist.
+    set(NOVA_DEFRAG_TSAN_PROBE_BIN "$<TARGET_FILE:defragmenter_tsan_probe>")
+endif()
+
 # Properties derived from fixed defects, plus the manifest coverage gate. Built with the
 # same custom-main convention as the three suites above.
 add_executable(property_fixes
@@ -555,12 +579,20 @@ if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
         NOVA_CIRCUIT_TSAN_PROBE="${NOVA_CIRCUIT_TSAN_PROBE_BIN}"
     )
 endif()
+if(NOVA_DEFRAG_TSAN_PROBE_BIN)
+    target_compile_definitions(property_fixes PRIVATE
+        NOVA_DEFRAG_TSAN_PROBE="${NOVA_DEFRAG_TSAN_PROBE_BIN}"
+    )
+endif()
 # Those properties only run the binaries, so building property_fixes must build them too. The
 # sanitizer probes need nova-tests itself, because racecheck instruments that executable and the
 # gtest cases the probes filter, not this one.
 add_dependencies(property_fixes nova nova-tests kv_allocator_guard_probe)
 if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
     add_dependencies(property_fixes circuit_breaker_tsan_probe)
+endif()
+if(NOVA_DEFRAG_TSAN_PROBE_BIN)
+    add_dependencies(property_fixes defragmenter_tsan_probe)
 endif()
 
 # The ownership and error-propagation properties need to make a specific CUDA allocation, event,
@@ -632,6 +664,17 @@ if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
     add_test(NAME property.circuit.tsan
         COMMAND ${CMAKE_COMMAND} -E env
             NOVA_PROPERTY_FILTER=PROP-CIRCUIT-BREAKER-NO-TSAN-RACE
+            $<TARGET_FILE:property_fixes>
+    )
+endif()
+
+# 3aad3411e1: the MemoryDefragmenter data race is visible only to ThreadSanitizer, which is why
+# the property execs the dedicated probe above instead of driving the class in this process. The
+# pre-fix code trips TSan and exits 66; the property requires a clean exit.
+if(NOVA_DEFRAG_TSAN_PROBE_BIN)
+    add_test(NAME property.defrag.tsan
+        COMMAND ${CMAKE_COMMAND} -E env
+            NOVA_PROPERTY_FILTER=PROP-MEMORY-DEFRAGMENTER-NO-TSAN-RACE
             $<TARGET_FILE:property_fixes>
     )
 endif()
