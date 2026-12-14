@@ -18451,6 +18451,65 @@ namespace {
 #endif
     }
 
+    // fae24cae27: evict_importance_weighted() released prefetch_mutex_ after collecting the
+    // sequence ids and then read importance_weights_ inside the std::sort comparator while
+    // update_importance() wrote the same map under that mutex. The ordinary build shows nothing:
+    // the keys already exist, so the map keeps its shape and the eviction only ranks a stale
+    // float, and property_fixes itself is not instrumented for it. The observation point is a
+    // separate ThreadSanitizer executable that compiles
+    // src/cuda/memory/streaming_cache_manager.cpp into itself, builds a real 4-block
+    // KVCacheAllocator and races an update_importance() loop against an
+    // evict_importance_weighted(1) loop; TSan reports the map race on the pre-fix code and the
+    // process exits 66. This property execs it and requires a normal exit with status 0 and no
+    // terminating signal.
+    bool StreamingCacheEvictionNeverRacesWithImportanceUpdates(RandomGenerator& gen) {
+        (void)gen;
+#if !defined(__linux__)
+        // The probe needs fork/exec, and its TSan runtime is a Linux build here.
+        return true;
+#elif !defined(NOVA_STREAMING_TSAN_PROBE)
+        // A CMake build of property_fixes must provide the probe path; without it the property
+        // would pass without observing anything.
+        return false;
+#else
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (child == 0) {
+            execl(NOVA_STREAMING_TSAN_PROBE, NOVA_STREAMING_TSAN_PROBE, static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        // The probe hammers the two loops for two seconds, so the bounded wait only guards
+        // against a hang in the sanitizer runtime: it reports the failure instead of blocking
+        // the suite on it.
+        int status = 0;
+        for (int waits = 0; waits < 600; ++waits) {
+            const pid_t done = waitpid(child, &status, WNOHANG);
+            if (done == child) {
+                const bool exited = WIFEXITED(status);
+                const bool signaled = WIFSIGNALED(status);
+                const int exit_code = exited ? WEXITSTATUS(status) : -1;
+                if (!exited || exit_code != 0 || signaled) {
+                    std::cout << "[PROP-STREAMING-CACHE-NO-TSAN-RACE] probe exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                              << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
+                    return false;
+                }
+                return true;
+            }
+            if (done < 0) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+        std::cout << "[PROP-STREAMING-CACHE-NO-TSAN-RACE] probe did not exit within 60s\n";
+        return false;
+#endif
+    }
+
     struct PropertyCase {
         const char* id;
         const char* description;
@@ -19143,6 +19202,11 @@ namespace {
          "the detached shutdown worker no longer uses shutdown_cv after the singleton destroys it: ThreadSanitizer reports no data race",
          ShutdownDetachedWorkerNeverUsesDestroyedCondvar,
          "5f22e19bd5",
+         1},
+        {"PROP-STREAMING-CACHE-NO-TSAN-RACE",
+         "importance-weighted eviction no longer reads the weight map outside its lock: ThreadSanitizer reports no data race",
+         StreamingCacheEvictionNeverRacesWithImportanceUpdates,
+         "fae24cae27",
          1},
     };
 

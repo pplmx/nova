@@ -644,6 +644,35 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN "$<TARGET_FILE:shutdown_detached_tsan_probe>")
 endif()
 
+# fae24cae27: evict_importance_weighted() collected the sequence ids under prefetch_mutex_,
+# released the lock, and then read importance_weights_ inside the std::sort comparator while
+# update_importance() wrote the same map. A normal run cannot see that -- the keys already exist, so
+# the map keeps its structure and the eviction only ranks a stale float -- and property_fixes is not
+# instrumented for it either. The observation point is a ThreadSanitizer executable that compiles
+# src/cuda/memory/streaming_cache_manager.cpp into itself; linking the ordinary library would leave
+# the racing accesses uninstrumented and report nothing. The probe drives a real KVCacheAllocator
+# (the class header is inline) so the new candidate snapshot has sequences to rank and free. The
+# property execs this probe and requires a clean exit. The target needs the TSan runtime, which is
+# Linux with GCC (or Clang) here; elsewhere the property is not registered and the source is not
+# built.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(streaming_cache_tsan_probe
+        ${PROPERTY_TESTS_DIR}/streaming_cache_tsan_probe.cpp
+        ${CMAKE_SOURCE_DIR}/src/cuda/memory/streaming_cache_manager.cpp
+    )
+    target_include_directories(streaming_cache_tsan_probe PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${PROPERTY_TESTS_DIR}
+    )
+    # The allocator's Buffer<void> allocates its 1 KiB pool through cudaMalloc, which the probe
+    # needs at link time but not for the race: the racing map is host memory.
+    target_link_libraries(streaming_cache_tsan_probe PRIVATE CUDA::cudart)
+    target_compile_options(streaming_cache_tsan_probe PRIVATE -std=c++23 -fsanitize=thread -g -O1)
+    target_link_options(streaming_cache_tsan_probe PRIVATE -fsanitize=thread)
+    # As above, the generator expression needs the target to exist.
+    set(NOVA_STREAMING_TSAN_PROBE_BIN "$<TARGET_FILE:streaming_cache_tsan_probe>")
+endif()
+
 # Properties derived from fixed defects, plus the manifest coverage gate. Built with the
 # same custom-main convention as the three suites above.
 add_executable(property_fixes
@@ -707,6 +736,11 @@ if(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN)
         NOVA_SHUTDOWN_DETACHED_TSAN_PROBE="${NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN}"
     )
 endif()
+if(NOVA_STREAMING_TSAN_PROBE_BIN)
+    target_compile_definitions(property_fixes PRIVATE
+        NOVA_STREAMING_TSAN_PROBE="${NOVA_STREAMING_TSAN_PROBE_BIN}"
+    )
+endif()
 # Those properties only run the binaries, so building property_fixes must build them too. The
 # sanitizer probes need nova-tests itself, because racecheck instruments that executable and the
 # gtest cases the probes filter, not this one.
@@ -728,6 +762,9 @@ if(NOVA_SHUTDOWN_TSAN_PROBE_BIN)
 endif()
 if(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN)
     add_dependencies(property_fixes shutdown_detached_tsan_probe)
+endif()
+if(NOVA_STREAMING_TSAN_PROBE_BIN)
+    add_dependencies(property_fixes streaming_cache_tsan_probe)
 endif()
 
 # The ownership and error-propagation properties need to make a specific CUDA allocation, event,
@@ -855,6 +892,17 @@ if(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN)
     add_test(NAME property.shutdown.detached.tsan
         COMMAND ${CMAKE_COMMAND} -E env
             NOVA_PROPERTY_FILTER=PROP-SHUTDOWN-DETACHED-WORKER-NO-USE-AFTER-FREE
+            $<TARGET_FILE:property_fixes>
+    )
+endif()
+
+# fae24cae27: the importance-weight map race is visible only to ThreadSanitizer, which is why the
+# property execs the dedicated probe above instead of driving the manager in this process. The
+# pre-fix code trips TSan in the sort comparator and exits 66; the property requires a clean exit.
+if(NOVA_STREAMING_TSAN_PROBE_BIN)
+    add_test(NAME property.streaming.tsan
+        COMMAND ${CMAKE_COMMAND} -E env
+            NOVA_PROPERTY_FILTER=PROP-STREAMING-CACHE-NO-TSAN-RACE
             $<TARGET_FILE:property_fixes>
     )
 endif()
