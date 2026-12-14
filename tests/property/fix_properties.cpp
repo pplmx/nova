@@ -18003,22 +18003,27 @@ namespace {
     // The arithmetic stayed correct because the hardware schedules the read first in practice,
     // and the six tests/sparse/scan_race_test.cpp cases pass against the pre-fix source too in an
     // ordinary build: only compute-sanitizer --tool racecheck reports the defect, and it reports
-    // hazards on the pre-fix kernel (11 displayed in the recorded run) and 0 after the fix. This
-    // property therefore observes a subprocess:
-    // it execs the sanitizer on those gtest cases and requires a clean exit, which the pre-fix
-    // source cannot produce because --error-exitcode=1 turns the hazards into status 1.
-    // The probe has to be opt-in: it costs a sanitizer pass over the test binary, so the
-    // default property run returns true without it and the ctest entry property.sanitizer.race
-    // sets NOVA_RUN_RACE_PROBE=1. The paths come from CMake, which makes them the exact
-    // binaries this build produced rather than names looked up at run time.
-    bool ScanNeverRacesOnSharedMemory(RandomGenerator& gen) {
-        (void)gen;
+    // hazards on the pre-fix kernel (11 displayed in the recorded run) and 0 after the fix.
+    // 6a466db1e4 is the same class of defect in the SDPA and layer-norm block reductions, so both
+    // properties below observe a subprocess: they exec the sanitizer on the gtest cases that
+    // exercise those kernels and require a clean exit, which the pre-fix source cannot produce
+    // because --error-exitcode=1 turns the hazards into status 1. The probe has to be opt-in: it
+    // costs a sanitizer pass over the test binary, so the default property run returns true
+    // without it and the ctest entries property.sanitizer.* set NOVA_RUN_RACE_PROBE=1. The paths
+    // come from CMake, which makes them the exact binaries this build produced rather than names
+    // looked up at run time. NOVA_RACE_FILTER selects the gtest cases; each property supplies the
+    // pattern for the cases that exercise its own kernels and the ctest entries set it explicitly.
+    bool RacecheckReportsNoHazards(const char* default_filter, const char* property_id) {
 #if !defined(__linux__)
         // The probe needs fork/exec.
+        (void)default_filter;
+        (void)property_id;
         return true;
 #elif !defined(NOVA_SCAN_TESTS_BIN) || !defined(NOVA_COMPUTE_SANITIZER)
         // A CMake build of property_fixes provides both paths; without them there is nothing
         // to exec.
+        (void)default_filter;
+        (void)property_id;
         return true;
 #else
         const char* run_probe = std::getenv("NOVA_RUN_RACE_PROBE");
@@ -18033,6 +18038,11 @@ namespace {
         if (!CudaDeviceIsPresent()) {
             return true;
         }
+        const char* filter = std::getenv("NOVA_RACE_FILTER");
+        if (filter == nullptr || filter[0] == '\0') {
+            filter = default_filter;
+        }
+        const std::string gtest_filter = std::string("--gtest_filter=") + filter;
         std::fflush(nullptr);
         const pid_t child = fork();
         if (child < 0) {
@@ -18051,12 +18061,12 @@ namespace {
                   "racecheck",
                   "--error-exitcode=1",
                   NOVA_SCAN_TESTS_BIN,
-                  "--gtest_filter=ScanRaceTest.*",
+                  gtest_filter.c_str(),
                   static_cast<char*>(nullptr));
             _exit(127);
         }
-        // Racecheck over six small kernel launches takes a few seconds; the bounded wait only
-        // guards against a hang in the sanitizer or the driver.
+        // A racecheck pass over the kernel launches the filter selects takes a few seconds; the
+        // bounded wait only guards against a hang in the sanitizer or the driver.
         int status = 0;
         for (int waits = 0; waits < 600; ++waits) {
             const pid_t done = waitpid(child, &status, WNOHANG);
@@ -18065,7 +18075,7 @@ namespace {
                 const bool signaled = WIFSIGNALED(status);
                 const int exit_code = exited ? WEXITSTATUS(status) : -1;
                 if (!exited || exit_code != 0 || signaled) {
-                    std::cout << "[PROP-SCAN-NO-SHARED-MEMORY-RACE] racecheck exited=" << exited << " status=" << exit_code << " signaled=" << signaled
+                    std::cout << "[" << property_id << "] racecheck filter=" << filter << " exited=" << exited << " status=" << exit_code << " signaled=" << signaled
                               << " signal=" << (signaled ? WTERMSIG(status) : 0) << "\n";
                     return false;
                 }
@@ -18078,9 +18088,26 @@ namespace {
         }
         (void)kill(child, SIGKILL);
         (void)waitpid(child, &status, 0);
-        std::cout << "[PROP-SCAN-NO-SHARED-MEMORY-RACE] racecheck did not exit within 60s\n";
+        std::cout << "[" << property_id << "] racecheck filter=" << filter << " did not exit within 60s\n";
         return false;
 #endif
+    }
+
+    bool ScanNeverRacesOnSharedMemory(RandomGenerator& gen) {
+        (void)gen;
+        return RacecheckReportsNoHazards("ScanRaceTest.*", "PROP-SCAN-NO-SHARED-MEMORY-RACE");
+    }
+
+    // 6a466db1e4: the SDPA kernels call block_reduce_max/block_reduce_sum several times on the
+    // same shared buffer, and ln_block_reduce_sum is called several times per layer-norm block.
+    // Each helper writes red[wid] at entry and returns red[0] after its final barrier, so without
+    // an entry barrier the next call's first writer races the previous call's last readers.
+    // Native warp lockstep masked it and the results stayed correct, so only racecheck reports
+    // it. AttentionKernelsTest drives the forward (max then sum) and backward (max, then two
+    // sums) passes; LayerNormTrainableTest drives the forward and backward ln reductions.
+    bool AttentionReductionsNeverRaceAcrossCalls(RandomGenerator& gen) {
+        (void)gen;
+        return RacecheckReportsNoHazards("AttentionKernelsTest.*:LayerNormTrainableTest.*", "PROP-ATTENTION-NO-CROSS-CALL-SHARED-RACE");
     }
 
     struct PropertyCase {
@@ -18741,6 +18768,11 @@ namespace {
         {"PROP-SEGMENTED-SORT-USES-GIVEN-STREAM", "segmented sort orders its copies on the stream the caller passed", SegmentedSortUsesGivenStream, "7aaaa20bcb", 4},
         {"PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE", "a beta == 0 SpMV zeroes its output before cuSPARSE reads it", SpmvZeroesItsOutputBeforeCusparse, "5ad2980ba4", 8},
         {"PROP-SCAN-NO-SHARED-MEMORY-RACE", "the optimised scan no longer races on shared memory: racecheck reports no hazard", ScanNeverRacesOnSharedMemory, "a01686973c", 1},
+        {"PROP-ATTENTION-NO-CROSS-CALL-SHARED-RACE",
+         "the SDPA and layer-norm block reductions no longer race across calls: racecheck reports no hazard",
+         AttentionReductionsNeverRaceAcrossCalls,
+         "6a466db1e4",
+         1},
     };
 
     struct ManifestRow {

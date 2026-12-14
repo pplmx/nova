@@ -510,12 +510,14 @@ target_compile_options(property_fixes PRIVATE -std=c++23)
 # NOVA_BENCHMARK_BIN points at the executable built from src/main.cpp (target `nova`), not at
 # `nova_benchmarks`: the latter is the separate Google Benchmark executable with its own main, so
 # the property that checks main()'s exception handler must exec the binary that contains it.
-# Row 063/a01686973c is racecheck-only: the optimised scan read shared memory another thread was
-# writing, and the ordinary results were correct anyway, so the property for it execs
-# compute-sanitizer --tool racecheck on the ScanRaceTest cases. That makes the test binary and the
-# sanitizer path build inputs; the sanitizer is optional because a machine without the toolkit must
-# still build and run the suite (the property returns true without the probe and the ctest entry
-# below is only registered when it is found).
+# Rows 063/a01686973c and 049/6a466db1e4 are racecheck-only: the optimised scan read shared memory
+# another thread was writing, and the SDPA/layer-norm block reductions wrote their shared buffer at
+# entry while the previous call's readers were still returning red[0]; the ordinary results were
+# correct anyway. Their properties exec compute-sanitizer --tool racecheck on the gtest cases named
+# by NOVA_RACE_FILTER, so those properties make the test binary and the sanitizer path build inputs.
+# The sanitizer is optional because a machine without the toolkit must still build and run the suite
+# (the properties return true without the probe and the ctest entries below are only registered
+# when it is found).
 find_program(COMPUTE_SANITIZER NAMES compute-sanitizer)
 target_compile_definitions(property_fixes PRIVATE
     NOVA_FIX_MANIFEST_PATH="${PROPERTY_TESTS_DIR}/fix_manifest.tsv"
@@ -525,8 +527,8 @@ target_compile_definitions(property_fixes PRIVATE
     NOVA_COMPUTE_SANITIZER="${COMPUTE_SANITIZER}"
 )
 # Those properties only run the binaries, so building property_fixes must build them too. The
-# sanitizer probe needs nova-tests itself, because racecheck instruments that executable and its
-# ScanRaceTest cases, not this one.
+# sanitizer probes need nova-tests itself, because racecheck instruments that executable and the
+# gtest cases the probes filter, not this one.
 add_dependencies(property_fixes nova nova-tests kv_allocator_guard_probe)
 
 # The ownership and error-propagation properties need to make a specific CUDA allocation, event,
@@ -599,15 +601,25 @@ add_test(NAME property.spmv.init
         $<TARGET_FILE:property_fixes>
 )
 
-# Row 063/a01686973c cannot be seen without a race detector: the pre-fix kernel produced correct
-# results, so this entry is the only observation that separates it from the fix. NOVA_RUN_RACE_PROBE
-# gates the probe so the whole property binary (and ctest -R property) does not pay for a sanitizer
-# pass; this entry is the one place that opts in, and it runs nothing but the one property.
+# Rows 063/a01686973c and 049/6a466db1e4 cannot be seen without a race detector: the pre-fix
+# kernels produced correct results, so these entries are the only observation that separates them
+# from the fix. NOVA_RUN_RACE_PROBE gates the probes so the whole property binary (and ctest -R
+# property) does not pay for a sanitizer pass; these entries are the places that opt in, and each
+# runs nothing but the one property. NOVA_RACE_FILTER names the gtest cases whose kernels exercise
+# that property's fixed code.
 if(COMPUTE_SANITIZER)
     add_test(NAME property.sanitizer.race
         COMMAND ${CMAKE_COMMAND} -E env
             NOVA_RUN_RACE_PROBE=1
+            NOVA_RACE_FILTER=ScanRaceTest.*
             NOVA_PROPERTY_FILTER=PROP-SCAN-NO-SHARED-MEMORY-RACE
+            $<TARGET_FILE:property_fixes>
+    )
+    add_test(NAME property.sanitizer.attention
+        COMMAND ${CMAKE_COMMAND} -E env
+            NOVA_RUN_RACE_PROBE=1
+            NOVA_RACE_FILTER=AttentionKernelsTest.*:LayerNormTrainableTest.*
+            NOVA_PROPERTY_FILTER=PROP-ATTENTION-NO-CROSS-CALL-SHARED-RACE
             $<TARGET_FILE:property_fixes>
     )
 endif()
