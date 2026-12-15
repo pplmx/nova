@@ -115,107 +115,7 @@ namespace cuda::neural {
 
     namespace {
 
-        __global__ void layer_norm_kernel(
-            const float* input, const float* gamma, const float* beta, float* output, float* mean, float* variance, int batch_size, int normalized_shape, float eps) {
-            int idx = blockIdx.x * blockDim.x + threadIdx.x;
-            if (idx >= batch_size) {
-                return;
-            }
-
-            const float* x = input + idx * normalized_shape;
-
-            float sum = 0.0f;
-            for (int i = 0; i < normalized_shape; ++i) {
-                sum += x[i];
-            }
-            float mean_val = sum / normalized_shape;
-            mean[idx] = mean_val;
-
-            float var_sum = 0.0f;
-            for (int i = 0; i < normalized_shape; ++i) {
-                float diff = x[i] - mean_val;
-                var_sum += diff * diff;
-            }
-            float var_val = var_sum / normalized_shape;
-            variance[idx] = var_val;
-
-            float inv_std = rsqrtf(var_val + eps);
-
-            float* y = output + idx * normalized_shape;
-            for (int i = 0; i < normalized_shape; ++i) {
-                float normalized = (x[i] - mean_val) * inv_std;
-                if (gamma && beta) {
-                    y[i] = gamma[i] * normalized + beta[i];
-                } else {
-                    y[i] = normalized;
-                }
-            }
-        }
-
-    }  // anonymous namespace
-
-    void layer_norm(const float* input,
-                    const float* gamma,
-                    const float* beta,
-                    float* output,
-                    float* mean,
-                    float* variance,
-                    int batch_size,
-                    int normalized_shape,
-                    float eps,
-                    cudaStream_t stream) {
-        // A non-positive batch makes grid_size invalid for the launch config, and a non-positive
-        // normalized_shape leaves the per-row reduction with nothing to average. Neither was checked:
-        // layer_norm(..., batch_size = 0, ...) launched <<<0, 256>>> and left CUDA_CHECK to report
-        // whatever cudaGetLastError made of it, and layer_norm_inference sized its scratch
-        // Buffer<float>(batch_size), whose parameter is size_t, so -1 became a 2^64-1 request.
-        if (batch_size <= 0) {
-            throw std::invalid_argument("layer_norm: batch_size must be positive, got " + std::to_string(batch_size));
-        }
-        if (normalized_shape <= 0) {
-            throw std::invalid_argument("layer_norm: normalized_shape must be positive, got " + std::to_string(normalized_shape));
-        }
-
-        int block_size = 256;
-        int grid_size = batch_size;
-
-        layer_norm_kernel<<<grid_size, block_size, 0, stream>>>(input, gamma, beta, output, mean, variance, batch_size, normalized_shape, eps);
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    void layer_norm_inference(const float* input, const float* gamma, const float* beta, float* output, int batch_size, int normalized_shape, float eps, cudaStream_t stream) {
-        // The scratch below takes batch_size through Buffer<float>'s size_t parameter, so this has
-        // to be checked HERE and not only inside layer_norm(): a negative batch would already have
-        // become a 2^64-1 allocation request by the time that function's guard ran. Measured:
-        // layer_norm_inference(..., -1, ...) surfaced as "CUDA error: out of memory" from
-        // buffer-inl.h, naming neither the parameter nor the call -- which is the hazard
-        // layer_norm()'s own comment describes, left unguarded one frame above where it happens.
-        if (batch_size <= 0) {
-            throw std::invalid_argument("layer_norm_inference: batch_size must be positive, got " + std::to_string(batch_size));
-        }
-        if (normalized_shape <= 0) {
-            throw std::invalid_argument("layer_norm_inference: normalized_shape must be positive, got " + std::to_string(normalized_shape));
-        }
-
-        // Inference normalizes with internally computed per-row stats (the API
-        // takes no mean/variance). Route through layer_norm() with scratch — the
-        // previous dedicated kernel dereferenced null mean/var unconditionally (a
-        // latent device fault if ever called; dead in-tree — fixed while the file
-        // was in the v2.28 review surface).
-        cuda::memory::Buffer<float> mean(static_cast<size_t>(batch_size));
-        cuda::memory::Buffer<float> var(static_cast<size_t>(batch_size));
-        layer_norm(input, gamma, beta, output, mean.data(), var.data(), batch_size, normalized_shape, eps, stream);
-    }
-
-    // ============================================================================
-    // v2.28 trainable LayerNorm: device forward + analytic
-    // backward with trainable affine gamma/beta. Collective-free — each row
-    // normalizes independently over the (replicated) hidden dim.
-    // ============================================================================
-
-    namespace {
-
-        constexpr int kLnBlock = 256;  // block size for the per-row trainable kernels
+        constexpr int kLnBlock = 256;
 
         // Block-wide sum over kLnBlock lanes (all threads active; kLnBlock % 32 == 0
         // so the full-warp shuffle masks are valid). `red` must hold kLnBlock/32
@@ -250,6 +150,113 @@ namespace cuda::neural {
             __syncthreads();
             return red[0];
         }
+
+        // One block per row. The row mean/variance are block reductions over the hidden
+        // dim instead of a one-thread-per-row serial sum: with the old shape a thread
+        // walked its row with a stride-of-hidden access pattern, so 1024x4096 took
+        // 7.2 ms against tens of microseconds for the coalesced block reduction.
+        // kWriteStats=false is the inference path, which needs no mean/variance output
+        // and therefore no per-call scratch buffers.
+        template <bool kWriteStats>
+        __global__ void layer_norm_row_kernel(
+            const float* input, const float* gamma, const float* beta, float* output, float* mean, float* variance, int batch_size, int normalized_shape, float eps) {
+            const int row = blockIdx.x;
+            if (row >= batch_size) {
+                return;
+            }
+
+            const float* x = input + static_cast<size_t>(row) * normalized_shape;
+            __shared__ float red[kLnBlock / 32];
+
+            float sum = 0.0f;
+            for (int i = threadIdx.x; i < normalized_shape; i += kLnBlock) {
+                sum += x[i];
+            }
+            const float mean_val = ln_block_reduce_sum(sum, red) / normalized_shape;
+            if constexpr (kWriteStats) {
+                if (threadIdx.x == 0) {
+                    mean[row] = mean_val;
+                }
+            }
+
+            float var_sum = 0.0f;
+            for (int i = threadIdx.x; i < normalized_shape; i += kLnBlock) {
+                const float diff = x[i] - mean_val;
+                var_sum += diff * diff;
+            }
+            const float var_val = ln_block_reduce_sum(var_sum, red) / normalized_shape;
+            if constexpr (kWriteStats) {
+                if (threadIdx.x == 0) {
+                    variance[row] = var_val;
+                }
+            }
+
+            const float inv_std = rsqrtf(var_val + eps);
+            const bool affine = (gamma != nullptr && beta != nullptr);
+
+            float* y = output + static_cast<size_t>(row) * normalized_shape;
+            for (int i = threadIdx.x; i < normalized_shape; i += kLnBlock) {
+                const float normalized = (x[i] - mean_val) * inv_std;
+                y[i] = affine ? (gamma[i] * normalized + beta[i]) : normalized;
+            }
+        }
+
+    }  // anonymous namespace
+
+    void layer_norm(const float* input,
+                    const float* gamma,
+                    const float* beta,
+                    float* output,
+                    float* mean,
+                    float* variance,
+                    int batch_size,
+                    int normalized_shape,
+                    float eps,
+                    cudaStream_t stream) {
+        // A non-positive batch makes grid_size invalid for the launch config, and a non-positive
+        // normalized_shape leaves the per-row reduction with nothing to average. Neither was checked:
+        // layer_norm(..., batch_size = 0, ...) launched <<<0, 256>>> and left CUDA_CHECK to report
+        // whatever cudaGetLastError made of it, and layer_norm_inference sized its scratch
+        // Buffer<float>(batch_size), whose parameter is size_t, so -1 became a 2^64-1 request.
+        if (batch_size <= 0) {
+            throw std::invalid_argument("layer_norm: batch_size must be positive, got " + std::to_string(batch_size));
+        }
+        if (normalized_shape <= 0) {
+            throw std::invalid_argument("layer_norm: normalized_shape must be positive, got " + std::to_string(normalized_shape));
+        }
+
+        layer_norm_row_kernel<true><<<batch_size, kLnBlock, 0, stream>>>(input, gamma, beta, output, mean, variance, batch_size, normalized_shape, eps);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    void layer_norm_inference(const float* input, const float* gamma, const float* beta, float* output, int batch_size, int normalized_shape, float eps, cudaStream_t stream) {
+        // The scratch below takes batch_size through Buffer<float>'s size_t parameter, so this has
+        // to be checked HERE and not only inside layer_norm(): a negative batch would already have
+        // become a 2^64-1 allocation request by the time that function's guard ran. Measured:
+        // layer_norm_inference(..., -1, ...) surfaced as "CUDA error: out of memory" from
+        // buffer-inl.h, naming neither the parameter nor the call -- which is the hazard
+        // layer_norm()'s own comment describes, left unguarded one frame above where it happens.
+        if (batch_size <= 0) {
+            throw std::invalid_argument("layer_norm_inference: batch_size must be positive, got " + std::to_string(batch_size));
+        }
+        if (normalized_shape <= 0) {
+            throw std::invalid_argument("layer_norm_inference: normalized_shape must be positive, got " + std::to_string(normalized_shape));
+        }
+
+        // Inference normalizes with internally computed per-row stats and has no
+        // mean/variance outputs. The templated kernel skips the stats stores, so no
+        // per-call scratch buffers (two cudaMalloc/cudaFree pairs) are needed.
+        layer_norm_row_kernel<false><<<batch_size, kLnBlock, 0, stream>>>(input, gamma, beta, output, nullptr, nullptr, batch_size, normalized_shape, eps);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // ============================================================================
+    // v2.28 trainable LayerNorm: device forward + analytic
+    // backward with trainable affine gamma/beta. Collective-free — each row
+    // normalizes independently over the (replicated) hidden dim.
+    // ============================================================================
+
+    namespace {
 
         // Forward: y = gamma * xhat + beta per row, one BLOCK per row (v2.29).
         // The row mean/variance are block reductions over the hidden dim instead of

@@ -83,27 +83,6 @@ namespace cuda::neural {
 
     namespace {
 
-        __global__ void softmax_kernel(const float* input, float* output, int outer_dim, int inner_dim) {
-            int idx = blockIdx.x * blockDim.x + threadIdx.x;
-            if (idx >= outer_dim * inner_dim) {
-                return;
-            }
-
-            const int outer_idx = idx / inner_dim;
-
-            float max_val = -INFINITY;
-            for (int j = 0; j < inner_dim; ++j) {
-                max_val = fmaxf(max_val, input[outer_idx * inner_dim + j]);
-            }
-
-            float sum = 0.0f;
-            for (int j = 0; j < inner_dim; ++j) {
-                sum += expf(input[outer_idx * inner_dim + j] - max_val);
-            }
-
-            output[idx] = expf(input[idx] - max_val) / sum;
-        }
-
         __global__ void softmax_stable_kernel(const float* input, float* output, int outer_dim, int inner_dim) {
             extern __shared__ float shared_max[];
             int tid = threadIdx.x;
@@ -196,26 +175,15 @@ namespace cuda::neural {
     }  // anonymous namespace
 
     void softmax(const float* input, float* output, int outer_dim, int inner_dim, cudaStream_t stream) {
-        // The kernel writes one OUTPUT ELEMENT per thread (idx runs over
-        // outer_dim * inner_dim), so the grid must cover that many. It used to launch
-        // outer_dim blocks, which is 256x too few: measured on a 64x1024 input, only the
-        // first 16384 of 65536 elements were written and the rest kept whatever the output
-        // buffer held. The row sums of the result were off by up to 1.0.
-        //
-        // Each thread still walks the whole row to compute its own element's denominator,
-        // so this is O(inner) work per element. That is why it is 195x slower than
-        // softmax_stable (6.62 ms vs 0.034 ms on the same input) even when correct;
-        // softmax_stable is the entry point to use for anything larger than a toy.
+        // The original kernel gave every output element its own thread and had that
+        // thread walk the whole row to recompute the denominator, so a 64x1024 input
+        // took 6.6 ms against 0.034 ms for the row-wise reduction. The row-wise kernel
+        // is the same math with one block per row; share it rather than keeping a
+        // second, quadratic implementation behind the same contract.
         if (outer_dim <= 0 || inner_dim <= 0) {
             return;
         }
-
-        const long long element_count = static_cast<long long>(outer_dim) * static_cast<long long>(inner_dim);
-        const int block_size = 256;
-        const int grid_size = static_cast<int>((element_count + block_size - 1) / block_size);
-
-        softmax_kernel<<<grid_size, block_size, 0, stream>>>(input, output, outer_dim, inner_dim);
-        CUDA_CHECK(cudaGetLastError());
+        softmax_stable(input, output, outer_dim, inner_dim, stream);
     }
 
     void softmax_stable(const float* input, float* output, int outer_dim, int inner_dim, cudaStream_t stream) {

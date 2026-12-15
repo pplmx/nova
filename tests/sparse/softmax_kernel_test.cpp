@@ -14,11 +14,10 @@
  * the result were off by up to 1.0, i.e. the output was not a distribution at all. After
  * the fix the worst deviation is 8.7e-07.
  *
- * The same measurement shows why softmax() is not the implementation to use for real
- * work: each thread walks the whole row to compute its own denominator, so a 64x1024
- * input takes 6.5 ms against softmax_stable's 0.037 ms. That is an algorithmic
- * property of this entry point, not a defect, and the cases below do not assert on
- * timing.
+ * The same measurement showed the old implementation's algorithmic cost: each thread
+ * walked the whole row to compute its own denominator, so a 64x1024 input took 6.5 ms
+ * against softmax_stable's 0.037 ms. softmax() now shares the row-wise reduction, so
+ * the cases below assert on the result both entry points produce, not on timing.
  */
 
 #include <cuda/neural/softmax.h>
