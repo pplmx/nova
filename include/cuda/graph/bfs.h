@@ -43,7 +43,8 @@ namespace cuda::graph {
      * that stream, but the function still synchronises before returning, so the returned
      * object is always ready to read.
      *
-     * @param graph Graph to traverse; it is uploaded if it has not been
+     * @param graph Graph to traverse; uploaded when its device arrays are not allocated yet.
+     *              Call graph.upload() again after changing its host arrays.
      * @param source Vertex to start from; must be in [0, num_vertices)
      * @param stream Stream for the device work; work is completed before returning
      */

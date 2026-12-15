@@ -1,4 +1,8 @@
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <cstdint>
+#include <queue>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 #include "cuda/graph/csr_graph.h"
@@ -21,6 +25,43 @@ protected:
     }
 
     std::vector<std::vector<int>> create_simple_graph() { return {{1, 2}, {0, 2}, {0, 1}, {}}; }
+
+    // Computes the host reference distances and checks every observable field of a
+    // completed result against them: distances, visited flags, visited_count and
+    // max_distance are all part of the documented contract.
+    void expect_matches_host_bfs(const std::vector<std::vector<int>>& adjacency, int source, const BFSResult& result) {
+        const int n = static_cast<int>(adjacency.size());
+        ASSERT_EQ(result.num_vertices, n);
+
+        std::vector<int> expected(static_cast<size_t>(n), -1);
+        std::queue<int> pending;
+        expected[static_cast<size_t>(source)] = 0;
+        pending.push(source);
+        while (!pending.empty()) {
+            const int vertex = pending.front();
+            pending.pop();
+            for (int neighbor : adjacency[static_cast<size_t>(vertex)]) {
+                if (expected[static_cast<size_t>(neighbor)] < 0) {
+                    expected[static_cast<size_t>(neighbor)] = expected[static_cast<size_t>(vertex)] + 1;
+                    pending.push(neighbor);
+                }
+            }
+        }
+
+        int expected_visited = 0;
+        int expected_max_distance = 0;
+        for (int v = 0; v < n; ++v) {
+            const int distance = expected[static_cast<size_t>(v)];
+            EXPECT_EQ(result.distances[v], distance) << "at vertex " << v;
+            EXPECT_EQ(result.visited[v], distance >= 0) << "visited flag at vertex " << v;
+            if (distance >= 0) {
+                ++expected_visited;
+                expected_max_distance = std::max(expected_max_distance, distance);
+            }
+        }
+        EXPECT_EQ(result.visited_count, expected_visited);
+        EXPECT_EQ(result.max_distance, expected_max_distance);
+    }
 };
 
 TEST_F(BFSTest, BFSResultConstruction) {
@@ -252,4 +293,154 @@ TEST_F(BFSTest, AsyncAgreesWithTheSynchronousEntryPoint) {
     }
     EXPECT_EQ(from_async.visited_count, from_sync.visited_count);
     EXPECT_EQ(from_async.max_distance, from_sync.max_distance);
+}
+
+// An empty graph (vertices but no edges) must finish after the source level with
+// every other vertex unreachable rather than looping until the level guard fires.
+TEST_F(BFSTest, BFSOnGraphWithoutEdges) {
+    std::vector<std::vector<int>> adjacency(6);
+    auto graph = create_csr_from_adjacency(adjacency);
+
+    auto result = bfs(*graph, 3);
+
+    expect_matches_host_bfs(adjacency, 3, result);
+    EXPECT_EQ(result.visited_count, 1);
+    EXPECT_EQ(result.max_distance, 0);
+}
+
+TEST_F(BFSTest, BFSReturnsExactShortestPathsOnDisconnectedGraph) {
+    // Component {0,1,2} with a two-step path and a shortcut; component {3,4};
+    // vertex 5 isolated. Every field must match the host reference.
+    std::vector<std::vector<int>> adjacency = {{1, 2}, {2}, {}, {4}, {}, {}};
+    auto graph = create_csr_from_adjacency(adjacency);
+
+    auto result = bfs(*graph, 0);
+
+    expect_matches_host_bfs(adjacency, 0, result);
+    EXPECT_EQ(result.distance_to(0), 0);
+    EXPECT_EQ(result.distance_to(1), 1);
+    EXPECT_EQ(result.distance_to(2), 1);
+    EXPECT_EQ(result.distance_to(3), -1);
+    EXPECT_EQ(result.distance_to(4), -1);
+    EXPECT_EQ(result.distance_to(5), -1);
+    EXPECT_EQ(result.visited_count, 3);
+    EXPECT_EQ(result.max_distance, 1);
+}
+
+// A chain is the worst case for level-synchronous BFS: one vertex per frontier.
+// It pins the traversal across many levels, including a tail of unreachable
+// vertices that must stay out of visited_count and max_distance.
+TEST_F(BFSTest, BFSMatchesHostReferenceOnHighDiameterChain) {
+    constexpr int kChainLength = 1024;
+    std::vector<std::vector<int>> adjacency(kChainLength + 3);
+    for (int v = 0; v + 1 < kChainLength; ++v) {
+        adjacency[static_cast<size_t>(v)] = {v + 1};
+    }
+    // Vertices kChainLength, +1 and +2 have no incoming edge and stay unreachable.
+    adjacency[static_cast<size_t>(kChainLength)] = {kChainLength + 1};
+    adjacency[static_cast<size_t>(kChainLength + 1)] = {kChainLength + 2};
+    auto graph = create_csr_from_adjacency(adjacency);
+
+    auto result = bfs(*graph, 0);
+
+    expect_matches_host_bfs(adjacency, 0, result);
+    EXPECT_EQ(result.distance_to(kChainLength - 1), kChainLength - 1);
+    EXPECT_EQ(result.max_distance, kChainLength - 1);
+    EXPECT_EQ(result.visited_count, kChainLength);
+}
+
+// Parallel edges and self-loops must not append a vertex to the next frontier
+// more than once or overwrite its distance; the atomic discovery check owns
+// each vertex once.
+TEST_F(BFSTest, BFSDeduplicatesParallelEdgesAndSelfLoops) {
+    std::vector<std::vector<int>> adjacency(4);
+    adjacency[0] = {0, 1, 1, 2, 2, 1};
+    adjacency[1] = {1, 2, 2, 3, 3};
+    adjacency[2] = {2, 3, 3};
+    adjacency[3] = {3};
+    auto graph = create_csr_from_adjacency(adjacency);
+
+    auto result = bfs(*graph, 0);
+
+    expect_matches_host_bfs(adjacency, 0, result);
+    EXPECT_EQ(result.distance_to(0), 0);
+    EXPECT_EQ(result.distance_to(1), 1);
+    EXPECT_EQ(result.distance_to(2), 1);
+    EXPECT_EQ(result.distance_to(3), 2);
+    EXPECT_EQ(result.visited_count, 4);
+    EXPECT_EQ(result.max_distance, 2);
+}
+
+// bfs() with an explicit stream must also be complete and readable when it
+// returns; the stream changes where the work runs, not the synchronisation.
+TEST_F(BFSTest, BFSAcceptsExplicitStreamAndReturnsReadyResult) {
+    std::vector<std::vector<int>> adjacency = {{1, 2}, {2, 3}, {}, {4}, {}};
+    auto graph = create_csr_from_adjacency(adjacency);
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    auto result = bfs(*graph, 0, stream);
+
+    expect_matches_host_bfs(adjacency, 0, result);
+    EXPECT_EQ(result.distance_to(3), 2);
+    EXPECT_EQ(result.distance_to(4), 3);
+    cudaStreamDestroy(stream);
+}
+
+TEST_F(BFSTest, BFSRejectsOutOfRangeSource) {
+    auto adjacency = create_simple_graph();
+    auto graph = create_csr_from_adjacency(adjacency);
+
+    EXPECT_THROW(bfs(*graph, -1), std::invalid_argument);
+    EXPECT_THROW(bfs(*graph, 4), std::invalid_argument);
+}
+
+TEST_F(BFSTest, BFSRejectsZeroVertexGraph) {
+    std::vector<std::vector<int>> adjacency;
+    auto graph = create_csr_from_adjacency(adjacency);
+
+    EXPECT_THROW(bfs(*graph, 0), std::invalid_argument);
+}
+
+// A source with thousands of neighbors exceeds the per-block frontier staging
+// buffer, exercising the direct global append fallback inside the cooperative
+// kernel; every neighbor must still appear exactly once at distance 1.
+TEST_F(BFSTest, BFSWithHighDegreeSourceExceedsBlockFrontierStaging) {
+    constexpr int kLeaves = 2048;
+    std::vector<std::vector<int>> adjacency(kLeaves + 2);
+    for (int v = 1; v <= kLeaves; ++v) {
+        adjacency[0].push_back(v);
+    }
+    adjacency[kLeaves].push_back(kLeaves + 1);
+    auto graph = create_csr_from_adjacency(adjacency);
+
+    auto result = bfs(*graph, 0);
+
+    expect_matches_host_bfs(adjacency, 0, result);
+    EXPECT_EQ(result.visited_count, kLeaves + 2);
+    EXPECT_EQ(result.max_distance, 2);
+}
+
+// A larger deterministic graph whose frontiers span several thread blocks and
+// several levels; every field must match the host reference. This exercises the
+// block-local frontier flush and the rotating frontier counts together.
+TEST_F(BFSTest, BFSMatchesHostReferenceOnLargeMultiLevelGraph) {
+    constexpr int kVertices = 4096;
+    std::vector<std::vector<int>> adjacency(kVertices);
+    uint32_t state = 0x12345678u;
+    const auto next_random = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return state;
+    };
+    for (int v = 0; v < kVertices; ++v) {
+        adjacency[static_cast<size_t>(v)].push_back((v + 1) % kVertices);
+        for (int edge = 0; edge < 6; ++edge) {
+            adjacency[static_cast<size_t>(v)].push_back(static_cast<int>(next_random() % static_cast<uint32_t>(kVertices)));
+        }
+    }
+    auto graph = create_csr_from_adjacency(adjacency);
+
+    auto result = bfs(*graph, 0);
+
+    expect_matches_host_bfs(adjacency, 0, result);
 }
