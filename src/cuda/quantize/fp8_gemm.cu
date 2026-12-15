@@ -348,7 +348,7 @@ namespace nova {
             detail::launch_fp8_gemm<FP8E4M3, false, true>(grad_output, b, grad_a, m, n, k, grad_a_config.scale_a, grad_a_config.scale_b, grad_a_config.scale_out, stream);
 
             FP8GEMM::Config grad_b_config;
-            grad_b_config.scale_a = config.scale_b;
+            grad_b_config.scale_a = config.scale_a;
             grad_b_config.scale_b = config.scale_out;
             grad_b_config.scale_out = 1.0f;
             // grad_b = A^T * G, with A read transposed.
