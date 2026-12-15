@@ -6,6 +6,9 @@ public paths that still had in-tree kernels or per-call wrapper overhead: the
 cuSPARSE SpMV wrapper, FP8 GEMM, the legacy softmax and layer_norm forward
 paths, and multi-head scaled-dot-product attention (SDPA).
 
+The graph kernels and the follow-up fixes are in
+[graph_paths.md](graph_paths.md).
+
 The benchmark cases were added in `ad9c003` (`benchmark/benchmark_kernels.cu`).
 The baseline binary below is built from that commit, before the optimizations,
 and the current binary from the tree that contains them. The two binaries were

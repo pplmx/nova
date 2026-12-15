@@ -147,6 +147,14 @@ The round's Release full suite (2,933 tests) passed with zero failures, as did
 the Debug targeted tests, the 424/424 property suite and the 374/374 bounded
 formal checks.
 
+A following round rewrote BFS around a compact frontier in one cooperative
+launch and PageRank around warp-per-row scatter with on-device convergence,
+and fixed an FP8 backward scaling error, the remaining `-Werror` blockers and
+the matmul stream regression coverage. The clean graph baseline was measured
+at 563/1046/3937 us for BFS and 1710/3779/13038 us for PageRank; the external
+tenant load during the final measurements is stated in
+[graph_paths.md](graph_paths.md).
+
 ## Verification state
 
 - Debug full suite: **zero failures**, run serially with

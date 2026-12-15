@@ -20,6 +20,12 @@ reproduction commands are in [hot_paths.md](hot_paths.md). The round's
 Release full suite (2,933 tests), property suite (424/424) and formal checks
 (374/374) all passed.
 
+A graph round followed: BFS is now a compact frontier in one cooperative
+launch, PageRank uses warp-per-row scatter with on-device convergence, and the
+FP8 backward scaling error plus the remaining `-Werror` blockers were fixed.
+The clean graph baseline and the external-tenant caveat on the final run are
+in [graph_paths.md](graph_paths.md).
+
 ## What the two performance results actually mean
 
 `docs/reports/performance.md` keeps both reduce measurements. The first A/B ran

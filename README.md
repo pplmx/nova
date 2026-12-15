@@ -34,6 +34,12 @@ pre-optimization benchmark commit `ad9c003`, SDPA forward/backward improved
 10-20x/8-14x, layer_norm 101-217x, softmax 8x-60x at the larger shapes, FP8 GEMM
 4-20x, and the cuSPARSE SpMV wrapper 3.2x at 1M rows (1.6-1.8x at 4M).
 
+A graph round is recorded in
+[docs/reports/graph_paths.md](docs/reports/graph_paths.md): BFS is now a
+compact cooperative frontier traversal and PageRank runs warp-per-row scatter
+with on-device convergence; the report states the clean baseline and the
+external-tenant caveat on the final A/B run.
+
 ## Quick Start
 
 ### Installation
