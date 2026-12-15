@@ -294,3 +294,122 @@ TEST_F(PageRankTest, ASinkDoesNotDisturbTheOrderingUpstreamOfIt) {
     EXPECT_GT(result.rank_at(1), result.rank_at(0)) << "1 receives from 0 and must outrank it";
     EXPECT_EQ(result.top_vertex(), 1) << "the highest-ranked vertex is the one upstream of the sink, not the sink";
 }
+
+// Parallel edges to the same target are distinct edges. 0 -> 2 appears twice and 1 -> 2 once,
+// so 2 must receive two 0 contributions plus one 1 contribution; deduplicating the edges would
+// give a visibly lower r2. The graph has no sink, so fixed-point ranks sum to 1:
+//     r0 = 0.05 + 0.85 * r2
+//     r1 = 0.05
+//     r2 = 0.05 + 0.85 * (r0/2 + r0/2 + r1) = 0.05 + 0.85 * (r0 + r1)
+//     -> r2 = 0.4864865, r0 = 0.4635135, r1 = 0.05
+TEST_F(PageRankTest, ParallelEdgesAccumulateIntoTheTarget) {
+    std::vector<std::vector<int>> adj(3);
+    adj[0] = {2, 2};
+    adj[1] = {2};
+    adj[2] = {0};
+    auto graph = create_csr_from_adjacency(adj);
+
+    PageRankOptions options;
+    options.max_iterations = 500;
+    options.tolerance = 1e-7f;
+    auto result = pagerank(*graph, options);
+
+    EXPECT_NEAR(result.rank_at(0), 0.4635135f, 1e-4f);
+    EXPECT_NEAR(result.rank_at(1), 0.05f, 1e-4f);
+    EXPECT_NEAR(result.rank_at(2), 0.4864865f, 1e-4f);
+    EXPECT_NEAR(result.rank_at(0) + result.rank_at(1) + result.rank_at(2), 1.0f, 1e-4f);
+}
+
+// pagerank_iteration's documented push semantics, checked against a hand-computed step. The
+// same parallel-edge graph pins that both duplicate edges from 0 contribute to 2.
+TEST_F(PageRankTest, PagerankIterationMatchesAHandComputedStep) {
+    std::vector<std::vector<int>> adj(3);
+    adj[0] = {2, 2};
+    adj[1] = {2};
+    adj[2] = {0};
+    auto graph = create_csr_from_adjacency(adj);
+    ASSERT_NO_THROW(graph->upload());
+
+    PageRankResult previous(3);
+    PageRankResult next(3);
+    previous.ranks[0] = 0.5f;
+    previous.ranks[1] = 0.25f;
+    previous.ranks[2] = 0.25f;
+    previous.upload();
+
+    const float damping = 0.6f;
+    const float min_rank = 0.0f;
+    const float teleport = (1.0f - damping) / 3.0f;
+    pagerank_iteration(*graph, previous.d_ranks, next.d_ranks, damping, min_rank);
+    ASSERT_EQ(cudaSuccess, cudaGetLastError());
+    next.download();
+
+    // Contributions: 0/2 = 0.25 to 2 (twice), 1/1 = 0.25 to 2, 2/1 = 0.25 to 0.
+    EXPECT_NEAR(next.ranks[0], teleport + damping * 0.25f, 1e-5f);
+    EXPECT_NEAR(next.ranks[1], teleport, 1e-5f);
+    EXPECT_NEAR(next.ranks[2], teleport + damping * 0.75f, 1e-5f);
+}
+
+// The final_delta a single iteration reports is the same L1 difference the public
+// compute_pagerank_delta helper computes over the host ranks, and it compares next against
+// prev (not next against itself).
+TEST_F(PageRankTest, SingleIterationFinalDeltaMatchesTheHostL1Difference) {
+    std::vector<std::vector<int>> adj(3);
+    adj[0] = {1, 2};
+    adj[1] = {2};
+    adj[2] = {0};
+    auto graph = create_csr_from_adjacency(adj);
+
+    PageRankOptions options;
+    options.damping = 0.6f;
+    options.tolerance = 1e-20f;
+    options.max_iterations = 1;
+    auto result = pagerank(*graph, options);
+
+    ASSERT_EQ(result.iterations, 1);
+    const float initial[3] = {1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f};
+    const float expected_delta = compute_pagerank_delta(initial, result.ranks, 3);
+    EXPECT_NEAR(result.final_delta, expected_delta, 1e-5f);
+    EXPECT_NEAR(result.final_delta, 0.2f, 1e-4f);
+}
+
+// A caller-provided stream must order the whole solve, both result buffers must hold the same
+// final ranks, and pagerank() must re-upload the graph's host arrays rather than using a stale
+// device copy.
+TEST_F(PageRankTest, PagerankHonorsTheStreamAndRefreshesTheGraph) {
+    std::vector<std::vector<int>> adj(3);
+    adj[0] = {1};
+    adj[1] = {2};
+    adj[2] = {0};
+    auto graph = create_csr_from_adjacency(adj);
+    ASSERT_NO_THROW(graph->upload());
+
+    // Rewrite the host columns so every vertex points at 2 while keeping the same row offsets.
+    graph->columns[0] = 2;
+    graph->columns[1] = 2;
+    graph->columns[2] = 2;
+    // row_offsets are still {0, 1, 2, 3}: all vertices have out-degree 1 and feed vertex 2.
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    PageRankOptions options;
+    options.max_iterations = 500;
+    options.tolerance = 1e-7f;
+    PageRankResult result;
+    ASSERT_NO_THROW(result = pagerank(*graph, options, stream));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+
+    ASSERT_EQ(result.num_vertices, 3);
+    EXPECT_NEAR(result.rank_at(0), 0.05f, 1e-4f);
+    EXPECT_NEAR(result.rank_at(1), 0.05f, 1e-4f);
+    EXPECT_NEAR(result.rank_at(2), 0.9f, 1e-4f);
+
+    // d_ranks must hold the same final values as the downloaded host ranks.
+    const std::vector<float> host_ranks(result.ranks, result.ranks + result.num_vertices);
+    result.download();
+    for (int v = 0; v < result.num_vertices; ++v) {
+        EXPECT_FLOAT_EQ(result.ranks[v], host_ranks[static_cast<size_t>(v)]);
+    }
+}

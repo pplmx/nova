@@ -3,6 +3,8 @@
 #include "cuda/device/error.h"
 #include "cuda/memory/unique_ptr.h"
 
+#include <cooperative_groups.h>
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -108,8 +110,8 @@ namespace cuda::graph {
         return best;
     }
 
-    std::vector<int> PageRankResult::top_k(int k) const {
-        std::vector<std::pair<float, int>> scored(num_vertices);
+    ::std::vector<int> PageRankResult::top_k(int k) const {
+        ::std::vector<::std::pair<float, int>> scored(num_vertices);
         for (int v = 0; v < num_vertices; ++v) {
             scored[v] = {ranks[v], v};
         }
@@ -117,10 +119,10 @@ namespace cuda::graph {
         // The result loop below already clamped with std::min(k, num_vertices); the partial_sort
         // above it did not, so any k past the vertex count pushed the middle iterator past end().
         // A negative k would do the same from the other side.
-        const int take = std::max(0, std::min(k, num_vertices));
-        std::partial_sort(scored.begin(), scored.begin() + take, scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        const int take = ::std::max(0, ::std::min(k, num_vertices));
+        ::std::partial_sort(scored.begin(), scored.begin() + take, scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 
-        std::vector<int> result;
+        ::std::vector<int> result;
         for (int i = 0; i < take; ++i) {
             result.push_back(scored[i].second);
         }
@@ -135,44 +137,39 @@ namespace cuda::graph {
 
     namespace {
 
-        // Push-based PageRank update: for each edge (u -> v) stored in the CSR, the
-        // source u distributes prev_ranks[u] / out_deg(u) into next_ranks[v]. The CSR
-        // rows hold a vertex's out-neighbors, so a single pass over the flat edge
-        // array covers every contribution. The binary search on row_offsets recovers
-        // the source u of each edge index e (the unique u with
-        // row_offsets[u] <= e < row_offsets[u + 1]).
-        __global__ void pagerank_scatter_kernel(
-            const int* row_offsets, const int* columns, const float* prev_ranks, const int* out_degrees, float* next_ranks, int num_vertices, int num_edges) {
-            int e = blockIdx.x * blockDim.x + threadIdx.x;
-            if (e >= num_edges) {
+        constexpr int kPageRankBlockSize = 256;
+        constexpr int kPageRankWarpSize = 32;
+        constexpr int kPageRankWarpsPerBlock = kPageRankBlockSize / kPageRankWarpSize;
+
+        // Push-based PageRank update, one warp per CSR row: for each edge (u -> v) the
+        // source u distributes prev_ranks[u] / out_deg(u) into next_ranks[v]. Deriving
+        // the source from the row (instead of binary-searching row_offsets for every
+        // edge) removes that search entirely; lanes of a warp cover one row's edges so
+        // the column reads stay coalesced and high-degree rows still use all lanes.
+        __global__ void pagerank_scatter_kernel(const int* row_offsets, const int* columns, const float* prev_ranks, float* next_ranks, int num_vertices) {
+            const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / kPageRankWarpSize;
+            const int lane = threadIdx.x % kPageRankWarpSize;
+            if (warp_id >= num_vertices) {
                 return;
             }
 
-            int lo = 0;
-            int hi = num_vertices;  // row_offsets[hi] == num_edges
-            while (lo + 1 < hi) {
-                int mid = (lo + hi) / 2;
-                if (row_offsets[mid] <= e) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-
-            const int u = lo;
-            const int degree = out_degrees[u];
+            const int row_start = row_offsets[warp_id];
+            const int row_end = row_offsets[warp_id + 1];
+            const int degree = row_end - row_start;
             if (degree == 0) {
                 return;  // dangling source distributes nothing
             }
 
-            const int v = columns[e];
-            atomicAdd(&next_ranks[v], prev_ranks[u] / static_cast<float>(degree));
+            const float contribution = prev_ranks[warp_id] / static_cast<float>(degree);
+            for (int e = row_start + lane; e < row_end; e += kPageRankWarpSize) {
+                atomicAdd(&next_ranks[columns[e]], contribution);
+            }
         }
 
         // After the scatter accumulation, fold in the teleport term and apply the
         // damping factor. Dangling vertices (out-degree 0) end at min_rank, matching
         // the documented option semantics.
-        __global__ void pagerank_finalize_kernel(const int* out_degrees,
+        __global__ void pagerank_finalize_kernel(const int* row_offsets,
                                                  float* ranks,  // in: accumulated scatter sums; out: final ranks
                                                  float damping,
                                                  float min_rank,
@@ -183,55 +180,201 @@ namespace cuda::graph {
                 return;
             }
 
-            if (out_degrees[v] == 0) {
+            if (row_offsets[v + 1] == row_offsets[v]) {
                 ranks[v] = min_rank;
                 return;
             }
             ranks[v] = teleport + damping * ranks[v];
         }
 
+        __device__ __forceinline__ float pagerank_warp_sum(float value) {
+            for (int offset = kPageRankWarpSize / 2; offset > 0; offset >>= 1) {
+                value += __shfl_down_sync(0xffffffffu, value, offset);
+            }
+            return value;
+        }
+
+        // Finalize and compute the L1 delta in one pass, so the convergence loop only
+        // needs to read one scalar per iteration instead of copying every rank to host.
+        // Every block folds its |next - prev| partial sum into *delta with one atomic;
+        // the rank update itself is identical to pagerank_finalize_kernel.
+        __global__ void pagerank_finalize_delta_kernel(const int* row_offsets,
+                                                       const float* prev_ranks,
+                                                       float* ranks,  // in: accumulated scatter sums; out: final ranks
+                                                       float damping,
+                                                       float min_rank,
+                                                       float teleport,
+                                                       int num_vertices,
+                                                       float* delta) {
+            const int v = blockIdx.x * blockDim.x + threadIdx.x;
+            float local_delta = 0.0f;
+            if (v < num_vertices) {
+                float next_rank;
+                if (row_offsets[v + 1] == row_offsets[v]) {
+                    next_rank = min_rank;
+                } else {
+                    next_rank = teleport + damping * ranks[v];
+                }
+                ranks[v] = next_rank;
+                local_delta = fabsf(next_rank - prev_ranks[v]);
+            }
+
+            __shared__ float warp_sums[kPageRankWarpsPerBlock];
+            const int lane = threadIdx.x % kPageRankWarpSize;
+            const int warp = threadIdx.x / kPageRankWarpSize;
+            local_delta = pagerank_warp_sum(local_delta);
+            if (lane == 0) {
+                warp_sums[warp] = local_delta;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                float block_sum = lane < kPageRankWarpsPerBlock ? warp_sums[lane] : 0.0f;
+                block_sum = pagerank_warp_sum(block_sum);
+                if (lane == 0) {
+                    atomicAdd(delta, block_sum);
+                }
+            }
+        }
+
+        // Folds a per-thread contribution into the block total; only thread 0's return
+        // value is meaningful. All threads in the block must call it.
+        __device__ __forceinline__ float pagerank_block_sum(float value, float* warp_sums) {
+            const int lane = threadIdx.x % kPageRankWarpSize;
+            const int warp = threadIdx.x / kPageRankWarpSize;
+            value = pagerank_warp_sum(value);
+            if (lane == 0) {
+                warp_sums[warp] = value;
+            }
+            __syncthreads();
+            if (warp != 0) {
+                return 0.0f;
+            }
+            float block_sum = lane < kPageRankWarpsPerBlock ? warp_sums[lane] : 0.0f;
+            return pagerank_warp_sum(block_sum);
+        }
+
+        // Runs the whole convergence loop in one cooperative launch: the ping-pong rank
+        // updates, the per-iteration L1 delta and the stopping test stay on the device, so
+        // the host wakes up once instead of once per iteration. Every block is resident
+        // (the launcher caps the grid at the occupancy limit), which is what makes the
+        // grid.sync barriers between phases legal. The arithmetic per vertex and edge is
+        // identical to the multi-kernel path above.
+        //
+        // The delta uses four slots rotated by iteration: slot iter-2 is cleared two
+        // iterations ahead, so clearing never races with a thread still reading the slot.
+        // During finalize each vertex clears its old prev rank, which turns the old prev
+        // buffer into the already-zeroed accumulation target for the next iteration. That
+        // leaves just two grid barriers per iteration: scatter -> finalize, and finalize ->
+        // stop test.
+        __global__ void pagerank_cooperative_kernel(const int* row_offsets,
+                                                    const int* columns,
+                                                    float* prev_ranks,
+                                                    float* next_ranks,
+                                                    float* out_ranks,
+                                                    int num_vertices,
+                                                    float damping,
+                                                    float min_rank,
+                                                    float teleport,
+                                                    float tolerance,
+                                                    int max_iterations,
+                                                    float* delta_slots,
+                                                    int* meta) {
+            cooperative_groups::grid_group grid = cooperative_groups::this_grid();
+            const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+            const int thread_stride = gridDim.x * blockDim.x;
+            const int lane = threadIdx.x % kPageRankWarpSize;
+            const int global_warp = tid / kPageRankWarpSize;
+            const int total_warps = thread_stride / kPageRankWarpSize;
+            __shared__ float warp_sums[kPageRankWarpsPerBlock];
+
+            float* prev = prev_ranks;
+            float* next = next_ranks;
+            float* latest = next;
+            int last_iter = 0;
+
+            for (int iter = 1; iter <= max_iterations; ++iter) {
+                const int slot = (iter - 1) & 3;
+                if (blockIdx.x == 0 && threadIdx.x == 0) {
+                    delta_slots[(iter + 1) & 3] = 0.0f;
+                }
+
+                for (int u = global_warp; u < num_vertices; u += total_warps) {
+                    const int row_start = row_offsets[u];
+                    const int row_end = row_offsets[u + 1];
+                    const int degree = row_end - row_start;
+                    if (degree == 0) {
+                        continue;
+                    }
+                    const float contribution = prev[u] / static_cast<float>(degree);
+                    for (int e = row_start + lane; e < row_end; e += kPageRankWarpSize) {
+                        atomicAdd(&next[columns[e]], contribution);
+                    }
+                }
+                grid.sync();
+
+                float local_delta = 0.0f;
+                for (int v = tid; v < num_vertices; v += thread_stride) {
+                    const float old_rank = prev[v];
+                    float next_rank;
+                    if (row_offsets[v + 1] == row_offsets[v]) {
+                        next_rank = min_rank;
+                    } else {
+                        next_rank = teleport + damping * next[v];
+                    }
+                    next[v] = next_rank;
+                    local_delta += fabsf(next_rank - old_rank);
+                    prev[v] = 0.0f;
+                }
+                const float block_delta = pagerank_block_sum(local_delta, warp_sums);
+                if (threadIdx.x == 0) {
+                    atomicAdd(&delta_slots[slot], block_delta);
+                }
+                grid.sync();
+
+                latest = next;
+                last_iter = iter;
+                if (delta_slots[slot] < tolerance || iter == max_iterations) {
+                    break;
+                }
+                float* swap_buffer = prev;
+                prev = next;
+                next = swap_buffer;
+            }
+
+            if (tid == 0) {
+                meta[0] = last_iter;
+            }
+            for (int v = tid; v < num_vertices; v += thread_stride) {
+                out_ranks[v] = latest[v];
+            }
+        }
+
     }  // anonymous namespace
 
     void pagerank_iteration(const CSRGraph& graph, const float* prev_ranks, float* next_ranks, float damping, float min_rank, cudaStream_t stream) {
         const int n = graph.num_vertices;
-        const int m = graph.num_edges;
 
         // A zero-vertex graph has no ranks to iterate. Every step below assumes at least one
-        // vertex: compute_degrees launches on (n + 255) / 256 blocks — zero, which the driver
-        // rejects — vertex_grid has the same problem, and teleport divides by n. The guard has to
-        // come first; my first attempt put it after compute_degrees and the call still failed with
-        // "invalid configuration argument".
+        // vertex: a zero-sized grid is rejected by the driver and teleport divides by n, so
+        // the guard has to come first.
         if (n <= 0) {
             return;
         }
 
-        // Out-degrees are computed on-device from the uploaded CSR (the pre-v2
-        // path rebuilt a host vector and block-copied it to the device every
-        // iteration); graph.d_row_offsets must be uploaded, which pagerank() does.
-        // Released by the destructor rather than at the end of the function: several CUDA_CHECKs
-        // below can throw and the free used to sit past all of them.
-        ::cuda::memory::unique_ptr<int> d_out_degrees_owned(n);
-        int* d_out_degrees = d_out_degrees_owned.get();
-        compute_degrees(graph, d_out_degrees, nullptr, stream);
-
-        const int block_size = 256;
-        const int vertex_grid = (n + block_size - 1) / block_size;
-        // Clamp to >= 1 grid: a 0-edge graph yields a 0-block launch otherwise,
-        // which the driver rejects. The scatter kernel early-returns e >= m, so
-        // one no-op block is harmless.
-        const int edge_grid = std::max(1, (m + block_size - 1) / block_size);
+        // The row offsets already encode out-degrees, so no degree array is allocated or
+        // computed here; graph.d_row_offsets and graph.d_columns must be uploaded.
+        const int vertex_grid = (n + kPageRankBlockSize - 1) / kPageRankBlockSize;
+        const int warp_grid = (n + kPageRankWarpsPerBlock - 1) / kPageRankWarpsPerBlock;
 
         const float teleport = (1.0f - damping) / static_cast<float>(n);
 
-        CUDA_CHECK(cudaMemsetAsync(next_ranks, 0, n * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(next_ranks, 0, static_cast<size_t>(n) * sizeof(float), stream));
 
-        pagerank_scatter_kernel<<<edge_grid, block_size, 0, stream>>>(graph.d_row_offsets, graph.d_columns, prev_ranks, d_out_degrees, next_ranks, n, m);
+        pagerank_scatter_kernel<<<warp_grid, kPageRankBlockSize, 0, stream>>>(graph.d_row_offsets, graph.d_columns, prev_ranks, next_ranks, n);
         CUDA_CHECK(cudaGetLastError());
 
-        pagerank_finalize_kernel<<<vertex_grid, block_size, 0, stream>>>(d_out_degrees, next_ranks, damping, min_rank, teleport, n);
+        pagerank_finalize_kernel<<<vertex_grid, kPageRankBlockSize, 0, stream>>>(graph.d_row_offsets, next_ranks, damping, min_rank, teleport, n);
         CUDA_CHECK(cudaGetLastError());
-
-        // d_out_degrees is released by its unique_ptr destructor.
     }
 
     float compute_pagerank_delta(const float* prev_ranks, const float* next_ranks, int num_vertices) {
@@ -267,59 +410,146 @@ namespace cuda::graph {
 
         PageRankResult result(n);
 
-        // The iteration loop below swaps local copies (d_prev_temp/d_next_temp), not these two, so
-        // owning them here is safe. Freed by the destructors rather than at the end of the
-        // function, past a loop full of CUDA_CHECKs.
+        // Ping-pong rank buffers, one device scalar for the L1 delta and the iterations counter.
+        // The loop below swaps d_prev_temp/d_next_temp, not these owners; unique_ptr releases
+        // everything if any CUDA_CHECK throws, and cudaFree waits for queued work before releasing.
         ::cuda::memory::unique_ptr<float> d_prev_owned(n);
         ::cuda::memory::unique_ptr<float> d_next_owned(n);
+        ::cuda::memory::unique_ptr<float> d_delta_owned(4);
+        ::cuda::memory::unique_ptr<int> d_meta_owned(1);
         float* d_prev = d_prev_owned.get();
         float* d_next = d_next_owned.get();
+        float* d_delta = d_delta_owned.get();
+        int* d_meta = d_meta_owned.get();
 
-        std::fill(result.ranks, result.ranks + n, 1.0f / n);
+        ::std::fill(result.ranks, result.ranks + n, 1.0f / n);
 
-        // Host snapshot of the previous iteration's ranks, so the convergence
-        // delta compares the freshly computed ranks against what they were before
-        // this update (compare-next-vs-prev, never next-vs-next).
-        std::vector<float> prev_host(result.ranks, result.ranks + n);
-
-        result.upload();
-        CUDA_CHECK(cudaMemcpy(d_prev, result.d_ranks, n * sizeof(float), cudaMemcpyDeviceToDevice));
-        if (stream) {
+        // Preserve the previous ordering for a caller-provided stream: prior work on it
+        // finishes before the synchronous graph upload overwrites the device CSR.
+        if (stream != nullptr) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
-
         CSRGraph& non_const_graph = const_cast<CSRGraph&>(graph);
         non_const_graph.upload();
 
-        float* d_prev_temp = d_prev;
-        float* d_next_temp = d_next;
+        CUDA_CHECK(cudaMemcpyAsync(d_prev, result.ranks, static_cast<size_t>(n) * sizeof(float), cudaMemcpyHostToDevice, stream));
 
-        int iters_run = 0;
-        float delta = 0.0f;
+        const int vertex_grid = (n + kPageRankBlockSize - 1) / kPageRankBlockSize;
+        const int warp_grid = (n + kPageRankWarpsPerBlock - 1) / kPageRankWarpsPerBlock;
+        const float teleport = (1.0f - options.damping) / static_cast<float>(n);
 
-        while (iters_run < options.max_iterations) {
-            pagerank_iteration(non_const_graph, d_prev_temp, d_next_temp, options.damping, options.min_rank, stream);
+        bool solved_on_device = false;
 
-            if (stream) {
-                CUDA_CHECK(cudaStreamSynchronize(stream));
+        // A cooperative launch keeps the convergence loop on the device when the device
+        // supports it. The grid is capped at the occupancy limit so every block is resident
+        // for grid.sync(); if the launch is refused for any configuration reason, the
+        // multi-kernel fallback below runs the same arithmetic.
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        int cooperative_launch = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&cooperative_launch, cudaDevAttrCooperativeLaunch, device));
+        if (cooperative_launch != 0) {
+            int sm_count = 0;
+            int blocks_per_sm = 0;
+            CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, pagerank_cooperative_kernel, kPageRankBlockSize, 0));
+            const int max_blocks = blocks_per_sm * sm_count;
+            if (max_blocks > 0) {
+                const int grid_blocks = ::std::min(max_blocks, ::std::max(1, warp_grid));
+
+                const int* row_offsets_arg = graph.d_row_offsets;
+                const int* columns_arg = graph.d_columns;
+                float* prev_ranks_arg = d_prev;
+                float* next_ranks_arg = d_next;
+                float* out_ranks_arg = result.d_ranks;
+                int num_vertices_arg = n;
+                float damping_arg = options.damping;
+                float min_rank_arg = options.min_rank;
+                float teleport_arg = teleport;
+                float tolerance_arg = options.tolerance;
+                int max_iterations_arg = options.max_iterations;
+                float* delta_arg = d_delta;
+                int* meta_arg = d_meta;
+                void* kernel_args[] = {&row_offsets_arg,
+                                       &columns_arg,
+                                       &prev_ranks_arg,
+                                       &next_ranks_arg,
+                                       &out_ranks_arg,
+                                       &num_vertices_arg,
+                                       &damping_arg,
+                                       &min_rank_arg,
+                                       &teleport_arg,
+                                       &tolerance_arg,
+                                       &max_iterations_arg,
+                                       &delta_arg,
+                                       &meta_arg};
+
+                // The kernel clears the next accumulation buffer itself during finalize;
+                // only the first iteration's buffer and the delta slots need a host fill.
+                CUDA_CHECK(cudaMemsetAsync(d_next, 0, static_cast<size_t>(n) * sizeof(float), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_delta, 0, 4 * sizeof(float), stream));
+                const cudaError_t status =
+                    cudaLaunchCooperativeKernel(reinterpret_cast<void*>(pagerank_cooperative_kernel), dim3(grid_blocks), dim3(kPageRankBlockSize), kernel_args, 0, stream);
+                if (status == cudaSuccess) {
+                    int host_meta = 0;
+                    float host_delta_slots[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    CUDA_CHECK(cudaMemcpyAsync(&host_meta, d_meta, sizeof(int), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(host_delta_slots, d_delta, 4 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(result.ranks, result.d_ranks, static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    result.iterations = host_meta;
+                    result.final_delta = host_delta_slots[(host_meta - 1) & 3];
+                    solved_on_device = true;
+                } else if (status == cudaErrorCooperativeLaunchTooLarge || status == cudaErrorInvalidConfiguration || status == cudaErrorNotSupported) {
+                    (void)cudaGetLastError();
+                } else {
+                    CUDA_CHECK(status);
+                }
             }
-
-            CUDA_CHECK(cudaMemcpy(result.d_ranks, d_next_temp, n * sizeof(float), cudaMemcpyDeviceToDevice));
-            result.download();
-
-            delta = compute_pagerank_delta(result.ranks, prev_host.data(), n);
-            result.final_delta = delta;
-            iters_run++;
-
-            if (delta < options.tolerance) {
-                break;
-            }
-
-            std::copy(result.ranks, result.ranks + n, prev_host.begin());
-            std::swap(d_prev_temp, d_next_temp);
         }
 
-        result.iterations = iters_run;
+        if (!solved_on_device) {
+            float* d_prev_temp = d_prev;
+            float* d_next_temp = d_next;
+            float* d_latest = d_next_temp;
+
+            int iters_run = 0;
+            float delta = 0.0f;
+
+            while (iters_run < options.max_iterations) {
+                CUDA_CHECK(cudaMemsetAsync(d_next_temp, 0, static_cast<size_t>(n) * sizeof(float), stream));
+                CUDA_CHECK(cudaMemsetAsync(d_delta, 0, sizeof(float), stream));
+
+                pagerank_scatter_kernel<<<warp_grid, kPageRankBlockSize, 0, stream>>>(graph.d_row_offsets, graph.d_columns, d_prev_temp, d_next_temp, n);
+                CUDA_CHECK(cudaGetLastError());
+
+                pagerank_finalize_delta_kernel<<<vertex_grid, kPageRankBlockSize, 0, stream>>>(
+                    graph.d_row_offsets, d_prev_temp, d_next_temp, options.damping, options.min_rank, teleport, n, d_delta);
+                CUDA_CHECK(cudaGetLastError());
+
+                float host_delta = 0.0f;
+                CUDA_CHECK(cudaMemcpyAsync(&host_delta, d_delta, sizeof(float), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                delta = host_delta;
+                result.final_delta = delta;
+                iters_run++;
+                d_latest = d_next_temp;
+
+                if (delta < options.tolerance) {
+                    break;
+                }
+
+                ::std::swap(d_prev_temp, d_next_temp);
+            }
+
+            result.iterations = iters_run;
+
+            // Publish the final ranks to both result buffers once, after the loop.
+            CUDA_CHECK(cudaMemcpyAsync(result.d_ranks, d_latest, static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(result.ranks, result.d_ranks, static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
 
         // Released by the unique_ptr destructors.
 
