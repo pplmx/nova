@@ -20,6 +20,7 @@
 
 #include <cmath>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "cuda/neural/tensor_parallel_attention.h"
@@ -167,6 +168,61 @@ namespace {
         }
     }
 
+    // Device-vs-fp64 parity for one shape.
+    void expect_forward_matches_fp64(int m, int heads, int hd, unsigned seed, float tol) {
+        const size_t n = static_cast<size_t>(m) * heads * hd;
+        std::vector<float> q(n), k(n), v(n), ref(n), out(n);
+        fill_random(q.data(), n, seed);
+        fill_random(k.data(), n, seed + 1);
+        fill_random(v.data(), n, seed + 2);
+        ref_sdpa_forward_fp64(q.data(), k.data(), v.data(), ref.data(), m, heads, hd);
+
+        cuda::memory::Buffer<float> d_q(n), d_k(n), d_v(n), d_out(n);
+        d_q.copy_from(q.data(), n);
+        d_k.copy_from(k.data(), n);
+        d_v.copy_from(v.data(), n);
+        cuda::neural::detail::sdpa_forward_device(d_q.data(), d_k.data(), d_v.data(), d_out.data(), m, heads, hd, nullptr);
+        d_out.copy_to(out.data(), n);
+
+        EXPECT_TRUE(arrays_near(ref.data(), out.data(), n, tol)) << "m=" << m << " heads=" << heads << " head_dim=" << hd;
+    }
+
+    // `prefill_grads` fills dq/dk/dv with a large sentinel first so a
+    // stale/accumulated element (instead of an overwrite) fails the comparison.
+    void expect_backward_matches_fp64(int m, int heads, int hd, unsigned seed, float tol, bool prefill_grads) {
+        const size_t n = static_cast<size_t>(m) * heads * hd;
+        std::vector<float> q(n), k(n), v(n), dout(n);
+        std::vector<float> ref_dq(n, 0.0f), ref_dk(n, 0.0f), ref_dv(n, 0.0f);
+        std::vector<float> dq(n), dk(n), dv(n);
+        fill_random(q.data(), n, seed);
+        fill_random(k.data(), n, seed + 1);
+        fill_random(v.data(), n, seed + 2);
+        fill_random(dout.data(), n, seed + 3);
+        ref_sdpa_backward_fp64(q.data(), k.data(), v.data(), dout.data(), ref_dq.data(), ref_dk.data(), ref_dv.data(), m, heads, hd);
+
+        cuda::memory::Buffer<float> d_q(n), d_k(n), d_v(n), d_dout(n);
+        cuda::memory::Buffer<float> d_dq(n), d_dk(n), d_dv(n);
+        d_q.copy_from(q.data(), n);
+        d_k.copy_from(k.data(), n);
+        d_v.copy_from(v.data(), n);
+        d_dout.copy_from(dout.data(), n);
+        if (prefill_grads) {
+            std::vector<float> sentinel(n, 12345.0f);
+            d_dq.copy_from(sentinel.data(), n);
+            d_dk.copy_from(sentinel.data(), n);
+            d_dv.copy_from(sentinel.data(), n);
+        }
+        cuda::neural::detail::sdpa_backward_device(d_q.data(), d_k.data(), d_v.data(), d_dout.data(), d_dq.data(), d_dk.data(), d_dv.data(), m, heads, hd, nullptr);
+        d_dq.copy_to(dq.data(), n);
+        d_dk.copy_to(dk.data(), n);
+        d_dv.copy_to(dv.data(), n);
+
+        const std::string shape = "m=" + std::to_string(m) + " heads=" + std::to_string(heads) + " head_dim=" + std::to_string(hd);
+        EXPECT_TRUE(arrays_near(ref_dq.data(), dq.data(), n, tol)) << "SDPA dq " << shape;
+        EXPECT_TRUE(arrays_near(ref_dk.data(), dk.data(), n, tol)) << "SDPA dk " << shape;
+        EXPECT_TRUE(arrays_near(ref_dv.data(), dv.data(), n, tol)) << "SDPA dv " << shape;
+    }
+
 }  // namespace
 
 namespace cuda::neural {
@@ -269,6 +325,40 @@ namespace cuda::neural {
         EXPECT_TRUE(arrays_near(ref_dq.data(), dq.data(), n, 2e-4f)) << "SDPA dq";
         EXPECT_TRUE(arrays_near(ref_dk.data(), dk.data(), n, 2e-4f)) << "SDPA dk";
         EXPECT_TRUE(arrays_near(ref_dv.data(), dv.data(), n, 2e-4f)) << "SDPA dv";
+    }
+
+    // Covers every fast-path register-slot template (head_dim <= 32 / <= 64 /
+    // <= 128 / <= 256), the >256 fallback, non-32-multiple head dimensions, and
+    // m * heads not a multiple of the 8 warps per block so the last block runs
+    // with inactive warps.
+    TEST(AttentionKernelsTest, ForwardAndBackwardMatchFp64AcrossHeadDimSlots) {
+        struct Case {
+            int m;
+            int heads;
+            int hd;
+        };
+        const Case cases[] = {
+            {4, 2, 1},    // head_dim 1, R=1
+            {7, 3, 17},   // R=1, non-32-multiple, tail block
+            {11, 2, 48},  // R=2, non-32-multiple, tail block
+            {13, 5, 64},  // R=2, rows=65 (tail block of 1 active warp)
+            {5, 3, 100},  // R=4, non-32-multiple, tail block
+            {9, 2, 200},  // R=8, non-32-multiple, tail block
+            {1, 3, 48},   // single query/key
+            {7, 3, 300},  // >256 shared-memory fallback, tail block
+        };
+        for (const Case& c : cases) {
+            SCOPED_TRACE("m=" + std::to_string(c.m) + " heads=" + std::to_string(c.heads) + " head_dim=" + std::to_string(c.hd));
+            expect_forward_matches_fp64(c.m, c.heads, c.hd, 700 + static_cast<unsigned>(c.hd), 1e-4f);
+            expect_backward_matches_fp64(c.m, c.heads, c.hd, 900 + static_cast<unsigned>(c.hd), 1e-4f, false);
+        }
+    }
+
+    TEST(AttentionKernelsTest, BackwardOverwritesPrefilledGradients) {
+        // Fast path (head_dim 48) and fallback path (head_dim 300): both must
+        // overwrite dq/dk/dv instead of accumulating onto the prior contents.
+        expect_backward_matches_fp64(9, 2, 48, 1101, 1e-4f, true);
+        expect_backward_matches_fp64(7, 3, 300, 1102, 1e-4f, true);
     }
 
 }  // namespace cuda::neural
