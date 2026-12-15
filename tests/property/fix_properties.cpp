@@ -4034,7 +4034,7 @@ namespace {
 
         executor.begin_capture(stream);
         CUDA_CHECK(cudaMemsetAsync(buffer.data(), 0, buffer.size(), stream.get()));
-        executor.end_capture();
+        (void)executor.end_capture();
         executor.instantiate();
         if (!executor.is_instantiated()) {
             return false;
@@ -4042,7 +4042,7 @@ namespace {
 
         executor.begin_capture(stream);
         CUDA_CHECK(cudaMemsetAsync(buffer.data(), 1, buffer.size(), stream.get()));
-        executor.end_capture();
+        (void)executor.end_capture();
         if (executor.is_instantiated()) {
             return false;
         }

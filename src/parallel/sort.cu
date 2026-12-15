@@ -111,7 +111,7 @@ namespace cuda::parallel {
             // One launch, one block: the padding and the whole network can run with
             // block-local barriers.
             cuda::detail::KernelLauncher launcher;
-            launcher.block({paddedSize, 1, 1});
+            launcher.block({static_cast<unsigned int>(paddedSize), 1, 1});
             launcher.grid({1, 1, 1});
             launcher.launch(bitonicSortSingleBlockKernel<T>, d_data.data(), size, paddedSize, maxVal);
             launcher.synchronize();

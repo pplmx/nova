@@ -288,7 +288,15 @@ namespace nova::error {
  * @param call CUDA API call to check
  * @def CUDA_CHECK
  * @ingroup error
+ * @note cuda/device/error.h also defines CUDA_CHECK (guarded by #ifndef) when only
+ *       that header is included. Both definitions are useful, and when both headers
+ *       are in one translation unit the compiler warns about the macro redefinition
+ *       under -Werror. Undefine first so this header's alias is the active one and
+ *       the diagnostic is not emitted.
  */
+#ifdef CUDA_CHECK
+#undef CUDA_CHECK
+#endif
 #define CUDA_CHECK(call) NOVA_CHECK(call)
 
 }  // namespace nova::error
