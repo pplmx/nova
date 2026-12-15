@@ -78,6 +78,68 @@ TEST_F(MatmulTest, MatmulBatchMatchesPerSliceMatmul) {
     cudaFree(d_ref);
 }
 
+TEST_F(MatmulTest, MatmulBatchIsCapturedOnTheCallersStream) {
+    // matmul_batch ignored options.stream until this fix. Capturing on a private
+    // stream makes the bug observable: the old code launched the GEMM on the null
+    // stream during capture, so the graph held no GEMM; zeroing C after capture
+    // and launching the graph then left C at zero instead of the product.
+    const int batch = 2, m = 2, n = 3, k = 4;
+    const size_t a_count = static_cast<size_t>(batch) * m * k;
+    const size_t b_count = static_cast<size_t>(batch) * k * n;
+    const size_t c_count = static_cast<size_t>(batch) * m * n;
+    std::vector<float> h_a(a_count, 1.0f);
+    std::vector<float> h_b(b_count, 1.0f);
+
+    float* d_a = nullptr;
+    float* d_b = nullptr;
+    float* d_c = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_a, a_count * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_b, b_count * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_c, c_count * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_a, h_a.data(), a_count * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_b, h_b.data(), b_count * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_c, 0, c_count * sizeof(float)), cudaSuccess);
+
+    cublasHandle_t handle = nullptr;
+    ASSERT_EQ(cublasCreate(&handle), CUBLAS_STATUS_SUCCESS);
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+
+    MatmulOptions opts;
+    opts.handle = handle;
+    opts.stream = stream;
+
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    matmul_batch(d_a, d_b, d_c, batch, m, n, k, opts);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t capture_status = cudaStreamEndCapture(stream, &graph);
+    ASSERT_EQ(capture_status, cudaSuccess) << cudaGetErrorString(capture_status);
+    ASSERT_NE(graph, nullptr);
+
+    // Zero C outside the graph so only a captured GEMM can fill it.
+    ASSERT_EQ(cudaMemsetAsync(d_c, 0, c_count * sizeof(float), stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    cudaGraphExec_t executable = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(executable, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    std::vector<float> got(c_count, -999.0f);
+    ASSERT_EQ(cudaMemcpy(got.data(), d_c, c_count * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+    for (size_t i = 0; i < c_count; ++i) {
+        EXPECT_NEAR(got[i], static_cast<float>(k), 1e-4f) << "index " << i;
+    }
+
+    (void)cudaGraphExecDestroy(executable);
+    (void)cudaGraphDestroy(graph);
+    (void)cudaStreamDestroy(stream);
+    (void)cublasDestroy(handle);
+    cudaFree(d_a);
+    cudaFree(d_b);
+    cudaFree(d_c);
+}
+
 TEST_F(MatmulTest, GetCublasHandleReturnsValidHandle) {
     cublasHandle_t handle = get_cublas_handle();
     EXPECT_NE(handle, nullptr);
