@@ -143,6 +143,10 @@ larger shapes, FP8 GEMM forward/backward 4-20x, and the cuSPARSE SpMV wrapper
 non-claim, the sanitizer results and the reproduction commands are in
 [hot_paths.md](hot_paths.md).
 
+The round's Release full suite (2,933 tests) passed with zero failures, as did
+the Debug targeted tests, the 424/424 property suite and the 374/374 bounded
+formal checks.
+
 ## Verification state
 
 - Debug full suite: **zero failures**, run serially with

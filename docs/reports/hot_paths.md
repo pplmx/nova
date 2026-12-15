@@ -25,7 +25,7 @@ the conservative pairing.
 | Sampling   | median of 3 repetitions; two alternating baseline/current rounds; conservative ratio pairing |
 
 Host CPU was busy with concurrent builds during parts of the measurements;
-the GPU pair used for each comparison was otherwise idle, and the alternating
+the GPU used for each comparison was otherwise idle, and the alternating
 rounds moved both binaries. Small cases include the per-iteration sync cost.
 
 ## Results
@@ -156,6 +156,9 @@ shared memory).
 - `scripts/benchmark/ab_hot_paths_gate.sh <baseline> <current>`: all 11
   thresholded cases passed; the thresholds are conservative versions of the
   ratios above.
+- Release full suite (`CUDA_VISIBLE_DEVICES=0,1 ctest --test-dir build-release
+  -j1 --output-on-failure --timeout 400`): 2933/2933 passed, exit 0
+  (1763.70 s).
 - Release targeted run (`*Softmax*:*LayerNorm*:*FP8*:*Fp8*:*Spmv*:*SpMV*:*Sparse*:*Attention*:*Sdpa*:*Matmul*:*TensorParallel*`):
   354 passed, 23 skipped (multi-GPU tests on one visible device).
 - Debug targeted run (NCCL off): 326 passed, 9 skipped; Debug property suite

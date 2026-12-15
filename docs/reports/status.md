@@ -16,7 +16,9 @@ A follow-up performance round covered the other in-tree hot paths: SpMV
 SDPA forward/backward. Against the pre-optimization benchmark commit
 `ad9c003`, measured speedups range from 1.6x (SpMV wrapper at 4M rows) to
 217x (layer_norm inference at 1024x4096); the full tables, limits and
-reproduction commands are in [hot_paths.md](hot_paths.md).
+reproduction commands are in [hot_paths.md](hot_paths.md). The round's
+Release full suite (2,933 tests), property suite (424/424) and formal checks
+(374/374) all passed.
 
 ## What the two performance results actually mean
 
