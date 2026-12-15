@@ -42,6 +42,16 @@ namespace cuda::neural {
     void matmul_batch(const float* A, const float* B, float* C, int batch_count, int m, int n, int k, MatmulOptions options) {
         cublasHandle_t handle = options.handle ? options.handle : get_cublas_handle();
 
+        // Bind the same way matmul() does. This path used to leave the stream untouched,
+        // so options.stream was silently ignored and a batched GEMM meant for a private
+        // stream ran on whatever stream the handle last carried (the null stream for the
+        // shared handle) -- serialising it with unrelated work and breaking stream order.
+        cublasSetStream(handle, options.stream);
+        struct StreamRestore {
+            cublasHandle_t handle;
+            ~StreamRestore() { (void)cublasSetStream(handle, nullptr); }
+        } restore {handle};
+
         // Leading dimensions mirror the single-GEMM convention (row-major inputs
         // passed to column-major cuBLAS by swapping m/n in the call).
         int lda = options.trans_a == CUBLAS_OP_N ? k : m;
