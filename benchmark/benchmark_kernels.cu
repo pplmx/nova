@@ -17,6 +17,9 @@
 #include "cuda/algo/spmv.h"
 #include "cuda/algo/reduce.h"
 #include "cuda/fft/fft.h"
+#include "cuda/graph/bfs.h"
+#include "cuda/graph/csr_graph.h"
+#include "cuda/graph/pagerank.h"
 #include "cuda/neural/layer_norm.h"
 #include "cuda/neural/matmul.h"
 #include "cuda/neural/softmax.h"
@@ -115,6 +118,22 @@ namespace {
         }
         csc.col_offsets[static_cast<size_t>(cols)] = static_cast<int>(csc.values.size());
         return csc;
+    }
+
+    std::unique_ptr<cuda::graph::CSRGraph> make_bench_graph(int vertices, int degree) {
+        std::uniform_int_distribution<int> offset_dist(1, 4093);
+        std::mt19937 rng(20261220u);
+        std::vector<std::vector<int>> adjacency(static_cast<size_t>(vertices));
+        for (int v = 0; v < vertices; ++v) {
+            adjacency[static_cast<size_t>(v)].reserve(static_cast<size_t>(degree));
+            // Keep every vertex reachable from 0 by including the ring successor
+            // and fill the rest with deterministic long-range edges.
+            adjacency[static_cast<size_t>(v)].push_back((v + 1) % vertices);
+            for (int k = 1; k < degree; ++k) {
+                adjacency[static_cast<size_t>(v)].push_back((v + offset_dist(rng) * (k + 1)) % vertices);
+            }
+        }
+        return cuda::graph::create_csr_from_adjacency(adjacency);
     }
 
 }  // namespace
@@ -676,6 +695,38 @@ static void BM_SdpaBackward(benchmark::State& state) {
     cudaFree(d_dv);
 }
 
+static void BM_Bfs(benchmark::State& state) {
+    const int vertices = static_cast<int>(state.range(0));
+    const auto graph = make_bench_graph(vertices, 8);
+    graph->upload();
+
+    for (auto _ : state) {
+        NOVA_NVTX_SCOPED_RANGE("bfs");
+        auto result = cuda::graph::bfs(*graph, 0);
+        (void)result;
+    }
+
+    state.SetItemsProcessed(static_cast<int64_t>(vertices) * state.iterations());
+}
+
+static void BM_PageRank(benchmark::State& state) {
+    const int vertices = static_cast<int>(state.range(0));
+    const auto graph = make_bench_graph(vertices, 8);
+    graph->upload();
+
+    cuda::graph::PageRankOptions options;
+    options.max_iterations = 20;
+    options.tolerance = 1e-20f;
+
+    for (auto _ : state) {
+        NOVA_NVTX_SCOPED_RANGE("pagerank");
+        auto result = cuda::graph::pagerank(*graph, options);
+        (void)result;
+    }
+
+    state.SetItemsProcessed(static_cast<int64_t>(vertices) * state.iterations());
+}
+
 static void BM_NeuralMatmul(benchmark::State& state) {
     const int m = state.range(0);
     const int k = state.range(1);
@@ -894,6 +945,8 @@ BENCHMARK(BM_LayerNorm)->Args({1024, 1024})->Args({1024, 2048})->Args({1024, 409
 BENCHMARK(BM_LayerNormInference)->Args({1024, 1024})->Args({1024, 2048})->Args({1024, 4096})->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_SdpaForward)->Args({128, 8, 64})->Args({256, 8, 64})->Args({512, 8, 64})->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_SdpaBackward)->Args({128, 8, 64})->Args({256, 8, 64})->Args({512, 8, 64})->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_Bfs)->Args({1 << 14})->Args({1 << 16})->Args({1 << 18})->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_PageRank)->Args({1 << 14})->Args({1 << 16})->Args({1 << 18})->Unit(benchmark::kMicrosecond);
 
 BENCHMARK(BM_AlgoScanInclusive)->RangeMultiplier(2)->Ranges({{256, 1024}})->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_AlgoScanExclusive)->RangeMultiplier(2)->Ranges({{256, 1024}})->Unit(benchmark::kMicrosecond);
