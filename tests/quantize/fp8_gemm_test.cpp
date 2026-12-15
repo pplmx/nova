@@ -5,6 +5,9 @@
 #include <stdexcept>
 #include <vector>
 #include <cmath>
+#include <algorithm>
+#include <cstdint>
+#include <type_traits>
 #include <cuda_runtime.h>
 
 namespace nova {
@@ -53,6 +56,68 @@ namespace nova {
                             c[i * n + j] = sum;
                         }
                     }
+                }
+
+                template <typename T>
+                std::vector<float> run_forward_gemm(const std::vector<T>& a, const std::vector<T>& b, int m, int k, int n, float scale_a, float scale_b, float scale_out) {
+                    T* d_a = nullptr;
+                    T* d_b = nullptr;
+                    float* d_c = nullptr;
+                    const size_t a_bytes = a.size() * sizeof(T);
+                    const size_t b_bytes = b.size() * sizeof(T);
+                    const size_t c_bytes = static_cast<size_t>(m) * n * sizeof(float);
+                    std::vector<float> output;
+                    if (cudaMalloc(&d_a, a_bytes) != cudaSuccess || cudaMalloc(&d_b, b_bytes) != cudaSuccess || cudaMalloc(&d_c, c_bytes) != cudaSuccess) {
+                        return output;
+                    }
+                    bool ok =
+                        cudaMemcpy(d_a, a.data(), a_bytes, cudaMemcpyHostToDevice) == cudaSuccess && cudaMemcpy(d_b, b.data(), b_bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+                    if (ok) {
+                        if constexpr (std::is_same_v<T, FP8E4M3>) {
+                            FP8GEMM::forward(d_a, d_b, d_c, m, k, n, FP8GEMM::Config(scale_a, scale_b, scale_out), 0);
+                        } else {
+                            FP8E5M2GEMM::forward(d_a, d_b, d_c, m, k, n, FP8E5M2GEMM::Config(scale_a, scale_b, scale_out), 0);
+                        }
+                        ok = cudaDeviceSynchronize() == cudaSuccess;
+                    }
+                    if (ok) {
+                        output.resize(static_cast<size_t>(m) * n);
+                        ok = cudaMemcpy(output.data(), d_c, c_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                    }
+                    cudaFree(d_a);
+                    cudaFree(d_b);
+                    cudaFree(d_c);
+                    if (!ok) {
+                        output.clear();
+                    }
+                    return output;
+                }
+
+                template <typename T>
+                std::vector<float> reference_gemm_decoded(const std::vector<T>& a, const std::vector<T>& b, int m, int k, int n, float scale_a, float scale_b, float scale_out) {
+                    std::vector<float> reference(static_cast<size_t>(m) * n);
+                    for (int row = 0; row < m; ++row) {
+                        for (int col = 0; col < n; ++col) {
+                            double sum = 0.0;
+                            for (int idx = 0; idx < k; ++idx) {
+                                const float av = static_cast<float>(a[static_cast<size_t>(row) * k + idx]);
+                                const float bv = static_cast<float>(b[static_cast<size_t>(idx) * n + col]);
+                                sum += static_cast<double>(av * scale_a) * static_cast<double>(bv * scale_b);
+                            }
+                            reference[static_cast<size_t>(row) * n + col] = static_cast<float>(sum * scale_out);
+                        }
+                    }
+                    return reference;
+                }
+
+                template <typename T>
+                std::vector<T> deterministic_fp8_values(size_t count, int salt) {
+                    std::vector<T> values(count);
+                    for (size_t i = 0; i < count; ++i) {
+                        const int bucket = static_cast<int>((i * 37 + static_cast<size_t>(salt) * 11) % 17) - 8;
+                        values[i] = T(static_cast<float>(bucket) * 0.125f);
+                    }
+                    return values;
                 }
             };
             // forward() derives both grid dimensions from m and n:
@@ -405,6 +470,187 @@ namespace nova {
                             expected += static_cast<double>(decode(a[static_cast<size_t>(p) * k + i])) * decode(g[static_cast<size_t>(p) * n + j]);
                         }
                         EXPECT_NEAR(grad_b[static_cast<size_t>(i) * n + j], expected, 1e-3) << "grad_b at [" << i << "," << j << "]";
+                    }
+                }
+            }
+
+            // The tiled kernel decodes through a 256-entry table built from T::from_bits() instead
+            // of calling the conversion operator per element. Pin that every bit pattern still
+            // decodes to exactly what the type header's own operator float() returns, including
+            // the formats' non-OCP special values: signed zero, infinity, NaN, subnormals and the
+            // finite 0x78..0x7F / 0xF8..0xFF encodings above the nominal exponent range.
+            TEST_F(FP8GEMMTest, EveryE4M3BitPatternDecodesExactly) {
+                std::vector<FP8E4M3> a(256);
+                for (int i = 0; i < 256; ++i) {
+                    a[static_cast<size_t>(i)] = FP8E4M3::from_bits(static_cast<uint8_t>(i));
+                }
+                const std::vector<FP8E4M3> b(1, FP8E4M3(1.0f));
+
+                const auto output = run_forward_gemm(a, b, 256, 1, 1, 1.0f, 1.0f, 1.0f);
+                ASSERT_EQ(output.size(), 256u);
+                for (int i = 0; i < 256; ++i) {
+                    const float expected = static_cast<float>(FP8E4M3::from_bits(static_cast<uint8_t>(i)));
+                    const float got = output[static_cast<size_t>(i)];
+                    if (std::isnan(expected)) {
+                        EXPECT_TRUE(std::isnan(got)) << "bit pattern " << i;
+                    } else {
+                        EXPECT_EQ(got, expected) << "bit pattern " << i;
+                        // Accumulation starts from +0, so the result sums +0 with the decoded
+                        // -0.0 of 0x80 into +0; the zero sign is not observable through a dot
+                        // product. Every nonzero value, including the infinities, keeps it.
+                        if (expected != 0.0f) {
+                            EXPECT_EQ(std::signbit(got), std::signbit(expected)) << "bit pattern " << i;
+                        }
+                    }
+                }
+            }
+
+            TEST_F(FP8GEMMTest, EveryE5M2BitPatternDecodesExactly) {
+                std::vector<FP8E5M2> a(256);
+                for (int i = 0; i < 256; ++i) {
+                    a[static_cast<size_t>(i)] = FP8E5M2::from_bits(static_cast<uint8_t>(i));
+                }
+                const std::vector<FP8E5M2> b(1, FP8E5M2(1.0f));
+
+                const auto output = run_forward_gemm(a, b, 256, 1, 1, 1.0f, 1.0f, 1.0f);
+                ASSERT_EQ(output.size(), 256u);
+                for (int i = 0; i < 256; ++i) {
+                    const float expected = static_cast<float>(FP8E5M2::from_bits(static_cast<uint8_t>(i)));
+                    const float got = output[static_cast<size_t>(i)];
+                    if (std::isnan(expected)) {
+                        EXPECT_TRUE(std::isnan(got)) << "bit pattern " << i;
+                    } else {
+                        EXPECT_EQ(got, expected) << "bit pattern " << i;
+                        if (expected != 0.0f) {
+                            EXPECT_EQ(std::signbit(got), std::signbit(expected)) << "bit pattern " << i;
+                        }
+                    }
+                }
+            }
+
+            // Shapes chosen so every tile size selected by forward() is exercised on partial
+            // tiles: 37x53x71 is all tails, 256x259 crosses the 16/32 row and column boundaries,
+            // and 512x512 uses the large-product configuration. Both formats must match a
+            // reference accumulated from the decoded FP8 values with the configured scales.
+            TEST_F(FP8GEMMTest, TiledForwardMatchesQuantizedReferenceOnTailShapes) {
+                struct Shape {
+                    int m;
+                    int k;
+                    int n;
+                    float scale_a;
+                    float scale_b;
+                    float scale_out;
+                };
+                const Shape shapes[] = {
+                    {37, 53, 71, 2.0f, 0.5f, 3.0f},
+                    {256, 37, 259, 1.5f, 0.25f, 2.0f},
+                    {512, 17, 512, 1.0f, 1.0f, 0.5f},
+                };
+                for (const Shape& shape : shapes) {
+                    const auto a = deterministic_fp8_values<FP8E4M3>(static_cast<size_t>(shape.m) * shape.k, 1);
+                    const auto b = deterministic_fp8_values<FP8E4M3>(static_cast<size_t>(shape.k) * shape.n, 2);
+                    const auto reference = reference_gemm_decoded(a, b, shape.m, shape.k, shape.n, shape.scale_a, shape.scale_b, shape.scale_out);
+                    const auto output = run_forward_gemm(a, b, shape.m, shape.k, shape.n, shape.scale_a, shape.scale_b, shape.scale_out);
+                    ASSERT_EQ(output.size(), reference.size()) << "shape " << shape.m << "x" << shape.k << "x" << shape.n;
+                    for (size_t i = 0; i < reference.size(); ++i) {
+                        const float tolerance = 1e-4f * std::max(1.0f, std::abs(reference[i]));
+                        EXPECT_NEAR(output[i], reference[i], tolerance) << "shape " << shape.m << "x" << shape.k << "x" << shape.n << " index " << i;
+                    }
+                }
+
+                const Shape e5m2_shapes[] = {
+                    {37, 53, 71, 2.0f, 0.5f, 3.0f},
+                    {256, 37, 259, 1.5f, 0.25f, 2.0f},
+                };
+                for (const Shape& shape : e5m2_shapes) {
+                    const auto a = deterministic_fp8_values<FP8E5M2>(static_cast<size_t>(shape.m) * shape.k, 3);
+                    const auto b = deterministic_fp8_values<FP8E5M2>(static_cast<size_t>(shape.k) * shape.n, 4);
+                    const auto reference = reference_gemm_decoded(a, b, shape.m, shape.k, shape.n, shape.scale_a, shape.scale_b, shape.scale_out);
+                    const auto output = run_forward_gemm(a, b, shape.m, shape.k, shape.n, shape.scale_a, shape.scale_b, shape.scale_out);
+                    ASSERT_EQ(output.size(), reference.size()) << "shape " << shape.m << "x" << shape.k << "x" << shape.n;
+                    for (size_t i = 0; i < reference.size(); ++i) {
+                        const float tolerance = 1e-4f * std::max(1.0f, std::abs(reference[i]));
+                        EXPECT_NEAR(output[i], reference[i], tolerance) << "shape " << shape.m << "x" << shape.k << "x" << shape.n << " index " << i;
+                    }
+                }
+            }
+
+            // The backward pass launches the transposed variants of the tiled kernel against
+            // grad_a (m x k, B_TRANSPOSED) and grad_b (k x n, A_TRANSPOSED). These shapes cover
+            // all-tail tiles and the medium/large tile selections with non-trivial scale_out.
+            TEST_F(FP8GEMMTest, BackwardMatchesReferenceAcrossTiledConfigsAndTailShapes) {
+                struct Shape {
+                    int m;
+                    int k;
+                    int n;
+                };
+                const Shape shapes[] = {
+                    {53, 37, 71},
+                    {256, 256, 37},
+                    {512, 512, 17},
+                    {17, 512, 512},
+                };
+                constexpr float scale_out = 2.5f;
+                for (const Shape& shape : shapes) {
+                    const auto a = deterministic_fp8_values<FP8E4M3>(static_cast<size_t>(shape.m) * shape.k, 5);
+                    const auto b = deterministic_fp8_values<FP8E4M3>(static_cast<size_t>(shape.k) * shape.n, 6);
+                    const auto g = deterministic_fp8_values<FP8E4M3>(static_cast<size_t>(shape.m) * shape.n, 7);
+                    FP8E4M3* d_a = nullptr;
+                    FP8E4M3* d_b = nullptr;
+                    FP8E4M3* d_g = nullptr;
+                    float* d_grad_a = nullptr;
+                    float* d_grad_b = nullptr;
+                    const size_t a_bytes = a.size();
+                    const size_t b_bytes = b.size();
+                    const size_t g_bytes = g.size();
+                    const size_t grad_a_bytes = a.size() * sizeof(float);
+                    const size_t grad_b_bytes = b.size() * sizeof(float);
+                    ASSERT_EQ(cudaMalloc(&d_a, a_bytes), cudaSuccess);
+                    ASSERT_EQ(cudaMalloc(&d_b, b_bytes), cudaSuccess);
+                    ASSERT_EQ(cudaMalloc(&d_g, g_bytes), cudaSuccess);
+                    ASSERT_EQ(cudaMalloc(&d_grad_a, grad_a_bytes), cudaSuccess);
+                    ASSERT_EQ(cudaMalloc(&d_grad_b, grad_b_bytes), cudaSuccess);
+                    ASSERT_EQ(cudaMemcpy(d_a, a.data(), a_bytes, cudaMemcpyHostToDevice), cudaSuccess);
+                    ASSERT_EQ(cudaMemcpy(d_b, b.data(), b_bytes, cudaMemcpyHostToDevice), cudaSuccess);
+                    ASSERT_EQ(cudaMemcpy(d_g, g.data(), g_bytes, cudaMemcpyHostToDevice), cudaSuccess);
+                    FP8GEMM::backward(d_g, d_a, d_b, d_grad_a, d_grad_b, shape.m, shape.k, shape.n, FP8GEMM::Config(1.0f, 1.0f, scale_out), 0);
+                    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                    std::vector<float> grad_a(a.size());
+                    std::vector<float> grad_b(b.size());
+                    ASSERT_EQ(cudaMemcpy(grad_a.data(), d_grad_a, grad_a_bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+                    ASSERT_EQ(cudaMemcpy(grad_b.data(), d_grad_b, grad_b_bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+                    cudaFree(d_a);
+                    cudaFree(d_b);
+                    cudaFree(d_g);
+                    cudaFree(d_grad_a);
+                    cudaFree(d_grad_b);
+
+                    const int m = shape.m;
+                    const int k = shape.k;
+                    const int n = shape.n;
+                    for (int i = 0; i < m; ++i) {
+                        for (int j = 0; j < k; ++j) {
+                            double expected = 0.0;
+                            for (int p = 0; p < n; ++p) {
+                                expected += static_cast<double>(static_cast<float>(g[static_cast<size_t>(i) * n + p]))
+                                            * static_cast<double>(static_cast<float>(b[static_cast<size_t>(j) * n + p]));
+                            }
+                            expected *= static_cast<double>(scale_out);
+                            const float tolerance = 1e-4f * std::max(1.0f, static_cast<float>(std::abs(expected)));
+                            EXPECT_NEAR(grad_a[static_cast<size_t>(i) * k + j], expected, tolerance) << "grad_a [" << i << "," << j << "] shape " << m << "x" << k << "x" << n;
+                        }
+                    }
+                    for (int i = 0; i < k; ++i) {
+                        for (int j = 0; j < n; ++j) {
+                            double expected = 0.0;
+                            for (int p = 0; p < m; ++p) {
+                                expected += static_cast<double>(static_cast<float>(a[static_cast<size_t>(p) * k + i]))
+                                            * static_cast<double>(static_cast<float>(g[static_cast<size_t>(p) * n + j]));
+                            }
+                            expected *= static_cast<double>(scale_out);
+                            const float tolerance = 1e-4f * std::max(1.0f, static_cast<float>(std::abs(expected)));
+                            EXPECT_NEAR(grad_b[static_cast<size_t>(i) * n + j], expected, tolerance) << "grad_b [" << i << "," << j << "] shape " << m << "x" << k << "x" << n;
+                        }
                     }
                 }
             }

@@ -5,9 +5,9 @@
  * @ingroup quantize
  *
  * Provides FP8 general matrix multiplication optimized for transformer workloads.
- * Uses NVIDIA FP8 Tensor Cores for high throughput.
+ * Uses shared-memory tiled CUDA-core kernels that decode the software FP8 formats, so
+ * native FP8 tensor cores are not required and pre-Hopper GPUs such as A100 are supported.
  *
- * @note Requires H100 or newer GPU
  * @see fp8_types.hpp For FP8 type definitions
  */
 
