@@ -318,7 +318,7 @@ namespace nova::sparse {
      * @param[out] y Output vector (device)
      * @tparam T Element type
      * @tparam T Element type
-     * @note Synchronous operation
+     * @note Synchronous operation: waits for the product to complete before returning
      * @note Device memory: O(nnz + rows + cols) for temporaries
      *
      * @def spmv
@@ -352,6 +352,9 @@ namespace nova::sparse {
      * @param[out] y Output vector (device)
      * @param stream CUDA stream
      * @tparam T Element type
+     * @note Asynchronous: enqueues the product on `stream` and returns without waiting.
+     *       The result is complete after `stream` is synchronized (or after a later
+     *       operation on `stream` ordered behind it); execution errors surface there too.
      *
      * @def spmv_async
      * @ingroup SparseMatrix
@@ -365,6 +368,7 @@ namespace nova::sparse {
      * @param x Input vector (device)
      * @param[out] y Output vector (device)
      * @tparam T Element type
+     * @note Synchronous operation: waits for the product to complete before returning
      *
      * @def spmv_transpose
      * @ingroup SparseMatrix
@@ -379,6 +383,9 @@ namespace nova::sparse {
      * @param[out] y Output vector (device)
      * @param stream CUDA stream
      * @tparam T Element type
+     * @note Asynchronous: enqueues the product on `stream` and returns without waiting.
+     *       The result is complete after `stream` is synchronized (or after a later
+     *       operation on `stream` ordered behind it); execution errors surface there too.
      *
      * @def spmv_transpose_async
      * @ingroup SparseMatrix
