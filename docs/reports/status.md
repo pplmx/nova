@@ -11,6 +11,13 @@ report that carries its reproduction command.
 | Every fixed bug a property test | Each mapped historical fix has a property that was mutation-verified against its pre-fix source; the unmapped rows are classified in `docs/reports/property_gaps.md`. The strict gate exists for when the manifest is complete.                       | Structural rows remain; the gap report gives the per-row reason.                                                          |
 | Formal invariants               | 374/374 checks over thirty-four modules (41 components); 202 bounded proofs, 41 known counterexamples, 80 witnesses, 18 arithmetic constraints, 33 sanity mutants.                                                                                    | Models are bounded and hand-transcribed; more stateful components remain unmodelled.                                      |
 
+A follow-up performance round covered the other in-tree hot paths: SpMV
+(cuSPARSE wrapper), FP8 GEMM, softmax, layer_norm/layer_norm_inference and
+SDPA forward/backward. Against the pre-optimization benchmark commit
+`ad9c003`, measured speedups range from 1.6x (SpMV wrapper at 4M rows) to
+217x (layer_norm inference at 1024x4096); the full tables, limits and
+reproduction commands are in [hot_paths.md](hot_paths.md).
+
 ## What the two performance results actually mean
 
 `docs/reports/performance.md` keeps both reduce measurements. The first A/B ran

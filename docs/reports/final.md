@@ -131,6 +131,18 @@ modelled with a concrete reason. "Modelled" never means unbounded verification o
 behavioural equivalence; the models are 4-10 step transcripts, some with fixed
 graph sizes, and the README states the limits per module.
 
+## Follow-up hot-path round
+
+A later performance round measured and optimized the remaining in-tree kernels
+and their wrappers; for SpMV the target was the cuSPARSE wrapper rather than
+the L2-bound custom kernel. Against the baseline commit `ad9c003` (the case
+benchmarks, before the optimizations), SDPA forward/backward improved 10-20x
+and 8-14x, layer_norm and its inference path 101-217x, softmax 8x-60x at the
+larger shapes, FP8 GEMM forward/backward 4-20x, and the cuSPARSE SpMV wrapper
+3.2x at 1M rows (1.6-1.8x at 4M). The exact runs, the custom-kernel
+non-claim, the sanitizer results and the reproduction commands are in
+[hot_paths.md](hot_paths.md).
+
 ## Verification state
 
 - Debug full suite: **zero failures**, run serially with

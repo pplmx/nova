@@ -8,6 +8,10 @@ driver-dependent allocation. Every number here is paired with the command that p
 it and the commit it was measured on, including the re-measurement that changed the
 reduce ratio.
 
+A follow-up round covered the other in-tree hot paths (SpMV, FP8 GEMM, softmax,
+layer_norm and SDPA); its measurements and limits are in
+[hot_paths.md](hot_paths.md).
+
 ## Environment
 
 | Item       | Value                                                    |

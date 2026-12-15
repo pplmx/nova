@@ -28,6 +28,12 @@ commands and explicit non-claims. Run the main gates with
 `CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh`; set
 `NOVA_FULL_SUITE=1` to include the full serial suite.
 
+A follow-up hot-path round is recorded in
+[docs/reports/hot_paths.md](docs/reports/hot_paths.md): against the
+pre-optimization benchmark commit `ad9c003`, SDPA forward/backward improved
+10-20x/8-14x, layer_norm 101-217x, softmax 8x-60x at the larger shapes, FP8 GEMM
+4-20x, and the cuSPARSE SpMV wrapper 3.2x at 1M rows (1.6-1.8x at 4M).
+
 ## Quick Start
 
 ### Installation
