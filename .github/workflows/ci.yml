@@ -45,15 +45,25 @@ jobs:
             # PATH (the runner-images toolset pins it there deliberately,
             # actions/runner-images#11926; the 4.1.2 those images also carry
             # belongs to the Android SDK and is not on PATH). Install the pip
-            # wheel and then assert what `cmake` actually resolves to, rather
-            # than assuming the new binary wins the PATH race: where pip puts
-            # its scripts, and which of them comes first, differs between
-            # Linux and Windows and has changed across runner images.
+            # wheel, prepend the bin directory the wheel actually installed to
+            # PATH for the remaining steps (pip's layout differs between Linux
+            # and Windows and between user and system installs), and assert
+            # what `cmake` resolves to rather than assuming PATH order works.
+            # Bash is the default shell on Linux and is available as Git Bash
+            # on Windows; pwsh rejected the POSIX `case` statement below.
             -   name: Ensure CMake 4
+                shell: bash
                 run: |
                     python -m pip install --disable-pip-version-check "cmake>=4.0"
-                    cmake --version
-                    cmake_ver=$(cmake --version | head -1 | sed 's/.*version //')
+                    cmake_bin_dir="$(python -c 'import cmake; print(cmake.CMAKE_BIN_DIR)' | tr -d '\r')"
+                    echo "$cmake_bin_dir" >> "$GITHUB_PATH"
+                    if [ "$RUNNER_OS" = "Windows" ]; then
+                        cmake_cmd="$(cygpath -u "$cmake_bin_dir")/cmake.exe"
+                    else
+                        cmake_cmd="$cmake_bin_dir/cmake"
+                    fi
+                    "$cmake_cmd" --version
+                    cmake_ver=$("$cmake_cmd" --version | head -1 | sed 's/.*version //' | tr -d '\r')
                     echo "cmake resolves to $cmake_ver"
                     case "$cmake_ver" in
                         4.*|5.*|6.*|7.*|8.*|9.*) ;;

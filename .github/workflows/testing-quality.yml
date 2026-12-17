@@ -58,7 +58,9 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          sudo apt-get install -y cuda-cudart-dev-12-6 cuda-nvcc-12-6
+          # device/error.h includes cublas_v2.h through the headers the tutorials
+          # pull in, so cudart+nvcc alone is not enough to compile them.
+          sudo apt-get install -y cuda-libraries-dev-12-6
 
       - name: Compile the tutorial examples
         run: python3 scripts/check_tutorial_snippets.py --include /usr/local/cuda/include
@@ -80,7 +82,12 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          sudo apt-get install -y cuda-cudart-dev-12-6 cuda-nvcc-12-6
+          # Configure needs nvcc and the CUDA::* imported targets (cublas,
+          # cusparse, cusolver, curand, cufft), and the header check and doc
+          # example compile need their headers. The dev packages install nvcc
+          # under /usr/local/cuda/bin without adding it to PATH.
+          sudo apt-get install -y cuda-nvcc-12-6 cuda-libraries-dev-12-6
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
 
       - name: Configure to obtain the test registry
         run: cmake -G Ninja -B build-ninja -DNOVA_ENABLE_NCCL=OFF -DNOVA_ENABLE_MPI=OFF
