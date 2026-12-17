@@ -5,4 +5,6 @@
 # meaningful instead of drowning them in unknown-label warnings.
 self-hosted-runner:
   labels:
+    # GitHub-hosted Ubuntu 26.04 label; actionlint 1.7.12 does not know it yet.
+    - ubuntu-26.04
     - gpu
