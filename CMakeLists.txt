@@ -784,6 +784,10 @@ target_include_directories(cuda_topology PUBLIC
         $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(cuda_topology PUBLIC CUDA::cudart)
+if(WIN32)
+        # topology_map.cpp calls gethostname() through winsock2.h.
+        target_link_libraries(cuda_topology PUBLIC ws2_32)
+endif()
 if(NCCL_FOUND AND TARGET NCCL::nccl)
         target_link_libraries(cuda_topology PUBLIC NCCL::nccl)
 endif()
