@@ -41,8 +41,10 @@ TEST_F(DeviceInfoTest, MemoryBandwidthIsPositive) {
 TEST_F(DeviceInfoTest, MemoryBandwidthIsDecimalGigabytesPerSecond) {
     cudaDeviceProp prop {};
     ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+    int memory_clock_khz = 0;
+    ASSERT_EQ(cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, 0), cudaSuccess);
 
-    const double expected = 2.0 * static_cast<double>(prop.memoryClockRate) * 1e3 * static_cast<double>(prop.memoryBusWidth) / 8.0 / 1e9;
+    const double expected = 2.0 * static_cast<double>(memory_clock_khz) * 1e3 * static_cast<double>(prop.memoryBusWidth) / 8.0 / 1e9;
     ASSERT_GT(expected, 0.0) << "the device must expose a clock and a bus width";
 
     const double reported = static_cast<double>(cuda::performance::get_memory_bandwidth_gbps(0));

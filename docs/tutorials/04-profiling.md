@@ -168,10 +168,10 @@ float value = shared_data[threadIdx.x];
 int device = 0;
 int max_throughput = 0;
 for (int i = 0; i < device_count; i++) {
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, i);
-    if (prop.memoryClockRate > max_throughput) {
-        max_throughput = prop.memoryClockRate;
+    int memory_clock_khz = 0;
+    if (cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, i) == cudaSuccess &&
+        memory_clock_khz > max_throughput) {
+        max_throughput = memory_clock_khz;
         device = i;
     }
 }

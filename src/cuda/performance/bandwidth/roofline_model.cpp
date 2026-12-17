@@ -14,6 +14,12 @@ namespace cuda::performance::bandwidth {
         if (cudaGetDeviceProperties(&prop, device_id) != cudaSuccess) {
             return peaks;
         }
+        int memory_clock_khz = 0;
+        int clock_rate_khz = 0;
+        if (cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device_id) != cudaSuccess
+            || cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, device_id) != cudaSuccess) {
+            return peaks;
+        }
 
         // Peak bandwidth in GB/s = clock * bus_width_bytes * 2.
         //
@@ -30,7 +36,7 @@ namespace cuda::performance::bandwidth {
         // memory-bound/compute-bound classification is measured against that ridge: a
         // half-sized denominator doubles the ridge point and made the model call compute
         // workloads memory-bound.
-        peaks.hbm_bandwidth_gbs = 2.0 * static_cast<double>(prop.memoryClockRate) * 1e3 * static_cast<double>(prop.memoryBusWidth) / 8.0 / 1e9;
+        peaks.hbm_bandwidth_gbs = 2.0 * static_cast<double>(memory_clock_khz) * 1e3 * static_cast<double>(prop.memoryBusWidth) / 8.0 / 1e9;
 
         // Peak FP64 in GFLOPS = SMs * (FP64 cores per SM) * 2 * clock.
         //
@@ -58,13 +64,13 @@ namespace cuda::performance::bandwidth {
             fp64_cores_per_sm = 32.0;  // Pascal P100
         }
 
-        // Divide by 1e9 on purpose. prop.clockRate is in kHz, so clockRate * 1e3 is Hz and
+        // Divide by 1e9 on purpose. clock_rate_khz is in kHz, so clock_rate_khz * 1e3 is Hz and
         // the product below is FLOP per second. The field is named *_gflops and
         // ridge_point() divides it by a GB/s bandwidth to get FLOP/Byte, so it has to be
         // GFLOPS. Without this division every peak was 1e9 too large and the ridge point
         // came out around 9.5e9 FLOP/Byte, which no kernel can reach -- measured, and it
         // made get_compute_bound_points() return empty for every workload.
-        const double clock_hz = static_cast<double>(prop.clockRate) * 1e3;
+        const double clock_hz = static_cast<double>(clock_rate_khz) * 1e3;
         peaks.fp64_gflops = static_cast<double>(prop.multiProcessorCount) * fp64_cores_per_sm * 2.0 * clock_hz / 1e9;
         peaks.fp32_gflops = peaks.fp64_gflops * 2.0;
 

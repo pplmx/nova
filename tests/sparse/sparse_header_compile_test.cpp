@@ -171,6 +171,8 @@ namespace nova::sparse::test {
 
         cudaDeviceProp prop {};
         ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+        int clock_rate_khz = 0;
+        ASSERT_EQ(cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, 0), cudaSuccess);
 
         const auto peaks = nova::sparse::get_device_peaks(0);
         ASSERT_GT(peaks.fp32_peak_gflops, 0.0) << "peak table did not match this architecture";
@@ -182,7 +184,7 @@ namespace nova::sparse::test {
         EXPECT_NEAR(ratio, 0.5, 0.05) << "fp64/fp32 = " << ratio << " (" << peaks.fp64_peak_gflops << " vs " << peaks.fp32_peak_gflops << " GFLOPS) on " << prop.name;
 
         // And the absolute FP64 figure matches the device it queried.
-        const double clock_ghz = static_cast<double>(prop.clockRate) / 1e6;
+        const double clock_ghz = static_cast<double>(clock_rate_khz) / 1e6;
         const double expected = static_cast<double>(prop.multiProcessorCount) * 32.0 * 2.0 * clock_ghz;
         EXPECT_NEAR(peaks.fp64_peak_gflops, expected, 0.2 * expected);
     }

@@ -40,9 +40,10 @@ namespace cuda::performance {
         props.max_threads_per_block = device_prop.maxThreadsPerBlock;
         props.multiprocessor_count = device_prop.multiProcessorCount;
 
-        int clock_rate_khz = device_prop.memoryClockRate;
+        int memory_clock_khz = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device_id));
         int memory_bus_width = device_prop.memoryBusWidth;
-        size_t bandwidth_bps = static_cast<size_t>(2) * static_cast<size_t>(clock_rate_khz) * 1000 * static_cast<size_t>(memory_bus_width) / 8;
+        size_t bandwidth_bps = static_cast<size_t>(2) * static_cast<size_t>(memory_clock_khz) * 1000 * static_cast<size_t>(memory_bus_width) / 8;
 
         // Divide by 1e9, not by 1024^3. The field is named *_gbps and every other bandwidth
         // figure in the tree is decimal GB/s: bandwidth_tracker.cpp reports an A100-80GB at

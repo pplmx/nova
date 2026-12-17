@@ -5268,11 +5268,16 @@ namespace {
             (void)cudaGetLastError();
             return true;
         }
-        if (prop.multiProcessorCount <= 0 || prop.clockRate <= 0) {
+        int clock_rate_khz = 0;
+        if (cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        if (prop.multiProcessorCount <= 0 || clock_rate_khz <= 0) {
             return true;
         }
         const double fp64_cores_per_sm = prop.major >= 9 ? 64.0 : 32.0;
-        const double expected = static_cast<double>(prop.multiProcessorCount) * fp64_cores_per_sm * 2.0 * static_cast<double>(prop.clockRate) * 1e3 / 1e9;
+        const double expected = static_cast<double>(prop.multiProcessorCount) * fp64_cores_per_sm * 2.0 * static_cast<double>(clock_rate_khz) * 1e3 / 1e9;
         const cuda::performance::bandwidth::DevicePeaks peaks = cuda::performance::bandwidth::DevicePeaks::query(0);
         if (!(peaks.fp64_gflops > 0.0) || !(peaks.hbm_bandwidth_gbs > 0.0)) {
             return false;
@@ -8667,11 +8672,16 @@ namespace {
             (void)cudaGetLastError();
             return true;
         }
-        if (properties.memoryClockRate <= 0 || properties.memoryBusWidth <= 0) {
+        int memory_clock_khz = 0;
+        if (cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        if (memory_clock_khz <= 0 || properties.memoryBusWidth <= 0) {
             return true;
         }
 
-        const size_t bytes_per_second = static_cast<size_t>(2) * static_cast<size_t>(properties.memoryClockRate) * 1000 * static_cast<size_t>(properties.memoryBusWidth) / 8;
+        const size_t bytes_per_second = static_cast<size_t>(2) * static_cast<size_t>(memory_clock_khz) * 1000 * static_cast<size_t>(properties.memoryBusWidth) / 8;
         const size_t expected = bytes_per_second / 1000000000ULL;
 
         const cuda::performance::DeviceProperties props = cuda::performance::get_device_properties(device);
@@ -9271,12 +9281,17 @@ namespace {
             (void)cudaGetLastError();
             return true;
         }
-        if (properties.memoryClockRate <= 0 || properties.memoryBusWidth <= 0) {
+        int memory_clock_khz = 0;
+        if (cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        if (memory_clock_khz <= 0 || properties.memoryBusWidth <= 0) {
             return true;
         }
 
         const DevicePeaks peaks = DevicePeaks::query(0);
-        const double expected_bandwidth = 2.0 * static_cast<double>(properties.memoryClockRate) * 1e3 * static_cast<double>(properties.memoryBusWidth) / 8.0 / 1e9;
+        const double expected_bandwidth = 2.0 * static_cast<double>(memory_clock_khz) * 1e3 * static_cast<double>(properties.memoryBusWidth) / 8.0 / 1e9;
         if (!RelativeClose(peaks.hbm_bandwidth_gbs, expected_bandwidth, 1e-12)) {
             return false;
         }

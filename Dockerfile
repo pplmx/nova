@@ -15,7 +15,7 @@
 # CUDA-capable device is detected" without one. It therefore cannot be smoke
 # tested on a GitHub-hosted runner, which is why docker.yml no longer runs it.
 
-ARG CUDA_VERSION=12.6.2
+ARG CUDA_VERSION=13.2.1
 ARG UBUNTU_VERSION=24.04
 
 # --------------------------------------------------------------------------

@@ -9,7 +9,9 @@ so a green CI run is not mistaken for "everything is verified".
 
 The checks run on GitHub-hosted runners: `ubuntu-24.04` for `ci.yml` and
 Testing & Quality, `ubuntu-latest` for the benchmark check, and `windows-2022`
-for the build in `ci.yml`.
+for the build in `ci.yml`. `ci.yml` and the Dockerfile build with CUDA 13.2.1
+targeting sm_75/80/90; the Testing & Quality jobs install the matching CUDA
+13.2 development packages.
 
 | Check                | Workflow          | Tool                                      | Needs GPU |
 | -------------------- | ----------------- | ----------------------------------------- | --------- |

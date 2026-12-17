@@ -72,17 +72,14 @@ namespace cuda::fft::test {
         EXPECT_EQ(static_cast<int>(Result::SetupFailed), static_cast<int>(CUFFT_SETUP_FAILED));
         EXPECT_EQ(static_cast<int>(Result::InvalidSize), static_cast<int>(CUFFT_INVALID_SIZE));
         EXPECT_EQ(static_cast<int>(Result::UnalignedData), static_cast<int>(CUFFT_UNALIGNED_DATA));
-        EXPECT_EQ(static_cast<int>(Result::IncompleteParameterList), static_cast<int>(CUFFT_INCOMPLETE_PARAMETER_LIST));
         EXPECT_EQ(static_cast<int>(Result::InvalidDevice), static_cast<int>(CUFFT_INVALID_DEVICE));
-        EXPECT_EQ(static_cast<int>(Result::ParseError), static_cast<int>(CUFFT_PARSE_ERROR));
         EXPECT_EQ(static_cast<int>(Result::NoWorkSpace), static_cast<int>(CUFFT_NO_WORKSPACE));
         EXPECT_EQ(static_cast<int>(Result::NotImplemented), static_cast<int>(CUFFT_NOT_IMPLEMENTED));
-        EXPECT_EQ(static_cast<int>(Result::LicenseError), static_cast<int>(CUFFT_LICENSE_ERROR));
     }
 
     TEST(ResultTest, MembersAreDistinct) {
         // A duplicated value would make two different failures indistinguishable.
-        constexpr std::array<Result, 17> all = {
+        constexpr std::array<Result, 14> all = {
             Result::Success,
             Result::InvalidPlan,
             Result::AllocFailed,
@@ -93,12 +90,9 @@ namespace cuda::fft::test {
             Result::SetupFailed,
             Result::InvalidSize,
             Result::UnalignedData,
-            Result::IncompleteParameterList,
             Result::InvalidDevice,
-            Result::ParseError,
             Result::NoWorkSpace,
             Result::NotImplemented,
-            Result::LicenseError,
             Result::NotSupported,
         };
         for (size_t i = 0; i < all.size(); ++i) {

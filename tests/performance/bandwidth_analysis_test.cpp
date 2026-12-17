@@ -308,15 +308,17 @@ namespace cuda::performance::bandwidth::test {
 
         cudaDeviceProp prop {};
         ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+        int clock_rate_khz = 0;
+        ASSERT_EQ(cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, 0), cudaSuccess);
 
         const auto peaks = DevicePeaks::query(0);
 
         // One FP64 FMA per core per clock is two floating-point operations. The per-SM core
         // count is 32 for every datacenter part from Volta through Hopper and 2 for the
         // consumer dies; this device is a datacenter A100, so use 32.
-        const double expected = static_cast<double>(prop.multiProcessorCount) * 32.0 * 2.0 * static_cast<double>(prop.clockRate) * 1e3 / 1e9;
+        const double expected = static_cast<double>(prop.multiProcessorCount) * 32.0 * 2.0 * static_cast<double>(clock_rate_khz) * 1e3 / 1e9;
 
-        // Within 20%: the coefficient is an architectural constant, and clockRate is a boost
+        // Within 20%: the coefficient is an architectural constant, and the clock rate is a boost
         // figure, so exact equality is not the claim. Being 8x off is.
         EXPECT_NEAR(peaks.fp64_gflops, expected, 0.2 * expected) << "reported " << peaks.fp64_gflops << " GFLOPS, expected about " << expected << " for " << prop.name;
 
@@ -443,10 +445,12 @@ namespace cuda::performance::bandwidth::test {
 
         cudaDeviceProp prop {};
         ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+        int memory_clock_khz = 0;
+        ASSERT_EQ(cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, 0), cudaSuccess);
 
         // clock (GHz) * bytes per transfer * 2 transfers per clock, computed independently of
         // the code under test.
-        const double expected = (prop.memoryClockRate / 1e6) * (prop.memoryBusWidth / 8.0) * 2.0;
+        const double expected = (memory_clock_khz / 1e6) * (prop.memoryBusWidth / 8.0) * 2.0;
         ASSERT_GT(expected, 0.0) << "the device must expose a clock and a bus width";
 
         const auto peaks = DevicePeaks::query(0);

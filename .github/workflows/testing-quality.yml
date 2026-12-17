@@ -6,9 +6,9 @@ on:
   pull_request:
     branches: [main]
 
-# Run on ubuntu-24.04 rather than ubuntu-latest: ubuntu-latest is Ubuntu 26.04,
-# whose GCC 15 is rejected by the CUDA 12.6 headers (host_config.h caps at GCC
-# 13) and whose clang-format 18.1.8 differs from the local 18.1.3.
+# Run on ubuntu-24.04 rather than ubuntu-latest: clang-format 18.1.3 on 24.04
+# matches the local toolchain (26.04 ships 18.1.8) and keeps the runner aligned
+# with the Dockerfile's Ubuntu 24.04 base.
 jobs:
   # -------------------------------------------------------------------------
   # Format Check (clang-format)
@@ -58,13 +58,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y wget
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           # The tutorials pull in device/error.h (which includes cublas_v2.h) and
           # cuda_runtime.h (which includes crt/host_config.h from cuda-nvcc), so
           # install both the CUDA library headers and the CRT headers.
-          sudo apt-get install -y cuda-nvcc-12-6 cuda-libraries-dev-12-6
+          sudo apt-get install -y cuda-nvcc-13-2 cuda-libraries-dev-13-2
 
       - name: Compile the tutorial examples
         run: python3 scripts/check_tutorial_snippets.py --include /usr/local/cuda/include
@@ -83,14 +83,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y wget ninja-build
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           # Configure needs nvcc and the CUDA::* imported targets (cublas,
           # cusparse, cusolver, curand, cufft), and the header check and doc
           # example compile need their headers. The dev packages install nvcc
           # under /usr/local/cuda/bin without adding it to PATH.
-          sudo apt-get install -y cuda-nvcc-12-6 cuda-libraries-dev-12-6
+          sudo apt-get install -y cuda-nvcc-13-2 cuda-libraries-dev-13-2
           echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
 
       - name: Install CMake 4

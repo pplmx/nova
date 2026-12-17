@@ -21,6 +21,10 @@ namespace cuda::fft {
      * CUFFT_UNALIGNED_DATA (0x9), while CUFFT_NOT_SUPPORTED is 0x10, so a genuine
      * "not supported" answer was reported as "data is unaligned" — and the nine
      * other codes below were missing entirely, making them unrepresentable.
+     *
+     * CUDA 13 removed the legacy CUFFT_INCOMPLETE_PARAMETER_LIST,
+     * CUFFT_PARSE_ERROR and CUFFT_LICENSE_ERROR codes, so they are no longer
+     * members here.
      */
     enum class Result {
         Success = CUFFT_SUCCESS,
@@ -33,12 +37,9 @@ namespace cuda::fft {
         SetupFailed = CUFFT_SETUP_FAILED,
         InvalidSize = CUFFT_INVALID_SIZE,
         UnalignedData = CUFFT_UNALIGNED_DATA,
-        IncompleteParameterList = CUFFT_INCOMPLETE_PARAMETER_LIST,
         InvalidDevice = CUFFT_INVALID_DEVICE,
-        ParseError = CUFFT_PARSE_ERROR,
         NoWorkSpace = CUFFT_NO_WORKSPACE,
         NotImplemented = CUFFT_NOT_IMPLEMENTED,
-        LicenseError = CUFFT_LICENSE_ERROR,
         NotSupported = CUFFT_NOT_SUPPORTED
     };
 
@@ -100,18 +101,12 @@ namespace cuda::fft {
                 return "CUFFT_INVALID_SIZE";
             case CUFFT_UNALIGNED_DATA:
                 return "CUFFT_UNALIGNED_DATA";
-            case CUFFT_INCOMPLETE_PARAMETER_LIST:
-                return "CUFFT_INCOMPLETE_PARAMETER_LIST";
             case CUFFT_INVALID_DEVICE:
                 return "CUFFT_INVALID_DEVICE";
-            case CUFFT_PARSE_ERROR:
-                return "CUFFT_PARSE_ERROR";
             case CUFFT_NO_WORKSPACE:
                 return "CUFFT_NO_WORKSPACE";
             case CUFFT_NOT_IMPLEMENTED:
                 return "CUFFT_NOT_IMPLEMENTED";
-            case CUFFT_LICENSE_ERROR:
-                return "CUFFT_LICENSE_ERROR";
             case CUFFT_NOT_SUPPORTED:
                 return "CUFFT_NOT_SUPPORTED";
             default:

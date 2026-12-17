@@ -129,12 +129,9 @@ namespace cuda::fft::test {
             CUFFT_SETUP_FAILED,
             CUFFT_INVALID_SIZE,
             CUFFT_UNALIGNED_DATA,
-            CUFFT_INCOMPLETE_PARAMETER_LIST,
             CUFFT_INVALID_DEVICE,
-            CUFFT_PARSE_ERROR,
             CUFFT_NO_WORKSPACE,
             CUFFT_NOT_IMPLEMENTED,
-            CUFFT_LICENSE_ERROR,
             CUFFT_NOT_SUPPORTED,
         };
 

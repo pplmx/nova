@@ -48,7 +48,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
-set(CMAKE_CUDA_ARCHITECTURES 60 70 80 90)
+# CUDA 13 dropped offline compilation for Maxwell, Pascal and Volta; sm_75
+# (Turing) is the oldest supported target.
+set(CMAKE_CUDA_ARCHITECTURES 75 80 90)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 

@@ -83,21 +83,28 @@ namespace nova {
             cudaDeviceProp device_prop;
             cudaGetDeviceProperties(&device_prop, device_id);
 
+            int clock_rate_khz = 0;
+            int memory_clock_khz = 0;
+            if (cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, device_id) != cudaSuccess
+                || cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device_id) != cudaSuccess) {
+                return peaks;
+            }
+
             peaks.compute_capability_major = device_prop.major;
             peaks.compute_capability_minor = device_prop.minor;
             peaks.multiprocessor_count = device_prop.multiProcessorCount;
-            peaks.clock_rate_khz = device_prop.clockRate;
+            peaks.clock_rate_khz = clock_rate_khz;
 
             int cc = device_prop.major * 10 + device_prop.minor;
 
-            size_t bandwidth_bps = static_cast<size_t>(2) * static_cast<size_t>(device_prop.memoryClockRate) * 1000 * static_cast<size_t>(device_prop.memoryBusWidth) / 8;
+            size_t bandwidth_bps = static_cast<size_t>(2) * static_cast<size_t>(memory_clock_khz) * 1000 * static_cast<size_t>(device_prop.memoryBusWidth) / 8;
 
             // Decimal GB/s, the unit every other bandwidth figure in the tree uses. Dividing by
             // 1024^3 reported an A100-80GB at 1899 where bandwidth_tracker.cpp and
             // roofline_model.cpp both report its published 2039.
             peaks.memory_bandwidth_gbps = static_cast<double>(bandwidth_bps) / 1e9;
 
-            double clock_ghz = static_cast<double>(device_prop.clockRate) / 1e6;
+            double clock_ghz = static_cast<double>(clock_rate_khz) / 1e6;
 
             // nullptr below unless a case sets it; the switch used to declare an unused
             // ops_per_sm_per_clock that the cases then ignored, hard-coding the same

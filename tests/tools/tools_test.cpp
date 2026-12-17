@@ -265,12 +265,16 @@ namespace cuda::tools::test {
         analyzer.clear();
 
         cudaDeviceProp prop {};
-        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.memoryClockRate == 0 || prop.memoryBusWidth == 0) {
+        int memory_clock_khz = 0;
+        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+            GTEST_SKIP() << "no CUDA device to read a peak from";
+        }
+        if (cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, 0) != cudaSuccess || memory_clock_khz == 0 || prop.memoryBusWidth == 0) {
             GTEST_SKIP() << "no CUDA device to read a peak from";
         }
 
         // clock (GHz) * bytes per transfer * 2 transfers per clock, the hardware's published peak.
-        const double hardware_peak_gbs = (prop.memoryClockRate / 1e6) * (prop.memoryBusWidth / 8.0) * 2.0;
+        const double hardware_peak_gbs = (memory_clock_khz / 1e6) * (prop.memoryBusWidth / 8.0) * 2.0;
         ASSERT_GT(hardware_peak_gbs, 0.0);
 
         // One second of transfer at exactly the hardware's peak.
