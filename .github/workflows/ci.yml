@@ -12,19 +12,17 @@ jobs:
             # Do not let one OS cancel the other; a Windows failure must not
             # hide whether the Linux build passed.
             fail-fast: false
-            # ubuntu-24.04 rather than the deprecated 22.04 image. Note that
-            # moving is not what supplies CMake 4: every image, 24.04
-            # included, puts 3.31.6 on PATH (the runner-images toolset pins it
-            # there deliberately, actions/runner-images#11926), and the 4.1.2
-            # visible in those images belongs to the Android SDK rather than
-            # to PATH. The step below is what makes this configure.
+            # Pin ubuntu-26.04 rather than ubuntu-latest so the image only
+            # changes deliberately. ubuntu-26.04 ships CMake 4.5.1 and GCC
+            # 15.2; windows-2022 still puts 3.31.6 on PATH, so the step below
+            # installs and asserts CMake 4 on both platforms.
             # Windows builds the library and demo only: the test/property harness
             # uses POSIX fork/exec/waitpid, GNU ld --wrap, __attribute__((weak))
             # and sanitizer flags that MSVC does not provide. Linux runs the
             # full tree including tests and benchmarks.
             matrix:
                 include:
-                    -   os: ubuntu-24.04
+                    -   os: ubuntu-26.04
                         compiler: g++
                         tests: ON
                     -   os: windows-2022
@@ -44,7 +42,7 @@ jobs:
             -   uses: Jimver/cuda-toolkit@v0.2.36
                 id: cuda-toolkit
                 with:
-                    cuda: '13.2.1'
+                    cuda: '13.3.1'
                     method: 'local'
 
             -   name: Check CUDA
@@ -53,9 +51,9 @@ jobs:
                     echo "Cuda install location: ${{steps.cuda-toolkit.outputs.CUDA_PATH}}"
                     nvcc -V
 
-            # CMakeLists.txt requires CMake 4.0 and no runner image ships it:
-            # ubuntu-24.04, windows-2022 and windows-2025 all put 3.31.6 on
-            # PATH (the runner-images toolset pins it there deliberately,
+            # CMakeLists.txt requires CMake 4.0. ubuntu-26.04 ships 4.5.1, but
+            # windows-2022 and windows-2025 still put 3.31.6 on PATH (the
+            # runner-images toolset pins it there deliberately,
             # actions/runner-images#11926; the 4.1.2 those images also carry
             # belongs to the Android SDK and is not on PATH). Install the pip
             # wheel, prepend the bin directory the wheel actually installed to

@@ -6,9 +6,9 @@ on:
   pull_request:
     branches: [main]
 
-# Run on ubuntu-24.04 rather than ubuntu-latest: clang-format 18.1.3 on 24.04
-# matches the local toolchain (26.04 ships 18.1.8) and keeps the runner aligned
-# with the Dockerfile's Ubuntu 24.04 base.
+# Pin ubuntu-26.04 rather than ubuntu-latest so the toolchain moves only when
+# this workflow changes (clang-format 18.1.8, GCC 15.2), matching the
+# Dockerfile's Ubuntu 26.04 base.
 jobs:
   # -------------------------------------------------------------------------
   # Format Check (clang-format)
@@ -58,13 +58,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y wget
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           # The tutorials pull in device/error.h (which includes cublas_v2.h) and
           # cuda_runtime.h (which includes crt/host_config.h from cuda-nvcc), so
           # install both the CUDA library headers and the CRT headers.
-          sudo apt-get install -y cuda-nvcc-13-2 cuda-libraries-dev-13-2
+          sudo apt-get install -y cuda-nvcc-13-3 cuda-libraries-dev-13-3
 
       - name: Compile the tutorial examples
         run: python3 scripts/check_tutorial_snippets.py --include /usr/local/cuda/include
@@ -83,19 +83,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y wget ninja-build
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           # Configure needs nvcc and the CUDA::* imported targets (cublas,
           # cusparse, cusolver, curand, cufft), and the header check and doc
           # example compile need their headers. The dev packages install nvcc
           # under /usr/local/cuda/bin without adding it to PATH.
-          sudo apt-get install -y cuda-nvcc-13-2 cuda-libraries-dev-13-2
+          sudo apt-get install -y cuda-nvcc-13-3 cuda-libraries-dev-13-3
           echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
 
       - name: Install CMake 4
         run: |
-          # Ubuntu 24.04's apt cmake is 3.28, below the 4.0 project minimum.
+          # Pin CMake through the pip wheel like ci.yml so configure does not
+          # depend on the runner image's default CMake version.
           python -m pip install --disable-pip-version-check "cmake>=4.0"
           cmake_bin_dir="$(python -c 'import cmake; print(cmake.CMAKE_BIN_DIR)')"
           echo "$cmake_bin_dir" >> "$GITHUB_PATH"
@@ -169,7 +170,7 @@ jobs:
   fuzz-corpus-baseline:
     name: Fuzz Corpus Baseline
     # Pure file inspection, no GPU, but it ran on a self-hosted runner and
-    # none is registered. ubuntu-24.04 runs it unchanged.
+    # none is registered. ubuntu-26.04 runs it unchanged.
     runs-on: ubuntu-26.04
     steps:
       # Full history: the check below diffs against the base commit, and

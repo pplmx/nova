@@ -387,7 +387,7 @@ graph; the build tells you immediately.
 
 ## Requirements
 
-- CUDA Toolkit 13.2+ (CI and Docker pin 13.2.1; targets sm_75/80/90)
+- CUDA Toolkit 13.3+ (CI and Docker pin 13.3.1; targets sm_75/80/90)
 - CMake 4.0+
 - C++23 compatible compiler for host code; nvcc supports up to C++20, so device
   code stays C++20 (see [Language standard split](#language-standard-split))

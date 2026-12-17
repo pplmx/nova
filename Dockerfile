@@ -15,8 +15,8 @@
 # CUDA-capable device is detected" without one. It therefore cannot be smoke
 # tested on a GitHub-hosted runner, which is why docker.yml no longer runs it.
 
-ARG CUDA_VERSION=13.2.1
-ARG UBUNTU_VERSION=24.04
+ARG CUDA_VERSION=13.3.1
+ARG UBUNTU_VERSION=26.04
 
 # --------------------------------------------------------------------------
 # Build stage
@@ -25,8 +25,8 @@ FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# cmake from apt on 24.04 is 3.28, below the 4.0 this project requires, so
-# take CMake from PyPI like ci.yml does. ninja and gcc come from apt.
+# Take CMake from PyPI like ci.yml does so the build does not depend on the
+# base image's default CMake version. ninja and gcc come from apt.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \

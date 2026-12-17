@@ -7,11 +7,11 @@ so a green CI run is not mistaken for "everything is verified".
 
 ## What runs in CI
 
-The checks run on GitHub-hosted runners: `ubuntu-24.04` for `ci.yml` and
+The checks run on GitHub-hosted runners: `ubuntu-26.04` for `ci.yml` and
 Testing & Quality, `ubuntu-latest` for the benchmark check, and `windows-2022`
-for the build in `ci.yml`. `ci.yml` and the Dockerfile build with CUDA 13.2.1
+for the build in `ci.yml`. `ci.yml` and the Dockerfile build with CUDA 13.3.1
 targeting sm_75/80/90; the Testing & Quality jobs install the matching CUDA
-13.2 development packages.
+13.3 development packages.
 
 | Check                | Workflow          | Tool                                      | Needs GPU |
 | -------------------- | ----------------- | ----------------------------------------- | --------- |
@@ -381,12 +381,12 @@ to `main`.
 
 ## Windows
 
-`ci.yml` builds on `windows-2022` as well as `ubuntu-24.04`, and it compiles
+`ci.yml` builds on `windows-2022` as well as `ubuntu-26.04`, and it compiles
 with MSVC. That job never reached a compiler: its only recorded build failure
 was `CMake 4.0 or higher is required. You are running version 3.31.6`
-(run 44473381489), the same CMake pin `ubuntu-24.04` has. With CMake installed
-from pip it can configure, so the platform-specific code had to be made to
-compile before that job could be anything but red.
+(run 44473381489), the same CMake 4 requirement the Linux job handles. With
+CMake installed from pip it can configure, so the platform-specific code had
+to be made to compile before that job could be anything but red.
 
 The Windows job configures with `-DNOVA_BUILD_TESTS_AND_BENCHMARKS=OFF`, so it
 builds the library and the `nova` demo but not the tests or benchmarks. Those
@@ -431,12 +431,12 @@ looks the same as a passing one in the Actions list.
 
 ## Environment notes
 
-- `CMakeLists.txt` requires CMake 4.0 and no runner image ships it: the
-  runner-images toolset pins 3.31.6 onto `PATH` for `ubuntu-24.04` and
-  `windows-2022` alike, and keeps 4.x only for the Android SDK where the build
-  cannot reach it. `ci.yml` therefore installs CMake through pip on both
-  platforms and then asserts that `cmake --version` really is 4.x, rather than
-  trusting the PATH order to work out.
+- `CMakeLists.txt` requires CMake 4.0. `ubuntu-26.04` ships CMake 4.5.1, but
+  the runner-images toolset still pins 3.31.6 onto `PATH` for `windows-2022`,
+  and keeps additional versions only for the Android SDK where the build cannot
+  reach them. `ci.yml` therefore installs CMake through pip on both platforms
+  and then asserts that `cmake --version` really is 4.x, rather than trusting
+  the PATH order to work out; the README job uses the same pip wheel.
 - `clang-format` is pinned to 18 and the two options whose defaults changed
   between releases are explicit in `.clang-format`; see the comments there.
   Without that pinning the format check passed or failed depending on which
