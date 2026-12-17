@@ -22,6 +22,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <cublas_v2.h>
 #include <system_error>
 #include <string_view>

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 #include <cuda/performance/fusion/kernel_fusion_analyzer.h>
 
 #include <vector>

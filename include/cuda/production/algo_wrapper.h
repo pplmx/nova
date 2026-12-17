@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 #include <cuda_runtime.h>
 
 #include <functional>

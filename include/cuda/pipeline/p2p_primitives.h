@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 /**
  * @file p2p_primitives.h
  * @brief Peer-to-peer communication primitives

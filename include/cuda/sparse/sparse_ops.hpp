@@ -25,6 +25,7 @@
 #define NOVA_CUDA_SPARSE_OPS_HPP
 
 #include <cuda/sparse/sparse_matrix.hpp>
+#include <algorithm>
 #include <cuda/sparse/matrix.hpp>
 #include <memory>
 

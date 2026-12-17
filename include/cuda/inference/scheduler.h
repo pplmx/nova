@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "cuda/inference/block_manager.h"
 #include "cuda/stream/stream.h"
 #include <atomic>

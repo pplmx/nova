@@ -1,5 +1,7 @@
 #pragma once
 
+#include <limits>
+
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>

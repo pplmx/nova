@@ -29,6 +29,7 @@
 #define NOVA_CUDA_QUANTIZE_TENSOR_HPP
 
 #include <algorithm>
+#include <utility>
 #include <cmath>
 #include <cstdint>
 #include <optional>

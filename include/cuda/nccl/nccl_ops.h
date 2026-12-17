@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 /**
  * @file nccl_ops.h
  * @brief Unified NCCL operations API

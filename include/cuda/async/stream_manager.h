@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 /**
  * @file stream_manager.h
  * @brief Stream lifecycle management with priority configuration

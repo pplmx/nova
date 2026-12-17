@@ -20,6 +20,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
 #include "cuda/sparse/matrix.hpp"
 #include "cuda/sparse/sparse_concepts.hpp"
 #include "cuda/memory/buffer.h"

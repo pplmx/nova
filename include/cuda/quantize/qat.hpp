@@ -11,6 +11,8 @@
  */
 
 #include <cuda/quantize/calibrator.hpp>
+#include <algorithm>
+#include <cmath>
 #include <cuda/quantize/fp8_types.hpp>
 #include <vector>
 #include <string>

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <unordered_map>
+#include <vector>
+
 #include <cuda/performance/fusion/kernel_fusion_analyzer.h>
 
 #include <cstdint>

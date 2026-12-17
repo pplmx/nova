@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 /**
  * @file benchmark.h
  * @brief Benchmark framework with warm-up, statistics, and regression detection

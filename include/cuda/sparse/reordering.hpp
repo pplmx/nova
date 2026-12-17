@@ -22,6 +22,10 @@
 
 #pragma once
 
+#include <cmath>
+#include <string>
+#include <utility>
+
 #include "cuda/sparse/matrix.hpp"
 #include "cuda/sparse/sparse_concepts.hpp"
 #include <vector>

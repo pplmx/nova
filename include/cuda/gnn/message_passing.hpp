@@ -23,6 +23,7 @@
 #define NOVA_CUDA_GNN_MESSAGE_PASSING_HPP
 
 #include <cuda/sparse/sparse_matrix.hpp>
+#include <utility>
 #include <algorithm>
 #include <cmath>
 #include <functional>

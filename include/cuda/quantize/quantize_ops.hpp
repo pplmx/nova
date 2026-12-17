@@ -14,6 +14,8 @@
 #define NOVA_CUDA_QUANTIZE_OPS_HPP
 
 #include <cuda/quantize/quantize_tensor.hpp>
+#include <algorithm>
+#include <utility>
 #include <cuda/quantize/qat.hpp>
 #include <vector>
 #include <cmath>

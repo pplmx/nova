@@ -15,6 +15,7 @@
 #define NOVA_CUDA_GNN_SAMPLING_HPP
 
 #include <cuda/sparse/sparse_matrix.hpp>
+#include <utility>
 #include <algorithm>
 #include <random>
 #include <stdexcept>

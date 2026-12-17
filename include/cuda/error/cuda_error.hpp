@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <cuda_runtime.h>
 #include <system_error>
 #include <string_view>

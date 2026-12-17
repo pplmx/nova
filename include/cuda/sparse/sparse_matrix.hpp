@@ -31,6 +31,7 @@
 #define NOVA_CUDA_SPARSE_MATRIX_HPP
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 #include <memory>
 #include <optional>

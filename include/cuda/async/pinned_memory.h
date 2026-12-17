@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <string>
+
 /**
  * @file pinned_memory.h
  * @brief RAII wrapper for page-locked host memory
