@@ -60,6 +60,9 @@ def main() -> int:
         return 2
 
     includes = [root / "include", pathlib.Path("/usr/local/cuda/include")]
+    cccl_include = pathlib.Path("/usr/local/cuda/include/cccl")
+    if cccl_include.is_dir():
+        includes.append(cccl_include)
     includes.extend(pathlib.Path(p) for p in args.include)
     include_flags = [f"-I{p}" for p in includes]
 

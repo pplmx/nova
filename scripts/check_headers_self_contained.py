@@ -105,6 +105,9 @@ def main(argv: list[str]) -> int:
         host_args.append(f"-I{repo / 'data'}")
     if cuda_dir:
         host_args.append(f"-isystem{cuda_dir}")
+        cccl_include = pathlib.Path(cuda_dir) / "cccl"
+        if cccl_include.is_dir():
+            host_args.append(f"-isystem{cccl_include}")
     host_args.append("-w")
 
     tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="nova-headercheck-"))
@@ -127,6 +130,10 @@ def main(argv: list[str]) -> int:
             nvcc_args = ["-std=c++20", f"-I{include_root}"]
             if (repo / "data").is_dir():
                 nvcc_args.append(f"-I{repo / 'data'}")
+            if cuda_dir:
+                cccl_include = pathlib.Path(cuda_dir) / "cccl"
+                if cccl_include.is_dir():
+                    nvcc_args.append(f"-I{cccl_include}")
             nvcc_args += ["-w", "-x", "cu"]
             nvcc_ok, nvcc_out = compile_only(nvcc, nvcc_args, cu, tmpdir / (source.stem + "_dev.o"))
             if nvcc_ok:

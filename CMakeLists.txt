@@ -89,6 +89,17 @@ find_package(OpenSSL REQUIRED)
 # the target does not depend on another find module's side effects.
 find_package(Threads REQUIRED)
 
+# CUDA 13 moved the CCCL headers (thrust, cub, cuda/std) under
+# <CUDA>/include/cccl without changing the #include spellings used here.
+find_path(NOVA_CCCL_INCLUDE_DIR
+        NAMES thrust/device_vector.h
+        HINTS ${CUDAToolkit_INCLUDE_DIRS}
+        PATH_SUFFIXES cccl
+)
+if(NOVA_CCCL_INCLUDE_DIR)
+    include_directories(SYSTEM ${NOVA_CCCL_INCLUDE_DIR})
+endif()
+
 # =============================================================================
 # Build Options
 # =============================================================================

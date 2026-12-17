@@ -109,6 +109,9 @@ def main() -> int:
 
     root = pathlib.Path(args.root)
     include_dirs = [f"-I{root / 'include'}", "-I/usr/local/cuda/include"]
+    cccl_include = pathlib.Path("/usr/local/cuda/include/cccl")
+    if cccl_include.is_dir():
+        include_dirs.append(f"-I{cccl_include}")
     include_dirs.extend(f"-I{p}" for p in args.include)
 
     defects = 0
