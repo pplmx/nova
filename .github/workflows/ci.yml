@@ -9,6 +9,9 @@ on:
 jobs:
     build-and-test:
         strategy:
+            # Do not let one OS cancel the other; a Windows failure must not
+            # hide whether the Linux build passed.
+            fail-fast: false
             # ubuntu-24.04 rather than the deprecated 22.04 image. Note that
             # moving is not what supplies CMake 4: every image, 24.04
             # included, puts 3.31.6 on PATH (the runner-images toolset pins it
@@ -16,7 +19,11 @@ jobs:
             # visible in those images belongs to the Android SDK rather than
             # to PATH. The step below is what makes this configure.
             matrix:
-                os: [ubuntu-24.04, windows-2022]
+                include:
+                    -   os: ubuntu-24.04
+                        compiler: g++
+                    -   os: windows-2022
+                        compiler: cl
 
         name: ${{ matrix.os }}
         runs-on: ${{ matrix.os }}
@@ -73,6 +80,14 @@ jobs:
                             ;;
                     esac
 
+            # The windows-2022 image puts MinGW gcc on PATH but does not load
+            # the MSVC environment, so CMake picks g++ and nvcc then fails with
+            # "Cannot find compiler 'cl.exe' in PATH". vcvars supplies cl.exe,
+            # link.exe and the Windows SDK headers for the remaining steps.
+            -   name: Set up MSVC
+                if: runner.os == 'Windows'
+                uses: ilammy/msvc-dev-cmd@v1.13.0
+
             # Ninja, not make: the Windows image has Ninja on PATH but its
             # MSYS2 is deliberately not on PATH, so `make build` could not run
             # there. Ninja also avoids the Make generator's slower configure.
@@ -90,6 +105,8 @@ jobs:
             -   name: Configure
                 run: >
                     cmake -G Ninja -B build
+                    -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+                    -DCMAKE_CUDA_HOST_COMPILER=${{ matrix.compiler }}
                     -DNOVA_ENABLE_NCCL=OFF
                     -DNOVA_ENABLE_MPI=OFF
                     -DNOVA_WARNINGS_AS_ERRORS=ON
