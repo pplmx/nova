@@ -412,16 +412,12 @@ the handler sets a manual-reset event and a dispatcher thread waits on it. Both
 platforms run the callback from that thread, so what callers observe is the
 same.
 
-Verified here: each changed translation unit cross-compiles to a Windows target
-with the POSIX headers replaced by failing stubs, which proves they are not
-reached on `_WIN32`; the Linux build still compiles (full tree) and the
-topology, timeline, logger, and signal-handler suites pass (the pre-existing
-failures are the `no CUDA-capable device is detected` ones on this GPU-less
-machine, and `ProfilingIntegrationTest.MemorySafetyWithTimeline` was confirmed
-to fail identically at the previous commit). Not verified: an actual MSVC
-build. Cross-compiling with mingw finds portability mistakes but is not the
-same compiler, and no MSVC or Windows machine was available here. Until a
-`windows-2022` run is green, treat that matrix entry as unproven.
+The `windows-2022` CI job now configures with MSVC, compiles the library and
+the `nova` demo, and is green. It builds with
+`-DNOVA_BUILD_TESTS_AND_BENCHMARKS=OFF` because the test/property harness relies
+on POSIX process APIs, GNU ld `--wrap`, GCC weak attributes and sanitizer flags
+that MSVC does not provide; the Linux CI job still builds the full tree
+including tests and benchmarks.
 
 ## Adding a GPU runner later
 
