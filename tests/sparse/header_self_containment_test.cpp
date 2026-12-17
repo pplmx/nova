@@ -62,8 +62,8 @@ namespace header_self_containment_test {
         // The disabled build is the default, and its ScopedRange uses std::int64_t. Taking the
         // address of set_payload forces the declaration to be complete rather than merely
         // parsed.
-        using SetPayload = void (cuda::benchmark::nvtx::ScopedRange::*)(std::int64_t);
-        SetPayload fn = &cuda::benchmark::nvtx::ScopedRange::set_payload;
+        using SetPayload = void (cuda::benchmark::nvtx::ScopedRange<>::*)(std::int64_t);
+        SetPayload fn = &cuda::benchmark::nvtx::ScopedRange<>::set_payload;
         EXPECT_NE(fn, nullptr);
     }
 

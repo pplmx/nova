@@ -96,15 +96,18 @@ namespace cuda::benchmark::nvtx {
     struct DistributedDomain {};
     struct BenchmarkDomain {};
 
+    template <typename Domain = BenchmarkDomain>
     class ScopedRange {
     public:
         explicit ScopedRange(const char*) {}
         void set_payload(std::int64_t) {}
     };
 
+    template <typename Domain = BenchmarkDomain>
     inline void mark(const char*) {}
+    template <typename Domain = BenchmarkDomain>
     inline void mark_with_payload(const char*, std::int64_t) {}
-    inline void push_range(const char*) {}
+    inline void push_range(const char*, uint32_t = 0xFF88CC) {}
     inline void pop_range() {}
 
 }  // namespace cuda::benchmark::nvtx
