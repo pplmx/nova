@@ -6,13 +6,16 @@ on:
   pull_request:
     branches: [main]
 
+# Run on ubuntu-24.04 rather than ubuntu-latest: ubuntu-latest is Ubuntu 26.04,
+# whose GCC 15 is rejected by the CUDA 12.6 headers (host_config.h caps at GCC
+# 13) and whose clang-format 18.1.8 differs from the local 18.1.3.
 jobs:
   # -------------------------------------------------------------------------
   # Format Check (clang-format)
   # -------------------------------------------------------------------------
   format-check:
     name: Format Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # Pinned: `apt install clang-format` picks whatever the runner image
       # happens to prefer, so a runner upgrade could change the expected
@@ -47,7 +50,7 @@ jobs:
     # -fsyntax-only, so no GPU, no device linking and no second build tree: the CUDA headers are
     # enough. That keeps the job at well under a minute while still catching wrong namespaces,
     # renamed or removed members, and call signatures that no longer match.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
@@ -58,9 +61,10 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          # device/error.h includes cublas_v2.h through the headers the tutorials
-          # pull in, so cudart+nvcc alone is not enough to compile them.
-          sudo apt-get install -y cuda-libraries-dev-12-6
+          # The tutorials pull in device/error.h (which includes cublas_v2.h) and
+          # cuda_runtime.h (which includes crt/host_config.h from cuda-nvcc), so
+          # install both the CUDA library headers and the CRT headers.
+          sudo apt-get install -y cuda-nvcc-12-6 cuda-libraries-dev-12-6
 
       - name: Compile the tutorial examples
         run: python3 scripts/check_tutorial_snippets.py --include /usr/local/cuda/include
@@ -71,14 +75,14 @@ jobs:
     # a factor of five, and nothing compared the two. A reader had no way to tell which number was
     # current without running ctest. This job configures a build without a GPU (ctest -N only needs
     # the test registry, not a device) and checks the count in README.md against it.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget cmake ninja-build
+          sudo apt-get install -y wget ninja-build
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
@@ -88,6 +92,13 @@ jobs:
           # under /usr/local/cuda/bin without adding it to PATH.
           sudo apt-get install -y cuda-nvcc-12-6 cuda-libraries-dev-12-6
           echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Install CMake 4
+        run: |
+          # Ubuntu 24.04's apt cmake is 3.28, below the 4.0 project minimum.
+          python -m pip install --disable-pip-version-check "cmake>=4.0"
+          cmake_bin_dir="$(python -c 'import cmake; print(cmake.CMAKE_BIN_DIR)')"
+          echo "$cmake_bin_dir" >> "$GITHUB_PATH"
 
       - name: Configure to obtain the test registry
         run: cmake -G Ninja -B build-ninja -DNOVA_ENABLE_NCCL=OFF -DNOVA_ENABLE_MPI=OFF
@@ -158,8 +169,8 @@ jobs:
   fuzz-corpus-baseline:
     name: Fuzz Corpus Baseline
     # Pure file inspection, no GPU, but it ran on a self-hosted runner and
-    # none is registered. ubuntu-latest runs it unchanged.
-    runs-on: ubuntu-latest
+    # none is registered. ubuntu-24.04 runs it unchanged.
+    runs-on: ubuntu-24.04
     steps:
       # Full history: the check below diffs against the base commit, and
       # actions/checkout defaults to a shallow single-commit clone where that
@@ -224,7 +235,7 @@ jobs:
   summary:
     name: Integration Summary
     needs: [format-check, fuzz-corpus-baseline]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Summary
         run: |

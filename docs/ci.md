@@ -7,7 +7,8 @@ so a green CI run is not mistaken for "everything is verified".
 
 ## What runs in CI
 
-The checks run on GitHub-hosted runners: `ubuntu-latest`, plus `windows-2022`
+The checks run on GitHub-hosted runners: `ubuntu-24.04` for `ci.yml` and
+Testing & Quality, `ubuntu-latest` for the benchmark check, and `windows-2022`
 for the build in `ci.yml`.
 
 | Check                | Workflow          | Tool                                      | Needs GPU |
