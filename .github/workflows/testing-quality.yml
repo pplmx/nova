@@ -15,7 +15,7 @@ jobs:
   # -------------------------------------------------------------------------
   format-check:
     name: Format Check
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       # Pinned: `apt install clang-format` picks whatever the runner image
       # happens to prefer, so a runner upgrade could change the expected
@@ -50,7 +50,7 @@ jobs:
     # -fsyntax-only, so no GPU, no device linking and no second build tree: the CUDA headers are
     # enough. That keeps the job at well under a minute while still catching wrong namespaces,
     # renamed or removed members, and call signatures that no longer match.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
 
@@ -75,7 +75,7 @@ jobs:
     # a factor of five, and nothing compared the two. A reader had no way to tell which number was
     # current without running ctest. This job configures a build without a GPU (ctest -N only needs
     # the test registry, not a device) and checks the count in README.md against it.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
 
@@ -170,7 +170,7 @@ jobs:
     name: Fuzz Corpus Baseline
     # Pure file inspection, no GPU, but it ran on a self-hosted runner and
     # none is registered. ubuntu-24.04 runs it unchanged.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       # Full history: the check below diffs against the base commit, and
       # actions/checkout defaults to a shallow single-commit clone where that
@@ -235,7 +235,7 @@ jobs:
   summary:
     name: Integration Summary
     needs: [format-check, fuzz-corpus-baseline]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Summary
         run: |
