@@ -52,9 +52,20 @@ target_link_libraries(nova_benchmarks PRIVATE
     CUDA::cufft
 )
 
-target_compile_definitions(nova_benchmarks PRIVATE
-    NOVA_NVTX_ENABLED=1
+# NVTX3 headers are not part of every CUDA 12.6 toolkit install: nvtx3.hpp
+# ships with Nsight Compute or a standalone NVTX3 package, while the CUDA
+# 12.6 cuda-nvtx package only has the older nvToolsExt headers. Enable the
+# annotations only when the header is actually present.
+find_path(NVTX3_INCLUDE_DIR
+    NAMES nvtx3/nvtx3.hpp
+    HINTS ${CUDAToolkit_INCLUDE_DIRS}
 )
+if(NVTX3_INCLUDE_DIR)
+    target_include_directories(nova_benchmarks PRIVATE ${NVTX3_INCLUDE_DIR})
+    target_compile_definitions(nova_benchmarks PRIVATE NOVA_NVTX_ENABLED=1)
+else()
+    message(STATUS "nvtx3/nvtx3.hpp not found; building benchmarks without NVTX annotations")
+endif()
 
 set_target_properties(nova_benchmarks PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON

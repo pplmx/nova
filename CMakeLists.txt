@@ -81,6 +81,11 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 find_package(OpenSSL REQUIRED)
+# cuda_comm, cuda_memory_error and cuda_preemption link Threads::Threads.
+# FindOpenSSL only calls find_package(Threads) on Linux, so on Windows the
+# imported target was never defined and generation failed. Define it here so
+# the target does not depend on another find module's side effects.
+find_package(Threads REQUIRED)
 
 # =============================================================================
 # Build Options
