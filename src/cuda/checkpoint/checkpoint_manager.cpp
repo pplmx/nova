@@ -150,7 +150,7 @@ namespace nova::checkpoint {
             return result;
         }
         for (const auto& entry : fs::directory_iterator(full_path)) {
-            result.push_back(entry.path().filename());
+            result.push_back(entry.path().filename().string());
         }
         return result;
     }
