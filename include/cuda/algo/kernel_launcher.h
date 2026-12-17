@@ -172,7 +172,7 @@ namespace cuda::detail {
      * @param block Block size (default: 256 threads)
      * @return Grid configuration with sufficient blocks
      */
-    [[nodiscard]] constexpr inline dim3 calc_grid_1d(size_t n, dim3 block = {256, 1, 1}) {
+    [[nodiscard]] inline dim3 calc_grid_1d(size_t n, dim3 block = {256, 1, 1}) {
         // A zero-size input yields zero blocks, which CUDA rejects as "invalid configuration
         // argument". Callers that legitimately pass 0 — an empty batch, a graph with no vertices —
         // want the launch to do nothing, not to fail. Clamp to one block and let the kernel's own
@@ -188,7 +188,7 @@ namespace cuda::detail {
      * @param block Block configuration (default: 16x16)
      * @return Grid configuration with sufficient blocks
      */
-    [[nodiscard]] constexpr inline dim3 calc_grid_2d(size_t w, size_t h, dim3 block = {16, 16, 1}) {
+    [[nodiscard]] inline dim3 calc_grid_2d(size_t w, size_t h, dim3 block = {16, 16, 1}) {
         // Same zero-block problem as calc_grid_1d, on either axis.
         const size_t bx = (w + block.x - 1) / block.x;
         const size_t by = (h + block.y - 1) / block.y;
@@ -203,7 +203,7 @@ namespace cuda::detail {
      * @param block Block configuration (default: 8x8x8)
      * @return Grid configuration with sufficient blocks
      */
-    [[nodiscard]] constexpr inline dim3 calc_grid_3d(size_t x, size_t y, size_t z, dim3 block = {8, 8, 8}) {
+    [[nodiscard]] inline dim3 calc_grid_3d(size_t x, size_t y, size_t z, dim3 block = {8, 8, 8}) {
         // Same zero-block problem on any of the three axes.
         const size_t bx = (x + block.x - 1) / block.x;
         const size_t by = (y + block.y - 1) / block.y;
