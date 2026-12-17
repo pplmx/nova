@@ -1,4 +1,5 @@
 #include "cuda/testing/fp_determinism.h"
+#include <algorithm>
 
 #include <cuda_runtime.h>
 #include <cmath>

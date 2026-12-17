@@ -4,6 +4,7 @@
  */
 
 #include "cuda/mesh/peer_copy.h"
+#include <algorithm>
 #include "cuda/mesh/device_mesh.h"
 #include "cuda/device/error.h"
 

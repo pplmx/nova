@@ -1,4 +1,5 @@
 #include "cuda/algo/segmented_sort.h"
+#include <memory>
 
 #include <cuda_runtime.h>
 #include <thrust/device_ptr.h>

@@ -1,4 +1,6 @@
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <memory>
 #include <cublas_v2.h>
 
 #include <gtest/gtest.h>

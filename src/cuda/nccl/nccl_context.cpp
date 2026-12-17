@@ -7,6 +7,7 @@
  */
 
 #include "cuda/nccl/nccl_context.h"
+#include <iterator>
 #include "cuda/nccl/nccl_recovery.h"
 #include "cuda/testing/test_isolation.h"
 

@@ -1,5 +1,8 @@
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 #include "cuda/memory_error/memory_error_handler.h"
 
 #include <algorithm>

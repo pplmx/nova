@@ -1,4 +1,5 @@
 #include <cuda/performance/dashboard/dashboard_exporter.h>
+#include <algorithm>
 
 #include <sstream>
 #include <iomanip>

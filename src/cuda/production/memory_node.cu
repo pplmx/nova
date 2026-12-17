@@ -1,4 +1,5 @@
 #include "cuda/production/memory_node.h"
+#include <algorithm>
 
 namespace cuda::production {
 

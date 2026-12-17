@@ -1,5 +1,6 @@
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include "cuda/memory_opt/memory_optimizer.h"
 
 #include <algorithm>
