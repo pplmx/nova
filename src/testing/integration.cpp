@@ -1,7 +1,11 @@
 #include "cuda/testing/integration.h"
 #include "cuda/observability/timeline.h"
 
+#include <algorithm>
 #include <chrono>
+#include <functional>
+#include <string>
+#include <vector>
 #include <cuda_runtime.h>
 
 namespace cuda::testing {

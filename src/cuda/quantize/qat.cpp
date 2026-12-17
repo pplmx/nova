@@ -1,6 +1,7 @@
 #include <cuda/quantize/qat.hpp>
 #include <fstream>
 #include <algorithm>
+#include <string>
 
 namespace nova {
     namespace quantize {

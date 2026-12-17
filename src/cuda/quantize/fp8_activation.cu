@@ -12,6 +12,7 @@
 #include <cuda/quantize/fp8_activation.hpp>
 
 #include <cstdio>
+#include <cstddef>
 
 namespace nova {
     namespace quantize {

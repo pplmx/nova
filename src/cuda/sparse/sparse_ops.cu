@@ -3,6 +3,7 @@
 #include <library_types.h>
 
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "cuda/sparse/matrix.hpp"

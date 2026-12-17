@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <numeric>
+#include <vector>
 #include <cuda_runtime.h>
 
 namespace nova {

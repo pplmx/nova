@@ -9,6 +9,11 @@
 #include <stdexcept>
 #include <algorithm>
 #include <numeric>
+#include <cmath>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
 #include <random>
 #include <fstream>
 

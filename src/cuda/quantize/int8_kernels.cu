@@ -6,6 +6,8 @@
 #include <cfloat>
 #include <vector>
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 
 namespace nova {
     namespace quantize {

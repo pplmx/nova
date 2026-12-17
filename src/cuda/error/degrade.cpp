@@ -1,5 +1,6 @@
 #include "cuda/error/degrade.hpp"
 #include <cstring>
+#include <utility>
 #include <unordered_map>
 
 namespace nova::error {

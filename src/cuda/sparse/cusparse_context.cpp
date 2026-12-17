@@ -1,5 +1,7 @@
 #include "cuda/sparse/cusparse_context.hpp"
 #include "cuda/device/error.h"
+#include <stdexcept>
+#include <string>
 
 namespace nova::sparse::detail {
 
