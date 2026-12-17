@@ -16,8 +16,8 @@
  * round-trip ran once per block per train_step and was the binding
  * deep-transformer training-latency constraint (Round-28 LEARN M3). The
  * public sdpa_forward/sdpa_backward now route straight to those kernels.
- * There is deliberately no dead device kernel here — the incomplete
- * single-GPU MultiHeadAttention is the anti-pattern.
+ * There is deliberately no separate single-GPU attention path here; the
+ * tensor-parallel layers also cover tp == 1.
  */
 
 #include "cuda/neural/tensor_parallel_attention.h"

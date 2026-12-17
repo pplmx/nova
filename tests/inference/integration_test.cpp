@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 #include <cuda/inference/scheduler.h>
-#include <cuda/observability/inference_nvtx.h>
 #include <cuda/stream/stream.h>
 #include <cuda/device/error.h>
 #include <chrono>
@@ -95,35 +94,6 @@ namespace cuda::inference::test {
 
         scheduler->on_sequence_complete(seq2);
         EXPECT_EQ(scheduler->get_sequence_manager().get_num_finished_sequences(), 2);
-    }
-
-    TEST_F(IntegrationTest, NVTXAnnotations) {
-        auto& nvtx = observability::InferenceNVTXDomain::get();
-
-        EXPECT_NO_THROW(nvtx.begin_prefill());
-        EXPECT_NO_THROW(nvtx.end_prefill());
-
-        EXPECT_NO_THROW(nvtx.begin_decode());
-        EXPECT_NO_THROW(nvtx.end_decode());
-
-        EXPECT_NO_THROW(nvtx.begin_attention());
-        EXPECT_NO_THROW(nvtx.end_attention());
-
-        EXPECT_NO_THROW(nvtx.begin_scheduling());
-        EXPECT_NO_THROW(nvtx.end_scheduling());
-
-        EXPECT_NO_THROW(nvtx.record_batch_size(8));
-        EXPECT_NO_THROW(nvtx.record_sequence_length(64));
-    }
-
-    TEST_F(IntegrationTest, ScopedNVTX) {
-        {
-            observability::ScopedPrefill prefill;
-            observability::ScopedAttention attention;
-            observability::ScopedScheduling scheduling;
-        }
-
-        SUCCEED();
     }
 
     TEST_F(IntegrationTest, BlockManagerIntegration) {

@@ -477,7 +477,6 @@ set(SRC_CUDA_PRODUCTION ${CMAKE_SOURCE_DIR}/src/cuda/production)
 set(PRODUCTION_SOURCES
         ${SRC_CUDA_PRODUCTION}/graph_executor.cu
         ${SRC_CUDA_PRODUCTION}/memory_node.cu
-        ${SRC_CUDA_PRODUCTION}/algo_wrapper.cu
         ${SRC_CUDA_PRODUCTION}/l2_persistence.cu
         ${SRC_CUDA_PRODUCTION}/priority_stream.cu
         ${SRC_CUDA_PRODUCTION}/async_error_tracker.cu
@@ -549,7 +548,6 @@ set(NEURAL_SOURCES
         ${CUDA_NEURAL_DIR}/attention_kernels.cu
         ${CUDA_NEURAL_DIR}/tensor_parallel_block.cpp
         ${CUDA_NEURAL_DIR}/tensor_parallel_profile.cpp
-        ${CUDA_NEURAL_DIR}/transformer/attention.cu
         ${CUDA_NEURAL_DIR}/loss/loss_functions.cu
         ${CUDA_NEURAL_DIR}/optimizers/optimizers.cpp
         ${CUDA_NEURAL_DIR}/optimizers/optimizers_kernels.cu

@@ -69,7 +69,6 @@ add_executable(nova-tests
     neural/tensor_parallel_block_multigpu_test.cpp
     neural/fusion/fused_matmul_bias_act_test.cpp
     neural/fusion/fused_matmul_bias_act_edge_test.cpp
-    neural/transformer/attention_test.cpp
     neural/loss/loss_functions_test.cpp
     neural/optimizers/optimizers_test.cpp
     neural/checkpoint_test.cpp
@@ -210,7 +209,6 @@ add_executable(nova-tests
     sparse/fft_types_test.cpp
     sparse/signal_processing_test.cpp
     sparse/nccl_types_test.cpp
-    sparse/nvtx_extensions_test.cpp
     sparse/uncovered_headers_test.cpp
     sparse/quantize_benchmark_test.cpp
     sparse/cublas_gemm_test.cpp
@@ -417,27 +415,6 @@ target_include_directories(reduce_kernels-tests PRIVATE
     ${CMAKE_SOURCE_DIR}/include/cuda/device
 )
 add_test(NAME reduce_kernels COMMAND reduce_kernels-tests)
-
-# algo_wrapper.h declares a __global__ kernel at namespace scope, so its test is
-# a .cu file in its own executable for the same reason as reduce_kernels.
-# Only the test source: cuda_impl already carries algo_wrapper.cu and
-# graph_executor.cu, and compiling them again collided at link time.
-add_executable(algo_wrapper-tests
-    device/algo_wrapper_test.cu
-)
-target_link_libraries(algo_wrapper-tests
-    PRIVATE
-    CUDA::cudart
-    GTest::gtest
-    GTest::gtest_main
-    cuda_impl
-)
-target_include_directories(algo_wrapper-tests PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/include/cuda/production
-    ${CMAKE_SOURCE_DIR}/include/cuda/device
-)
-add_test(NAME algo_wrapper COMMAND algo_wrapper-tests)
 
 # segmented_sort.h pulls in cuda_runtime.h and is implemented in device code, so
 # its test is a .cu executable.

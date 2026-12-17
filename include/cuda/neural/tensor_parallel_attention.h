@@ -4,12 +4,10 @@
  * @file tensor_parallel_attention.h
  * @brief Weight-sharded tensor-parallel Multi-Head Attention block (v2.26)
  *
- * Milestone v2.26: the v2.21-25 stack can train a plain
- * MLP on the parallel path, but no attention exists there — the single-GPU
- * MultiHeadAttention (transformer/attention.h) is an incomplete shell
- * (it scales a buffer and returns without computing
- * QK^T/softmax/V). This block builds attention on the *verified* layer
- * conventions so a real transformer-block can be trained end-to-end:
+ * Milestone v2.26: the v2.21-25 stack could train a plain MLP on the
+ * parallel path but had no attention. This block builds attention on the
+ * *verified* layer conventions so a real transformer block can be trained
+ * end-to-end:
  *
  * - Q/K/V projections: ColumnParallelLayer (hidden -> heads*head_dim). Each
  *   rank owns contiguous head columns (heads/tp per rank), so the forward

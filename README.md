@@ -132,48 +132,36 @@ Layer-level design is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ```text
 include/cuda/
 ├── memory/               # Layer 0: Memory Foundation
-│   ├── buffer.h         # cuda::memory::Buffer<T>
-│   ├── unique_ptr.h     # cuda::memory::unique_ptr<T>
-│   └── memory_pool.h    # MemoryPool for allocation
-├── device/              # Layer 1: Device Kernels
-│   ├── reduce_kernels.h
-│   └── device_utils.h   # CUDA_CHECK, warp_reduce
-├── algo/                # Layer 2: Algorithm Wrappers
-│   ├── reduce.h
-│   └── sort.h
-└── stream/              # Layer 3: Stream and event wrappers
-    ├── stream.h
-    └── event.h
-
-include/parallel/        # cuda::parallel: scan.h and sort.h
+├── device/               # Layer 1: Device Kernels
+├── algo/                 # Layer 2: Algorithm Wrappers
+├── stream/               # Layer 3: Stream and event wrappers
+├── sparse/               # Sparse matrices, solvers, preconditioners
+├── quantize/             # INT8/FP8 quantization and GEMM
+├── neural/               # Neural layers, attention, loss, optimizers
+├── gnn/                  # Graph neural network primitives
+├── graph/                # BFS, PageRank, CSR graphs
+├── inference/            # KV cache, scheduler, speculative decoding
+├── performance/          # Profiling, roofline, dashboards
+├── production/           # Graph executor, persistence, health metrics
+├── distributed/          # Multi-GPU collectives and memory pools
+├── nccl/                 # NCCL context and collectives
+├── error/                # Error handling and retries
+├── observability/        # Logging, timeline, bandwidth metrics
+└── ...                   # Other domain modules (fft, linalg, signal, ...)
 
 include/
-├── image/               # Image processing
-│   ├── types.h
-│   ├── brightness.h
-│   ├── gaussian_blur.h
-│   ├── sobel_edge.h
-│   └── morphology.h
-├── parallel/            # Parallel primitives
-│   ├── scan.h
-│   ├── sort.h
-│   └── histogram.h
-├── matrix/              # Matrix operations
-│   ├── add.h
-│   ├── mult.h
-│   └── ops.h
-└── convolution/         # Convolution
-    └── conv2d.h
+├── image/                # Image processing filters
+├── parallel/             # cuda::parallel scan, sort, histogram
+└── convolution/          # Generic 2D convolution
 
 src/
-├── memory/               # Layer 0 implementations
-├── cuda/
-│   ├── device/           # Layer 1 implementations
-│   └── algo/             # Layer 2 implementations
+├── cuda/                 # Implementations mirroring include/cuda
 ├── image/
 ├── parallel/
-├── matrix/
-└── convolution/
+├── convolution/
+├── memory/
+├── algo/
+└── observability/
 ```
 
 ### Layer Responsibilities

@@ -8,16 +8,9 @@
  *   SparseMatrixCSR without including the header that defines it, so including
  *   roofline.hpp on its own failed with "'SparseMatrixCSR' does not name a
  *   type".
- * - nvtx_sparse.hpp left the `namespace nova { namespace sparse { namespace
- *   nvtx {` it had opened unclosed in its NOVA_NVTX branch, so the enabled path
- *   did not compile at all ("expected '}' at end of input"). The default build
- *   never defines that macro, which is why nothing noticed.
  *
  * roofline.hpp is included first and alone below, so a regression breaks this
- * translation unit. The nvtx markers are exercised through the macros, which is
- * the only interface both build modes share; nvtx_sparse.hpp is pulled in via
- * the project's canonical guard (NOVA_NVTX) so the enabled path is compiled by
- * a build that opts in.
+ * translation unit.
  */
 
 #include <cuda/sparse/roofline.hpp>
@@ -26,8 +19,6 @@
 #include <cuda/sparse/preconditioner.hpp>
 #include <cuda/sparse/reordering.hpp>
 #include <cuda/sparse/sparse_concepts.hpp>
-
-#include <cuda/sparse/nvtx_sparse.hpp>
 
 #include <gtest/gtest.h>
 
@@ -51,22 +42,6 @@
 #pragma GCC diagnostic pop
 
 namespace nova::sparse::test {
-
-    namespace {
-
-        // The nvtx macros expand to no-ops unless NVTX is enabled; calling them pins
-        // both expansions and, in an enabled build, the closed namespace and the
-        // ScopedRange type.
-        void emit_nvtx_markers() {
-            NOVA_NVTX_MARKER("sparse_probe");
-            NOVA_NVTX_SCOPED_RANGE("sparse_probe_range");
-        }
-
-    }  // namespace
-
-    TEST(SparseHeaderCompileTest, NvtxMacrosExpandInEitherBuild) {
-        EXPECT_NO_THROW(emit_nvtx_markers());
-    }
 
     // The sparse templates used to accept any T and then fail deep inside the
     // implementation: SparseMatrix<std::string> produced six unrelated errors about

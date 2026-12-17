@@ -82,7 +82,6 @@
 #include <cuda/neural/sync_batch_norm.h>
 #include <cuda/neural/training.h>
 #include <cuda/neural/tensor_parallel_profile.h>
-#include <cuda/neural/transformer/attention.h>
 #include <cuda/numeric/numeric.h>
 #include <cuda/observability/bandwidth_tracker.h>
 #include <cuda/observability/kernel_stats.h>
@@ -113,24 +112,6 @@
 #include <cuda/production/graph_executor.h>
 #include <cuda/production/memory_node.h>
 #include <cuda/production/priority_stream.h>
-// algo_wrapper.h defines a __global__ template in the header, so the host compiler would parse
-// CUDA's device builtins as undeclared names. They are only used by that template (which this file
-// never instantiates), so stand-ins for the duration of the include are enough.
-namespace {
-    struct PropertyHostDim3 {
-        unsigned int x;
-    };
-    PropertyHostDim3 cuda_property_host_block_index {0};
-    PropertyHostDim3 cuda_property_host_block_size {0};
-    PropertyHostDim3 cuda_property_host_thread_index {0};
-}  // namespace
-#define blockIdx cuda_property_host_block_index
-#define blockDim cuda_property_host_block_size
-#define threadIdx cuda_property_host_thread_index
-#include <cuda/production/algo_wrapper.h>
-#undef blockIdx
-#undef blockDim
-#undef threadIdx
 #include <cuda/production/health_metrics.h>
 #include <cuda/quantize/fp8_gemm.hpp>
 #include <cuda/quantize/benchmark.hpp>
@@ -3087,32 +3068,6 @@ namespace {
         const int live_events = cuda_test::live_event_count();
         cuda_test::reset_event_count();
         return threw && live_events == 0;
-    }
-
-    // ba7f878c0b: PositionalEncoding::forward() and get_encoding() issued their cudaMemcpyAsync
-    // calls unchecked, so a failed copy returned success with the caller's output untouched.
-    // Both are checked now. get_encoding() copies into the caller's buffer and is the probe: a
-    // failing copy must throw, and it takes no allocation that could leak.
-    bool PositionalEncodingReportsAsyncCopyFailure(RandomGenerator& gen) {
-        cuda::neural::transformer::PositionalEncodingConfig config;
-        config.max_seq_len = gen.Uniform<int>(2, 8);
-        config.embed_dim = gen.Uniform<int>(2, 8);
-        const int seq_len = gen.Uniform<int>(1, config.max_seq_len);
-        cuda::neural::transformer::PositionalEncoding encoding(config);
-        cuda::memory::Buffer<float> output(static_cast<size_t>(seq_len) * static_cast<size_t>(config.embed_dim));
-        bool threw = false;
-        cuda_test::reset_allocation_count();
-        {
-            FailAsyncCopies arm(0);
-            try {
-                encoding.get_encoding(output.data(), seq_len);
-            } catch (...) {
-                threw = true;
-            }
-        }
-        const int live = cuda_test::live_allocation_count();
-        cuda_test::reset_allocation_count();
-        return threw && live == 0;
     }
 
     // d3ec1ee414: build_histogram() sized its dynamic shared memory as num_bins * 4 bytes without
@@ -6604,55 +6559,14 @@ namespace {
         return live_events == 0;
     }
 
-    // 79bc8cf7fb: MultiHeadAttention owns three cudaMalloc'd buffers and cudaFree()s them in its
-    // destructor, but it declared none of the special members. The generated copy shared all three
-    // pointers, so whichever object died second freed memory already gone. Copy and move are
-    // deleted now; the constructor still accepts its configuration.
-    bool MultiHeadAttentionOwnsItsDeviceBuffersExclusively(RandomGenerator& gen) {
-        using cuda::neural::transformer::MultiHeadAttention;
-        using cuda::neural::transformer::MultiHeadAttentionConfig;
-
-        if (::std::is_copy_constructible_v<MultiHeadAttention> || ::std::is_copy_assignable_v<MultiHeadAttention>) {
-            return false;
-        }
-        if (::std::is_move_constructible_v<MultiHeadAttention> || ::std::is_move_assignable_v<MultiHeadAttention>) {
-            return false;
-        }
-
-        MultiHeadAttentionConfig config;
-        config.num_heads = gen.Uniform<int>(1, 8);
-        config.head_dim = gen.Uniform<int>(4, 64);
-        config.dropout_rate = static_cast<float>(gen.UniformFloat<double>(0.0, 0.2));
-        MultiHeadAttention attention(config);
-        return attention.get_num_heads() == config.num_heads && attention.get_head_dim() == config.head_dim;
-    }
-
-    // 8966b2a067: PositionalEncoding owns a cudaMalloc'd encoding buffer and FusedMatmulBiasAct
-    // owns the cuBLAS handles its destructor destroys, and neither declared copy or move control,
-    // so a copy shared a handle that both destructors then released. Both are move- and
-    // copy-deleted now. PositionalEncoding is also constructed, because its constructor is where
-    // the encoding buffer is acquired.
-    bool PositionalEncodingAndFusedMatmulOwnTheirHandlesExclusively(RandomGenerator& gen) {
+    // 8966b2a067: FusedMatmulBiasAct owns the cuBLAS handles its destructor destroys and did not
+    // declare copy or move control, so a copy shared a handle that both destructors then released.
+    // It is move- and copy-deleted now.
+    bool FusedMatmulBiasActOwnsItsHandlesExclusively(RandomGenerator& gen) {
         using cuda::neural::fusion::FusedMatmulBiasAct;
-        using cuda::neural::transformer::PositionalEncoding;
-        using cuda::neural::transformer::PositionalEncodingConfig;
-        using cuda::neural::transformer::PositionalEncodingType;
-
-        if (::std::is_copy_constructible_v<PositionalEncoding> || ::std::is_copy_assignable_v<PositionalEncoding> || ::std::is_move_constructible_v<PositionalEncoding>
-            || ::std::is_move_assignable_v<PositionalEncoding>) {
-            return false;
-        }
-        if (::std::is_copy_constructible_v<FusedMatmulBiasAct> || ::std::is_copy_assignable_v<FusedMatmulBiasAct> || ::std::is_move_constructible_v<FusedMatmulBiasAct>
-            || ::std::is_move_assignable_v<FusedMatmulBiasAct>) {
-            return false;
-        }
-
-        PositionalEncodingConfig config;
-        config.type = gen.Uniform<int>(0, 1) == 0 ? PositionalEncodingType::Sinusoidal : PositionalEncodingType::Learned;
-        config.max_seq_len = gen.Uniform<int>(1, 64);
-        config.embed_dim = gen.Uniform<int>(4, 32);
-        PositionalEncoding encoding(config);
-        return encoding.get_dropout() == config.dropout_rate;
+        (void)gen;
+        return !::std::is_copy_constructible_v<FusedMatmulBiasAct> && !::std::is_copy_assignable_v<FusedMatmulBiasAct> && !::std::is_move_constructible_v<FusedMatmulBiasAct>
+               && !::std::is_move_assignable_v<FusedMatmulBiasAct>;
     }
 
     // 79c6bc469a: async_copy_from_pinned() and async_copy_to_pinned() took an offset and a count
@@ -7105,30 +7019,6 @@ namespace {
         cuda_test::reset_event_count();
         const std::string expected = cudaGetErrorString(cudaErrorInitializationError);
         return threw && live_events == 0 && message.find(expected) != std::string::npos;
-    }
-
-    // 9f4201afe5: two raw cudaMalloc calls in transformer::attention were not checked. The
-    // positional-encoding allocation is the reachable one: a failed cudaMalloc left
-    // d_encoding_buffer_ null, the following unchecked cudaMemcpy reported its error to nobody,
-    // and the constructor returned a PositionalEncoding with no encoding. Both calls are
-    // CUDA_CHECKed now, so the failure surfaces where it happened.
-    bool PositionalEncodingReportsAFailedEncodingAllocation(RandomGenerator& gen) {
-        cuda::neural::transformer::PositionalEncodingConfig config;
-        config.type = cuda::neural::transformer::PositionalEncodingType::Sinusoidal;
-        config.max_seq_len = gen.Uniform<int>(1, 64);
-        config.embed_dim = gen.Uniform<int>(4, 32);
-
-        bool threw = false;
-        {
-            FailAllocations arm(0);
-            try {
-                cuda::neural::transformer::PositionalEncoding encoding(config);
-                (void)encoding;
-            } catch (...) {
-                threw = true;
-            }
-        }
-        return threw;
     }
 
     // 402b4dbbb3: handle_error() ran the registered callback while holding callback_mutex, and
@@ -9364,43 +9254,6 @@ namespace {
         return true;
     }
 
-    // 87ee22c2269d: PositionalEncoding::forward() computed batch*seq*embed_dim in int, so a request
-    // whose real product exceeded INT_MAX wrapped: a negative grid was rejected by the driver with
-    // a message naming nothing, and a positive wrapped value launched a pass over the wrong range.
-    // The product must be refused before the launch.
-    bool PositionalEncodingRefusesAnOverflowingElementCount(RandomGenerator& gen) {
-        using cuda::neural::transformer::PositionalEncoding;
-        using cuda::neural::transformer::PositionalEncodingConfig;
-
-        const int options[] = {256, 512, 1024};
-        const int embed_dim = options[gen.Uniform<int>(0, 2)];
-        const int seq_len = 1024;
-        const int batch_size = static_cast<int>((1LL << 31) / static_cast<long long>(embed_dim) / seq_len);
-        if (static_cast<long long>(batch_size) * seq_len * embed_dim != (1LL << 31)) {
-            return true;
-        }
-
-        PositionalEncodingConfig config;
-        config.embed_dim = embed_dim;
-        config.max_seq_len = 512;
-        std::unique_ptr<PositionalEncoding> encoding;
-        try {
-            encoding = std::make_unique<PositionalEncoding>(config);
-        } catch (...) {
-            return true;
-        }
-        try {
-            encoding->forward(nullptr, nullptr, batch_size, seq_len);
-        } catch (const std::invalid_argument& error) {
-            return MessageContains(error, "does not fit");
-        } catch (...) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        (void)cudaGetLastError();
-        return false;
-    }
-
     // 70bb8c14e03c: forward_inference() computed batch*features*spatial in int with no bound, so a
     // product that wrapped to zero made every kernel's bound unreachable and launched invalid
     // configurations whose errors were never checked. The product must be refused up front.
@@ -9990,56 +9843,6 @@ namespace {
                 const size_t offset = (y * width + x) * 3;
                 if (output[offset] != input[offset] || output[offset + 1] != input[offset + 1] || output[offset + 2] != input[offset + 2]) {
                     return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    // d7070ce00b7e: PositionalEncoding::forward() copied the encoding OVER the input, so the first
-    // row lost its embeddings and later batch rows got no encoding at all. Every position of every
-    // batch row must be input + encoding.
-    bool PositionalEncodingAddsPerBatchRow(RandomGenerator& gen) {
-        if (!CudaDeviceIsPresent()) {
-            return true;
-        }
-        using cuda::neural::transformer::PositionalEncoding;
-        using cuda::neural::transformer::PositionalEncodingConfig;
-        PositionalEncodingConfig config;
-        config.type = cuda::neural::transformer::PositionalEncodingType::Sinusoidal;
-        config.max_seq_len = 64;
-        config.embed_dim = gen.Uniform<int>(2, 16);
-        const int embed = config.embed_dim;
-        const int batch = gen.Uniform<int>(1, 3);
-        const int seq = gen.Uniform<int>(1, 6);
-        const size_t total = static_cast<size_t>(batch) * seq * embed;
-        std::vector<float> input(total);
-        for (float& value : input) {
-            value = gen.UniformFloat<float>(-2.0f, 2.0f);
-        }
-        cuda::memory::Buffer<float> d_input(total);
-        cuda::memory::Buffer<float> d_output(total);
-        cuda::memory::Buffer<float> d_encoding(static_cast<size_t>(seq) * embed);
-        d_input.copy_from(input.data(), input.size());
-        PositionalEncoding encoding(config);
-        encoding.get_encoding(d_encoding.data(), seq);
-        encoding.forward(d_input.data(), d_output.data(), batch, seq, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        std::vector<float> output(total);
-        std::vector<float> host_encoding(static_cast<size_t>(seq) * embed);
-        d_output.copy_to(output.data(), output.size());
-        d_encoding.copy_to(host_encoding.data(), host_encoding.size());
-        for (int b = 0; b < batch; ++b) {
-            for (int p = 0; p < seq; ++p) {
-                for (int d = 0; d < embed; ++d) {
-                    const size_t index = (static_cast<size_t>(b) * seq + p) * embed + d;
-                    const float expected = input[index] + host_encoding[static_cast<size_t>(p) * embed + d];
-                    if (std::abs(output[index] - expected) > 1e-5f * std::max(1.0f, std::abs(expected))) {
-                        return false;
-                    }
                 }
             }
         }
@@ -13046,43 +12849,6 @@ namespace {
         }
         (void)cudaGetLastError();
         return threw;
-    }
-
-    // 44daa9bccb: GraphAlgoContext::capture_all() opened a capture per registered algorithm and
-    // never closed any of them, so the stream stayed in capture mode and the next CUDA call on it
-    // failed with "operation not permitted when stream is capturing". Each entry's capture must be
-    // closed when capture_all() returns.
-    bool GraphAlgoContextClosesEveryCapture(RandomGenerator& gen) {
-        if (!CudaDeviceIsPresent()) {
-            return true;
-        }
-        cuda::stream::Stream stream;
-        cuda::production::GraphAlgoContext<float> context;
-        const int algorithms = gen.Uniform<int>(1, 3);
-        const char* const names[] = {"property_graph_algo_0", "property_graph_algo_1", "property_graph_algo_2"};
-        for (int i = 0; i < algorithms; ++i) {
-            context.wrap_algo(names[i], static_cast<float>(i));
-        }
-
-        bool threw = false;
-        try {
-            context.capture_all(stream);
-        } catch (...) {
-            threw = true;
-            (void)cudaGetLastError();
-        }
-
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        const cudaError_t status_error = cudaStreamIsCapturing(stream.get(), &status);
-        if (status != cudaStreamCaptureStatusNone) {
-            cudaGraph_t abandoned = nullptr;
-            (void)cudaStreamEndCapture(stream.get(), &abandoned);
-            if (abandoned != nullptr) {
-                (void)cudaGraphDestroy(abandoned);
-            }
-        }
-        (void)cudaGetLastError();
-        return !threw && status_error == cudaSuccess && status == cudaStreamCaptureStatusNone;
     }
 
     // 6ebb177025: the EVD condition number was taken from the SVD helper, which assumes cuSOLVER's
@@ -18828,7 +18594,6 @@ namespace {
         {"PROP-BANDWIDTH-EVENT-FAILURE-REPORT", "measure_transfer reports a failed event and releases its buffers", BandwidthTrackerReportsEventCreationFailure, "266bcf1a72", 20},
         {"PROP-TIMELINE-EVENT-FAILURE-REPORT", "begin_event reports a failed event create and leaks no event", TimelineVisualizerReportsEventCreationFailure, "26b849bf07", 30},
         {"PROP-PROFILER-EVENT-FAILURE-REPORT", "profile_allreduce reports a failed event create and leaks none", CollectiveProfilerReportsEventCreationFailure, "888c37fb1f", 30},
-        {"PROP-POSITIONAL-COPY-FAILURE-REPORT", "get_encoding reports a failed async copy", PositionalEncodingReportsAsyncCopyFailure, "ba7f878c0b", 30},
         {"PROP-HISTOGRAM-SHARED-LIMIT", "build_histogram refuses a request above the shared-memory limit", HistogramRefusesMoreBinsThanSharedMemoryHolds, "d3ec1ee414", 8},
         {"PROP-NCCL-PREREQ-WARNINGS", "validate_prerequisites keeps both checks' warnings", NcclPrerequisitesKeepBothChecksWarnings, "e302deda96", 20},
         {"PROP-COMM-RETRY-JITTER-CEILING", "retry jitter stays within max_delay and still varies", CommRetryJitterStaysWithinConfiguredCeiling, "44bace63fb", 100},
@@ -18987,12 +18752,7 @@ namespace {
          6},
         {"PROP-SCOPED-TIMELINE-EVENT-EXCLUSIVE", "a scoped timeline event is exclusive to its scope", ScopedTimelineEventIsExclusiveToItsScope, "8ad8d479c6", 20},
         {"PROP-SCOPED-KERNEL-TIMING-EXCLUSIVE", "a scoped kernel timing owns its events exclusively", ScopedKernelTimingIsExclusiveToItsScope, "c9c6bbb063", 20},
-        {"PROP-MHA-OWNS-BUFFERS-EXCLUSIVELY", "MultiHeadAttention does not share its device buffers", MultiHeadAttentionOwnsItsDeviceBuffersExclusively, "79bc8cf7fb", 20},
-        {"PROP-POSENC-FUSED-OWNS-HANDLES",
-         "PositionalEncoding and FusedMatmulBiasAct keep their handles exclusive",
-         PositionalEncodingAndFusedMatmulOwnTheirHandlesExclusively,
-         "8966b2a067",
-         20},
+        {"PROP-FUSED-MATMUL-OWNS-HANDLES", "FusedMatmulBiasAct keeps its handles exclusive", FusedMatmulBiasActOwnsItsHandlesExclusively, "8966b2a067", 20},
         {"PROP-PINNED-COPY-SPAN-BOUNDS", "pinned copy helpers refuse a span outside the buffer", PinnedCopyHelpersRefuseOutOfRangeSpans, "79c6bc469a", 20},
         {"PROP-CONV-KERNEL-SIZE-GUARD", "convolution refuses an even or non-positive kernel size", ConvolutionRefusesAnEvenOrNonPositiveKernelSize, "da764aedb9", 12},
         {"PROP-SPMV-NEGATIVE-EXTENT", "SpMV refuses a negative extent instead of widening it", SpmvRefusesANegativeExtent, "98badc00f9", 20},
@@ -19005,7 +18765,6 @@ namespace {
         {"PROP-SCHED-KV-LAYERS-FROM-CONFIG", "the scheduler sizes the KV cache from its configured layers", SchedulerSizesTheKvCacheFromItsConfiguredLayerCount, "b3b80449", 6},
         {"PROP-MATMUL-ASYNC-HONOURS-STREAM", "matmul_async queues on the stream it is given", MatmulAsyncQueuesOnTheStreamItIsGiven, "65d60d0c0a", 3},
         {"PROP-SCOPED-TIMER-ERROR-CONTEXT", "ScopedTimer names the error that stopped it", ScopedTimerReportsTheFailureThatStoppedIt, "a7b8c48a6d", 10},
-        {"PROP-POSENC-ENCODING-ALLOC-REPORTED", "a failed encoding allocation surfaces from the constructor", PositionalEncodingReportsAFailedEncodingAllocation, "9f4201afe5", 10},
         {"PROP-MEMERR-CALLBACK-REENTERS", "a memory-error callback may unregister itself", MemoryErrorCallbackMayUnregisterItself, "402b4dbbb3", 1},
         {"PROP-KERNELPROF-CALLBACK-REENTERS", "a kernel profiler callback may read back from the profiler", KernelProfilerCallbackMayCallBackIntoTheProfiler, "f7c5916ef3", 1},
         {"PROP-PROFILER-STOP-TIMER-NO-DEADLOCK", "stopping a profiler timer does not deadlock on its own mutex", ProfilerStopTimerDoesNotDeadlock, "a663926782", 1},
@@ -19061,7 +18820,6 @@ namespace {
          FusedMatmulBiasEntriesRefuseAnOverflowingElementCount,
          "fcf3aa54d7a6",
          10},
-        {"PROP-POSENC-OVERFLOW", "PositionalEncoding refuses an overflowing element count", PositionalEncodingRefusesAnOverflowingElementCount, "87ee22c2269d", 6},
         {"PROP-SYNCBN-INFERENCE-OVERFLOW",
          "forward_inference refuses an overflowing element count",
          SyncBatchNormForwardInferenceRefusesAnOverflowingElementCount,
@@ -19084,7 +18842,6 @@ namespace {
         {"PROP-SSSP-REPORTED-STATS", "SSSP reports its real iterations and negative cycles", SsspReportsRealRunStatistics, "30a8cac4c364", 20},
         {"PROP-LINALG-ROW-MAJOR-FACTORS", "QR and Cholesky factor the row-major input", LinalgFactorsUseTheRowMajorInput, "3d8c13113dd8", 10},
         {"PROP-SHARPEN-PRESERVES-BORDER", "sharpenImage leaves the image border unmodified", SharpenPreservesBorderPixels, "96a206b95383", 20},
-        {"PROP-POSENC-ADDS-PER-BATCH-ROW", "PositionalEncoding adds the encoding to every batch row", PositionalEncodingAddsPerBatchRow, "d7070ce00b7e", 20},
         {"PROP-MATMUL-BATCH-STRIDED", "matmul_batch matches the per-slice matmul", MatmulBatchMatchesPerSliceMatmul, "1aee1fffc72b", 10},
         {"PROP-BEAM-SAMPLERS-REJECT-CONFIG", "the samplers refuse impossible configurations", BeamSamplersRejectImpossibleConfigs, "ee93c3bda24a", 20},
         {"PROP-LOSS-REJECTS-BAD-TARGET", "device cross-entropy rejects an out-of-range target", DeviceLossRejectsOutOfRangeTargets, "ecbcf713cd35", 20},
@@ -19165,7 +18922,6 @@ namespace {
         {"PROP-FFT-MAGNITUDE-LAUNCH-FAILURE", "magnitude reports a refused kernel launch", FftMagnitudeReportsLaunchFailure, "ad0f53a129", 20},
         {"PROP-TP-PROFILER-UNAVAILABLE-DEVICE", "available_memory reports an unavailable device as zero", TensorParallelProfilerReportsUnavailableDevice, "326ec13ea8", 10},
         {"PROP-TP-MATMUL-STREAM-FAILURE-REPORTED", "tensor-parallel matmul reports a refused stream create", TensorParallelMatmulReportsStreamFailure, "241bcbdc6c", 6},
-        {"PROP-GRAPH-ALGO-CLOSES-EVERY-CAPTURE", "capture_all closes every capture it opens", GraphAlgoContextClosesEveryCapture, "44daa9bccb", 8},
         {"PROP-EVD-KAPPA-NOT-INVERTED", "the EVD condition number is max/min", EvdConditionNumberIsNotInverted, "6ebb177025", 10},
         {"PROP-BLOCKMGR-INDEPENDENT-POOL-SIZES",
          "the manager keeps its scheduling and allocator block counts apart",

@@ -2,10 +2,8 @@
  * @file tensor_parallel_attention_test.cpp
  * @brief Single-GPU (tp == 1) functional tests for TensorParallelMultiHeadAttention
  *
- * Milestone v2.26: no attention exists on the parallel
- * path — the single-GPU MultiHeadAttention is an incomplete shell
- * (it scales a buffer and returns). This block
- * builds attention on the verified weight-sharded layer conventions. These
+ * Milestone v2.26: this block builds attention on the verified weight-sharded
+ * layer conventions. These
  * tests pin the tp == 1 path (uninitialized NcclContext -> effective tp 1):
  * forward and backward must match a host fp64 multi-head self-attention
  * reference (QKV projections, per-head softmax(QK^T/sqrt(d))V, output
