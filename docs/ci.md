@@ -386,6 +386,13 @@ was `CMake 4.0 or higher is required. You are running version 3.31.6`
 from pip it can configure, so the platform-specific code had to be made to
 compile before that job could be anything but red.
 
+The Windows job configures with `-DNOVA_BUILD_TESTS_AND_BENCHMARKS=OFF`, so it
+builds the library and the `nova` demo but not the tests or benchmarks. Those
+targets rely on POSIX `fork`/`exec`/`waitpid`, GNU ld `--wrap`, GCC's
+`__attribute__((weak))` and sanitizer flags, none of which MSVC supports;
+porting the harness is a separate task. The Linux job still builds and checks
+the full tree.
+
 MSVC has no `<unistd.h>`, `<fcntl.h>`, `<dirent.h>` or `<sys/statfs.h>`, and no
 `/tmp`. Four headers and six tests used them. Each is now either guarded or
 routed through a portable call:

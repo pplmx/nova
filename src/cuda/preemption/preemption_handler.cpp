@@ -29,6 +29,9 @@
 // (CTRL_BREAK_EVENT) and SIGINT (CTRL_C_EVENT); both are installed so that
 // kSignalUserDefined-style "user asked us to stop" arrives the same way.
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <csignal>
 #else

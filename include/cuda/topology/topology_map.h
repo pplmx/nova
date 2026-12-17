@@ -76,11 +76,11 @@ namespace cuda::topology {
     public:
         [[nodiscard]] static TopologyMap detect();
 
-        [[nodiscard]] static std::string probe_nic_type(const std::string& interface);
+        [[nodiscard]] static std::string probe_nic_type(const std::string& iface);
 
-        [[nodiscard]] static uint64_t estimate_bandwidth(const std::string& interface);
+        [[nodiscard]] static uint64_t estimate_bandwidth(const std::string& iface);
 
-        [[nodiscard]] static bool is_rdma_capable(const std::string& interface);
+        [[nodiscard]] static bool is_rdma_capable(const std::string& iface);
 
         [[nodiscard]] static std::vector<NicInfo> enumerate_nics();
     };

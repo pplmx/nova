@@ -231,15 +231,15 @@ namespace cuda::topology {
         return map;
     }
 
-    std::string TopologyDetector::probe_nic_type(const std::string& interface) {
-        if (is_rdma_capable(interface)) {
+    std::string TopologyDetector::probe_nic_type(const std::string& iface) {
+        if (is_rdma_capable(iface)) {
             return "InfiniBand";
         }
         return "Ethernet";
     }
 
-    uint64_t TopologyDetector::estimate_bandwidth(const std::string& interface) {
-        const auto speed_path = "/sys/class/net/" + interface + "/speed";
+    uint64_t TopologyDetector::estimate_bandwidth(const std::string& iface) {
+        const auto speed_path = "/sys/class/net/" + iface + "/speed";
         const auto speed = parse_sysfs_int(read_file(speed_path));
         if (!speed.has_value()) {
             return 0;
@@ -256,8 +256,8 @@ namespace cuda::topology {
         return static_cast<uint64_t>(*speed);
     }
 
-    bool TopologyDetector::is_rdma_capable(const std::string& interface) {
-        const auto rdma_path = "/sys/class/net/" + interface + "/device/infiniband";
+    bool TopologyDetector::is_rdma_capable(const std::string& iface) {
+        const auto rdma_path = "/sys/class/net/" + iface + "/device/infiniband";
         return file_exists(rdma_path);
     }
 

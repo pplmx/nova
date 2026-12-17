@@ -13,9 +13,27 @@
 #include <stdexcept>
 #include <string>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace nova::checkpoint {
 
     namespace fs = std::filesystem;
+
+    namespace {
+#if defined(_WIN32)
+        auto current_process_id() -> long {
+            return static_cast<long>(::_getpid());
+        }
+#else
+        auto current_process_id() -> long {
+            return static_cast<long>(::getpid());
+        }
+#endif
+    }  // namespace
 
     struct FileStorageBackend::Impl {
         std::string base_path;
@@ -44,7 +62,7 @@ namespace nova::checkpoint {
         void atomic_write(const std::string& full_path, const void* data, size_t size) {
             auto now = std::chrono::steady_clock::now();
             auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-            std::string temp_path = full_path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(ns);
+            std::string temp_path = full_path + ".tmp." + std::to_string(current_process_id()) + "." + std::to_string(ns);
             std::ofstream ofs(temp_path, std::ios::binary);
             if (!ofs) {
                 throw std::runtime_error("Failed to open file for writing: " + temp_path);

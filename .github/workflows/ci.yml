@@ -18,12 +18,18 @@ jobs:
             # there deliberately, actions/runner-images#11926), and the 4.1.2
             # visible in those images belongs to the Android SDK rather than
             # to PATH. The step below is what makes this configure.
+            # Windows builds the library and demo only: the test/property harness
+            # uses POSIX fork/exec/waitpid, GNU ld --wrap, __attribute__((weak))
+            # and sanitizer flags that MSVC does not provide. Linux runs the
+            # full tree including tests and benchmarks.
             matrix:
                 include:
                     -   os: ubuntu-24.04
                         compiler: g++
+                        tests: ON
                     -   os: windows-2022
                         compiler: cl
+                        tests: OFF
 
         name: ${{ matrix.os }}
         runs-on: ${{ matrix.os }}
@@ -110,6 +116,7 @@ jobs:
                     -DNOVA_ENABLE_NCCL=OFF
                     -DNOVA_ENABLE_MPI=OFF
                     -DNOVA_WARNINGS_AS_ERRORS=ON
+                    -DNOVA_BUILD_TESTS_AND_BENCHMARKS=${{ matrix.tests }}
 
             -   name: Build
                 run: cmake --build build --parallel
