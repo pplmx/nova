@@ -188,6 +188,12 @@ option(NOVA_USE_LZ4 "Compress checkpoints with lz4 (requires liblz4)" OFF)
 option(NOVA_ENABLE_WARNINGS "Enable compiler warnings for host code" ON)
 option(NOVA_WARNINGS_AS_ERRORS "Treat the enabled warnings as errors" OFF)
 
+if(MSVC)
+    # CUDA 13's CCCL headers reject cl.exe's traditional preprocessor.
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor>)
+    add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
+endif()
+
 if(NOVA_ENABLE_WARNINGS AND (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU"))
     set(NOVA_CXX_WARNING_FLAGS
         -Wall

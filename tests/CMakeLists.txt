@@ -401,6 +401,11 @@ add_executable(reduce_kernels-tests
     device/reduce_kernels_test.cu
     ${CMAKE_SOURCE_DIR}/src/cuda/device/reduce_kernels.cu
 )
+# CUDA 13 defaults to -static-global-template-stub=true in whole-program mode,
+# requiring every __global__ template instantiation to have its definition in
+# the translation unit that launches it. This target splits the test and kernel
+# implementation across two TUs, so use separable compilation like cuda_impl.
+set_target_properties(reduce_kernels-tests PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 target_link_libraries(reduce_kernels-tests
     PRIVATE
     CUDA::cudart
