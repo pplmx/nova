@@ -113,7 +113,9 @@ namespace nova {
                     }
                 };
 
-                auto prefetch = [&](int k0, uint8_t(&bytes_a)[ELEMS_A], uint8_t(&bytes_b)[ELEMS_B]) {
+                using BytesA = uint8_t[ELEMS_A];
+                using BytesB = uint8_t[ELEMS_B];
+                auto prefetch = [&](int k0, BytesA& bytes_a, BytesB& bytes_b) {
                     const int tile_k = (k - k0 < BK) ? (k - k0) : BK;
 #pragma unroll
                     for (int s = 0; s < ELEMS_A; ++s) {
@@ -145,7 +147,7 @@ namespace nova {
                     }
                 };
 
-                auto store_tile = [&](int k0, const uint8_t(&bytes_a)[ELEMS_A], const uint8_t(&bytes_b)[ELEMS_B]) {
+                auto store_tile = [&](int k0, const BytesA& bytes_a, const BytesB& bytes_b) {
                     const int tile_k = (k - k0 < BK) ? (k - k0) : BK;
 #pragma unroll
                     for (int s = 0; s < ELEMS_A; ++s) {
@@ -169,8 +171,8 @@ namespace nova {
                     }
                 };
 
-                uint8_t bytes_a[ELEMS_A];
-                uint8_t bytes_b[ELEMS_B];
+                BytesA bytes_a;
+                BytesB bytes_b;
                 prefetch(0, bytes_a, bytes_b);
                 store_tile(0, bytes_a, bytes_b);
                 __syncthreads();
