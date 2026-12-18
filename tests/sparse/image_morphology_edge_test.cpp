@@ -2,24 +2,7 @@
  * @file image_morphology_edge_test.cpp
  * @brief Contracts for the image filters' extents and channel layout
  *
- * src/cuda/image/morphology.cu provides sharpen, threshold, erode and dilate. Two things
- * were wrong.
- *
- * - Every launcher derived its grid from width and height without checking them, so a
- *   zero extent made one grid dimension zero:
- *
- *       sharpenImage(width=0)          -> CUDA error: invalid configuration argument
- *       sharpenImage(height=0)         -> the same
- *       applyThreshold(width=0)        -> the same
- *       erodeImage(width=0)            -> the same
- *
- *   A zero extent is an ordinary request; all four now return without launching.
- *
- * - The kernels index packed RGB — (y * width + x) * 3 — but the header said only
- *   "width, height" and never stated the element count. Measured: a buffer allocated
- *   as width * height bytes was read up to byte 192 of 64, with cudaGetLastError
- *   reporting success because the overrun fell inside the allocator's padding. A
- *   silent over-read is worse than a crash, so the header now documents the packing.
+ * Image buffers are packed RGB: width * height * 3 elements.
  */
 
 #include <cuda/image/brightness.h>
@@ -80,7 +63,7 @@ namespace image_morphology_edge_test {
 
     }  // namespace
 
-    // Regression: all four threw "invalid configuration argument".
+    // A zero width or height is valid and must return without launching.
     TEST(ImageMorphologyEdgeTest, ZeroExtentsAreNoOps) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -103,10 +86,8 @@ namespace image_morphology_edge_test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // The documented element count is width * height * 3. A uniform image survives
-        // sharpen, threshold, erode and dilate unchanged, so a wrongly-sized buffer is
-        // the only thing that can go wrong here — and the earlier code would have read
-        // past it without saying so.
+        // Uniform image survives all filters unchanged with the documented width*height*3
+        // packing.
         constexpr size_t width = 8, height = 8;
         const uint8_t fill = 100;
 
@@ -120,11 +101,8 @@ namespace image_morphology_edge_test {
         const auto sharpened = output.read();
         ASSERT_EQ(sharpened.size(), width * height * 3);
 
-        // sharpenKernel only writes interior pixels (it skips x or y < 1 and the last
-        // row and column), so the border keeps whatever the output buffer started with.
-        // What must hold is that an interior pixel of a uniform image is unchanged: its
-        // Laplacian is zero. My first version of this case asserted the whole buffer and
-        // failed on the border, which is documented kernel behaviour rather than a defect.
+        // sharpenKernel only writes interior pixels and leaves the border at its seeded
+        // value; check that an interior pixel of a uniform image is unchanged.
         for (size_t y = 1; y + 1 < height; ++y) {
             for (size_t x = 1; x + 1 < width; ++x) {
                 const size_t base = (y * width + x) * 3;
@@ -135,18 +113,13 @@ namespace image_morphology_edge_test {
         }
     }
 
-    // Regression: the border of a sharpened image used to hold uninitialised memory.
+    // The output must be seeded from the input so border pixels are defined.
     TEST(ImageMorphologyEdgeTest, SharpenedBorderHoldsTheOriginalPixels) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // The stencil cannot be evaluated on the first or last row and column, so those
-        // pixels are left as they were. Before the output was seeded from the input they
-        // held whatever the allocation contained: compute-sanitizer --tool initcheck
-        // reported 66 uninitialized accesses when a 64x48 result was copied back to the
-        // host. The existing SharpenOutputInRange case could not see this because
-        // EXPECT_GE on a uint8_t and EXPECT_LE against 255 are both always true.
+        // Stencil skips the first/last row and column; those pixels keep the seeded input.
         constexpr size_t width = 16, height = 12;
         RgbImage input(width, height, 0);
 
@@ -210,10 +183,7 @@ namespace image_morphology_edge_test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // Both are defined in terms of the two primitives: opening is erode-then-dilate,
-        // closing is dilate-then-erode. Checking the composite against the primitives
-        // applied by hand is the only way to tell an implemented composition from a
-        // plausible-looking one.
+        // Opening is erode-then-dilate; closing is dilate-then-erode.
         constexpr size_t width = 10, height = 10;
         const uint8_t fill = 120;
 
@@ -248,8 +218,8 @@ namespace image_morphology_edge_test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // These two call cudaMalloc for an intermediate buffer, so an empty extent used to
-        // reach cudaMalloc(0) before reaching the guarded primitives.
+        // These composites allocate an intermediate buffer; empty extents must not call
+        // cudaMalloc(0).
         (void)cudaGetLastError();
 
         EXPECT_NO_THROW(openingImage(nullptr, nullptr, 0, 8, 3));
@@ -260,23 +230,12 @@ namespace image_morphology_edge_test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     }
 
-    // A case asserting that repeated composites do not leak was written and then removed:
-    // it compared cudaMemGetInfo before and after, and after injecting a deliberate leak
-    // into openingImage it STILL PASSED. The CUDA allocator keeps freed blocks in its pool,
-    // so the free figure does not move for a small per-call leak — the same reason a leak
-    // check of this shape failed in an earlier round on a different module. Measuring this
-    // properly needs a tool that tracks allocations, not a device-wide snapshot, and that
-    // measurement belongs in a dedicated leak-check suite rather than here.
-
-    // Regression: this was the one function in src/cuda/image/ without an empty-extent guard.
+    // Every image entry point must guard empty extents.
     TEST(ImageMorphologyEdgeTest, BrightnessAcceptsEmptyExtents) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // A zero extent produced a zero-sized grid dimension, which CUDA rejects with a
-        // generic "invalid configuration argument" — measured for both width == 0 and
-        // height == 0. Every other image entry point already returned early.
         (void)cudaGetLastError();
 
         EXPECT_NO_THROW(adjustBrightnessContrast(nullptr, nullptr, 0, 8, 1.0f, 0.0f));
@@ -322,8 +281,7 @@ namespace image_morphology_edge_test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // 200 * 3 + 100 overflows a byte if the kernel casts without clamping; the result
-        // must saturate at 255 rather than wrap around.
+        // 200 * 3 + 100 would wrap if cast without clamping; must saturate at 255.
         constexpr size_t width = 1, height = 1;
         const std::vector<uint8_t> input = {200, 200, 200};
 
@@ -369,8 +327,7 @@ namespace image_morphology_edge_test {
         ASSERT_EQ(cudaMemcpy(result.data(), d_output, host.size(), cudaMemcpyDeviceToHost), cudaSuccess);
 
         // The kernel compares with strict greater-than, so a byte exactly at the
-        // threshold becomes 0. That is a legitimate choice for a binarisation threshold;
-        // my first version assumed >= and failed on the two bytes equal to 100.
+        // threshold becomes 0.
         for (size_t i = 0; i < host.size(); ++i) {
             const uint8_t expected = host[i] > 100 ? 255 : 0;
             EXPECT_EQ(result[i], expected) << "byte " << i << " held " << int(host[i]);
