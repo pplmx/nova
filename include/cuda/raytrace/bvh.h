@@ -16,8 +16,7 @@
  * error. Measured: a five-box build with cudaMalloc'd prim_bounds dumped core inside
  * build_bvh, while the same call with std::vector storage returned a tree.
  *
- * The CUDA-stream parameter on each of them is accepted and ignored; this is a host-side
- * builder, and the tests are the only current caller.
+ * These are host-side helpers; the tests are the only current caller.
  */
 
 namespace cuda::raytrace {
@@ -84,29 +83,17 @@ namespace cuda::raytrace {
      * @param max_nodes          Capacity of @p nodes; the tree throws std::overflow_error
      *                           rather than writing past it
      * @param options            Build options
-     * @param stream             Ignored; this is a host-side builder
      * @return Number of nodes the tree occupies
      */
-    size_t build_bvh(const AABB* prim_bounds,
-                     size_t num_prims,
-                     BVHNode* nodes,
-                     uint32_t* prim_indices,
-                     size_t max_nodes,
-                     const BVHBuildOptions& options = BVHBuildOptions {},
-                     cudaStream_t stream = nullptr);
+    size_t build_bvh(const AABB* prim_bounds, size_t num_prims, BVHNode* nodes, uint32_t* prim_indices, size_t max_nodes, const BVHBuildOptions& options = BVHBuildOptions {});
 
     /**
      * @brief Build a BVH over spheres, using each sphere's enclosing box
      *
-     * Same pointer and stream contract as build_bvh().
+     * Same host-pointer contract as build_bvh().
      */
-    size_t build_bvh_spheres(const Sphere* spheres,
-                             size_t num_spheres,
-                             BVHNode* nodes,
-                             uint32_t* prim_indices,
-                             size_t max_nodes,
-                             const BVHBuildOptions& options = BVHBuildOptions {},
-                             cudaStream_t stream = nullptr);
+    size_t build_bvh_spheres(
+        const Sphere* spheres, size_t num_spheres, BVHNode* nodes, uint32_t* prim_indices, size_t max_nodes, const BVHBuildOptions& options = BVHBuildOptions {});
 
     struct BVHStats {
         uint32_t nodes_visited = 0;
@@ -132,26 +119,21 @@ namespace cuda::raytrace {
      * @param num_nodes      Node count returned by build_bvh()
      * @param prim_bounds    Host array of the same boxes passed to build_bvh()
      * @param prim_indices   Host index array produced by build_bvh()
-     * @param compute_normals Ignored; the normal always comes from the primitive's own
-     *                        intersect()
-     * @param stream         Ignored; this is a host-side traversal
      */
-    BVHTraversalResult traverse_bvh(
-        const Ray& ray, const BVHNode* nodes, size_t num_nodes, const AABB* prim_bounds, const uint32_t* prim_indices, bool compute_normals = true, cudaStream_t stream = nullptr);
+    BVHTraversalResult traverse_bvh(const Ray& ray, const BVHNode* nodes, size_t num_nodes, const AABB* prim_bounds, const uint32_t* prim_indices);
 
     /**
      * @brief Find the nearest hit for one ray against a sphere BVH
      *
      * Host pointers, same contract as traverse_bvh().
      */
-    BVHTraversalResult traverse_bvh_spheres(
-        const Ray& ray, const BVHNode* nodes, size_t num_nodes, const Sphere* spheres, const uint32_t* prim_indices, cudaStream_t stream = nullptr);
+    BVHTraversalResult traverse_bvh_spheres(const Ray& ray, const BVHNode* nodes, size_t num_nodes, const Sphere* spheres, const uint32_t* prim_indices);
 
     int get_leaf_prim_count(const BVHNode& node);
 
     uint32_t get_leaf_first_prim_index(const BVHNode& node);
 
-    bool ray_hits_bounds(const Ray& ray, const AABB& bounds);
+    __host__ __device__ bool ray_hits_bounds(const Ray& ray, const AABB& bounds);
 
     size_t bvh_memory_estimate(size_t num_prims);
 

@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 #include <cuda/sparse/matrix.hpp>
 #include <cuda/sparse/krylov.hpp>
-#include <cuda/sparse/sparse_matrix.hpp>
 #include <cuda/memory/buffer.h>
 
 namespace nova::sparse::test {
@@ -11,17 +10,12 @@ namespace nova::sparse::test {
         return std::abs(a - b) < tol;
     }
 
-    TEST(SparseIntegrationTest, CSRToSparseMatrixConversion) {
+    TEST(SparseIntegrationTest, FromHostDataCopiesHostArrays) {
         std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f};
         std::vector<int> row_offsets = {0, 2, 4};
         std::vector<int> col_indices = {0, 1, 1, 2};
 
-        SparseMatrixCSR<float> csr(values, row_offsets, col_indices, 2, 3);
-        EXPECT_EQ(csr.num_rows(), 2);
-        EXPECT_EQ(csr.num_cols(), 3);
-        EXPECT_EQ(csr.nnz(), 4);
-
-        SparseMatrix<float> gpu_matrix = ToSparseMatrix(csr);
+        SparseMatrix<float> gpu_matrix = SparseMatrix<float>::FromHostData(values, row_offsets, col_indices, 2, 3);
 
         EXPECT_EQ(gpu_matrix.rows(), 2);
         EXPECT_EQ(gpu_matrix.cols(), 3);

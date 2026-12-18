@@ -13,9 +13,7 @@ cmake --build build --target graph_algorithms
 ```
 
 The available targets are `neural_net`, `image_processing`, `graph_algorithms`,
-and `distributed_training`. All four have been ported to the current
-`cuda::*` namespaces (the old pre-v2 `nova::*` APIs they referenced no longer
-exist).
+and `distributed_training`, all using the current `cuda::*` namespaces.
 
 ## Neural Network Primitives
 

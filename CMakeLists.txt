@@ -435,20 +435,9 @@ set(ALGO_SOURCES
         ${CUDA_SRC_ALGO}/scan.cu
         ${CUDA_SRC_ALGO}/histogram.cu
         ${CUDA_SRC_ALGO}/conv2d.cu
-        ${CUDA_SRC_ALGO}/parallel_sort.cu
-        ${CUDA_SRC_ALGO}/sort_cooperative.cu
-        ${CUDA_SRC_ALGO}/spmv.cu
-        ${CUDA_SRC_ALGO}/segmented_sort.cu
-        ${CUDA_SRC_ALGO}/sample_sort.cu
         ${CUDA_SRC_ALGO}/sssp.cu
         ${CUDA_SRC_ALGO}/flash_attention.cpp
 )
-
-# sort_cooperative.cu is the one translation unit that includes <cooperative_groups.h>, which
-# pulls in libcu++. In a unity build its include would land in front of other Nova headers in
-# the same batch and turn unqualified std:: into cuda::std (docs/include-order.md), so keep it
-# out of unity batches and compile it on its own.
-set_source_files_properties(${CUDA_SRC_ALGO}/sort_cooperative.cu PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 set(SRC_CUDA_LINALG ${CMAKE_SOURCE_DIR}/src/cuda/linalg)
 set(LINALG_SOURCES
@@ -467,7 +456,7 @@ set(SIGNAL_SOURCES
 
 set(SPARSE_SOURCES
         ${SRC_CUDA_SPARSE}/cusparse_context.cpp
-        ${SRC_CUDA_SPARSE}/sparse_ops.cu
+        ${SRC_CUDA_SPARSE}/spmv.cu
 )
 
 set(SRC_CUDA_PRODUCTION ${CMAKE_SOURCE_DIR}/src/cuda/production)
@@ -622,7 +611,7 @@ set(PERFORMANCE_SOURCES
         ${SRC_CUDA_PERFORMANCE}/profiler.cpp
         ${SRC_CUDA_PERFORMANCE}/autotuner.cpp
         ${SRC_CUDA_PERFORMANCE}/nvblox_metrics.cpp
-        ${SRC_CUDA_PERFORMANCE}/kernel_profiler.cpp
+        ${SRC_CUDA_PERFORMANCE}/occupancy_calculator.cpp
         ${SRC_CUDA_PERFORMANCE}/metric_aggregators.cpp
         ${SRC_CUDA_PERFORMANCE}/fusion/kernel_fusion_analyzer.cpp
         ${SRC_CUDA_PERFORMANCE}/fusion/fusion_profitability.cpp

@@ -105,15 +105,9 @@ namespace cuda::mesh {
             throw cuda::device::CudaException(cudaErrorPeerAccessNotEnabled, __FILE__, __LINE__);
         }
 
-        // In modern CUDA (10.0+), peer access is enabled automatically via
-        // Unified Virtual Addressing (UVA) when both devices are in the same
-        // process and the hardware supports P2P access.
-        // We verify access is possible via cudaDeviceCanAccessPeer (done above)
-        // and track the pair as enabled. The CUDA runtime handles the rest.
-        //
-        // Note: cudaEnablePeerAccess is deprecated in CUDA 12.x and later.
-        // For backward compatibility with older CUDA versions, we use a runtime
-        // check instead of compile-time version check.
+        // Unified Virtual Addressing makes peer device memory addressable after
+        // DeviceMesh confirms cudaDeviceCanAccessPeer support; track the pair so
+        // repeated calls do not redo the capability check.
 
         // Track that this pair has been enabled
         enabled_peer_pairs_.insert(pair);

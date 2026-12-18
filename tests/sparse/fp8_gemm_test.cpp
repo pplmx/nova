@@ -22,9 +22,7 @@
  * The naive kernel is now templated on the element type so each format is decoded by
  * its own conversion operator.
  *
- * The E4M3 path, the three scale factors, and the workspace query were checked and
- * are correct. The blocked kernel and the row/reduce variants are unused dead code,
- * which is noted rather than rewritten.
+ * The E4M3 path, the three scale factors, and the workspace query are covered here.
  */
 
 #include <cuda/quantize/fp8_gemm.hpp>
@@ -307,7 +305,7 @@ namespace nova::quantize::test {
     // alignment boundary: 256 + 256 + 1024 = 1536.
     TEST(Fp8GemmTest, WorkspaceSizeCoversTheThreeBuffersForAUsableShape) {
         // The workspace query takes the same shape the forward pass accepts. The
-        // blocked kernel it refers to is unused, but the query must still answer
+        // workspace query must still answer
         // sensibly for a valid shape.
         const size_t bytes = FP8GEMM::get_workspace_size(16, 16, 16, FP8GEMM::Config(1, 1, 1));
         EXPECT_EQ(bytes, 1536u) << "16x16 FP8 A + 16x16 FP8 B + 16x16 FP32 C, each 256-aligned";

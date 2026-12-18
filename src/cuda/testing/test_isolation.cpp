@@ -1,6 +1,5 @@
 #include "cuda/testing/test_isolation.h"
 #include "cuda/performance/profiler.h"
-#include "cuda/performance/kernel_profiler.h"
 #include "cuda/performance/autotuner.h"
 #include "cuda/performance/nvblox_metrics.h"
 #include "cuda/tools/timeline_visualizer.h"
@@ -104,7 +103,6 @@ namespace cuda::testing {
         struct SingletonRegistrations {
             SingletonRegistrations() {
                 register_singleton_resetter("Profiler", [] { cuda::performance::Profiler::instance().reset(); });
-                register_singleton_resetter("KernelProfiler", [] { cuda::performance::KernelProfiler::instance().reset(); });
                 register_singleton_resetter("AutotuneRegistry", [] { cuda::performance::AutotuneRegistry::instance().clear(); });
                 register_singleton_resetter("NVBloxMetricsCollector", [] { cuda::performance::NVBloxMetricsCollector::instance().reset(); });
                 register_singleton_resetter("BandwidthAnalyzer", [] { cuda::tools::BandwidthAnalyzer::instance().clear(); });

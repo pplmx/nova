@@ -198,7 +198,7 @@ namespace cuda::memory {
         const OwnershipRecord& record = it->second;
 
         // Deallocate from owning device's pool (not necessarily current device)
-        pools_[record.owning_device].deallocate(ptr, record.bytes);
+        pools_[record.owning_device].deallocate(ptr);
 
         // Remove from ownership map to prevent double-deallocation
         ownership_map_.erase(it);

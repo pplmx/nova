@@ -50,10 +50,10 @@ namespace cuda::testing::test {
         EXPECT_TRUE(result.all_safe);
 
         // `EXPECT_GE(result.algorithms_validated, 0u)` on a size_t was always true. The function
-        // registers six probes and increments the counter once per probe it actually ran, so the
-        // count has to be six -- which is what makes "validated" mean something. A version that
+        // registers four probes and increments the counter once per probe it actually ran, so the
+        // count has to be four -- which is what makes "validated" mean something. A version that
         // ran nothing reported 0 and passed the old assertion.
-        EXPECT_EQ(result.algorithms_validated, 6u) << "the validator registers six algorithms";
+        EXPECT_EQ(result.algorithms_validated, 4u) << "the validator registers four algorithms";
         EXPECT_EQ(result.issues_found, 0u) << "a safe run reports no issues";
     }
 
@@ -136,7 +136,7 @@ namespace cuda::testing::test {
         void* ptr = nullptr;
         cudaMalloc(&ptr, 1024);
 
-        auto valid = MemorySafetyValidator::instance().validate_allocation(ptr, 1024);
+        auto valid = MemorySafetyValidator::instance().validate_allocation(ptr);
         EXPECT_TRUE(valid);
 
         NOVA_TIMELINE_SCOPED("memory_test", "memory");

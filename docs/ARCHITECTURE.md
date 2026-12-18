@@ -35,35 +35,35 @@ The namespace root is part of the public API and is kept stable:
 
 ## Module Catalog
 
-| Group          | Module                                           | Role                                                                                                                         |
-| -------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| Core runtime   | `memory`                                         | `Buffer`, `unique_ptr`, memory pools, distributed pools, KV-cache allocation                                                 |
-| Core runtime   | `device`                                         | CUDA error/check contract, `CublasContext`, device reduction kernels                                                         |
-| Core runtime   | `stream`                                         | RAII stream and event wrappers                                                                                               |
-| Core runtime   | `async`                                          | Pinned memory, async copies, stream manager                                                                                  |
-| Core runtime   | `error`                                          | CUDA/cuBLAS error categories, retry, timeout, degradation                                                                    |
-| Core runtime   | `memory_error`                                   | Sticky memory-error handling                                                                                                 |
-| Core runtime   | `logging`                                        | Structured logging (`nova::logging`)                                                                                         |
-| Core runtime   | `observability`                                  | Timeline, bandwidth, occupancy, kernel statistics                                                                            |
-| Core runtime   | `utility`                                        | Small shared header utilities                                                                                                |
-| Algorithms     | `algo`                                           | Reduce, scan, histogram, bitonic/odd-even sort, radix/top-k/binary search, SpMV, SSSP, FlashAttention, conv2d, cuBLAS matmul |
-| Algorithms     | `image`                                          | Brightness, Gaussian blur, Sobel edge, morphology                                                                            |
-| Algorithms     | `fft`, `linalg`, `numeric`, `signal`, `raytrace` | Numerical and signal/image kernels                                                                                           |
-| Learned/domain | `neural`                                         | Layers, tensor-parallel attention/MLP/block, fusion, loss, optimizers, training                                              |
-| Learned/domain | `quantize`                                       | INT8/FP8 quantization, calibration, QAT, quantized GEMM                                                                      |
-| Learned/domain | `graph`                                          | CSR graph, BFS, PageRank                                                                                                     |
-| Learned/domain | `gnn`                                            | Graph sampling, message passing, graph attention                                                                             |
-| Learned/domain | `sparse`                                         | Sparse formats, SpMV, Krylov solvers, preconditioners, reordering                                                            |
-| Learned/domain | `inference`                                      | Block manager, beam search, scheduler, speculative decoding                                                                  |
-| Learned/domain | `pipeline`                                       | Activation buffers, pipeline scheduler and communication                                                                     |
-| Distributed    | `distributed`                                    | All-reduce, all-gather, broadcast, barrier, distributed matmul, sequence parallel                                            |
-| Distributed    | `nccl`                                           | NCCL context, collective wrappers, error and recovery types                                                                  |
-| Distributed    | `mpi`, `mesh`, `multinode`, `topology`, `comm`   | Multi-node, peer topology, communicator error recovery                                                                       |
-| Production     | `production`                                     | Graph executor, L2 persistence, health metrics, priority streams, error injection                                            |
-| Production     | `preemption`, `checkpoint`                       | Preemption handling and checkpoint persistence                                                                               |
-| Tooling        | `performance`                                    | Profilers, roofline/bandwidth analysis, fusion analysis, dashboards                                                          |
-| Tooling        | `benchmark`                                      | Benchmark framework and NVTX annotations                                                                                     |
-| Tooling        | `testing`, `tools`                               | Test isolation/error injection, bank-conflict analyzer, timeline visualizer                                                  |
+| Group          | Module                                           | Role                                                                                            |
+| -------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| Core runtime   | `memory`                                         | `Buffer`, `unique_ptr`, memory pools, distributed pools, KV-cache allocation                    |
+| Core runtime   | `device`                                         | CUDA error/check contract, `CublasContext`, device reduction kernels                            |
+| Core runtime   | `stream`                                         | RAII stream and event wrappers                                                                  |
+| Core runtime   | `async`                                          | Pinned memory, async copies, stream manager                                                     |
+| Core runtime   | `error`                                          | CUDA/cuBLAS error categories, retry, timeout, degradation                                       |
+| Core runtime   | `memory_error`                                   | Sticky memory-error handling                                                                    |
+| Core runtime   | `logging`                                        | Structured logging (`nova::logging`)                                                            |
+| Core runtime   | `observability`                                  | Timeline, bandwidth, occupancy, kernel statistics                                               |
+| Core runtime   | `utility`                                        | Small shared header utilities                                                                   |
+| Algorithms     | `algo`                                           | Reduce, scan, histogram, radix/top-k/binary search, SSSP, FlashAttention, conv2d, cuBLAS matmul |
+| Algorithms     | `image`                                          | Brightness, Gaussian blur, Sobel edge, morphology                                               |
+| Algorithms     | `fft`, `linalg`, `numeric`, `signal`, `raytrace` | Numerical and signal/image kernels                                                              |
+| Learned/domain | `neural`                                         | Layers, tensor-parallel attention/MLP/block, fusion, loss, optimizers, training                 |
+| Learned/domain | `quantize`                                       | INT8/FP8 quantization, calibration, QAT, quantized GEMM                                         |
+| Learned/domain | `graph`                                          | CSR graph, BFS, PageRank                                                                        |
+| Learned/domain | `gnn`                                            | Graph sampling, message passing, graph attention                                                |
+| Learned/domain | `sparse`                                         | Unified CSR SparseMatrix, SpMV, Krylov solvers, preconditioners, reordering                     |
+| Learned/domain | `inference`                                      | Block manager, beam search, scheduler, speculative decoding                                     |
+| Learned/domain | `pipeline`                                       | Activation buffers, pipeline scheduler and communication                                        |
+| Distributed    | `distributed`                                    | All-reduce, all-gather, broadcast, barrier, distributed matmul, sequence parallel               |
+| Distributed    | `nccl`                                           | NCCL context, collective wrappers, error and recovery types                                     |
+| Distributed    | `mpi`, `mesh`, `multinode`, `topology`, `comm`   | Multi-node, peer topology, communicator error recovery                                          |
+| Production     | `production`                                     | Graph executor, L2 persistence, health metrics, priority streams, error injection               |
+| Production     | `preemption`, `checkpoint`                       | Preemption handling and checkpoint persistence                                                  |
+| Tooling        | `performance`                                    | Profiler, occupancy calculator, roofline/bandwidth analysis, fusion analysis, dashboards        |
+| Tooling        | `benchmark`                                      | Benchmark framework and NVTX annotations                                                        |
+| Tooling        | `testing`, `tools`                               | Test isolation/error injection, bank-conflict analyzer, timeline visualizer                     |
 
 ## Dependency Rules
 
@@ -123,6 +123,11 @@ This prints `[]`.
 - Earlier cleanup removed the original matrix-multiplication demo, the deprecated
   single-GPU attention shell, `production/algo_wrapper`, and test-only NVTX wrappers.
   Functional image/parallel/convolution APIs were moved rather than deleted.
+- The legacy sparse format classes and `sparse_ops.hpp` were removed in favor of the
+  unified `nova::sparse::SparseMatrix`; duplicate sort backends, the legacy algo SpMV,
+  the sparse roofline analyzer, and `KernelProfiler` were also removed. Sorting is
+  owned by `sort_ops.h`, profiling by `Profiler`, and occupancy analysis by
+  `OccupancyCalculator`.
 
 ## Error Handling
 

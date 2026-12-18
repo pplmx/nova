@@ -110,7 +110,6 @@ namespace cuda::device {
         }                                                                                                                                     \
     } while (0)
 
-#ifndef CUDA_CHECK
 #define CUDA_CHECK(call)                                                  \
     do {                                                                  \
         cudaError_t err = call;                                           \
@@ -118,7 +117,6 @@ namespace cuda::device {
             throw ::cuda::device::CudaException(err, __FILE__, __LINE__); \
         }                                                                 \
     } while (0)
-#endif
 
 #ifndef CUBLAS_CHECK
 #define CUBLAS_CHECK(call)                                                     \

@@ -90,8 +90,6 @@ def collect_members(include_root: pathlib.Path) -> dict[str, set[str]]:
 def scan(docs_root: pathlib.Path, members: dict[str, set[str]]) -> list[str]:
     problems: list[str] = []
     for page in sorted(docs_root.rglob("*.md")):
-        if "superpowers" in page.parts:
-            continue
         try:
             text = page.read_text(errors="replace")
         except OSError:

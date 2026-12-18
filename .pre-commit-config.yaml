@@ -50,8 +50,8 @@ repos:
         language: system
         entry: clang-format --dry-run --Werror --style=file
         files: \.(cpp|cc|cxx|cu|cuh|h|hpp)$
-        # data/ holds third-party headers (stb_image and friends) kept verbatim;
-        # reformatting them makes the next upstream drop a conflict.
+        # data/ holds test-pattern support files kept verbatim and outside the
+        # library source formatting scope.
         #
         # examples/ IS covered. `make fmt-check` scans SOURCE_DIRS
         # (src include tests benchmark) and so misses it -- that inconsistency is why

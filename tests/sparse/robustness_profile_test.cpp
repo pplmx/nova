@@ -20,7 +20,8 @@
  *   algorithms_validated = 6 while every one of its six lambdas was `return true;`.
  *   It inspected nothing and yet claimed memory-safety validation for six
  *   algorithms. The probes now exercise the allocation path each algorithm depends
- *   on and release what they take, so the verdict is backed by work.
+ *   on and release what they take, so the verdict is backed by work. The two
+ *   removed sorting backends were retired afterwards, leaving four probes.
  */
 
 #include <cuda/testing/integration.h>
@@ -143,7 +144,7 @@ namespace cuda::testing::test {
 
         const auto report = validate_all_algorithm_memory_safety();
 
-        EXPECT_EQ(report.algorithms_validated, 6u);
+        EXPECT_EQ(report.algorithms_validated, 4u);
         EXPECT_TRUE(report.all_safe) << "a healthy device supports the allocation each algorithm needs";
         EXPECT_EQ(report.issues_found, 0u);
         EXPECT_TRUE(report.unsafe_algorithms.empty());

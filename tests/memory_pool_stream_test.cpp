@@ -26,9 +26,9 @@ TEST_F(MemoryPoolStreamTest, StreamIdTrackingInAllocations) {
     EXPECT_TRUE(by_stream.count(0) > 0);
     EXPECT_TRUE(by_stream.count(1) > 0);
 
-    pool.deallocate(ptr1, 256);
-    pool.deallocate(ptr2, 256);
-    pool.deallocate(ptr3, 256);
+    pool.deallocate(ptr1);
+    pool.deallocate(ptr2);
+    pool.deallocate(ptr3);
 }
 
 TEST_F(MemoryPoolStreamTest, GetAllocationsByStreamReturnsCorrectMap) {
@@ -129,12 +129,12 @@ TEST_F(MemoryPoolStreamTest, DeallocateUpdatesStreamTracking) {
     void* ptr1 = pool.allocate(256, 1);
     void* ptr2 = pool.allocate(256, 2);
 
-    pool.deallocate(ptr1, 256);
+    pool.deallocate(ptr1);
 
     auto by_stream = pool.get_allocations_by_stream();
 
     EXPECT_EQ(by_stream.count(1), 0);
     EXPECT_GE(by_stream[2], 256);
 
-    pool.deallocate(ptr2, 256);
+    pool.deallocate(ptr2);
 }

@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 #include <cuda/performance/nvblox_metrics.h>
-#include <cuda/performance/kernel_profiler.h>
 #include <cuda/performance/metric_aggregators.h>
 #include <cuda/performance/fusion/kernel_fusion_analyzer.h>
 #include <cuda/performance/fusion/fusion_profitability.h>
@@ -14,15 +13,9 @@ namespace cuda::performance::test {
 
     class PerformanceToolingIntegrationTest : public ::testing::Test {
     protected:
-        void SetUp() override {
-            NVBloxMetricsCollector::instance().reset();
-            KernelProfiler::instance().reset();
-        }
+        void SetUp() override { NVBloxMetricsCollector::instance().reset(); }
 
-        void TearDown() override {
-            NVBloxMetricsCollector::instance().reset();
-            KernelProfiler::instance().reset();
-        }
+        void TearDown() override { NVBloxMetricsCollector::instance().reset(); }
     };
 
     TEST_F(PerformanceToolingIntegrationTest, MetricsCollectionPipeline) {
@@ -39,16 +32,6 @@ namespace cuda::performance::test {
 
         EXPECT_EQ(collector.total_kernel_count(), 1u);
         EXPECT_EQ(collector.registered_metric_count(), 1u);
-    }
-
-    TEST_F(PerformanceToolingIntegrationTest, KernelProfilerPipeline) {
-        auto& profiler = KernelProfiler::instance();
-        profiler.enable();
-
-        EXPECT_TRUE(profiler.is_enabled());
-
-        profiler.disable();
-        EXPECT_FALSE(profiler.is_enabled());
     }
 
     TEST_F(PerformanceToolingIntegrationTest, FusionAnalysisPipeline) {

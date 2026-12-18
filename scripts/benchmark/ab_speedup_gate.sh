@@ -2,10 +2,8 @@
 #
 # Compare two builds of nova_benchmarks and fail when a claimed speedup is absent.
 #
-# The performance claims in docs/reports/performance.md compare a baseline build
-# with a current build on the same machine, alternating the two so the driver,
-# clocks and other tenants affect both. This script performs that comparison for
-# the benchmarks the report names.
+# Compare a baseline build with a current build on the same machine, alternating
+# the two so the driver, clocks and other tenants affect both.
 #
 # Thresholds are per benchmark on purpose. The sort improvement is algorithmic
 # (O(n) synchronised launches -> one launch) and is expected to stay above 100x.

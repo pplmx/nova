@@ -13,12 +13,7 @@ namespace cuda::testing {
         return instance;
     }
 
-    bool MemorySafetyValidator::validate_allocation(const void* ptr, size_t size) {
-        // size is not used: cudaPointerGetAttributes carries no length and CUDA has no query for
-        // one. See the warning on the declaration -- a true result means "live device pointer", not
-        // "this range is in bounds".
-        (void)size;
-
+    bool MemorySafetyValidator::validate_allocation(const void* ptr) {
         if (!enabled_) {
             return true;
         }
@@ -41,7 +36,7 @@ namespace cuda::testing {
         return true;
     }
 
-    bool MemorySafetyValidator::validate_access(const void* ptr, size_t size) {
+    bool MemorySafetyValidator::validate_access(const void* ptr) {
         if (!enabled_) {
             return true;
         }
@@ -50,7 +45,7 @@ namespace cuda::testing {
             return false;
         }
 
-        return validate_allocation(ptr, size);
+        return validate_allocation(ptr);
     }
 
     bool MemorySafetyValidator::check_uninitialized(const void* ptr, size_t size) {

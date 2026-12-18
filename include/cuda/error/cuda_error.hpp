@@ -11,7 +11,8 @@
  *
  * Example usage:
  * @code
- * NOVA_CHECK(cudaMalloc(&ptr, size));
+ * nova::error::cuda_error_guard guard("cudaMalloc", -1, nullptr, __FILE__, __LINE__);
+ * guard.check(cudaMalloc(&ptr, size));
  * @endcode
  *
  * @note Include this header to enable enhanced CUDA error reporting
@@ -154,7 +155,8 @@ namespace nova::error {
      * Example catch block:
      * @code
      * try {
-     *     NOVA_CHECK(cudaMalloc(&ptr, size));
+     *     nova::error::cuda_error_guard guard("cudaMalloc", -1, nullptr, __FILE__, __LINE__);
+     *     guard.check(cudaMalloc(&ptr, size));
      * } catch (const cuda_exception& e) {
      *     std::cerr << e.info().message() << "\n";
      *     std::cerr << "Hint: " << e.info().recovery_hint() << "\n";
@@ -245,60 +247,5 @@ namespace nova::error {
         cuda_error_info info_;
         bool ok_ {true};
     };
-
-/**
- * @brief Check a CUDA call and throw on error
- * @param call CUDA API call to check
- *
- * Example:
- * @code
- * NOVA_CHECK(cudaMalloc(&ptr, size));
- * NOVA_CHECK(cudaMemcpy(dst, src, size, cudaMemcpyDeviceToDevice));
- * @endcode
- *
- * @note This is the recommended way to check CUDA errors in Nova
- *
- * @def NOVA_CHECK
- * @ingroup error
- */
-#define NOVA_CHECK(call)                                                                       \
-    do {                                                                                       \
-        static_assert(sizeof(#call) > 0, "NOVA_CHECK requires a CUDA call");                   \
-        nova::error::cuda_error_guard nova_err_guard {#call, -1, nullptr, __FILE__, __LINE__}; \
-        nova_err_guard.check(call);                                                            \
-    } while (0)
-
-/**
- * @brief Check a CUDA call with explicit stream context
- * @param call CUDA API call to check
- * @param stream CUDA stream pointer
- *
- * Use this when operating on a specific stream to include stream
- * context in error messages.
- *
- * @def NOVA_CHECK_WITH_STREAM
- * @ingroup error
- */
-#define NOVA_CHECK_WITH_STREAM(call, stream)                                                  \
-    do {                                                                                      \
-        nova::error::cuda_error_guard nova_err_guard {#call, -1, stream, __FILE__, __LINE__}; \
-        nova_err_guard.check(call);                                                           \
-    } while (0)
-
-/**
- * @brief Alias for NOVA_CHECK for backward compatibility
- * @param call CUDA API call to check
- * @def CUDA_CHECK
- * @ingroup error
- * @note cuda/device/error.h also defines CUDA_CHECK (guarded by #ifndef) when only
- *       that header is included. Both definitions are useful, and when both headers
- *       are in one translation unit the compiler warns about the macro redefinition
- *       under -Werror. Undefine first so this header's alias is the active one and
- *       the diagnostic is not emitted.
- */
-#ifdef CUDA_CHECK
-#undef CUDA_CHECK
-#endif
-#define CUDA_CHECK(call) NOVA_CHECK(call)
 
 }  // namespace nova::error

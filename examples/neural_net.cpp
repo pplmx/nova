@@ -1,8 +1,7 @@
 /**
  * @file neural_net.cpp
  * @brief Neural network primitives example: fused matmul+bias+ReLU, LayerNorm,
- *        and per-row softmax over the current cuda:: API. The pre-v2 nova::*
- *        API this example used no longer exists.
+ *        and per-row softmax using the cuda:: API.
  * @example
  *
  * Compile:
@@ -134,14 +133,11 @@ int main(int argc, char** argv) {
     weight.copy_from(h_weight.data(), h_weight.size());
     bias.fill(0.0f);
 
-    // 1+2. Fused matmul + bias + ReLU (the v2.13 fusion layer; the removed
-    //      matmul_bias primitive folded into it).
+    // Matmul + bias + ReLU.
     printf("Running fused matmul + bias + ReLU...\n");
     cuda::neural::fusion::FusedMatmulBiasAct fused(cuda::neural::fusion::MatmulBiasActConfig {/*handle=*/nullptr,
                                                                                               cuda::neural::fusion::ActivationType::ReLU,
-                                                                                              /*relu_threshold=*/0.0f,
-                                                                                              /*use_cuda_fusion=*/true,
-                                                                                              /*max_workspace_bytes=*/1 << 20});
+                                                                                              /*relu_threshold=*/0.0f});
     fused.forward(input.data(), weight.data(), bias.data(), output.data(), N, M, K);
 
     // 3. LayerNorm over the hidden dim (identity affine gamma=1/beta=0).

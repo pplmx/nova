@@ -83,7 +83,7 @@ namespace nova {
              * @throws std::invalid_argument if a pointer is null
              * @throws std::out_of_range if the graph references a column outside the nodes
              */
-            void forward(const sparse::SparseMatrixCSR<float>& graph, const float* node_features, float* output);
+            void forward(const Graph& graph, const float* node_features, float* output);
 
             /**
              * @brief Set attention weight parameters
@@ -117,7 +117,7 @@ namespace nova {
             return std::tanh(dot_product / std::sqrt(static_cast<float>(in_features_)));
         }
 
-        inline void GraphAttention::forward(const sparse::SparseMatrixCSR<float>& graph, const float* node_features, float* output) {
+        inline void GraphAttention::forward(const Graph& graph, const float* node_features, float* output) {
             if (node_features == nullptr || output == nullptr) {
                 throw std::invalid_argument("GraphAttention::forward: node_features and output must not be null");
             }

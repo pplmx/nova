@@ -4,7 +4,7 @@
  *
  * include/cuda/sparse/cusparse_context.hpp claimed "Thread-safe handle management". It is
  * not: CusparseContext::get() returns one object for the whole process, and set_stream()
- * writes stream_ and calls cusparseSetStream on that shared handle with no lock. sparse_ops.cu
+ * writes stream_ and calls cusparseSetStream on that shared handle with no lock. spmv.cu
  * calls set_stream() before every SpMV, so two threads running SpMV concurrently race — one
  * can issue its operation on the other's stream.
  *

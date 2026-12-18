@@ -2,10 +2,9 @@
 #
 # Compare two builds of nova_benchmarks for the follow-up hot-path claims.
 #
-# docs/reports/hot_paths.md compares the pre-optimization tree with the current
-# one on the same machine, alternating the two binaries so driver/clocks/tenant
-# changes move both. This script performs that comparison for the benchmark
-# cases the report names.
+# Compare the pre-optimization tree with the current one on the same machine,
+# alternating the two binaries so driver/clocks/tenant changes move both. This
+# script performs that comparison for the benchmark cases named below.
 #
 # Usage:
 #   scripts/benchmark/ab_hot_paths_gate.sh <baseline-bin> <current-bin>

@@ -1,9 +1,7 @@
 /**
  * @file image_processing.cpp
- * @brief Image processing example: Sobel edge, Gaussian blur, morphology
- *        dilation — ported to the current cuda::image APIs. The
- *        the nova::image::* API and PGMImage/load_pgm/save_pgm this example
- *        used no longer exist).
+ * @brief Image processing example: Sobel edge, Gaussian blur, and morphology
+ *        dilation using the cuda::image APIs.
  * @example
  *
  * Compile (part of the example targets):

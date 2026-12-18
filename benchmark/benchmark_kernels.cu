@@ -14,7 +14,6 @@
 
 #include "cuda/benchmark/benchmark.h"
 #include "cuda/benchmark/nvtx.h"
-#include "cuda/algo/spmv.h"
 #include "cuda/algo/reduce.h"
 #include "cuda/fft/fft.h"
 #include "cuda/graph/bfs.h"
@@ -28,7 +27,7 @@
 #include "cuda/quantize/fp8_gemm.hpp"
 #include "cuda/sparse/matrix.hpp"
 #include "cuda/algo/scan.h"
-#include "cuda/algo/parallel_sort.h"
+#include "cuda/algo/sort_ops.h"
 
 namespace {
 
@@ -91,33 +90,6 @@ namespace {
         }
         csr.row_offsets[static_cast<size_t>(rows)] = static_cast<int>(csr.values.size());
         return csr;
-    }
-
-    struct CscHost {
-        std::vector<float> values;
-        std::vector<int> col_offsets;
-        std::vector<int> row_indices;
-    };
-
-    CscHost make_csc(int rows, int cols, int nnz_per_col, unsigned seed) {
-        CscHost csc;
-        csc.values.reserve(static_cast<size_t>(cols) * nnz_per_col);
-        csc.row_indices.reserve(static_cast<size_t>(cols) * nnz_per_col);
-        csc.col_offsets.resize(static_cast<size_t>(cols) + 1);
-
-        std::mt19937 rng(seed);
-        std::uniform_int_distribution<int> row_dist(0, rows - 1);
-        std::uniform_real_distribution<float> value_dist(-1.0f, 1.0f);
-
-        for (int col = 0; col < cols; ++col) {
-            csc.col_offsets[static_cast<size_t>(col)] = static_cast<int>(csc.values.size());
-            for (int k = 0; k < nnz_per_col; ++k) {
-                csc.row_indices.push_back(row_dist(rng));
-                csc.values.push_back(value_dist(rng));
-            }
-        }
-        csc.col_offsets[static_cast<size_t>(cols)] = static_cast<int>(csc.values.size());
-        return csc;
     }
 
     std::unique_ptr<cuda::graph::CSRGraph> make_bench_graph(int vertices, int degree) {
@@ -253,92 +225,6 @@ static void BM_AlgoReduceOptimized(benchmark::State& state) {
     state.SetItemsProcessed(int64_t(n * state.iterations()));
 
     free_device(d_data);
-}
-
-static void BM_AlgoSpmvCsr(benchmark::State& state) {
-    const int rows = static_cast<int>(state.range(0));
-    const int cols = rows;
-    constexpr int kNonzerosPerRow = 8;
-    const CsrHost csr = make_csr(rows, cols, kNonzerosPerRow, 20261215u);
-    const int nnz = static_cast<int>(csr.values.size());
-
-    float* d_values = nullptr;
-    int* d_row_offsets = nullptr;
-    int* d_col_indices = nullptr;
-    float* d_x = nullptr;
-    float* d_y = nullptr;
-    cudaMalloc(&d_values, csr.values.size() * sizeof(float));
-    cudaMalloc(&d_row_offsets, csr.row_offsets.size() * sizeof(int));
-    cudaMalloc(&d_col_indices, csr.col_indices.size() * sizeof(int));
-    cudaMalloc(&d_x, static_cast<size_t>(cols) * sizeof(float));
-    cudaMalloc(&d_y, static_cast<size_t>(rows) * sizeof(float));
-
-    std::vector<float> h_x(static_cast<size_t>(cols), 1.0f);
-    cudaMemcpy(d_values, csr.values.data(), csr.values.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_row_offsets, csr.row_offsets.data(), csr.row_offsets.size() * sizeof(int), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_col_indices, csr.col_indices.data(), csr.col_indices.size() * sizeof(int), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaDeviceSynchronize();
-
-    for (auto _ : state) {
-        NOVA_NVTX_SCOPED_RANGE("spmv_csr");
-        cuda::algo::spmv::multiply_csr(d_values, d_row_offsets, d_col_indices, d_x, d_y, rows);
-        cudaDeviceSynchronize();
-    }
-
-    state.SetBytesProcessed(static_cast<int64_t>(csr.values.size() * sizeof(float) + csr.col_indices.size() * sizeof(int) + csr.row_offsets.size() * sizeof(int)
-                                                 + cols * sizeof(float) + rows * sizeof(float))
-                            * state.iterations());
-    state.SetItemsProcessed(static_cast<int64_t>(nnz) * state.iterations());
-
-    cudaFree(d_values);
-    cudaFree(d_row_offsets);
-    cudaFree(d_col_indices);
-    cudaFree(d_x);
-    cudaFree(d_y);
-}
-
-static void BM_AlgoSpmvCsc(benchmark::State& state) {
-    const int rows = static_cast<int>(state.range(0));
-    const int cols = rows;
-    constexpr int kNonzerosPerCol = 8;
-    const CscHost csc = make_csc(rows, cols, kNonzerosPerCol, 20261216u);
-    const int nnz = static_cast<int>(csc.values.size());
-
-    float* d_values = nullptr;
-    int* d_col_offsets = nullptr;
-    int* d_row_indices = nullptr;
-    float* d_x = nullptr;
-    float* d_y = nullptr;
-    cudaMalloc(&d_values, csc.values.size() * sizeof(float));
-    cudaMalloc(&d_col_offsets, csc.col_offsets.size() * sizeof(int));
-    cudaMalloc(&d_row_indices, csc.row_indices.size() * sizeof(int));
-    cudaMalloc(&d_x, static_cast<size_t>(cols) * sizeof(float));
-    cudaMalloc(&d_y, static_cast<size_t>(rows) * sizeof(float));
-
-    std::vector<float> h_x(static_cast<size_t>(cols), 1.0f);
-    cudaMemcpy(d_values, csc.values.data(), csc.values.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_col_offsets, csc.col_offsets.data(), csc.col_offsets.size() * sizeof(int), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_row_indices, csc.row_indices.data(), csc.row_indices.size() * sizeof(int), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
-    cudaDeviceSynchronize();
-
-    for (auto _ : state) {
-        NOVA_NVTX_SCOPED_RANGE("spmv_csc");
-        cuda::algo::spmv::multiply_csc(d_values, d_col_offsets, d_row_indices, d_x, d_y, rows, cols);
-        cudaDeviceSynchronize();
-    }
-
-    state.SetBytesProcessed(static_cast<int64_t>(csc.values.size() * sizeof(float) + csc.row_indices.size() * sizeof(int) + csc.col_offsets.size() * sizeof(int)
-                                                 + cols * sizeof(float) + rows * sizeof(float))
-                            * state.iterations());
-    state.SetItemsProcessed(static_cast<int64_t>(nnz) * state.iterations());
-
-    cudaFree(d_values);
-    cudaFree(d_col_offsets);
-    cudaFree(d_row_indices);
-    cudaFree(d_x);
-    cudaFree(d_y);
 }
 
 static void BM_SparseSpmv(benchmark::State& state) {
@@ -878,45 +764,22 @@ static void BM_AlgoScanExclusive(benchmark::State& state) {
     state.SetItemsProcessed(int64_t(n * state.iterations()));
 }
 
-static void BM_SortOddEven(benchmark::State& state) {
+static void BM_RadixSort(benchmark::State& state) {
     const size_t n = state.range(0);
 
-    cuda::memory::Buffer<float> input(n);
-    cuda::memory::Buffer<float> output(n);
-
+    cuda::memory::Buffer<float> data(n);
     std::vector<float> h_data(n);
     std::iota(h_data.begin(), h_data.end(), 0.0f);
     std::random_device rd;
     std::mt19937 g(rd());
     std::shuffle(h_data.begin(), h_data.end(), g);
-    input.copy_from(h_data.data(), n);
 
     for (auto _ : state) {
-        NOVA_NVTX_SCOPED_RANGE("sort_odd_even");
-        cuda::algo::oddEvenSort(input, output, n);
-    }
-    cudaDeviceSynchronize();
-
-    state.SetBytesProcessed(int64_t(n * sizeof(float) * state.iterations()));
-    state.SetItemsProcessed(int64_t(n * state.iterations()));
-}
-
-static void BM_SortBitonic(benchmark::State& state) {
-    const size_t n = state.range(0);
-
-    cuda::memory::Buffer<float> input(n);
-    cuda::memory::Buffer<float> output(n);
-
-    std::vector<float> h_data(n);
-    std::iota(h_data.begin(), h_data.end(), 0.0f);
-    std::random_device rd;
-    std::mt19937 g(rd());
-    std::shuffle(h_data.begin(), h_data.end(), g);
-    input.copy_from(h_data.data(), n);
-
-    for (auto _ : state) {
-        NOVA_NVTX_SCOPED_RANGE("sort_bitonic");
-        cuda::algo::bitonicSort(input, output, n);
+        state.PauseTiming();
+        data.copy_from(h_data.data(), n);
+        state.ResumeTiming();
+        NOVA_NVTX_SCOPED_RANGE("sort_radix");
+        cuda::algo::radix_sort_keys(data.data(), n, cuda::algo::Order::Ascending);
     }
     cudaDeviceSynchronize();
 
@@ -932,8 +795,6 @@ BENCHMARK(BM_AlgoReduceSum)->RangeMultiplier(2)->Ranges({{1 << 16, 1 << 24}})->U
 BENCHMARK(BM_AlgoReduceMax)->RangeMultiplier(2)->Ranges({{1 << 16, 1 << 24}})->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_AlgoReduceOptimized)->RangeMultiplier(2)->Ranges({{1 << 16, 1 << 24}})->Unit(benchmark::kMicrosecond);
 
-BENCHMARK(BM_AlgoSpmvCsr)->Args({1 << 18})->Args({1 << 20})->Args({1 << 22})->Unit(benchmark::kMicrosecond);
-BENCHMARK(BM_AlgoSpmvCsc)->Args({1 << 18})->Args({1 << 20})->Args({1 << 22})->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_SparseSpmv)->Args({1 << 18})->Args({1 << 20})->Args({1 << 22})->Unit(benchmark::kMicrosecond);
 
 BENCHMARK(BM_Fp8GemmForward)->Args({64})->Args({128})->Args({256})->Args({512})->Unit(benchmark::kMicrosecond);
@@ -958,7 +819,6 @@ BENCHMARK(BM_NeuralMatmulBatch)->Args({1})->Args({8})->Args({32})->Args({128})->
 BENCHMARK(BM_FFTForward)->RangeMultiplier(2)->Ranges({{1 << 10, 1 << 20}})->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_FFTInverse)->RangeMultiplier(2)->Ranges({{1 << 10, 1 << 20}})->Unit(benchmark::kMicrosecond);
 
-BENCHMARK(BM_SortOddEven)->RangeMultiplier(2)->Ranges({{1 << 10, 1 << 16}})->Unit(benchmark::kMicrosecond);
-BENCHMARK(BM_SortBitonic)->RangeMultiplier(2)->Ranges({{1 << 10, 1 << 16}})->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_RadixSort)->RangeMultiplier(2)->Ranges({{1 << 10, 1 << 16}})->Unit(benchmark::kMicrosecond);
 
 BENCHMARK_MAIN();

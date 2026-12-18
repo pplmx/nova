@@ -76,11 +76,10 @@ namespace cuda::performance::bandwidth {
         /// list, and all three classify as Unknown.
         ///
         /// The Unknown band is defensible -- a point within 10% of the ridge genuinely sits on the
-        /// boundary, and the sibling RooflineAnalyzer::classify() in cuda/sparse/roofline.hpp uses
-        /// the same 0.9/1.1 band for its BALANCED answer. What is not defensible is a caller
-        /// reading one accessor and the other and getting two answers for one kernel with nothing
-        /// in the interface saying why. Use the lists for a partition and classify_point() for a
-        /// confidence-weighted single answer, and do not compare them across the band.
+        /// boundary. What is not defensible is a caller reading one accessor and the other and
+        /// getting two answers for one kernel with nothing in the interface saying why. Use the
+        /// lists for a partition and classify_point() for a confidence-weighted single answer, and
+        /// do not compare them across the band.
         enum class BoundType { Memory, Compute, Unknown };
         [[nodiscard]] BoundType classify_point(double arithmetic_intensity) const;
 

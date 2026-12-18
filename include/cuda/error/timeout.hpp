@@ -133,16 +133,10 @@ namespace nova::error {
     /**
      * @brief Create a timeout error code
      * @param code Timeout error code
-     * @param operation Operation name (unused, for future extension)
-     * @param duration Timeout duration (unused, for future extension)
-     * @param device_id Device ID (unused, for future extension)
      * @return std::error_code for the timeout error
      * @ingroup timeout
      */
-    inline std::error_code make_timeout_error(timeout_error_code code, std::string_view operation = {}, std::chrono::milliseconds duration = {}, int device_id = -1) {
-        (void)operation;
-        (void)duration;
-        (void)device_id;
+    inline std::error_code make_timeout_error(timeout_error_code code) {
         return std::error_code(static_cast<int>(code), timeout_category());
     }
 

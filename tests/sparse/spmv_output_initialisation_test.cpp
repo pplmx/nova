@@ -2,7 +2,7 @@
  * @file spmv_output_initialisation_test.cpp
  * @brief Contracts for the SpMV output buffer's initial contents
  *
- * src/cuda/sparse/sparse_ops.cu calls cuSPARSE's SpMV with beta = 0, which means "y is
+ * src/cuda/sparse/spmv.cu calls cuSPARSE's SpMV with beta = 0, which means "y is
  * overwritten, its incoming contents do not matter". cuSPARSE does not honour that
  * literally: for small matrices it selects a vector_scalar_multiply fast path that
  * LOADS y before scaling by beta. Passing an uninitialised buffer therefore hands the

@@ -334,16 +334,10 @@ TEST_F(MemoryPoolTest, AllocateFromPool) {
     EXPECT_NE(ptr1, ptr2);
 }
 
-// Regression: deallocate() subtracted the CALLER'S byte count from the block's bump offset
-// without recording what allocate() had handed out. Releasing a 100-byte pointer as 200 bytes
-// underflowed size_t -- total_allocated became 18446744073709551516 -- and because
-// find_block_for_size() computes (block.size - block.offset), the wrapped offset read as
-// thousands of free bytes. The next allocate() then returned a pointer BEFORE the block start,
-// outside the cudaMalloc'd region.
-//
-// A caller confusing element count with byte count, or releasing twice with a different size,
-// is exactly the mistake this must survive.
-TEST_F(MemoryPoolTest, DeallocateUsesTheSizeThatWasAllocatedNotTheSizeReported) {
+// Regression: deallocate() now takes only the pointer and releases the size recorded by
+// allocate(). Accounting must return to zero and the fully released block must serve the next
+// request from its beginning.
+TEST_F(MemoryPoolTest, DeallocateRestoresAccountingAndReusesTheBlock) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
     config.max_blocks = 1;
@@ -355,36 +349,17 @@ TEST_F(MemoryPoolTest, DeallocateUsesTheSizeThatWasAllocatedNotTheSizeReported) 
     EXPECT_EQ(pool.total_allocated(), 100u);
     EXPECT_EQ(pool.num_allocations(), 1u);
 
-    // Overstated release size.
-    pool.deallocate(first, 200);
+    pool.deallocate(first);
 
-    EXPECT_EQ(pool.total_allocated(), 0u) << "accounting must return to zero, not wrap";
+    EXPECT_EQ(pool.total_allocated(), 0u) << "accounting must return to zero";
     EXPECT_EQ(pool.total_available(), 4096u) << "the whole block is free again";
     EXPECT_EQ(pool.num_allocations(), 0u);
 
-    // And the block must still be usable from its start, not from a wrapped offset.
     void* second = pool.allocate(4000);
     ASSERT_NE(second, nullptr);
     EXPECT_EQ(second, first) << "a fully released block must serve the next request from its beginning";
-    pool.deallocate(second, 4000);
+    pool.deallocate(second);
     EXPECT_EQ(pool.total_allocated(), 0u);
-}
-
-// The other direction: reporting less than was allocated must not leave the block believing it
-// has space it already gave away.
-TEST_F(MemoryPoolTest, DeallocateToleratesAnUnderstatedSize) {
-    cuda::memory::MemoryPool::Config config;
-    config.block_size = 4096;
-    config.max_blocks = 1;
-    config.preallocate = false;
-    cuda::memory::MemoryPool pool(config);
-
-    void* p = pool.allocate(1000);
-    ASSERT_NE(p, nullptr);
-    pool.deallocate(p, 10);  // caller under-reports
-
-    EXPECT_EQ(pool.total_allocated(), 0u) << "the allocation is gone regardless of the reported size";
-    EXPECT_EQ(pool.total_available(), 4096u);
 }
 
 TEST_F(MemoryPoolTest, DeallocateReturnsMemory) {
@@ -399,7 +374,7 @@ TEST_F(MemoryPoolTest, DeallocateReturnsMemory) {
     void* ptr = pool.allocate(100);
     const size_t available_before = pool.total_available();
 
-    pool.deallocate(ptr, 100);
+    pool.deallocate(ptr);
 
     EXPECT_EQ(pool.total_allocated(), 0);
     // The case is named DeallocateReturnsMemory, so the memory coming back is the thing
@@ -417,7 +392,7 @@ TEST_F(MemoryPoolTest, FirstFitAllocation) {
     cuda::memory::MemoryPool pool(config);
 
     void* ptr1 = pool.allocate(1000);
-    pool.deallocate(ptr1, 1000);
+    pool.deallocate(ptr1);
 
     void* ptr2 = pool.allocate(500);
     EXPECT_NE(ptr2, nullptr);
@@ -482,7 +457,7 @@ TEST_F(MemoryPoolTest, DeallocateNullptr) {
     cuda::memory::MemoryPool pool(config);
     size_t allocated_before = pool.total_allocated();
 
-    pool.deallocate(nullptr, 100);
+    pool.deallocate(nullptr);
 
     EXPECT_EQ(pool.total_allocated(), allocated_before);
 }
@@ -551,7 +526,7 @@ TEST_F(MemoryPoolTest, NumAllocations) {
     EXPECT_EQ(pool.num_allocations(), 2);
 
     void* ptr = pool.allocate(300);
-    pool.deallocate(ptr, 300);
+    pool.deallocate(ptr);
     EXPECT_EQ(pool.num_allocations(), 2);
 }
 
@@ -572,7 +547,7 @@ TEST_F(MemoryPoolTest, MultipleAllocationsSameBlock) {
     EXPECT_EQ(pool.num_allocations(), 10);
 
     for (auto* ptr : ptrs) {
-        pool.deallocate(ptr, 50);
+        pool.deallocate(ptr);
     }
 
     EXPECT_EQ(pool.num_allocations(), 0);
@@ -738,7 +713,7 @@ TEST_F(ScopedMemoryPoolTest, AllocateTypedWithDataVerification) {
     CUDA_CHECK(cudaMemcpy(h_output.data(), ptr, N * sizeof(int), cudaMemcpyDeviceToHost));
     EXPECT_EQ(h_output, h_input);
 
-    scoped.deallocate<int>(ptr, N);
+    scoped.deallocate<int>(ptr);
 }
 
 TEST_F(ScopedMemoryPoolTest, AllocateVoidWithDataVerification) {
@@ -759,7 +734,7 @@ TEST_F(ScopedMemoryPoolTest, AllocateVoidWithDataVerification) {
     CUDA_CHECK(cudaMemcpy(h_output.data(), ptr, N * sizeof(int), cudaMemcpyDeviceToHost));
     EXPECT_EQ(h_output, h_input);
 
-    scoped.deallocate(ptr, N);
+    scoped.deallocate(ptr);
 }
 
 TEST_F(ScopedMemoryPoolTest, AllocateAndReallocate) {
@@ -782,8 +757,8 @@ TEST_F(ScopedMemoryPoolTest, AllocateAndReallocate) {
     std::vector<int> h_data2(N, 88);
     CUDA_CHECK(cudaMemcpy(ptr2, h_data2.data(), N * sizeof(int), cudaMemcpyHostToDevice));
 
-    scoped.deallocate<int>(ptr1, N);
-    scoped.deallocate<int>(ptr2, N);
+    scoped.deallocate<int>(ptr1);
+    scoped.deallocate<int>(ptr2);
 }
 
 TEST_F(ScopedMemoryPoolTest, MoveConstructor) {
@@ -880,7 +855,7 @@ TEST_F(MemoryPoolStressTest, ManySmallAllocations) {
     EXPECT_EQ(pool.num_allocations(), 100);
 
     for (auto* ptr : ptrs) {
-        pool.deallocate(ptr, 100);
+        pool.deallocate(ptr);
     }
 
     EXPECT_EQ(pool.num_allocations(), 0);
@@ -896,7 +871,7 @@ TEST_F(MemoryPoolStressTest, DeallocateAllowsReallocation) {
     void* ptr1 = pool.allocate(1000);
     ASSERT_NE(ptr1, nullptr);
 
-    pool.deallocate(ptr1, 1000);
+    pool.deallocate(ptr1);
 
     void* ptr2 = pool.allocate(1000);
     ASSERT_NE(ptr2, nullptr);
@@ -904,8 +879,8 @@ TEST_F(MemoryPoolStressTest, DeallocateAllowsReallocation) {
     ptr1 = pool.allocate(1000);
     ASSERT_NE(ptr1, nullptr);
 
-    pool.deallocate(ptr2, 1000);
-    pool.deallocate(ptr1, 1000);
+    pool.deallocate(ptr2);
+    pool.deallocate(ptr1);
 
     EXPECT_EQ(pool.num_allocations(), 0);
 }
@@ -928,8 +903,8 @@ TEST_F(MemoryPoolStressTest, MixedSizeAllocations) {
         ASSERT_NE(ptr, nullptr);
     }
 
-    pool.deallocate(allocs[1].first, allocs[1].second);
-    pool.deallocate(allocs[3].first, allocs[3].second);
+    pool.deallocate(allocs[1].first);
+    pool.deallocate(allocs[3].first);
 
     allocs[1] = {pool.allocate(300), 300};
     allocs[3] = {pool.allocate(150), 150};
@@ -937,7 +912,7 @@ TEST_F(MemoryPoolStressTest, MixedSizeAllocations) {
     EXPECT_GE(pool.num_allocations(), 4);
 
     for (auto& [ptr, size] : allocs) {
-        pool.deallocate(ptr, size);
+        pool.deallocate(ptr);
     }
 
     EXPECT_EQ(pool.num_allocations(), 0);
@@ -1001,15 +976,15 @@ TEST(MemoryPoolReuseTest, ReleasingAnInteriorAllocationDoesNotHandOutLiveMemory)
     ASSERT_NE(a, b);
     ASSERT_NE(b, c);
 
-    pool.deallocate(a, 256);
+    pool.deallocate(a);
     void* d = pool.allocate(256);
     ASSERT_NE(d, nullptr);
     EXPECT_NE(d, b) << "the new allocation landed on a live block";
     EXPECT_NE(d, c) << "the new allocation landed on a live block";
 
-    pool.deallocate(b, 256);
-    pool.deallocate(c, 256);
-    pool.deallocate(d, 256);
+    pool.deallocate(b);
+    pool.deallocate(c);
+    pool.deallocate(d);
 }
 
 // The reuse that IS safe must still happen: a block whose allocations have all been released serves
@@ -1023,12 +998,12 @@ TEST(MemoryPoolReuseTest, AnEmptyBlockIsReusedFromItsBeginning) {
 
     void* first = pool.allocate(256);
     ASSERT_NE(first, nullptr);
-    pool.deallocate(first, 256);
+    pool.deallocate(first);
 
     void* second = pool.allocate(4000);
     ASSERT_NE(second, nullptr);
     EXPECT_EQ(second, first) << "an emptied block must serve the next request from offset zero";
-    pool.deallocate(second, 4000);
+    pool.deallocate(second);
 }
 
 // A request larger than a block cannot be served -- every block is config.block_size bytes -- and it
@@ -1053,7 +1028,7 @@ TEST(MemoryPoolReuseTest, ARequestLargerThanABlockIsRefused) {
     // A request that does fit must still be served.
     void* ok = pool.allocate(4096);
     ASSERT_NE(ok, nullptr);
-    pool.deallocate(ok, 4096);
+    pool.deallocate(ok);
 }
 
 // The shape most callers actually use: allocate, release, allocate the same size again. The
@@ -1069,7 +1044,7 @@ TEST(MemoryPoolReuseTest, AllocateReleaseAllocateReusesTheSameBlock) {
 
     void* first = pool.allocate(256);
     ASSERT_NE(first, nullptr);
-    pool.deallocate(first, 256);
+    pool.deallocate(first);
 
     void* second = pool.allocate(256);
     ASSERT_NE(second, nullptr);
@@ -1081,7 +1056,7 @@ TEST(MemoryPoolReuseTest, AllocateReleaseAllocateReusesTheSameBlock) {
     EXPECT_EQ(metrics.hits, 1u) << "the second request must be served from the pool";
     EXPECT_EQ(pool.num_blocks(), 1u) << "no second block should have been allocated";
 
-    pool.deallocate(second, 256);
+    pool.deallocate(second);
 }
 
 // Releasing the same pointer twice must not corrupt the accounting or let one address be handed out
@@ -1096,8 +1071,8 @@ TEST(MemoryPoolReuseTest, ReleasingTheSamePointerTwiceIsANoOp) {
 
     void* first = pool.allocate(256);
     ASSERT_NE(first, nullptr);
-    pool.deallocate(first, 256);
-    pool.deallocate(first, 256);
+    pool.deallocate(first);
+    pool.deallocate(first);
 
     EXPECT_EQ(pool.total_allocated(), 0u) << "the second release must not drive the count negative";
 
@@ -1107,8 +1082,8 @@ TEST(MemoryPoolReuseTest, ReleasingTheSamePointerTwiceIsANoOp) {
     ASSERT_NE(b, nullptr);
     EXPECT_NE(a, b) << "a double release must not let one address serve two live allocations";
 
-    pool.deallocate(a, 256);
-    pool.deallocate(b, 256);
+    pool.deallocate(a);
+    pool.deallocate(b);
 }
 
 // defragment() frees and reallocates each used block, which moves the memory that every live
@@ -1136,7 +1111,7 @@ TEST(MemoryPoolReuseTest, DefragmentLeavesLiveAllocationsAlone) {
     EXPECT_EQ(probe, 0xAB) << "the data must be unchanged";
     EXPECT_EQ(pool.total_available(), available_before) << "nothing should have been reclaimed while in use";
 
-    pool.deallocate(a, 1000);
+    pool.deallocate(a);
 }
 
 // A move transfers the blocks, so it has to transfer what describes them: the counters and the
@@ -1263,7 +1238,7 @@ TEST(MemoryPoolConcurrencyTest, MetricsAndAllocationCanRunAtTheSameTime) {
         for (int i = 0; i < 2000; ++i) {
             void* p = pool.allocate(64);
             if (p != nullptr) {
-                pool.deallocate(p, 64);
+                pool.deallocate(p);
             }
         }
     });

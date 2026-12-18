@@ -36,14 +36,7 @@ namespace cuda::performance {
     public:
         void add_sample(uint64_t flops, uint64_t elapsed_ns);
 
-        /**
-         * @brief Peak throughput the efficiency is measured against
-         *
-         * This is the FP64 figure passed to set_device_peak_flops(). The other two peaks are
-         * retained but not used by any query here: add_sample() is not told which precision a
-         * sample came from, so there is nothing to select between them. Record all three, size
-         * the samples against the matching peak yourself, or use an aggregator per precision.
-         */
+        /// Peak throughput the efficiency is measured against.
         [[nodiscard]] double get_theoretical_gflops() const;
 
         /// Mean of the samples added by add_sample(), in GFLOP/s.
@@ -56,20 +49,12 @@ namespace cuda::performance {
 
         void reset();
 
-        /**
-         * @brief Record the device's peak throughput at each precision
-         *
-         * @param fp64_gflops Peak FP64 GFLOP/s; this is what get_efficiency_percent() divides by
-         * @param fp32_gflops Peak FP32 GFLOP/s, retained but unused by this class's queries
-         * @param fp16_gflops Peak FP16 GFLOP/s, retained but unused by this class's queries
-         */
-        void set_device_peak_flops(double fp64_gflops, double fp32_gflops, double fp16_gflops);
+        /// Record the measured FP64 peak throughput used by get_efficiency_percent().
+        void set_device_peak_flops(double fp64_gflops);
 
     private:
         std::vector<double> achieved_samples_;
         double device_fp64_peak_ {0.0};
-        double device_fp32_peak_ {0.0};
-        double device_fp16_peak_ {0.0};
     };
 
     class BandwidthAggregator {
@@ -117,7 +102,7 @@ namespace cuda::performance {
         [[nodiscard]] std::vector<AggregatedMetric> get_all_summaries() const;
 
         void reset();
-        void set_device_peak_specs(double fp64_gflops, double fp32_gflops, double fp16_gflops, double h2d_gbs, double d2h_gbs, double d2d_gbs);
+        void set_device_peak_specs(double fp64_gflops, double h2d_gbs, double d2h_gbs, double d2d_gbs);
 
     private:
         ArithmeticIntensityAggregator ai_agg_;

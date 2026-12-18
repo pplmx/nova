@@ -12,8 +12,8 @@ This checks two things in every ```cmake block under docs/ and in README.md:
 
   - a target_link_libraries() target resolves to either an install()ed target with the
     Nova:: namespace, or a target this build defines;
-  - a NOVA_* name is a CMake option, or a macro the sources define (NOVA_CHECK and
-    NOVA_TIMELINE_* are macros, not options).
+  - a NOVA_* name is a CMake option, or a macro the sources define (NOVA_TIMELINE_*
+    macros, for example, are not options).
 
 Names that are placeholders (your_target, app) are the caller's to define, so only the
 library side of the link line is checked.
@@ -33,7 +33,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 CMAKE_FILES = [
     REPO / "CMakeLists.txt",
-    REPO / "src/CMakeLists.txt",
     REPO / "tests/CMakeLists.txt",
     REPO / "benchmark/CMakeLists.txt",
     REPO / "examples/CMakeLists.txt",

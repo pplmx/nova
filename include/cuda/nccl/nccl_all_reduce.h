@@ -5,7 +5,7 @@
  * @brief NCCL-based all-reduce collective operation
  *
  * Provides stream-based all-reduce using NCCL when available,
- * falling back to the legacy P2P implementation when not.
+ * falling back to the P2P implementation when not.
  */
 
 #include "cuda/nccl/nccl_collective.h"

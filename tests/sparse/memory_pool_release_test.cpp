@@ -70,7 +70,7 @@ namespace cuda::memory::test {
 
         void* first = pool.allocate(100);
         ASSERT_NE(first, nullptr);
-        pool.deallocate(first, 100);
+        pool.deallocate(first);
 
         EXPECT_EQ(pool.total_available(), available_before) << "releasing must restore the pool's accounting";
 
@@ -80,7 +80,7 @@ namespace cuda::memory::test {
         ASSERT_NE(second, nullptr) << "the pool could not reuse the block it had just taken back";
         EXPECT_EQ(pool.total_allocated(), 100u);
 
-        pool.deallocate(second, 100);
+        pool.deallocate(second);
         EXPECT_EQ(pool.total_allocated(), 0u);
     }
 
@@ -98,7 +98,7 @@ namespace cuda::memory::test {
         for (int i = 0; i < 20; ++i) {
             void* ptr = pool.allocate(100);
             ASSERT_NE(ptr, nullptr) << "iteration " << i;
-            pool.deallocate(ptr, 100);
+            pool.deallocate(ptr);
         }
 
         EXPECT_EQ(pool.num_blocks(), blocks_after_construction) << "repeated allocate/release cycles grew the pool instead of reusing a block";
@@ -127,15 +127,15 @@ namespace cuda::memory::test {
         ASSERT_NE(ptr, nullptr);
         const size_t available = pool.total_available();
 
-        pool.deallocate(nullptr, 100);
+        pool.deallocate(nullptr);
         EXPECT_EQ(pool.total_available(), available) << "deallocating null must be a no-op";
 
         // A pointer the pool does not know about.
         int unrelated = 0;
-        pool.deallocate(&unrelated, 100);
+        pool.deallocate(&unrelated);
         EXPECT_EQ(pool.total_available(), available) << "deallocating a foreign pointer must be a no-op";
 
-        pool.deallocate(ptr, 100);
+        pool.deallocate(ptr);
     }
 
     TEST(MemoryPoolReleaseTest, ZeroByteAllocationIsRefused) {
@@ -170,14 +170,14 @@ namespace cuda::memory::test {
 
         // Release in reverse so each block's offset returns to zero in turn.
         for (auto it = pointers.rbegin(); it != pointers.rend(); ++it) {
-            pool.deallocate(*it, 64);
+            pool.deallocate(*it);
         }
         EXPECT_EQ(pool.total_allocated(), 0u);
 
         // And the pool still works afterwards.
         void* again = pool.allocate(64);
         ASSERT_NE(again, nullptr);
-        pool.deallocate(again, 64);
+        pool.deallocate(again);
     }
 
 }  // namespace cuda::memory::test

@@ -31,9 +31,6 @@
 #ifndef NOVA_CUDA_SPARSE_KRYLOV_HPP
 #define NOVA_CUDA_SPARSE_KRYLOV_HPP
 
-#include "sparse_matrix.hpp"
-#include <utility>
-#include "sparse_ops.hpp"
 #include "matrix.hpp"
 #include "preconditioner.hpp"
 #include "solver_errors.hpp"

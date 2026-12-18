@@ -2,10 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
-#include <cublasLt.h>
 #include <string>
-#include <variant>
-#include <memory>
 
 namespace cuda::neural::fusion {
 
@@ -15,8 +12,6 @@ namespace cuda::neural::fusion {
         cublasHandle_t handle = nullptr;
         ActivationType activation = ActivationType::ReLU;
         float relu_threshold = 0.0f;
-        bool use_cuda_fusion = true;
-        int max_workspace_bytes = 1024 * 1024 * 1024;  // 1GB workspace
     };
 
     class FusedMatmulBiasAct {
@@ -36,22 +31,8 @@ namespace cuda::neural::fusion {
         void set_activation(ActivationType activation);
         ActivationType get_activation() const;
 
-        /// Sets a flag that forward() does not consult.
-        ///
-        /// @warning There is no fused kernel to route to: cublasLtMatmul is called nowhere in this
-        /// file and forward() always runs forward_fallback (cuBLAS GEMM + bias + activation). The
-        /// flag used to gate a branch whose two arms were the same call, so enabling this changed
-        /// nothing observable except what is_cuda_fusion_enabled() reported -- measured, identical
-        /// output with fusion on and off.
-        ///
-        /// Kept because callers compile against it; do not read it as a performance switch, and do
-        /// not use is_cuda_fusion_enabled() to decide whether work will be fused.
-        void enable_cuda_fusion();
-        void disable_cuda_fusion();
-        [[nodiscard]] bool is_cuda_fusion_enabled() const;
-
     private:
-        void forward_fallback(const float* A, const float* B, const float* bias, float* C, int m, int n, int k, cudaStream_t stream);
+        void forward_impl(const float* A, const float* B, const float* bias, float* C, int m, int n, int k, cudaStream_t stream);
 
         MatmulBiasActConfig config_;
         // Private cuBLAS handle used when the caller did not inject one via
@@ -60,16 +41,12 @@ namespace cuda::neural::fusion {
         // caller's stream is destroyed the global handle dangles and every later
         // cublasSgemm via cuda::neural::matmul fails with EXECUTION_FAILED.
         cublasHandle_t owned_handle_ = nullptr;
-        cublasLtHandle_t lt_handle_ = nullptr;
-        bool cuda_fusion_available_ = false;
-        float* workspace_ = nullptr;
     };
 
     struct FusionPolicy {
         bool fuse_matmul_bias = true;
         bool fuse_matmul_bias_activation = true;
         bool fuse_layernorm_softmax = true;
-        bool use_cuda_fusion_when_available = true;
         int min_elements_for_fusion = 64;
         int max_fusion_depth = 4;
     };

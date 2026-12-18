@@ -40,7 +40,7 @@ namespace cuda::memory {
         MemoryPool& operator=(MemoryPool&& other) noexcept;
 
         void* allocate(size_t bytes, int stream_id = -1);
-        void deallocate(void* ptr, size_t bytes);
+        void deallocate(void* ptr);
 
         /// Bytes currently handed out. Reads total_allocated_, which allocate() and deallocate()
         /// update under mutex_, so this takes the same lock: an unsynchronised read of a non-atomic
@@ -91,20 +91,8 @@ namespace cuda::memory {
         /// Bytes currently handed out, grouped by the stream_id each allocation was made with.
         std::unordered_map<int, size_t> get_allocations_by_stream() const;
 
-        /**
-         * @brief Synchronise the device
-         *
-         * @warning The @p stream_id argument has no effect, and cannot have one: the pool records a
-         * caller-supplied integer per allocation (see get_allocations_by_stream()) but never holds
-         * the cudaStream_t it names, so there is nothing to synchronise. The body has always
-         * ignored it and synchronised stream 0.
-         *
-         * Kept rather than changed because the parameter is part of the signature callers compile
-         * against, and because widening it to take a cudaStream_t is a design decision rather than
-         * a fix. What it does NOT do is synchronise "the stream you allocated on" -- do not read it
-         * that way. Pass the real stream to cudaStreamSynchronize instead.
-         */
-        void synchronize_stream(int stream_id);
+        /// Synchronise the default stream.
+        void synchronize();
 
         void set_throw_on_failure(bool throw_on_failure);
         bool get_throw_on_failure() const { return throw_on_failure_; }
@@ -143,10 +131,7 @@ namespace cuda::memory {
         struct AllocationInfo {
             size_t block_idx;
             int stream_id;
-            /// Bytes handed out by the matching allocate(). Recorded so deallocate() does not
-            /// have to trust the size the caller passes back: the pool frees by subtracting
-            /// from the block's bump offset, and an overstated size underflows that offset
-            /// into a huge value that later reads as free space.
+            /// Bytes handed out by the matching allocate(); deallocate() releases this size.
             size_t bytes;
         };
 
@@ -182,7 +167,7 @@ namespace cuda::memory {
 
         void* allocate(size_t bytes) { return pool_.allocate(bytes); }
 
-        void deallocate(void* ptr, size_t bytes) { pool_.deallocate(ptr, bytes); }
+        void deallocate(void* ptr) { pool_.deallocate(ptr); }
 
         template <typename T>
         T* allocate(size_t count) {
@@ -190,8 +175,8 @@ namespace cuda::memory {
         }
 
         template <typename T>
-        void deallocate(T* ptr, size_t count) {
-            pool_.deallocate(ptr, count * sizeof(T));
+        void deallocate(T* ptr) {
+            pool_.deallocate(ptr);
         }
 
         MemoryPool& get() { return pool_; }

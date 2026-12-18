@@ -184,7 +184,7 @@ namespace cuda::memory {
         return result;
     }
 
-    void MemoryPool::deallocate(void* ptr, size_t bytes) {
+    void MemoryPool::deallocate(void* ptr) {
         if (!ptr) {
             return;
         }
@@ -203,10 +203,6 @@ namespace cuda::memory {
 
         Block& block = blocks_[block_idx];
 
-        // Release the size that was actually handed out, not the one reported back. The pool records
-        // it per allocation so an overstated `bytes` cannot corrupt the accounting; `bytes` is kept
-        // in the signature for source compatibility only.
-        (void)bytes;
         const size_t released = it->second.bytes;
 
         if (ptr >= block.ptr && ptr < static_cast<char*>(block.ptr) + block.size) {
@@ -412,13 +408,7 @@ namespace cuda::memory {
         return result;
     }
 
-    void MemoryPool::synchronize_stream(int stream_id) {
-        // stream_id is unused by design limitation, not by oversight: the pool stores the integer a
-        // caller passed to allocate(), never the cudaStream_t it refers to, so there is no handle to
-        // hand to cudaStreamSynchronize. Synchronising stream 0 is the whole behaviour this method
-        // has ever had -- but a caller reading `synchronize_stream(my_stream_id)` would reasonably
-        // expect otherwise, which is why the header now says so.
-        (void)stream_id;
+    void MemoryPool::synchronize() {
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
     }
 

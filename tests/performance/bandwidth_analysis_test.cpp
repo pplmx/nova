@@ -377,9 +377,8 @@ namespace cuda::performance::bandwidth::test {
     // Measured on a model with ridge 10 and points at 9.5, 10.0 and 10.5: each is in exactly one
     // list and all three classify as Unknown. Nothing asserted either half of that before, so a
     // caller reading one accessor next to the other got two answers for one kernel with nothing in
-    // the interface explaining it. The 0.9/1.1 band itself is defensible and matches
-    // RooflineAnalyzer::classify() in cuda/sparse/roofline.hpp; what this pins is which accessor
-    // gives which answer, so changing either is a deliberate act.
+    // the interface explaining it. The 0.9/1.1 band itself is defensible; what this pins is which
+    // accessor gives which answer, so changing either is a deliberate act.
     TEST(BandwidthAnalysisTest, TheListsPartitionAndClassifyPointHasAnUnknownBand) {
         DevicePeaks peaks {};
         peaks.fp64_gflops = 1000.0;
@@ -431,7 +430,7 @@ namespace cuda::performance::bandwidth::test {
     //
     // On an A100-80GB (1593 MHz, 5120-bit bus) that gives 1019.5 GB/s against a published
     // 2039 GB/s. The same omission was found and fixed in bandwidth_tracker.cpp; device_info.h
-    // and sparse/roofline.hpp both carry the factor, so this file was the last one halving it.
+    // already carried the factor, so this file was the last one halving it.
     //
     // The consequence is the ridge point, which is fp64_gflops / hbm_bandwidth_gbs: a
     // half-sized denominator doubles it, and every point below the doubled ridge is reported

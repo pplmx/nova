@@ -18,7 +18,6 @@
  */
 
 #include <cuda/sparse/matrix.hpp>
-#include <cuda/sparse/sparse_ops.hpp>
 
 #include <gtest/gtest.h>
 

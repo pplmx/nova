@@ -7,38 +7,11 @@ A production-ready CUDA library for sparse matrix operations, neural network inf
 
 ## Key Features
 
-- **Sparse Matrix Operations**: CSR, ELL, SELL formats with iterative solvers (CG, GMRES, BiCGSTAB)
+- **Sparse Matrix Operations**: Unified CSR matrices with iterative solvers (CG, GMRES, BiCGSTAB)
 - **Neural Network Inference**: KV cache management, quantization-aware operations, FP8 support
 - **Quantization**: INT8 and FP8 quantization with calibration and QAT support
 - **Multi-GPU Support**: NCCL collectives and distributed memory pools
 - **Observability**: Structured logging, NVTX profiling, performance analysis tools
-
-## Engineering results
-
-The measured results and their limits are consolidated in
-[docs/reports/final.md](docs/reports/final.md): odd-even sort is roughly 500x at
-1024 elements and 2,000x at 16384 over the original implementation on pinned A100
-runs; 588 net lines were deleted with the 50% target shown to be unreachable
-while the test tree stays; the property suite maps the historical fixes it can
-observe to mutation-verified properties, with the rest classified in
-[docs/reports/property_gaps.md](docs/reports/property_gaps.md); and the formal
-suite has 374 bounded checks over 34 modules, audited for whether each row proves
-what it claims. Each topic report states its measurement conditions, reproduction
-commands and explicit non-claims. Run the main gates with
-`CUDA_VISIBLE_DEVICES=<idle> scripts/verify_engineering.sh`; set
-`NOVA_FULL_SUITE=1` to include the full serial suite.
-
-A follow-up hot-path round is recorded in
-[docs/reports/hot_paths.md](docs/reports/hot_paths.md): against the
-pre-optimization benchmark commit `ad9c003`, SDPA forward/backward improved
-10-20x/8-14x, layer_norm 101-217x, softmax 8x-60x at the larger shapes, FP8 GEMM
-4-20x, and the cuSPARSE SpMV wrapper 3.2x at 1M rows (1.6-1.8x at 4M).
-
-A graph round is recorded in
-[docs/reports/graph_paths.md](docs/reports/graph_paths.md): BFS is now a
-compact cooperative frontier traversal and PageRank runs warp-per-row scatter
-with on-device convergence; the report states the clean baseline and the
-external-tenant caveat on the final A/B run.
 
 ## Quick Start
 
@@ -61,7 +34,6 @@ cmake --build build --parallel
 
 ```cpp
 #include "cuda/sparse/matrix.hpp"
-#include "cuda/sparse/sparse_ops.hpp"
 
 // Create sparse matrix from dense
 auto matrix = nova::sparse::SparseMatrix<float>::FromDense(dense.data(), rows, cols);
@@ -90,7 +62,7 @@ gemm.forward(fp8_weights, d_x, d_y, config);
 
 | Module                  | Description                                                          | Documentation                                              |
 | ----------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------- |
-| **nova::sparse**        | Sparse matrix formats (CSR, ELL, SELL, HYB), SpMV, iterative solvers | [docs/SPARSE.md](docs/SPARSE.md)                           |
+| **nova::sparse**        | Unified CSR sparse matrix, SpMV, Krylov solvers, preconditioners     | [docs/SPARSE.md](docs/SPARSE.md)                           |
 | **nova::quantize**      | INT8/FP8 quantization, calibration, QAT support                      | [docs/QUANTIZATION.md](docs/QUANTIZATION.md)               |
 | **nova::gnn**           | Graph sampling, message passing, graph attention                     | See `include/cuda/gnn`                                     |
 | **cuda::memory**        | Buffer, unique_ptr, MemoryPool, DistributedMemoryPool                | See `include/cuda/memory`                                  |
@@ -98,7 +70,7 @@ gemm.forward(fp8_weights, d_x, d_y, config);
 | **cuda::observability** | Timeline, bandwidth, occupancy and kernel statistics                 | [docs/PERFORMANCE_TOOLING.md](docs/PERFORMANCE_TOOLING.md) |
 | **nova::logging**       | Structured logging (`include/cuda/logging`)                          | See `include/cuda/logging`                                 |
 | **cuda::image**         | Image filters (`include/cuda/image`)                                 | See `include/cuda/image`                                   |
-| **cuda::algo**          | Reduce, scan, histogram, sort, conv2d, SpMV, SSSP, FlashAttention    | See `include/cuda/algo`                                    |
+| **cuda::algo**          | Reduce, scan, histogram, radix sort, conv2d, SSSP, FlashAttention    | See `include/cuda/algo`                                    |
 | **cuda::device**        | CUDA kernels, warp primitives                                        | See `include/cuda/device`                                  |
 
 Layer-level design is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -110,7 +82,7 @@ Layer-level design is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │  Layer 3: High-Level API (STL-style)                        │
-│  cuda::algo::reduce_sum(), cuda::algo::bitonicSort()       │
+│  cuda::algo::reduce_sum(), cuda::algo::radix_sort_keys()    │
 └─────────────────────────────────────────────────────────────┘
                               ▲
 ┌─────────────────────────────────────────────────────────────┐
@@ -135,7 +107,7 @@ Layer-level design is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 include/cuda/
 ├── memory/               # Layer 0: Memory Foundation
 ├── device/               # Layer 1: Device Kernels
-├── algo/                 # Layer 2: Algorithms (reduce, scan, histogram, sort, conv2d, spmv, fft-facing)
+├── algo/                 # Layer 2: Algorithms (reduce, scan, histogram, radix sort, conv2d)
 ├── stream/               # Layer 3: Stream and event wrappers
 ├── image/                # Image filters (cuda::image)
 ├── logging/              # Structured logging (nova::logging)
@@ -283,7 +255,7 @@ and a length, and the "optimized" variants are separate functions
 
 | Module                  | Description                                                          |
 | ----------------------- | -------------------------------------------------------------------- |
-| **nova::sparse**        | Sparse matrix formats (CSR, ELL, SELL, HYB), SpMV, iterative solvers |
+| **nova::sparse**        | Unified CSR sparse matrix, SpMV, Krylov solvers, preconditioners     |
 | **nova::quantize**      | INT8/FP8 quantization, calibration, QAT support                      |
 | **nova::gnn**           | Graph sampling, message passing, graph attention                     |
 | **cuda::memory**        | Buffer, unique_ptr, MemoryPool, DistributedMemoryPool                |
@@ -291,17 +263,8 @@ and a length, and the "optimized" variants are separate functions
 | **cuda::observability** | Timeline, bandwidth, occupancy and kernel statistics                 |
 | **nova::logging**       | Structured logging                                                   |
 | **cuda::image**         | Image filters                                                        |
-| **cuda::algo**          | Parallel primitives (reduce, scan, histogram, sort, SpMV)            |
+| **cuda::algo**          | Parallel primitives (reduce, scan, histogram, radix sort)            |
 | **cuda::device**        | CUDA kernels, warp primitives                                        |
-
-## v2.x Additions
-
-The v2.x release adds production features for inference and scientific computing:
-
-- **Sparse Iterative Solvers** (v2.10): CG, GMRES, BiCGSTAB with preconditioners
-- **Quantization Infrastructure** (v2.12): FP8 support for H100/H200, calibration
-- **Transformer Optimization** (v2.13): KV cache management, FP8 GEMM
-- **Documentation Quality** (v2.14): API docs, code comments, guides
 
 ## Testing
 

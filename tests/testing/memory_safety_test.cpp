@@ -13,7 +13,7 @@ namespace cuda::testing::test {
     };
 
     TEST_F(MemorySafetyTest, ValidateNullptrReturnsFalse) {
-        auto result = MemorySafetyValidator::instance().validate_allocation(nullptr, 100);
+        auto result = MemorySafetyValidator::instance().validate_allocation(nullptr);
         EXPECT_FALSE(result);
         EXPECT_EQ(MemorySafetyValidator::instance().error_count(), 1);
     }
@@ -22,7 +22,7 @@ namespace cuda::testing::test {
         void* ptr = nullptr;
         cudaMalloc(&ptr, 1024);
 
-        auto result = MemorySafetyValidator::instance().validate_allocation(ptr, 1024);
+        auto result = MemorySafetyValidator::instance().validate_allocation(ptr);
         EXPECT_TRUE(result);
 
         cudaFree(ptr);
@@ -54,7 +54,7 @@ namespace cuda::testing::test {
         void* ptr = nullptr;
         cudaMalloc(&ptr, 100);
 
-        MemorySafetyValidator::instance().validate_allocation(ptr, 100);
+        MemorySafetyValidator::instance().validate_allocation(ptr);
 
         EXPECT_EQ(MemorySafetyValidator::instance().validation_count(), 1);
 

@@ -5,7 +5,6 @@
 #include "cuda_alloc_injection.h"
 
 #include <cuda/performance/nvblox_metrics.h>
-#include <cuda/performance/kernel_profiler.h>
 #include <cuda/performance/metric_aggregators.h>
 
 #include <atomic>
@@ -381,84 +380,6 @@ namespace cuda::performance::test {
         EXPECT_DOUBLE_EQ(gbs, 1.0);
     }
 
-    class KernelProfilerTest : public ::testing::Test {
-    protected:
-        void SetUp() override {
-            KernelProfiler::instance().reset();
-            KernelProfiler::instance().enable();
-        }
-
-        void TearDown() override { KernelProfiler::instance().reset(); }
-    };
-
-    TEST_F(KernelProfilerTest, EnableDisable) {
-        auto& profiler = KernelProfiler::instance();
-
-        EXPECT_TRUE(profiler.is_enabled());
-
-        profiler.disable();
-        EXPECT_FALSE(profiler.is_enabled());
-
-        profiler.enable();
-        EXPECT_TRUE(profiler.is_enabled());
-    }
-
-    // Regression: KernelProfiler::estimate_occupancy() computed
-    //
-    //     blocks_needed = ceil(threads_per_block / maxThreadsPerBlock)   // always 1
-    //     active_blocks = min(max_blocks_per_sm, blocks_needed)          // always 1
-    //
-    // so the caller's max_blocks_per_sm argument had no effect at all, and the answer was the
-    // occupancy of exactly one block per SM. Measured on this device (2048 threads per SM):
-    // estimate_occupancy(1024, 1) and estimate_occupancy(1024, 64) both returned 0.5, where
-    // two 1024-thread blocks fit and the answer is 1.0.
-    //
-    // The case is written against the device's own limits so it holds on any GPU, and the
-    // discriminating assertion is that the SAME block size gives DIFFERENT answers for
-    // different max_blocks_per_sm -- which the old implementation could never produce.
-    TEST_F(KernelProfilerTest, OccupancyRespondsToTheBlocksPerSmArgument) {
-        auto& profiler = KernelProfiler::instance();
-
-        cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
-            (void)cudaGetLastError();
-            GTEST_SKIP() << "no device to query";
-        }
-        const int block_size = std::min(prop.maxThreadsPerBlock, 256);
-        const int blocks_that_fit = prop.maxThreadsPerMultiProcessor / block_size;
-        if (blocks_that_fit < 2) {
-            GTEST_SKIP() << "device holds fewer than two blocks of this size; the argument cannot be distinguished";
-        }
-
-        const float one_block = profiler.estimate_occupancy(block_size, 1);
-        const float many_blocks = profiler.estimate_occupancy(block_size, blocks_that_fit);
-
-        EXPECT_GT(one_block, 0.0f);
-        EXPECT_LT(one_block, many_blocks) << "asking for more resident blocks must raise occupancy; it was ignored before";
-        EXPECT_FLOAT_EQ(many_blocks, 1.0f) << "a block size that tiles the SM exactly reaches full occupancy";
-
-        // Occupancy is a ratio and cannot exceed it.
-        EXPECT_LE(profiler.estimate_occupancy(block_size, blocks_that_fit * 8), 1.0f) << "more blocks than fit cannot exceed 100%";
-
-        // A block larger than the device allows cannot be launched; reporting a clamped
-        // occupancy for it would describe a kernel that never runs.
-        EXPECT_FLOAT_EQ(profiler.estimate_occupancy(prop.maxThreadsPerBlock * 2, 1), 0.0f);
-        EXPECT_FLOAT_EQ(profiler.estimate_occupancy(0, 1), 0.0f);
-        EXPECT_FLOAT_EQ(profiler.estimate_occupancy(block_size, 0), 0.0f);
-    }
-
-    TEST_F(KernelProfilerTest, OccupancyCalculator) {
-        float occ = OccupancyCalculator::calculate_theoretical_occupancy(256, 32, 0, 0);
-        EXPECT_GE(occ, 0.0f);
-        EXPECT_LE(occ, 1.0f);
-    }
-
-    TEST_F(KernelProfilerTest, RecommendedBlockSize) {
-        int block_size = OccupancyCalculator::recommended_block_size(32, 0, 0);
-        EXPECT_GT(block_size, 0);
-        EXPECT_LE(block_size, 1024);
-    }
-
     class MetricAggregatorTest : public ::testing::Test {
     protected:
         void SetUp() override {
@@ -520,7 +441,7 @@ namespace cuda::performance::test {
     }
 
     TEST_F(MetricAggregatorTest, FLOPsAggregatorEfficiency) {
-        flops_agg_.set_device_peak_flops(1000.0, 2000.0, 4000.0);
+        flops_agg_.set_device_peak_flops(1000.0);
         flops_agg_.add_sample(500e6, 1e9);
 
         double efficiency = flops_agg_.get_efficiency_percent();
@@ -528,24 +449,12 @@ namespace cuda::performance::test {
         EXPECT_LT(efficiency, 100.0);
     }
 
-    // set_device_peak_flops() takes three peaks -- fp64, fp32, fp16 -- and only the fp64 one is
-    // ever read: get_theoretical_gflops() returns it unconditionally and get_efficiency_percent()
-    // divides by it unconditionally, so device_fp32_peak_ and device_fp16_peak_ are written and
-    // never used. A kernel measured in fp16 is then reported as a fraction of the fp64 peak.
-    //
-    // The case above cannot see this: it asserts only that the efficiency is between 0 and 100,
-    // which holds for any positive denominator.
-    //
-    // The aggregator has no precision selector, so the honest reading is that it reports the fp64
-    // figure -- which is what get_theoretical_gflops() should say rather than implying it picks
-    // one. This case pins that the value returned is the fp64 peak and NOT one of the others, so a
-    // future change that starts consulting them is a deliberate one.
-    TEST_F(MetricAggregatorTest, TheTheoreticalPeakIsTheFp64OneAndEfficiencyUsesIt) {
-        flops_agg_.set_device_peak_flops(100.0, 200.0, 400.0);
+    TEST_F(MetricAggregatorTest, EfficiencyUsesTheConfiguredPeak) {
+        flops_agg_.set_device_peak_flops(100.0);
         flops_agg_.add_sample(100e9, 1e9);  // achieved 100 GFLOP/s
 
-        EXPECT_DOUBLE_EQ(flops_agg_.get_theoretical_gflops(), 100.0) << "the accessor reports the fp64 peak";
-        EXPECT_DOUBLE_EQ(flops_agg_.get_efficiency_percent(), 100.0) << "100 achieved over the fp64 peak of 100 is 100%, not 50% or 25%";
+        EXPECT_DOUBLE_EQ(flops_agg_.get_theoretical_gflops(), 100.0);
+        EXPECT_DOUBLE_EQ(flops_agg_.get_efficiency_percent(), 100.0);
     }
 
     TEST_F(MetricAggregatorTest, BandwidthAggregator) {
@@ -603,7 +512,7 @@ namespace cuda::performance::test {
 
     TEST_F(MetricAggregatorTest, PipelineAggregation) {
         MetricAggregatorPipeline pipeline;
-        pipeline.set_device_peak_specs(1000.0, 2000.0, 4000.0, 20.0, 20.0, 900.0);
+        pipeline.set_device_peak_specs(1000.0, 20.0, 20.0, 900.0);
 
         pipeline.add_arithmetic_sample(1024, 64);
         pipeline.add_flops_sample(1e9, 1e9);

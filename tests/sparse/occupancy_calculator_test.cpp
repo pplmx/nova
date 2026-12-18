@@ -2,7 +2,7 @@
  * @file occupancy_calculator_test.cpp
  * @brief Contracts for the occupancy calculator's input handling
  *
- * src/cuda/performance/kernel_profiler.cpp computes a theoretical occupancy from a
+ * src/cuda/performance/occupancy_calculator.cpp computes a theoretical occupancy from a
  * block size, a register count and a shared-memory request. Two of the caller's
  * values divided directly without a guard:
  *
@@ -25,7 +25,7 @@
  * register limit agree), which is exactly 2048 threads — a real occupancy of 1.0.
  */
 
-#include <cuda/performance/kernel_profiler.h>
+#include <cuda/performance/occupancy_calculator.h>
 
 #include <gtest/gtest.h>
 
@@ -34,10 +34,6 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
-
-// ::getpid() below is used only to build a unique kernel name. <unistd.h> has no MSVC
-// equivalent, so go through the portable helper docs/ci.md points at instead.
-#include "test_temp_paths.h"
 
 namespace cuda::performance::test {
 
@@ -184,75 +180,6 @@ namespace cuda::performance::test {
         EXPECT_GT(block_size, 0);
         EXPECT_LE(block_size, prop.maxThreadsPerBlock);
         EXPECT_EQ(block_size % 32, 0) << "the sweep steps by 32 threads, so the result must be a multiple of 32";
-    }
-
-    // ScopedKernelProfile's destructor is noexcept, and the record_end() it calls reports failure by
-    // throwing: three CUDA_CHECK event calls, then the registered callback, which is arbitrary user
-    // code. An exception leaving the destructor reaches std::terminate.
-    TEST(KernelProfilerScopeTest, DestructorSurvivesAThrowingCallback) {
-        auto& profiler = KernelProfiler::instance();
-        profiler.enable();
-        profiler.set_callback([](const std::string&, uint64_t) { throw std::runtime_error("callback failed"); });
-
-        // A name no other case uses: record_end only fires the callback for a record that has a
-        // start event and has not already completed, and the profiler is a process-wide singleton.
-        const std::string name = "throwing_callback_kernel_" + std::to_string(nova::test::process_id());
-        EXPECT_NO_THROW({
-            ScopedKernelProfile scope(name, nullptr);
-            // Destruction at the end of this block invokes record_end, which calls the callback.
-        }) << "a throwing callback must not escape the profiling scope's destructor";
-
-        profiler.set_callback(nullptr);
-    }
-
-    // record_end() used to invoke the callback while holding mutex_, and every other member of
-    // KernelProfiler takes that same non-recursive lock. A callback that asks the profiler anything
-    // -- reading the latency it was just handed is the obvious thing for a metric sink to do --
-    // therefore re-entered the lock it was called under and never returned. Measured on the previous
-    // code: record_start followed by record_end never came back (killed by timeout).
-    //
-    // The call is made on a watchdog thread so a regression fails the case instead of hanging the
-    // whole suite; a hung test binary is the way this defect originally presented and it is not a
-    // useful failure mode.
-    TEST(KernelProfilerScopeTest, ACallbackMayCallBackIntoTheProfiler) {
-        auto& profiler = KernelProfiler::instance();
-        profiler.enable();
-
-        const std::string name = "reentrant_callback_kernel_" + std::to_string(nova::test::process_id());
-        EXPECT_NO_THROW({
-            ScopedKernelProfile scope(name, nullptr);
-            profiler.set_callback([&name](const std::string& kernel_name, uint64_t) {
-                // The question a metric sink actually asks.
-                (void)KernelProfiler::instance().get_kernel_latency_ns(kernel_name);
-            });
-        }) << "a callback that reads back from the profiler must not deadlock";
-
-        profiler.set_callback(nullptr);
-    }
-
-    // The profiler used to record nothing at all. get_or_create_record() returned
-    // std::move(records_[name]), which handed the unique_ptr to the caller and left null behind in
-    // the map; record_end() looks the name up again, found the null, and silently did nothing.
-    // Measured through the public API: a record_start/record_end pair around real GPU work left
-    // get_kernel_latency_ns() at 0 and never invoked the callback. After the fix the same sequence
-    // reports a non-zero latency and one callback.
-    //
-    // This case asserts the recording path itself, which the throwing-callback case above depends on
-    // and could not detect on its own: with nothing ever recorded, that case passed on the broken
-    // code too.
-    TEST(KernelProfilerScopeTest, StartAndEndProduceARecordedLatency) {
-        auto& profiler = KernelProfiler::instance();
-        profiler.enable();
-        int invocations = 0;
-        profiler.set_callback([&invocations](const std::string&, uint64_t) { ++invocations; });
-
-        const std::string name = "latency_round_trip_" + std::to_string(nova::test::process_id());
-        { ScopedKernelProfile scope(name, nullptr); }
-
-        EXPECT_GT(profiler.get_kernel_latency_ns(name), 0u) << "the pair must record a latency, not discard the record";
-        EXPECT_EQ(invocations, 1) << "the callback must run exactly once for one completed record";
-
-        profiler.set_callback(nullptr);
     }
 
     // recommended_block_size() had a leading threads_per_block parameter that it never read: the

@@ -14,7 +14,7 @@
 #ifndef NOVA_CUDA_GNN_SAMPLING_HPP
 #define NOVA_CUDA_GNN_SAMPLING_HPP
 
-#include <cuda/sparse/sparse_matrix.hpp>
+#include <cuda/gnn/graph.hpp>
 #include <utility>
 #include <algorithm>
 #include <random>
@@ -66,7 +66,7 @@ namespace nova {
              *         `all_neighbors.begin() + num_samples`, which walks the iterator before
              *         the range begin and threw std::length_error from vector's constructor.
              */
-            SampledNeighbors sample_neighbors(const sparse::SparseMatrixCSR<float>& graph, const std::vector<int>& seed_nodes, int num_samples);
+            SampledNeighbors sample_neighbors(const Graph& graph, const std::vector<int>& seed_nodes, int num_samples);
 
             /**
              * @brief Extract k-hop neighborhood
@@ -82,13 +82,13 @@ namespace nova {
              *         unchanged, which reads as "nothing was reachable" rather than "the hop
              *         count is invalid".
              */
-            std::vector<int> k_hop_aggregation(const sparse::SparseMatrixCSR<float>& graph, const std::vector<int>& seed_nodes, int k);
+            std::vector<int> k_hop_aggregation(const Graph& graph, const std::vector<int>& seed_nodes, int k);
 
         private:
             std::mt19937 rng_;
         };
 
-        inline GraphSampler::SampledNeighbors GraphSampler::sample_neighbors(const sparse::SparseMatrixCSR<float>& graph, const std::vector<int>& seed_nodes, int num_samples) {
+        inline GraphSampler::SampledNeighbors GraphSampler::sample_neighbors(const Graph& graph, const std::vector<int>& seed_nodes, int num_samples) {
             // A negative budget reached `all_neighbors.begin() + num_samples`, which walks the
             // iterator before the range: measured under ASan,
             //   terminate called after throwing an instance of 'std::length_error'
@@ -139,7 +139,7 @@ namespace nova {
             return result;
         }
 
-        inline std::vector<int> GraphSampler::k_hop_aggregation(const sparse::SparseMatrixCSR<float>& graph, const std::vector<int>& seed_nodes, int k) {
+        inline std::vector<int> GraphSampler::k_hop_aggregation(const Graph& graph, const std::vector<int>& seed_nodes, int k) {
             // A negative hop count ran the loop zero times and returned the seeds, which reads
             // as "the k-hop neighbourhood of these nodes" when nothing was traversed.
             if (k < 0) {

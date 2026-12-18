@@ -299,7 +299,7 @@ namespace cuda::raytrace {
 
     }  // anonymous namespace
 
-    size_t build_bvh(const AABB* prim_bounds, size_t num_prims, BVHNode* nodes, uint32_t* prim_indices, size_t max_nodes, const BVHBuildOptions& options, cudaStream_t) {
+    size_t build_bvh(const AABB* prim_bounds, size_t num_prims, BVHNode* nodes, uint32_t* prim_indices, size_t max_nodes, const BVHBuildOptions& options) {
         for (size_t i = 0; i < num_prims; ++i) {
             prim_indices[i] = i;
         }
@@ -310,10 +310,7 @@ namespace cuda::raytrace {
         return num_nodes;
     }
 
-    size_t build_bvh_spheres(
-        const Sphere* spheres, size_t num_spheres, BVHNode* nodes, uint32_t* prim_indices, size_t max_nodes, const BVHBuildOptions& options, cudaStream_t stream) {
-        (void)stream;
-
+    size_t build_bvh_spheres(const Sphere* spheres, size_t num_spheres, BVHNode* nodes, uint32_t* prim_indices, size_t max_nodes, const BVHBuildOptions& options) {
         AABB* bounds = new AABB[num_spheres];
         for (size_t i = 0; i < num_spheres; ++i) {
             Vec3 min_p(spheres[i].center.x - spheres[i].radius, spheres[i].center.y - spheres[i].radius, spheres[i].center.z - spheres[i].radius);
@@ -332,7 +329,7 @@ namespace cuda::raytrace {
         return num_nodes;
     }
 
-    BVHTraversalResult traverse_bvh(const Ray& ray, const BVHNode* nodes, size_t num_nodes, const AABB* prim_bounds, const uint32_t* prim_indices, bool, cudaStream_t) {
+    BVHTraversalResult traverse_bvh(const Ray& ray, const BVHNode* nodes, size_t num_nodes, const AABB* prim_bounds, const uint32_t* prim_indices) {
         BVHTraversalResult result = {false, 0.0f, Vec3(), Vec3(), 0, BVHStats()};
 
         if (num_nodes == 0) {
@@ -396,7 +393,7 @@ namespace cuda::raytrace {
         return result;
     }
 
-    BVHTraversalResult traverse_bvh_spheres(const Ray& ray, const BVHNode* nodes, size_t num_nodes, const Sphere* spheres, const uint32_t* prim_indices, cudaStream_t stream) {
+    BVHTraversalResult traverse_bvh_spheres(const Ray& ray, const BVHNode* nodes, size_t num_nodes, const Sphere* spheres, const uint32_t* prim_indices) {
         BVHTraversalResult result = {false, 0.0f, Vec3(), Vec3(), 0, BVHStats()};
 
         if (num_nodes == 0) {

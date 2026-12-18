@@ -100,10 +100,9 @@ namespace nova::sparse {
         /**
          * @brief Reorder sparse matrix
          * @param A Input sparse matrix
-         * @param in_place Whether to reorder in-place (not supported, ignored)
          * @return Reordering result with permutation
          */
-        ReorderingResult reorder(const SparseMatrix<T>& A, bool in_place = false);
+        ReorderingResult reorder(const SparseMatrix<T>& A);
 
         SparseMatrix<T> apply_reordering(const SparseMatrix<T>& A, const ReorderingResult& result);
 
@@ -120,11 +119,9 @@ namespace nova::sparse {
     };
 
     template <SparseScalar T>
-    ReorderingResult RCMReorderer<T>::reorder(const SparseMatrix<T>& A, bool in_place) {
+    ReorderingResult RCMReorderer<T>::reorder(const SparseMatrix<T>& A) {
         ReorderingResult result;
         const int n = A.rows();
-
-        (void)in_place;
 
         // RCM relabels rows and columns with one permutation, which only makes
         // sense for a square matrix. A rectangular one used to be accepted and then

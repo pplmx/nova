@@ -100,11 +100,13 @@ from that version did not compile.
 
 ### Error Handling
 
-Use `NOVA_CHECK` for automatic error checking:
+Use `CUDA_CHECK` from `cuda/device/error.h` for automatic error checking:
 
 ```cpp
-NOVA_CHECK(cudaMalloc(&ptr, size));
-NOVA_CHECK(cudaMemcpy(dst, src, size, cudaMemcpyDeviceToDevice));
+#include <cuda/device/error.h>
+
+CUDA_CHECK(cudaMalloc(&ptr, size));
+CUDA_CHECK(cudaMemcpy(dst, src, size, cudaMemcpyDeviceToDevice));
 ```
 
 ### Algorithms
@@ -115,9 +117,8 @@ namespace:
 - `cuda::algo::reduce_sum` / `reduce_max` -- `include/cuda/algo/reduce.h`
 - `cuda::algo::exclusiveScan` / `inclusiveScan` / `exclusiveScanOptimized` --
   `include/cuda/algo/scan.h`
-- `cuda::algo::bitonicSort` / `oddEvenSort` --
-  `include/cuda/algo/parallel_sort.h`
-- `cuda::algo::radix_sort_pair` / `select_top_k` / `binary_search` --
+- `cuda::algo::radix_sort_pair` / `radix_sort_keys` / `select_top_k` /
+  `binary_search` --
   `include/cuda/algo/sort_ops.h`
 - `cuda::algo::computeHistogram` / `equalizeHistogram` --
   `include/cuda/algo/histogram.h`

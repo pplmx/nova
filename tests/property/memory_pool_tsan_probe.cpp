@@ -60,7 +60,7 @@ int main() {
                     failed_allocations.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
-                pool.deallocate(ptr, kBytesPerAllocation);
+                pool.deallocate(ptr);
             }
             writers_running.fetch_sub(1, std::memory_order_release);
         });
@@ -98,8 +98,8 @@ int main() {
     if (first == nullptr || second == nullptr || pool.num_allocations() != 2) {
         return 1;
     }
-    pool.deallocate(first, kBytesPerAllocation);
-    pool.deallocate(second, kBytesPerAllocation);
+    pool.deallocate(first);
+    pool.deallocate(second);
     if (pool.num_allocations() != 0) {
         return 1;
     }

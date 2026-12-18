@@ -136,8 +136,8 @@ namespace cuda::performance {
             //
             //     {"name": "gemm"quoted", "latency_ns": ...}
             //
-            // and the document stopped parsing. This is the same omission that was fixed in
-            // include/cuda/sparse/roofline.hpp's two writers and in kernel_stats.cpp.
+            // and the document stopped parsing. This is the same omission that kernel_stats.cpp
+            // fixed.
             // The launch geometry is emitted too. KernelMetrics carries block_x/y/z and grid_x/y/z,
             // record_kernel() stores them, and neither exporter wrote them out: measured with
             // block 256x1x1 and grid 1024x1x1, both to_json() and to_csv() contained no field

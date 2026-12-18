@@ -17,7 +17,6 @@ add_executable(nova-tests
     brightness_test.cu
     reduce_test.cu
     scan_test.cu
-    sort_test.cu
     histogram_test.cu
     morphology_test.cu
     convolution_test.cu
@@ -118,9 +117,6 @@ add_executable(nova-tests
     observability/bandwidth_tracker_test.cpp
     observability/kernel_stats_test.cpp
     observability/occupancy_analyzer_test.cpp
-    algo/segmented_sort_test.cpp
-    algo/spmv_test.cpp
-    algo/sample_sort_test.cpp
     algo/sssp_test.cpp
     linalg/linalg_test.cpp
     numeric/numeric_test.cpp
@@ -129,18 +125,14 @@ add_executable(nova-tests
     testing/integration_test.cpp
     sparse/matrix_test.cpp
     sparse/krylov_gpu_test.cpp
-    sparse/sparse_matrix_test.cpp
     sparse/integration_test.cpp
     sparse/cusparse_test.cpp
     sparse/preconditioner_test.cpp
     sparse/reordering_test.cpp
     sparse/ilu_preconditioner_test.cpp
-    sparse/hyb_matrix_test.cpp
     sparse/header_self_containment_test.cpp
     sparse/json_escape_test.cpp
     memory_error_sticky_test.cpp
-    sparse/roofline_escaping_test.cpp
-    sparse/roofline_confidence_test.cpp
     sparse/benchmark_dequantization_test.cpp
     sparse/declared_but_unimplemented_test.cpp
     sparse/documented_examples_test.cpp
@@ -162,7 +154,6 @@ add_executable(nova-tests
     sparse/contrastive_loss_temperature_test.cpp
     sparse/pool_tuner_zero_size_test.cpp
     sparse/syncbn_overflow_test.cpp
-    sparse/bfs_components_naming_test.cpp
     sparse/validate_csr_null_test.cpp
     sparse/upload_empty_graph_test.cpp
     sparse/csr_from_edges_validation_test.cpp
@@ -252,7 +243,6 @@ add_executable(nova-tests
     sparse/fft_roundtrip_test.cpp
     sparse/softmax_kernel_test.cpp
     sparse/memory_pool_release_test.cpp
-    sparse/dashboard_export_test.cpp
     sparse/cache_analyzer_honesty_test.cpp
     sparse/fp8_conversion_edge_test.cpp
     sparse/launch_error_check_test.cpp
@@ -414,26 +404,6 @@ target_include_directories(reduce_kernels-tests PRIVATE
     ${CMAKE_SOURCE_DIR}/include/cuda/device
 )
 add_test(NAME reduce_kernels COMMAND reduce_kernels-tests)
-
-# segmented_sort.h pulls in cuda_runtime.h and is implemented in device code, so
-# its test is a .cu executable.
-add_executable(segmented_sort-tests
-    device/segmented_sort_test.cu
-    ${CMAKE_SOURCE_DIR}/src/cuda/algo/segmented_sort.cu
-)
-target_link_libraries(segmented_sort-tests
-    PRIVATE
-    CUDA::cudart
-    GTest::gtest
-    GTest::gtest_main
-)
-target_include_directories(segmented_sort-tests PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/include/cuda/algo
-    ${CMAKE_SOURCE_DIR}/include/cuda/device
-    ${CMAKE_SOURCE_DIR}/include/cuda/memory
-)
-add_test(NAME segmented_sort COMMAND segmented_sort-tests)
 
 include(GoogleTest)
 # The leak measurement reads device-wide free memory, so it cannot share the

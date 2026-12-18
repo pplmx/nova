@@ -83,10 +83,8 @@ namespace cuda::performance {
         achieved_samples_.clear();
     }
 
-    void FLOPsAggregator::set_device_peak_flops(double fp64_gflops, double fp32_gflops, double fp16_gflops) {
+    void FLOPsAggregator::set_device_peak_flops(double fp64_gflops) {
         device_fp64_peak_ = fp64_gflops;
-        device_fp32_peak_ = fp32_gflops;
-        device_fp16_peak_ = fp16_gflops;
     }
 
     void BandwidthAggregator::add_sample(size_t bytes, uint64_t elapsed_ns, TransferType type) {
@@ -221,8 +219,8 @@ namespace cuda::performance {
         bw_agg_.reset();
     }
 
-    void MetricAggregatorPipeline::set_device_peak_specs(double fp64_gflops, double fp32_gflops, double fp16_gflops, double h2d_gbs, double d2h_gbs, double d2d_gbs) {
-        flops_agg_.set_device_peak_flops(fp64_gflops, fp32_gflops, fp16_gflops);
+    void MetricAggregatorPipeline::set_device_peak_specs(double fp64_gflops, double h2d_gbs, double d2h_gbs, double d2d_gbs) {
+        flops_agg_.set_device_peak_flops(fp64_gflops);
         bw_agg_.set_peak_bandwidths(h2d_gbs, d2h_gbs, d2d_gbs);
     }
 

@@ -78,10 +78,10 @@ namespace locked_accessor_test {
         ASSERT_NE(second, nullptr);
         EXPECT_EQ(pool.num_allocations(), 2u);
 
-        pool.deallocate(first, 64);
+        pool.deallocate(first);
         EXPECT_EQ(pool.num_allocations(), 1u);
 
-        pool.deallocate(second, 64);
+        pool.deallocate(second);
         EXPECT_EQ(pool.num_allocations(), 0u);
     }
 
@@ -133,7 +133,7 @@ namespace locked_accessor_test {
                 }
             }
             for (void* ptr : held) {
-                pool.deallocate(ptr, 1024);
+                pool.deallocate(ptr);
             }
         }
         stop.store(true, std::memory_order_release);

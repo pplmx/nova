@@ -1,8 +1,5 @@
-#include "sparse_matrix.hpp"
-#include "sparse_ops.hpp"
-#include "krylov.hpp"
-#include "roofline.hpp"
 #include "matrix.hpp"
+#include "krylov.hpp"
 
 #include <iostream>
 #include <vector>

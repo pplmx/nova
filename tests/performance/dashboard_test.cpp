@@ -287,11 +287,6 @@ namespace cuda::performance::dashboard::test {
         EXPECT_NE(json.find("dashboards"), std::string::npos);
     }
 
-    TEST_F(DashboardGeneratorTest, GenerateHtml) {
-        std::string html = generator.generate_html();
-        EXPECT_FALSE(html.empty());
-    }
-
     TEST_F(DashboardGeneratorTest, AddExporter) {
         DashboardExporter exporter;
         generator.add_exporter(exporter);

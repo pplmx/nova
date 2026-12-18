@@ -12,12 +12,12 @@ using namespace nova::gnn;
 
 class GNNTest : public ::testing::Test {
 protected:
-    nova::sparse::SparseMatrixCSR<float> create_test_graph() {
+    Graph create_test_graph() {
         std::vector<float> values = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
         std::vector<int> row_offsets = {0, 2, 4, 6};
         std::vector<int> col_indices = {1, 2, 0, 2, 0, 1};
 
-        return nova::sparse::SparseMatrixCSR<float>(std::move(values), std::move(row_offsets), std::move(col_indices), 3, 3);
+        return Graph(std::move(values), std::move(row_offsets), std::move(col_indices), 3, 3);
     }
 };
 
@@ -110,8 +110,8 @@ namespace {
 
     // A 2x3 adjacency whose entries point at column 2, which does not exist as a
     // node when the layer sizes everything by num_rows().
-    nova::sparse::SparseMatrixCSR<float> wide_graph() {
-        return nova::sparse::SparseMatrixCSR<float>({1.0f, 1.0f}, {0, 1, 2}, {2, 2}, 2, 3);
+    Graph wide_graph() {
+        return Graph({1.0f, 1.0f}, {0, 1, 2}, {2, 2}, 2, 3);
     }
 
 }  // namespace
@@ -131,7 +131,7 @@ TEST_F(GNNTest, AttentionRejectsAColumnIndexOutsideTheNodes) {
 // A negative column index is the same defect from the other end, and it must not be
 // silently treated as an unsigned offset either.
 TEST_F(GNNTest, AttentionRejectsANegativeColumnIndex) {
-    nova::sparse::SparseMatrixCSR<float> graph({1.0f}, {0, 1, 1}, {-1}, 2, 2);
+    Graph graph({1.0f}, {0, 1, 1}, {-1}, 2, 2);
     std::vector<float> features(4, 1.0f);
     std::vector<float> output(2, 0.0f);
 
@@ -142,7 +142,7 @@ TEST_F(GNNTest, AttentionRejectsANegativeColumnIndex) {
 // The column check must not reject a graph that is merely rectangular: columns may be
 // fewer than rows, which is a perfectly ordinary CSR matrix.
 TEST_F(GNNTest, AttentionAcceptsAFewerColumnsThanNodes) {
-    nova::sparse::SparseMatrixCSR<float> graph({1.0f, 1.0f}, {0, 1, 2}, {0, 1}, 2, 2);
+    Graph graph({1.0f, 1.0f}, {0, 1, 2}, {0, 1}, 2, 2);
     std::vector<float> features(2, 1.0f);
     std::vector<float> output(2, 0.0f);
 
@@ -315,7 +315,7 @@ TEST_F(GNNTest, GCNAggregationDividesByTheReceivingNodesDegreeOnly) {
 // symmetric: the same impulse carries a different weight in each direction.
 TEST_F(GNNTest, GCNAggregationIsNotSymmetricAcrossAnEdge) {
     // node 0 <-> node 1, node 0 <-> node 2. Degrees: 2, 1, 1.
-    nova::sparse::SparseMatrixCSR<float> graph({1.0f, 1.0f, 1.0f}, {0, 2, 3, 3}, {1, 2, 0}, 3, 3);
+    Graph graph({1.0f, 1.0f, 1.0f}, {0, 2, 3, 3}, {1, 2, 0}, 3, 3);
 
     MessagePassing mp;
     std::vector<float> into_zero = {0.0f, 1.0f, 0.0f};  // impulse at node 1
@@ -334,7 +334,7 @@ TEST_F(GNNTest, GCNAggregationIsNotSymmetricAcrossAnEdge) {
 // No self-loop: a node with no neighbours aggregates nothing and loses its own feature.
 // The (A + I) form would return the feature unchanged, so this case pins the difference.
 TEST_F(GNNTest, GCNAggregationDiscardsTheFeatureOfAnIsolatedNode) {
-    nova::sparse::SparseMatrixCSR<float> graph({1.0f}, {0, 0, 0}, {0}, 2, 2);  // no edges at all
+    Graph graph({1.0f}, {0, 0, 0}, {0}, 2, 2);  // no edges at all
     std::vector<float> features = {7.0f, -3.0f};
     std::vector<float> output = {-1.0f, -1.0f};
 
@@ -370,8 +370,8 @@ TEST_F(GNNTest, GCNPropagationOneHopMatchesTheDocumentedValues) {
 namespace {
 
     // Two nodes, one entry pointing at a column that does not exist.
-    nova::sparse::SparseMatrixCSR<float> graph_with_a_missing_column() {
-        return nova::sparse::SparseMatrixCSR<float>({1.0f}, {0, 1, 1}, {5}, 2, 2);
+    Graph graph_with_a_missing_column() {
+        return Graph({1.0f}, {0, 1, 1}, {5}, 2, 2);
     }
 
 }  // namespace
@@ -408,7 +408,7 @@ TEST_F(GNNTest, GCNPropagationRejectsAColumnIndexOutsideTheNodes) {
 // The guard must not reject an ordinary rectangular matrix whose columns are simply fewer
 // than its rows, and it must not reject a graph with no edges.
 TEST_F(GNNTest, MessagePassingAcceptsValidGraphs) {
-    nova::sparse::SparseMatrixCSR<float> rectangular({1.0f, 1.0f}, {0, 1, 2}, {0, 1}, 2, 2);
+    Graph rectangular({1.0f, 1.0f}, {0, 1, 2}, {0, 1}, 2, 2);
     std::vector<float> features = {1.0f, 2.0f};
     std::vector<float> output(2, 0.0f);
 
@@ -416,7 +416,7 @@ TEST_F(GNNTest, MessagePassingAcceptsValidGraphs) {
     EXPECT_NO_THROW(mp.forward(rectangular, features.data(), output.data()));
     EXPECT_NO_THROW(mp.gcn_aggregate(rectangular, features.data(), output.data()));
 
-    nova::sparse::SparseMatrixCSR<float> empty({1.0f}, {0, 0, 0}, {0}, 2, 2);
+    Graph empty({1.0f}, {0, 0, 0}, {0}, 2, 2);
     EXPECT_NO_THROW(mp.forward(empty, features.data(), output.data()));
     EXPECT_NO_THROW(mp.gcn_aggregate(empty, features.data(), output.data()));
 }

@@ -263,8 +263,7 @@ TEST_F(BVHTest, TraversalOfAnEmptyTreeReportsNoHit) {
     EXPECT_FALSE(result.hit);
 }
 
-// The normal reaches the caller from the primitive that was hit, which is what the
-// traverse_bvh signature's compute_normals parameter is about. Before the primitive
+// The normal always comes from the primitive intersection. Before the primitive
 // fix this passed (0,0,0) through for a box hit from -x.
 TEST_F(BVHTest, ATraversalHitCarriesThePrimitiveNormal) {
     const std::vector<AABB> boxes = {AABB(Vec3(0, 0, 0), Vec3(1, 1, 1))};

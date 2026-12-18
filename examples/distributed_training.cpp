@@ -1,10 +1,8 @@
 /**
  * @file distributed_training.cpp
- * @brief Multi-GPU distributed all-reduce demo (current cuda::distributed API)
+ * @brief Multi-GPU distributed all-reduce demo using the cuda::distributed API
  *
- * Ported from the pre-v2 nova::nccl::* API (initialize(MPI_COMM_WORLD),
- * local_rank(), and root-rank all_reduce) that no longer exists. The current
- * library is device-mesh based: the shared cuda::nccl::NcclContext singleton
+ * The library is device-mesh based: the shared cuda::nccl::NcclContext singleton
  * discovers the visible GPUs, and cuda::distributed::DistributedReduce runs a
  * real NCCL collective across the whole group.
  *

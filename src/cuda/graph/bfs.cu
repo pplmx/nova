@@ -523,20 +523,4 @@ namespace cuda::graph {
         return result;
     }
 
-    void bfs_async(const CSRGraph& graph, BFSResult& result, int source, cudaStream_t stream) {
-        result = bfs(graph, source, stream);
-    }
-
-    // See the declaration in bfs.h: this counts distance-zero vertices, which for a completed
-    // single-source BFS is just the source. It does not and cannot count connected components.
-    int count_reachable_components(const BFSResult& result) {
-        int components = 0;
-        for (int v = 0; v < result.num_vertices; ++v) {
-            if (result.distances[v] == 0) {
-                components++;
-            }
-        }
-        return components;
-    }
-
 }  // namespace cuda::graph

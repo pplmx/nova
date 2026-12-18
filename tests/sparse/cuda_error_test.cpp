@@ -3,7 +3,7 @@
  * @brief Contracts for the structured CUDA error layer
  *
  * include/cuda/error/cuda_error.hpp is 300 lines of documented API — error
- * info, an std::error_category, a throwing RAII guard and two macros — with no
+ * info, an std::error_category, and a throwing RAII guard — with no
  * test coverage at all. The recovery hints were written against numeric
  * literals rather than the cudaError_t enumerators, and several of them had
  * drifted:
@@ -218,17 +218,6 @@ namespace nova::error::test {
 
         const cudaError_t still_there = cudaGetLastError();
         EXPECT_EQ(still_there, planted) << "the guard's destructor consumed the caller's sticky error, so their check would pass";
-    }
-
-    // A real failing CUDA call through the macro, not just the guard in isolation.
-    // Draining sticky error state afterwards keeps the failure from leaking into
-    // later tests.
-    TEST(CudaErrorTest, CheckMacroThrowsOnAGenuineFailure) {
-        // The macro expands to a guard plus check(); wrap it in a lambda because
-        // the statement contains commas that the EXPECT_THROW macro would split on.
-        auto invoke = [] { NOVA_CHECK(static_cast<cudaError_t>(cudaErrorInvalidValue)); };
-        EXPECT_THROW(invoke(), cuda_exception);
-        [[maybe_unused]] cudaError_t drained = cudaGetLastError();
     }
 
     TEST(CudaErrorTest, AutoDetectedDeviceIsNotNegative) {

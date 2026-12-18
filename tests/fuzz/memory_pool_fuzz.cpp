@@ -147,9 +147,8 @@ namespace nova {
                     auto it = live.begin();
                     std::advance(it, static_cast<long>(std::min(pick, live.size() - 1)));
                     void* freed = it->first;
-                    const size_t freed_bytes = it->second.first;
                     live.erase(it);
-                    pool.deallocate(freed, freed_bytes);
+                    pool.deallocate(freed);
                 }
 
                 // Invariant after every operation: each live block still holds its tag.
@@ -193,7 +192,7 @@ namespace nova {
             // Release everything: a pool that cannot return to zero live allocations has
             // leaked a mapping even if the memory itself is still reachable.
             for (const auto& [ptr, info] : live) {
-                pool.deallocate(ptr, info.first);
+                pool.deallocate(ptr);
             }
             live.clear();
             if (pool.num_allocations() != 0) {

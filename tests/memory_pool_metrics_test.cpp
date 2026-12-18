@@ -54,11 +54,8 @@ TEST_F(MemoryPoolMetricsTest, DestructorDoesNotThrowWhenAFreeFails) {
     EXPECT_EQ(cudaSetDevice(0), cudaSuccess);
 }
 
-// synchronize_stream(stream_id) ignores its argument: the pool records the integer a caller passed
-// to allocate() but never holds the cudaStream_t it names, so there is no handle to synchronise.
-// The body has always synchronised stream 0. This case pins that behaviour so a future change to it
-// is deliberate, and states the thing a caller must not assume.
-TEST_F(MemoryPoolMetricsTest, SynchronizeStreamIgnoresItsArgument) {
+// synchronize() waits on the default stream while allocation stream ids remain accounted for.
+TEST_F(MemoryPoolMetricsTest, SynchronizeAndStreamAccounting) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
     config.max_blocks = 2;
@@ -68,18 +65,14 @@ TEST_F(MemoryPoolMetricsTest, SynchronizeStreamIgnoresItsArgument) {
     auto* p = pool.allocate(1024, /*stream_id=*/7);
     ASSERT_NE(p, nullptr);
 
-    // Whatever id is passed, the call synchronises the device and returns; it must not throw and
-    // must not depend on the id naming anything real.
-    EXPECT_NO_THROW(pool.synchronize_stream(7));
-    EXPECT_NO_THROW(pool.synchronize_stream(0));
-    EXPECT_NO_THROW(pool.synchronize_stream(-1));
+    EXPECT_NO_THROW(pool.synchronize());
 
-    // The id IS recorded, which is what makes the ignored argument confusing in the first place.
+    // The id passed to allocate() is recorded for per-stream accounting.
     const auto by_stream = pool.get_allocations_by_stream();
     ASSERT_TRUE(by_stream.count(7)) << "the allocation was made on stream 7 and must be recorded there";
     EXPECT_GT(by_stream.at(7), 0u);
 
-    pool.deallocate(p, 1024);
+    pool.deallocate(p);
 }
 
 TEST_F(MemoryPoolMetricsTest, AllocateIncrementsMisses) {
@@ -95,7 +88,7 @@ TEST_F(MemoryPoolMetricsTest, AllocateIncrementsMisses) {
     EXPECT_EQ(metrics.misses, 1);
     EXPECT_EQ(metrics.hits, 0);
 
-    pool.deallocate(ptr, 256);
+    pool.deallocate(ptr);
 }
 
 // Preallocating is setup, not a request. The counters used to start at max_blocks because the
@@ -119,7 +112,7 @@ TEST_F(MemoryPoolMetricsTest, PreallocationIsNotCountedAsAMiss) {
     EXPECT_EQ(after.misses, 0) << "the request was served from a preallocated block";
     EXPECT_EQ(after.hits, 1) << "and it counts as a hit";
 
-    pool.deallocate(p, 1024);
+    pool.deallocate(p);
 }
 
 TEST_F(MemoryPoolMetricsTest, MultipleAllocationsFromSameBlock) {
@@ -145,8 +138,8 @@ TEST_F(MemoryPoolMetricsTest, MultipleAllocationsFromSameBlock) {
     auto metrics_after2 = pool.get_metrics();
     EXPECT_GE(metrics_after2.hits, metrics_after1.hits);
 
-    pool.deallocate(ptr1, 256);
-    pool.deallocate(ptr2, 256);
+    pool.deallocate(ptr1);
+    pool.deallocate(ptr2);
 }
 
 TEST_F(MemoryPoolMetricsTest, ClearResetsMetrics) {
@@ -157,7 +150,7 @@ TEST_F(MemoryPoolMetricsTest, ClearResetsMetrics) {
     cuda::memory::MemoryPool pool(config);
 
     auto* ptr = pool.allocate(256);
-    pool.deallocate(ptr, 256);
+    pool.deallocate(ptr);
 
     auto metrics_before_clear = pool.get_metrics();
     // Without this the case cannot tell "clear() reset the counters" from "they were
@@ -182,13 +175,13 @@ TEST_F(MemoryPoolMetricsTest, DefragmentCompactsMemory) {
     auto* ptr1 = pool.allocate(512);
     auto* ptr2 = pool.allocate(256);
 
-    pool.deallocate(ptr1, 512);
+    pool.deallocate(ptr1);
 
     EXPECT_NO_THROW(pool.defragment());
 
     EXPECT_TRUE(ptr2 != nullptr);
 
-    pool.deallocate(ptr2, 256);
+    pool.deallocate(ptr2);
 }
 
 TEST_F(MemoryPoolMetricsTest, FragmentationPercentageCalculated) {

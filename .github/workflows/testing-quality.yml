@@ -133,7 +133,7 @@ jobs:
       # "'cout' is not a member of 'std'". The tree is now at 0 missing standard headers, so the
       # stricter reading can be enforced rather than described.
       - name: Check doc examples compile
-        run: python3 scripts/check_doc_examples.py --strict --skip docs/superpowers/ --skip docs/CHANGELOG
+        run: python3 scripts/check_doc_examples.py --strict
 
       # The other two gates look inside a page -- one resolves #include directives, the other
       # compiles code blocks. Neither looks at links BETWEEN pages, so an anchor can point at a

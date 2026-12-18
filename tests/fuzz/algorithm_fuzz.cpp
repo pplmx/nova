@@ -2,7 +2,7 @@
 #include <cuda/memory/buffer.h>
 #include <cuda/algo/reduce.h>
 #include <cuda/algo/scan.h>
-#include <cuda/algo/parallel_sort.h>
+#include <cuda/algo/sort_ops.h>
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -68,8 +68,8 @@ namespace nova {
                         // Calls the library. The previous body ran its own host-side prefix-sum
                         // loop, so this branch exercised the fuzz file rather than the tree.
                         //
-                        // scan and parallel sort live in cuda::algo. Both take
-                        // memory::Buffer, which is why the data is staged on the device first.
+                        // scan lives in cuda::algo and takes memory::Buffer, which is why
+                        // the data is staged on the device first.
                         cuda::memory::Buffer<float> d_in(input.size());
                         cuda::memory::Buffer<float> d_out(input.size());
                         d_in.copy_from(input.data(), input.size());
@@ -103,19 +103,17 @@ namespace nova {
                         // Calls the library. The previous body copied the input and called std::sort,
                         // then checked the result — its own comment said it "proved only that the
                         // standard library sorts".
-                        cuda::memory::Buffer<float> d_in(input.size());
-                        cuda::memory::Buffer<float> d_out(input.size());
-                        d_in.copy_from(input.data(), input.size());
-                        cuda::algo::bitonicSort(d_in, d_out, count);
+                        cuda::memory::Buffer<float> d_data(input.size());
+                        d_data.copy_from(input.data(), input.size());
+                        cuda::algo::radix_sort_keys(d_data.data(), count, cuda::algo::Order::Ascending);
 
                         std::vector<float> sorted(count);
-                        d_out.copy_to(sorted.data(), count);
+                        d_data.copy_to(sorted.data(), count);
 
                         // Ordered is not sufficient. A sort that writes nothing leaves
                         // the output buffer as it allocated it -- zeroed -- and an
                         // all-zero vector is ordered, so the check below passed a
-                        // bitonicSort whose final copy had been deleted (measured:
-                        // sorted[0] stayed 0.0 for a descending 9-element input). Two
+                        // radix_sort_keys whose final copy had been deleted. Two
                         // properties together are what "sorted" means:
                         //
                         //   ordered, and a permutation of the input.
@@ -130,14 +128,14 @@ namespace nova {
                         }
                         for (size_t i = 1; i < count; ++i) {
                             if (sorted[i] < sorted[i - 1]) {
-                                fail("bitonicSort output is not ordered");
+                                fail("radix_sort_keys output is not ordered");
                             }
                         }
                         std::vector<float> want = input;
                         std::sort(want.begin(), want.end());
                         for (size_t i = 0; i < count; ++i) {
                             if (sorted[i] != want[i]) {
-                                fail("bitonicSort output is not a permutation of its input");
+                                fail("radix_sort_keys output is not a permutation of its input");
                             }
                         }
                     } catch (...) {

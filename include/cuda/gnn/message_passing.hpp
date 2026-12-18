@@ -22,7 +22,7 @@
 #ifndef NOVA_CUDA_GNN_MESSAGE_PASSING_HPP
 #define NOVA_CUDA_GNN_MESSAGE_PASSING_HPP
 
-#include <cuda/sparse/sparse_matrix.hpp>
+#include <cuda/gnn/graph.hpp>
 #include <utility>
 #include <algorithm>
 #include <cmath>
@@ -62,7 +62,7 @@ namespace nova {
              * @param node_features Input node features
              * @param[out] output Aggregated features
              */
-            void forward(const sparse::SparseMatrixCSR<float>& graph, const float* node_features, float* output);
+            void forward(const Graph& graph, const float* node_features, float* output);
 
             /**
              * @brief GCN-style aggregation
@@ -98,7 +98,7 @@ namespace nova {
              * @param node_features Input node features, one per node
              * @param[out] output Aggregated features, one per node
              */
-            void gcn_aggregate(const sparse::SparseMatrixCSR<float>& graph, const float* node_features, float* output);
+            void gcn_aggregate(const Graph& graph, const float* node_features, float* output);
 
             /**
              * @brief GCN-style propagation
@@ -112,7 +112,7 @@ namespace nova {
              * @param[out] output Output features, one per node
              * @param hops Number of aggregation rounds; must not be negative
              */
-            void gcn_propagate(const sparse::SparseMatrixCSR<float>& graph, const float* node_features, float* output, int hops = 1);
+            void gcn_propagate(const Graph& graph, const float* node_features, float* output, int hops = 1);
 
         private:
             MessageFunction message_fn_;
@@ -128,10 +128,10 @@ namespace nova {
             ///
             /// This is the same defect GraphAttention::forward had, fixed there by checking
             /// up front; these three call sites were missed at the time.
-            static void require_columns_within_nodes(const sparse::SparseMatrixCSR<float>& graph);
+            static void require_columns_within_nodes(const Graph& graph);
         };
 
-        inline void MessagePassing::require_columns_within_nodes(const sparse::SparseMatrixCSR<float>& graph) {
+        inline void MessagePassing::require_columns_within_nodes(const Graph& graph) {
             const int num_nodes = graph.num_rows();
             for (int node = 0; node < num_nodes; ++node) {
                 const int begin = graph.row_offsets()[node];
@@ -146,7 +146,7 @@ namespace nova {
             }
         }
 
-        inline void MessagePassing::forward(const sparse::SparseMatrixCSR<float>& graph, const float* node_features, float* output) {
+        inline void MessagePassing::forward(const Graph& graph, const float* node_features, float* output) {
             if (node_features == nullptr || output == nullptr) {
                 throw std::invalid_argument("MessagePassing::forward: node_features and output must not be null");
             }
@@ -184,7 +184,7 @@ namespace nova {
             }
         }
 
-        inline void MessagePassing::gcn_aggregate(const sparse::SparseMatrixCSR<float>& graph, const float* node_features, float* output) {
+        inline void MessagePassing::gcn_aggregate(const Graph& graph, const float* node_features, float* output) {
             if (node_features == nullptr || output == nullptr) {
                 throw std::invalid_argument("MessagePassing::gcn_aggregate: node_features and output must not be null");
             }
@@ -205,7 +205,7 @@ namespace nova {
             }
         }
 
-        inline void MessagePassing::gcn_propagate(const sparse::SparseMatrixCSR<float>& graph, const float* node_features, float* output, int hops) {
+        inline void MessagePassing::gcn_propagate(const Graph& graph, const float* node_features, float* output, int hops) {
             // hops is the number of aggregation rounds. The old `hops <= 1` branch sent 0 and
             // every negative value through one aggregation, so hops=0 did a full hop and
             // hops=-5 did too: measured, 0, 1 and -5 produced identical output

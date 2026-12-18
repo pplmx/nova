@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 #include "cuda/memory/streaming_cache_manager.h"
 #include "cuda/memory/kv_cache_allocator.h"
-#include "cuda/stream/stream.h"
 #include <thread>
 #include <chrono>
 
@@ -44,12 +43,10 @@ namespace cuda::memory {
     };
 
     TEST_F(StreamingCacheTest, PrefetchRequestCreated) {
-        stream::Stream stream;
-
         auto blocks1 = allocator->allocate(1, 32);
         EXPECT_GT(blocks1.size(), 0);
 
-        manager->prefetch_async(1, 16, stream);
+        manager->prefetch_async(1, 16);
 
         EXPECT_TRUE(manager->should_evict_async() == false || allocator->get_num_free_blocks() > 0);
     }
@@ -74,28 +71,22 @@ namespace cuda::memory {
         };
         auto local_manager = std::make_unique<StreamingCacheManager>(allocator.get(), config);
 
-        stream::Stream stream;
-
-        EXPECT_NO_THROW(local_manager->prefetch_async(1, 32, stream));
+        EXPECT_NO_THROW(local_manager->prefetch_async(1, 32));
     }
 
     TEST_F(StreamingCacheTest, PrefetchCalculatesCorrectBlockCount) {
-        stream::Stream stream;
-
         allocator->allocate(1, 32);
 
-        manager->prefetch_async(1, 32, stream);
+        manager->prefetch_async(1, 32);
 
         EXPECT_TRUE(allocator->get_num_free_blocks() >= 0);
     }
 
     TEST_F(StreamingCacheTest, SyncPrefetchProcessesRequests) {
-        stream::Stream stream;
-
         allocator->allocate(1, 16);
 
-        manager->prefetch_async(1, 16, stream);
-        manager->sync_prefetch(stream);
+        manager->prefetch_async(1, 16);
+        manager->sync_prefetch();
 
         auto blocks = allocator->get_blocks(1);
         // 1 initial block + prefetch: (16 tokens/16 block_size)+1 = 2 blocks,
@@ -103,47 +94,17 @@ namespace cuda::memory {
         ASSERT_EQ(blocks.size(), 3);
     }
 
-    // Neither prefetch_async() nor sync_prefetch() uses the stream it is given. Queuing is a locked
-    // push_back onto an in-process vector, and processing is KVCacheAllocator::append(), a host-side
-    // allocation from a free list that launches no kernel. The definition's comment claimed
-    // sync_prefetch() executes the requests "on specified stream", which no part of the
-    // implementation does.
-    //
-    // The point of this case is to pin that the result is the SAME whichever streams are passed: a
-    // future implementation that really did schedule device work would have to keep it that way or
-    // change this case deliberately.
-    TEST_F(StreamingCacheTest, PrefetchOutcomeDoesNotDependOnTheStreamArgument) {
-        stream::Stream stream_a;
-        stream::Stream stream_b;
-
-        allocator->allocate(1, 16);
-        manager->prefetch_async(1, 16, stream_a);
-        manager->sync_prefetch(stream_b);  // deliberately a different stream from the queued one
-
-        auto blocks = allocator->get_blocks(1);
-        ASSERT_EQ(blocks.size(), 3) << "the request must be processed regardless of which stream is passed";
-
-        // A second sequence through a different pair of streams must produce the same shape.
-        auto manager2 = std::make_unique<StreamingCacheManager>(allocator.get(), StreamingCacheConfig {});
-        allocator->allocate(2, 16);
-        manager2->prefetch_async(2, 16, stream_b);
-        manager2->sync_prefetch(stream_a);
-        EXPECT_EQ(allocator->get_blocks(2).size(), 3);
-    }
-
     TEST_F(StreamingCacheTest, SyncPrefetchClearsPendingRequests) {
-        stream::Stream stream;
-
         allocator->allocate(1, 16);
 
-        manager->prefetch_async(1, 16, stream);
+        manager->prefetch_async(1, 16);
         EXPECT_GE(manager->pending_prefetch_count(), 1u) << "prefetch_async queued nothing";
 
-        manager->sync_prefetch(stream);
+        manager->sync_prefetch();
         EXPECT_EQ(manager->pending_prefetch_count(), 0u) << "sync_prefetch left requests queued, despite its name";
 
         // A second sync on an empty queue must stay empty rather than resurrect anything.
-        manager->sync_prefetch(stream);
+        manager->sync_prefetch();
         EXPECT_EQ(manager->pending_prefetch_count(), 0u);
 
         auto blocks = allocator->get_blocks(1);
@@ -322,17 +283,15 @@ namespace cuda::memory {
     }
 
     TEST_F(StreamingCacheTest, MultiplePrefetchRequests) {
-        stream::Stream stream;
-
         allocator->allocate(1, 16);
         allocator->allocate(2, 16);
         allocator->allocate(3, 16);
 
-        manager->prefetch_async(1, 16, stream);
-        manager->prefetch_async(2, 16, stream);
-        manager->prefetch_async(3, 16, stream);
+        manager->prefetch_async(1, 16);
+        manager->prefetch_async(2, 16);
+        manager->prefetch_async(3, 16);
 
-        manager->sync_prefetch(stream);
+        manager->sync_prefetch();
 
         auto blocks1 = allocator->get_blocks(1);
         auto blocks2 = allocator->get_blocks(2);

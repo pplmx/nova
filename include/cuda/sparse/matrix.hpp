@@ -20,8 +20,6 @@
  * matrix.values_buffer().copy_to(result.data(), rows);
  * @endcode
  *
- * @see sparse_matrix.hpp For legacy format classes
- * @see sparse_ops.hpp For supported operations
  */
 
 #pragma once
@@ -319,7 +317,6 @@ namespace nova::sparse {
      * @param x Input vector (device)
      * @param[out] y Output vector (device)
      * @tparam T Element type
-     * @tparam T Element type
      * @note Synchronous operation: waits for the product to complete before returning
      * @note Device memory: O(nnz + rows + cols) for temporaries
      *
@@ -394,37 +391,5 @@ namespace nova::sparse {
      */
     template <typename T>
     void spmv_transpose_async(const SparseMatrix<T>& A, const T* x, T* y, cudaStream_t stream);
-
-    /** @cond */
-    template <typename T>
-    class SparseMatrixCSR;
-    /** @endcond */
-
-    /**
-     * @brief Convert legacy SparseMatrixCSR to unified SparseMatrix
-     * @param csr Legacy CSR matrix
-     * @return Unified SparseMatrix with GPU memory
-     * @tparam T Element type
-     *
-     * @def ToSparseMatrix
-     * @ingroup SparseMatrix
-     * @deprecated Use SparseMatrix directly
-     */
-    template <typename T>
-    SparseMatrix<T> ToSparseMatrix(const SparseMatrixCSR<T>& csr) {
-        if (csr.nnz() == 0) {
-            return SparseMatrix<T>(csr.num_rows(), csr.num_cols(), 0);
-        }
-
-        std::vector<T> values(csr.nnz());
-        std::vector<int> row_offsets(csr.num_rows() + 1);
-        std::vector<int> col_indices(csr.nnz());
-
-        std::copy(csr.values(), csr.values() + csr.nnz(), values.begin());
-        std::copy(csr.row_offsets(), csr.row_offsets() + csr.num_rows() + 1, row_offsets.begin());
-        std::copy(csr.col_indices(), csr.col_indices() + csr.nnz(), col_indices.begin());
-
-        return SparseMatrix<T>::FromHostData(values, row_offsets, col_indices, csr.num_rows(), csr.num_cols());
-    }
 
 }  // namespace nova::sparse

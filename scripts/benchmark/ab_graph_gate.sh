@@ -2,8 +2,7 @@
 #
 # Compare two nova_benchmarks builds for the graph-round claims.
 #
-# docs/reports/hot_paths.md records the BFS/PageRank round. The baseline binary
-# is built from afce0a7, the commit that added BM_Bfs and BM_PageRank before the
+# Compare the BFS/PageRank benchmarks against a baseline binary built before the
 # graph kernels were rewritten:
 #   git archive afce0a7 | tar -x -C /tmp/nova-baseline-graph
 #   cmake -S /tmp/nova-baseline-graph -B /tmp/nova-baseline-graph/build-release -G Ninja \

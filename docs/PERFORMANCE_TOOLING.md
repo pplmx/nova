@@ -69,28 +69,25 @@ collector.record_kernel(km);
 std::string json = collector.to_json();
 std::string csv = collector.to_csv();```
 
-### KernelProfiler
+### Profiler and OccupancyCalculator
 
-CUDA event-based kernel profiling.
+CUDA event-based kernel profiling lives in `cuda/performance/profiler.h`.
+Theoretical occupancy queries live in `cuda/performance/occupancy_calculator.h`.
 
 ```cpp
-#include <cuda/performance/kernel_profiler.h>
+#include <cuda/performance/profiler.h>
+#include <cuda/performance/occupancy_calculator.h>
 
 using namespace cuda::performance;
 
-auto& profiler = KernelProfiler::instance();
+auto& profiler = Profiler::instance();
 profiler.enable();
-
-// Profile a kernel
-profiler.record_start("my_kernel", stream);
+profiler.start_timer("my_kernel");
 kernel<<<...>>>(...);
-profiler.record_end("my_kernel", stream);
+profiler.stop_timer("my_kernel");
 
-// Get latency
-uint64_t latency = profiler.get_kernel_latency_ns("my_kernel");
-
-// Estimate occupancy
-float occ = profiler.estimate_occupancy(256, 4);```
+auto metrics = profiler.get_kernel_metrics();
+float occ = OccupancyCalculator::calculate_theoretical_occupancy(256, 32, 0);```
 
 ## Kernel Fusion Analysis
 
@@ -305,21 +302,21 @@ New performance domains added in v2.11:
 
 ## Requirements Coverage
 
-| Requirement  | Component                   | Phase |
-| ------------ | --------------------------- | ----- |
-| NVBlox-01    | NVBloxMetricsCollector      | 93    |
-| NVBlox-02    | KernelProfiler              | 93    |
-| NVBlox-03    | MetricAggregators           | 93    |
-| FUSION-01    | KernelFusionAnalyzer        | 94    |
-| FUSION-02    | FusionProfitabilityModel    | 94    |
-| FUSION-03    | FusionRecommendationEngine  | 94    |
-| BANDWIDTH-01 | RooflineModel               | 95    |
-| BANDWIDTH-02 | BandwidthUtilizationTracker | 95    |
-| BANDWIDTH-03 | CacheAnalyzer               | 95    |
-| DASH-01      | DashboardExporter           | 96    |
-| DASH-02      | Roofline export             | 96    |
-| DASH-03      | FlameGraphGenerator         | 96    |
-| INT-02       | NVTX domains                | 93    |
+| Requirement  | Component                      | Phase |
+| ------------ | ------------------------------ | ----- |
+| NVBlox-01    | NVBloxMetricsCollector         | 93    |
+| NVBlox-02    | Profiler / OccupancyCalculator | 93    |
+| NVBlox-03    | MetricAggregators              | 93    |
+| FUSION-01    | KernelFusionAnalyzer           | 94    |
+| FUSION-02    | FusionProfitabilityModel       | 94    |
+| FUSION-03    | FusionRecommendationEngine     | 94    |
+| BANDWIDTH-01 | RooflineModel                  | 95    |
+| BANDWIDTH-02 | BandwidthUtilizationTracker    | 95    |
+| BANDWIDTH-03 | CacheAnalyzer                  | 95    |
+| DASH-01      | DashboardExporter              | 96    |
+| DASH-02      | Roofline export                | 96    |
+| DASH-03      | FlameGraphGenerator            | 96    |
+| INT-02       | NVTX domains                   | 93    |
 
 ## See Also
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Run the engineering gates that back docs/reports/final.md:
+# Run the engineering gates:
 #
 #   * the fixed-defect property suite and its ctest entry
 #   * the bounded formal checks (uv project under tools/formal)

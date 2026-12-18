@@ -134,21 +134,11 @@ namespace cuda::testing {
         };
 
         // Every entry here used to be `return true;`. The function therefore reported
-        // all_safe = true with algorithms_validated = 6 having inspected nothing at
-        // all — a claim of memory-safety validation that no code backed. These probes
+        // all_safe = true with a nonzero algorithms_validated count having inspected nothing
+        // at all — a claim of memory-safety validation that no code backed. These probes
         // exercise the device allocation path each algorithm depends on and release
         // what they take, so the verdict reflects something real.
         std::vector<AlgorithmValidation> algorithms = {
-            {"segmented_sort",
-             []() {
-                 // Needs a device scratch buffer for the per-segment sort.
-                 void* scratch = nullptr;
-                 if (cudaMalloc(&scratch, 64 * 1024) != cudaSuccess) {
-                     return false;
-                 }
-                 cudaFree(scratch);
-                 return true;
-             }},
             {"spmv",
              []() {
                  // Needs a device vector and a row pointer array.
@@ -161,21 +151,6 @@ namespace cuda::testing {
                  cudaFree(values);
                  if (ok) {
                      cudaFree(columns);
-                 }
-                 return ok;
-             }},
-            {"sample_sort",
-             []() {
-                 // Needs room for a keys and an index array.
-                 void* keys = nullptr;
-                 void* indices = nullptr;
-                 if (cudaMalloc(&keys, 4096 * sizeof(float)) != cudaSuccess) {
-                     return false;
-                 }
-                 const bool ok = cudaMalloc(&indices, 4096 * sizeof(int)) == cudaSuccess;
-                 cudaFree(keys);
-                 if (ok) {
-                     cudaFree(indices);
                  }
                  return ok;
              }},

@@ -6,7 +6,6 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
-#include <cublasLt.h>
 #include <device_launch_parameters.h>
 
 #include <algorithm>
@@ -36,28 +35,10 @@ namespace cuda::neural::fusion {
 
     FusedMatmulBiasAct::FusedMatmulBiasAct(const MatmulBiasActConfig& config)
         : config_(config) {
-        // Passing a valid out-pointer: cudaGetDevice(nullptr) returns
-        // cudaErrorInvalidValue AND leaves a sticky last-error that breaks the
-        // CUDA error state for every subsequent cudaGetLastError() check in the
-        // process (observed poisoning FusedMatmulBiasAct tests and cascading into
-        // later suites). We only want a driver-availability probe here.
-        int device_id = -1;
-        cudaError_t err = cudaGetDevice(&device_id);
-        cuda_fusion_available_ = (err == cudaSuccess);
-
-        // No handle is created for the "fused" path: cublasLtMatmul is never called (forward()
-        // always routes to forward_fallback), so lt_handle_ would be created and destroyed unused
-        // while enable_cuda_fusion() made the object look like it had a second path. The member and
-        // its cublasLtDestroy stay so the destructor needs no branch, but nothing creates it now.
-
         // Own a private handle unless the caller injected one; see the member
         // comment in the header for why we never touch the global handle.
         if (!config_.handle) {
             CUBLAS_CHECK(cublasCreate(&owned_handle_));
-        }
-
-        if (config_.max_workspace_bytes > 0) {
-            CUDA_CHECK(cudaMalloc(&workspace_, config_.max_workspace_bytes));
         }
     }
 
@@ -65,24 +46,13 @@ namespace cuda::neural::fusion {
         if (owned_handle_) {
             cublasDestroy(owned_handle_);
         }
-        if (lt_handle_) {
-            cublasLtDestroy(lt_handle_);
-        }
-        if (workspace_) {
-            cudaFree(workspace_);
-        }
     }
 
     void FusedMatmulBiasAct::forward(const float* A, const float* B, const float* bias, float* C, int m, int n, int k, cudaStream_t stream) {
-        // Both branches of the old `if (config_.use_cuda_fusion && cuda_fusion_available_)` called
-        // forward_fallback, so the flag changed nothing: measured, the same inputs gave C[0]=4.500
-        // with fusion on and off, and the only observable difference was is_cuda_fusion_enabled()
-        // reporting true. There is no fused kernel to route to -- cublasLtMatmul is called nowhere
-        // in this file -- so the branch is gone rather than left as a decision that decides nothing.
-        forward_fallback(A, B, bias, C, m, n, k, stream);
+        forward_impl(A, B, bias, C, m, n, k, stream);
     }
 
-    void FusedMatmulBiasAct::forward_fallback(const float* A, const float* B, const float* bias, float* C, int m, int n, int k, cudaStream_t stream) {
+    void FusedMatmulBiasAct::forward_impl(const float* A, const float* B, const float* bias, float* C, int m, int n, int k, cudaStream_t stream) {
         cublasHandle_t handle = config_.handle ? config_.handle : owned_handle_;
 
         const float alpha = 1.0f;
@@ -125,18 +95,6 @@ namespace cuda::neural::fusion {
 
     ActivationType FusedMatmulBiasAct::get_activation() const {
         return config_.activation;
-    }
-
-    void FusedMatmulBiasAct::enable_cuda_fusion() {
-        config_.use_cuda_fusion = true;
-    }
-
-    void FusedMatmulBiasAct::disable_cuda_fusion() {
-        config_.use_cuda_fusion = false;
-    }
-
-    bool FusedMatmulBiasAct::is_cuda_fusion_enabled() const {
-        return config_.use_cuda_fusion && cuda_fusion_available_;
     }
 
     FusionPolicyManager& FusionPolicyManager::instance() {

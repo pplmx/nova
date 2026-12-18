@@ -55,22 +55,6 @@ namespace cuda::performance::dashboard {
 
         struct KernelSection {
             size_t kernel_count {0};
-
-            /// The three fields below have no writer and no reader.
-            ///
-            /// `add_kernel_count(size_t)` is the only mutator this class offers for the kernel
-            /// section, and it sets kernel_count alone; to_data() and to_json() emit that one
-            /// field. A scan of src/, include/ and tests/ finds each of these three names in this
-            /// declaration and nowhere else, so they cannot be anything but zero.
-            ///
-            /// They are left in place rather than deleted because removing a field from a public
-            /// struct is an interface decision: either something was meant to fill them (in which
-            /// case the missing mutator is the thing to add) or they are leftovers (in which case
-            /// deleting them is the cleanup). Both answers belong to whoever owns the dashboard's
-            /// reported fields. What they must not do meanwhile is read as populated data.
-            double total_latency_us {0.0};
-            double average_occupancy {0.0};
-            double peak_throughput_gflops {0.0};
         } kernels;
     };
 
@@ -116,14 +100,7 @@ namespace cuda::performance::dashboard {
         void add_exporter(const DashboardExporter& exporter);
         void clear();
 
-        [[nodiscard]] std::string generate_html() const;
         [[nodiscard]] std::string generate_json() const;
-
-        /// Not implemented in C++: generate_html() returns a placeholder pointing at
-        /// scripts/benchmark/generate_performance_dashboard.py, and this function writes
-        /// nothing. It returns false to say so. It previously returned true, which made a
-        /// no-op indistinguishable from a successful export.
-        [[nodiscard]] bool write_files(const std::string& output_dir) const;
 
     private:
         std::vector<DashboardExporter> exporters_;

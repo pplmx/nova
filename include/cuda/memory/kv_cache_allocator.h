@@ -60,23 +60,6 @@ namespace cuda::memory {
         int free_blocks = 0;
         float fragmentation_percent = 0.0f;
 
-        /// The four fields below have no writer and no reader.
-        ///
-        /// get_stats() sets total_blocks, free_blocks, allocated_blocks, used_memory,
-        /// total_memory and fragmentation_percent; allocate() and the release paths maintain the
-        /// counters. A scan of src/, include/ and tests/ finds each of these four names here and
-        /// nowhere else, so they cannot hold anything but their initialisers.
-        ///
-        /// They are left in place rather than deleted because removing a field from a public
-        /// struct is an interface decision: either something was meant to fill them (the missing
-        /// writer is then the work) or they are leftovers (deleting them is the cleanup). Both
-        /// belong to whoever owns what this allocator reports. What they must not do meanwhile is
-        /// read as measured data -- FragmentationReport, which analyze_fragmentation() computes,
-        /// already answers the same questions under different names.
-        float fragmentation_ratio = 0.0f;
-        float avg_free_block_size = 0.0f;
-        int num_free_holes = 0;
-        float largest_free_hole_tokens = 0.0f;
         size_t total_memory = 0;
         size_t used_memory = 0;
         int prefix_cache_hits = 0;
