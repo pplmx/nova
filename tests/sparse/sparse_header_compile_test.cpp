@@ -15,14 +15,11 @@
 #include <gtest/gtest.h>
 
 // GNN and quantization headers must be self-contained (correct buffer include and <cmath>).
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #include <cuda/gnn/attention.hpp>
 #include <cuda/gnn/message_passing.hpp>
 #include <cuda/gnn/sampling.hpp>
 #include <cuda/quantize/quantize_ops.hpp>
 #include <cuda/quantize/quantize_tensor.hpp>
-#pragma GCC diagnostic pop
 
 namespace nova::sparse::test {
 

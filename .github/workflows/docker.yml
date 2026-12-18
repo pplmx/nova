@@ -1,5 +1,10 @@
 name: Build and Push Docker Image
 
+env:
+    GIT_CONFIG_COUNT: "1"
+    GIT_CONFIG_KEY_0: init.defaultBranch
+    GIT_CONFIG_VALUE_0: main
+
 # Build and push the amd64 image to GHCR on version tags. The image needs a
 # GPU, so it is not smoke-tested on the runner.
 on:

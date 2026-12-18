@@ -132,8 +132,7 @@ option(NOVA_USE_LLD "Link with lld when it is available (used only without mold)
 # Compiler warnings.
 #
 # -Werror is left to the caller (-DNOVA_WARNINGS_AS_ERRORS=ON): unused parameters
-# are unavoidable in NCCL stubs, and the CUDA shared-memory bank config calls are
-# deprecated despite being legitimately saved and restored.
+# are unavoidable in NCCL and MPI stubs.
 # Checkpoint compression codec. memory_optimizer.cpp selects a backend with
 # -DNOVA_USE_ZSTD / -DNOVA_USE_LZ4.
 #
@@ -158,8 +157,6 @@ if(NOVA_ENABLE_WARNINGS AND (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX
         # Deliberate: NCCL is off by default and its files are then stubs whose
         # parameters exist only to match the enabled signature.
         -Wno-unused-parameter
-        # cudaDeviceGet/SetSharedMemConfig: inert since Maxwell, still deprecated.
-        -Wno-deprecated-declarations
     )
     if(NOVA_WARNINGS_AS_ERRORS)
         list(APPEND NOVA_CXX_WARNING_FLAGS -Werror)

@@ -2,6 +2,7 @@
 #include "cuda/device/reduce_kernels.h"
 
 #include <limits>
+#include <type_traits>
 
 namespace cuda::device {
 
@@ -11,7 +12,7 @@ namespace cuda::device {
         /// Bounds use bit operations because numeric_limits members are host-only
         /// without --expt-relaxed-constexpr.
         template <typename T>
-        __device__ constexpr T reduce_identity(ReduceOp op) {
+        __device__ T reduce_identity(ReduceOp op) {
             if constexpr (std::numeric_limits<T>::is_integer) {
                 constexpr T kAllBits = static_cast<T>(~static_cast<T>(0));
                 constexpr int kWidth = static_cast<int>(sizeof(T) * 8);
@@ -26,8 +27,12 @@ namespace cuda::device {
                 }
                 return T {};
             } else {
-                // Build the largest finite magnitude without host-only helpers.
-                const T huge = static_cast<T>(1e38) * static_cast<T>(1e38);
+                T huge;
+                if constexpr (std::is_same_v<T, float>) {
+                    huge = __int_as_float(0x7F800000);
+                } else {
+                    huge = __longlong_as_double(0x7FF0000000000000LL);
+                }
                 switch (op) {
                     case ReduceOp::SUM:
                         return T {};

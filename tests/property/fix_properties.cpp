@@ -11954,9 +11954,11 @@ namespace {
         cuda::memory::Buffer<float> embeddings(4);
         embeddings.fill(0.1f);
         cuda::stream::Stream stream;
-        const auto forward_fn = [vocab](cuda::memory::Buffer<float>& logits, const std::vector<int64_t>&, const cuda::stream::Stream&) {
-            std::vector<float> host(static_cast<size_t>(vocab), -1.0f);
-            host[0] = 5.0f;
+        const auto forward_fn = [vocab](cuda::memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, const cuda::stream::Stream&) {
+            std::vector<float> host(seq_ids.size() * static_cast<size_t>(vocab), -1.0f);
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                host[i * static_cast<size_t>(vocab)] = 5.0f;
+            }
             logits.copy_from(host.data(), host.size());
         };
         try {

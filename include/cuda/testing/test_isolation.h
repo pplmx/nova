@@ -95,7 +95,6 @@ namespace cuda::testing {
 
     private:
         int device_;
-        cudaSharedMemConfig shmem_config_;
     };
 
 }  // namespace cuda::testing

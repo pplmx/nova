@@ -1,5 +1,10 @@
 name: CI # Continuous Integration
 
+env:
+    GIT_CONFIG_COUNT: "1"
+    GIT_CONFIG_KEY_0: init.defaultBranch
+    GIT_CONFIG_VALUE_0: main
+
 on:
     push:
         branches:
@@ -34,6 +39,9 @@ jobs:
                 with:
                     cuda: '13.3.1'
                     method: 'local'
+                env:
+                    # Silence the deprecated punycode module warning from the action's dependencies.
+                    NODE_OPTIONS: --no-deprecation
 
             -   name: Check CUDA
                 run: |

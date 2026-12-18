@@ -13,6 +13,7 @@
 #include <type_traits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <algorithm>
 
 // Device code uses __builtin_huge_valf()/__builtin_nanf() instead of std::numeric_limits.
@@ -27,6 +28,18 @@
 
 namespace nova {
     namespace quantize {
+
+        namespace detail {
+            NOVA_HD inline uint32_t float_bits(float f) {
+#if defined(__CUDA_ARCH__)
+                return __float_as_uint(f);
+#else
+                uint32_t bits = 0;
+                std::memcpy(&bits, &f, sizeof(bits));
+                return bits;
+#endif
+            }
+        }  // namespace detail
 
         class FP8E4M3 {
         public:
@@ -63,18 +76,20 @@ namespace nova {
 
         private:
             NOVA_HD static uint8_t float_to_fp8(float f) {
-                bool negative = (f < 0) || (f == 0 && std::signbit(f));
-                uint32_t sign = negative ? 0x80 : 0;
-                if (f == 0.0f || f == -0.0f) {
-                    return sign;
+                const uint32_t raw_bits = detail::float_bits(f);
+                const uint32_t magnitude = raw_bits & 0x7FFFFFFFu;
+                const bool negative = (f < 0.0f) || (magnitude == 0u && (raw_bits & 0x80000000u) != 0u);
+                const uint32_t sign = negative ? 0x80u : 0u;
+                if (magnitude == 0u) {
+                    return static_cast<uint8_t>(sign);
                 }
 
                 f = std::abs(f);
 
-                if (std::isinf(f)) {
-                    return sign | POS_INF;
+                if (magnitude == 0x7F800000u) {
+                    return static_cast<uint8_t>(sign | POS_INF);
                 }
-                if (std::isnan(f)) {
+                if (magnitude > 0x7F800000u) {
                     return NAN_VAL;
                 }
 
@@ -187,18 +202,20 @@ namespace nova {
 
         private:
             NOVA_HD static uint8_t float_to_fp8(float f) {
-                bool negative = (f < 0) || (f == 0 && std::signbit(f));
-                uint32_t sign = negative ? 0x80 : 0;
-                if (f == 0.0f || f == -0.0f) {
-                    return sign;
+                const uint32_t raw_bits = detail::float_bits(f);
+                const uint32_t magnitude = raw_bits & 0x7FFFFFFFu;
+                const bool negative = (f < 0.0f) || (magnitude == 0u && (raw_bits & 0x80000000u) != 0u);
+                const uint32_t sign = negative ? 0x80u : 0u;
+                if (magnitude == 0u) {
+                    return static_cast<uint8_t>(sign);
                 }
 
                 f = std::abs(f);
 
-                if (std::isinf(f)) {
-                    return sign | POS_INF;
+                if (magnitude == 0x7F800000u) {
+                    return static_cast<uint8_t>(sign | POS_INF);
                 }
-                if (std::isnan(f)) {
+                if (magnitude > 0x7F800000u) {
                     return NAN_VAL;
                 }
 

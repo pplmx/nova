@@ -135,17 +135,13 @@ namespace cuda::testing {
     }
 
     CUDAContextGuard::CUDAContextGuard()
-        : device_(0),
-          shmem_config_(cudaSharedMemBankSizeDefault) {
+        : device_(0) {
         CUDA_CHECK(cudaGetDevice(&device_));
-        CUDA_CHECK(cudaDeviceGetSharedMemConfig(&shmem_config_));
     }
 
     CUDAContextGuard::~CUDAContextGuard() {
-        // Destructor: cannot throw (noexcept). These calls restore the
-        // previous device/shared memory config during test teardown.
+        // Destructor: cannot throw; restore the previous device during teardown.
         cudaSetDevice(device_);
-        cudaDeviceSetSharedMemConfig(shmem_config_);
     }
 
     void CUDAContextGuard::reset() {

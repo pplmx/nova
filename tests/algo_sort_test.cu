@@ -36,21 +36,6 @@ namespace {
         return true;
     }
 
-    bool isSorted(const std::vector<float>& arr, Order order) {
-        for (size_t i = 1; i < arr.size(); ++i) {
-            if (order == Order::Ascending) {
-                if (arr[i - 1] > arr[i]) {
-                    return false;
-                }
-            } else {
-                if (arr[i - 1] < arr[i]) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
 }  // namespace
 
 class RadixSortTest : public ::testing::Test {

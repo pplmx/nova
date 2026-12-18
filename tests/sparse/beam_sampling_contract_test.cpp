@@ -42,8 +42,12 @@ namespace cuda::inference::test {
             cuda::stream::Stream stream;
 
             const int vocab = static_cast<int>(logits.size());
-            auto forward_fn = [&logits](cuda::memory::Buffer<float>& out, const std::vector<int64_t>&, const cuda::stream::Stream&) {
-                out.copy_from(logits.data(), logits.size());
+            auto forward_fn = [&logits](cuda::memory::Buffer<float>& out, const std::vector<int64_t>& seq_ids, const cuda::stream::Stream&) {
+                std::vector<float> rows(seq_ids.size() * logits.size());
+                for (size_t i = 0; i < seq_ids.size(); ++i) {
+                    std::copy(logits.begin(), logits.end(), rows.begin() + static_cast<std::ptrdiff_t>(i * logits.size()));
+                }
+                out.copy_from(rows.data(), rows.size());
             };
             return manager.search(embeddings, prompt_length, vocab, stream, forward_fn);
         }
@@ -188,7 +192,13 @@ namespace cuda::inference::test {
         cuda::memory::Buffer<float> embeddings(16);
         cuda::stream::Stream stream;
         const std::vector<float> logits = {1.0f, 1.0f, 1.0f, 1.0f};
-        auto forward_fn = [&logits](cuda::memory::Buffer<float>& out, const std::vector<int64_t>&, const cuda::stream::Stream&) { out.copy_from(logits.data(), logits.size()); };
+        auto forward_fn = [&logits](cuda::memory::Buffer<float>& out, const std::vector<int64_t>& seq_ids, const cuda::stream::Stream&) {
+            std::vector<float> rows(seq_ids.size() * logits.size());
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                std::copy(logits.begin(), logits.end(), rows.begin() + static_cast<std::ptrdiff_t>(i * logits.size()));
+            }
+            out.copy_from(rows.data(), rows.size());
+        };
 
         EXPECT_NO_THROW({
             const auto result = manager.search(embeddings, 1, 4, stream, forward_fn);
@@ -317,7 +327,13 @@ namespace cuda::inference::test {
         cuda::memory::Buffer<float> embeddings(16);
         cuda::stream::Stream stream;
         const std::vector<float> logits = {1.0f, 1.0f};
-        auto forward_fn = [&logits](cuda::memory::Buffer<float>& out, const std::vector<int64_t>&, const cuda::stream::Stream&) { out.copy_from(logits.data(), logits.size()); };
+        auto forward_fn = [&logits](cuda::memory::Buffer<float>& out, const std::vector<int64_t>& seq_ids, const cuda::stream::Stream&) {
+            std::vector<float> rows(seq_ids.size() * logits.size());
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                std::copy(logits.begin(), logits.end(), rows.begin() + static_cast<std::ptrdiff_t>(i * logits.size()));
+            }
+            out.copy_from(rows.data(), rows.size());
+        };
 
         const std::string zero_vocab = message_from([&] { (void)manager.search(embeddings, 1, 0, stream, forward_fn); });
         EXPECT_NE(zero_vocab.find("vocab_size"), std::string::npos) << "the error should be about the argument, not the allocator: " << zero_vocab;
