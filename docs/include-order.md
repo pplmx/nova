@@ -30,5 +30,6 @@ mechanical header sweep if changed project-wide.
 ## Unity Builds
 
 Unity builds merge translation units and can expose the same shadowing. Keep the
-include order above or disable unity builds with
-`-DNOVA_ENABLE_UNITY_BUILD=OFF`; see [build-performance.md](build-performance.md).
+include order above or disable unity builds with `-DCMAKE_UNITY_BUILD=OFF` (and
+`-DNOVA_ENABLE_UNITY_BUILD=OFF`); unity builds are currently unsupported. See
+[build-performance.md](build-performance.md).

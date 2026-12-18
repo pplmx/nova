@@ -18,7 +18,7 @@ namespace cuda::nccl {
         : NcclCollective(ctx) {}
 
     NcclResult NcclBarrier::barrier_async(cudaStream_t stream) {
-#ifndef NOVA_NCCL_ENABLED
+#if !NOVA_NCCL_ENABLED
         return NcclResult {.code = ncclInternalError, .error_message = "NCCL not enabled"};
 #else
         if (!has_nccl()) {
@@ -43,29 +43,37 @@ namespace cuda::nccl {
                 return ncclAllReduce(dummy_ptr, dummy_ptr, 1, ncclInt32, ncclMin, comm, stream);
             },
             comm,
-            30000,
+            ctx_.timeout_ms(),
             &ctx_);
 #endif
     }
 
     NcclResult NcclBarrier::barrier_async(int device, cudaStream_t stream) {
-#ifndef NOVA_NCCL_ENABLED
+#if !NOVA_NCCL_ENABLED
+        (void)device;
+        (void)stream;
         return NcclResult {.code = ncclInternalError, .error_message = "NCCL not enabled"};
 #else
         if (!has_nccl()) {
             return NcclResult {.code = ncclInternalError, .error_message = "NCCL context not initialized"};
         }
 
+        ncclComm_t comm;
+        try {
+            comm = get_comm(device);
+        } catch (const std::exception& e) {
+            return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
+        }
+
         return safe_nccl_call(
             [&]() {
-                ncclComm_t comm = get_comm(device);
                 // Same device-resident requirement: use a device buffer.
                 cuda::memory::Buffer<int> dummy(1);
                 int* dummy_ptr = dummy.data();
                 return ncclAllReduce(dummy_ptr, dummy_ptr, 1, ncclInt32, ncclMin, comm, stream);
             },
-            get_comm(device),
-            30000,
+            comm,
+            ctx_.timeout_ms(),
             &ctx_);
 #endif
     }

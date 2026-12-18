@@ -13,6 +13,7 @@
 #include "cuda/neural/activations.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -25,6 +26,29 @@ namespace cuda::neural {
         std::string(what) +
         " called before set_weight: the block owns no weight shard yet "
         "(upload one via set_weight).");
+        }
+
+        /// Row count batch * seq, rejecting non-positive or int-overflowing shapes.
+        int checked_row_count(const char* entry_point, int batch, int seq) {
+            if (batch <= 0 || seq <= 0) {
+                throw std::invalid_argument(std::string(entry_point) + " requires batch > 0 and seq > 0, got batch=" + std::to_string(batch) + " seq=" + std::to_string(seq));
+            }
+            const auto product = static_cast<long long>(batch) * static_cast<long long>(seq);
+            if (product > static_cast<long long>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument(std::string(entry_point) + " is too large: batch * seq = " + std::to_string(batch) + " * " + std::to_string(seq)
+                                            + " does not fit the int row count the buffers are sized with");
+            }
+            return static_cast<int>(product);
+        }
+
+        /// Element count rows * cols, rejecting products that overflow int.
+        int checked_element_count(const char* entry_point, int rows, int cols) {
+            const auto product = static_cast<long long>(rows) * static_cast<long long>(cols);
+            if (product > static_cast<long long>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument(std::string(entry_point) + " is too large: rows * cols = " + std::to_string(rows) + " * " + std::to_string(cols)
+                                            + " does not fit the int element count the kernels are sized with");
+            }
+            return static_cast<int>(product);
         }
     }  // namespace
 
@@ -102,10 +126,8 @@ namespace cuda::neural {
     }
 
     void TensorParallelMultiHeadAttention::forward(const float* input, float* output, int batch, int seq) {
-        const int m = batch * seq;
-        if (m <= 0) {
-            throw std::invalid_argument("TensorParallelMultiHeadAttention::forward requires batch*seq > 0");
-        }
+        const int m = checked_row_count("TensorParallelMultiHeadAttention::forward", batch, seq);
+        (void)checked_element_count("TensorParallelMultiHeadAttention::forward", m, hidden_dim_);
         ensure_scratch(m);
         q_proj_->forward(input, q_buf_->data(), batch, seq);
         k_proj_->forward(input, k_buf_->data(), batch, seq);
@@ -117,11 +139,17 @@ namespace cuda::neural {
 
     void TensorParallelMultiHeadAttention::backward(
         const float* input, const float* grad_output, float* grad_input, float* grad_wq, float* grad_wk, float* grad_wv, float* grad_wo, int batch, int seq) {
-        const int m = batch * seq;
-        if (m <= 0) {
-            throw std::invalid_argument("TensorParallelMultiHeadAttention::backward requires batch*seq > 0");
+        const int m = checked_row_count("TensorParallelMultiHeadAttention::backward", batch, seq);
+        const int hidden_elements = checked_element_count("TensorParallelMultiHeadAttention::backward", m, hidden_dim_);
+        if (!q_buf_ || !k_buf_ || !v_buf_ || !qkv_out_) {
+            throw std::runtime_error(
+                "TensorParallelMultiHeadAttention::backward called before forward: the forward "
+                "activations are required to compute the gradients");
         }
-        ensure_scratch(m);
+        if (scratch_m_ < m) {
+            throw std::invalid_argument("TensorParallelMultiHeadAttention::backward: batch * seq = " + std::to_string(m) + " exceeds the forward scratch capacity of "
+                                        + std::to_string(scratch_m_) + " rows");
+        }
         const int local_heads = num_heads_ / tp_degree();
         const size_t head_block = static_cast<size_t>(m) * local_heads * head_dim_;
 
@@ -134,13 +162,13 @@ namespace cuda::neural {
         // QKV column-layer backward: each writes its rank column-slice grad-weight
         // and AllReduces the full replicated grad-input; a temporary full-width
         // buffer holds each layer's [m x hidden] result, then they are summed.
-        const size_t gi_elems = static_cast<size_t>(m) * hidden_dim_;
+        const size_t gi_elems = static_cast<size_t>(hidden_elements);
         cuda::memory::Buffer<float> gi_q(gi_elems), gi_k(gi_elems), gi_v(gi_elems);
         q_proj_->backward(input, d_q.data(), gi_q.data(), grad_wq, batch, seq);
         k_proj_->backward(input, d_k.data(), gi_k.data(), grad_wk, batch, seq);
         v_proj_->backward(input, d_v.data(), gi_v.data(), grad_wv, batch, seq);
-        cuda::neural::elementwise_add(gi_q.data(), gi_k.data(), grad_input, static_cast<int>(gi_elems));
-        cuda::neural::elementwise_add(grad_input, gi_v.data(), grad_input, static_cast<int>(gi_elems));
+        cuda::neural::elementwise_add(gi_q.data(), gi_k.data(), grad_input, hidden_elements);
+        cuda::neural::elementwise_add(grad_input, gi_v.data(), grad_input, hidden_elements);
     }
 
     void TensorParallelMultiHeadAttention::step(optimizers::AdamWOptimizer& opt_q,

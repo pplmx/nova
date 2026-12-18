@@ -94,6 +94,7 @@ namespace cuda::performance::bandwidth::test {
         // RFC 4180: a field carrying a double quote is wrapped in quotes AND every inner quote is
         // doubled. So the field reads  "matmul""quoted"  on the wire.
         EXPECT_NE(csv.find("\"matmul\"\"quoted\""), std::string::npos) << "the CSV field is not escaped by doubling:\n" << csv;
+        EXPECT_EQ(csv.find("\"\"matmul"), std::string::npos) << "the field must not be double quoted:\n" << csv;
     }
 
     class DevicePeaksTest : public ::testing::Test {};
@@ -186,6 +187,23 @@ namespace cuda::performance::bandwidth::test {
         tracker.set_peak_bandwidth(20.0, 20.0, 100.0);
         tracker.add_sample(30.0, 1e9, 1e9);
         EXPECT_TRUE(tracker.has_low_utilization_warning());
+    }
+
+    TEST_F(BandwidthUtilizationTest, MinimumUtilizationUsesEachSamplesOwnPeak) {
+        tracker.set_peak_bandwidth(100.0, 100.0, 1000.0);
+        tracker.add_h2d_sample(80.0, 1e9, 1e9);   // 80% of the host link
+        tracker.add_d2d_sample(800.0, 1e9, 1e9);  // 80% of HBM
+        EXPECT_NEAR(tracker.get_min_utilization(), 80.0, 1e-9);
+        EXPECT_FALSE(tracker.has_low_utilization_warning());
+
+        tracker.add_h2d_sample(20.0, 1e9, 1e9);  // 20% of the host link
+        EXPECT_NEAR(tracker.get_min_utilization(), 20.0, 1e-9);
+        EXPECT_TRUE(tracker.has_low_utilization_warning());
+    }
+
+    TEST_F(BandwidthUtilizationTest, EmptyTrackerDoesNotWarnAboutLowUtilization) {
+        EXPECT_DOUBLE_EQ(tracker.get_min_utilization(), 0.0);
+        EXPECT_FALSE(tracker.has_low_utilization_warning());
     }
 
     TEST_F(BandwidthUtilizationTest, ToJson) {

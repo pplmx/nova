@@ -24,8 +24,31 @@ namespace cuda::neural {
 
     namespace {
 
-        [[noreturn]] void throw_shape_error(const char* what) {
+        [[noreturn]] void throw_shape_error(const std::string& what) {
             throw std::invalid_argument(what);
+        }
+
+        /// Row count batch * seq, rejecting non-positive or int-overflowing shapes.
+        int checked_row_count(const char* entry_point, int batch, int seq) {
+            if (batch <= 0 || seq <= 0) {
+                throw_shape_error(std::string(entry_point) + " requires batch > 0 and seq > 0, got batch=" + std::to_string(batch) + " seq=" + std::to_string(seq));
+            }
+            const auto product = static_cast<long long>(batch) * static_cast<long long>(seq);
+            if (product > static_cast<long long>(std::numeric_limits<int>::max())) {
+                throw_shape_error(std::string(entry_point) + " is too large: batch * seq = " + std::to_string(batch) + " * " + std::to_string(seq)
+                                  + " does not fit the int row count the buffers are sized with");
+            }
+            return static_cast<int>(product);
+        }
+
+        /// Element count rows * cols, rejecting products that overflow int.
+        int checked_element_count(const char* entry_point, int rows, int cols) {
+            const auto product = static_cast<long long>(rows) * static_cast<long long>(cols);
+            if (product > static_cast<long long>(std::numeric_limits<int>::max())) {
+                throw_shape_error(std::string(entry_point) + " is too large: rows * cols = " + std::to_string(rows) + " * " + std::to_string(cols)
+                                  + " does not fit the int element count the kernels are sized with");
+            }
+            return static_cast<int>(product);
         }
 
         [[noreturn]] void throw_no_weight(const char* layer) {
@@ -119,10 +142,7 @@ namespace cuda::neural {
     }
 
     void ColumnParallelLayer::forward(const float* input, float* output, int batch, int seq) {
-        const int m = batch * seq;
-        if (m <= 0) {
-            throw_shape_error("ColumnParallelLayer::forward requires batch*seq > 0");
-        }
+        const int m = checked_row_count("ColumnParallelLayer::forward", batch, seq);
         if (!weight_) {
             throw_no_weight("ColumnParallelLayer");
         }
@@ -137,16 +157,14 @@ namespace cuda::neural {
         CUBLAS_CHECK(cublasSetStream(handle, stream));
         MatmulOptions opts;
         opts.handle = handle;
+        opts.stream = stream;
         // output[m x n_local] = input[m x in] @ weight_[in x n_local].
         cuda::neural::matmul(input, weight_->data(), output, m, n_local, in_features_, opts);
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
     void ColumnParallelLayer::backward(const float* input, const float* grad_output, float* grad_input, float* grad_weight, int batch, int seq) {
-        const int m = batch * seq;
-        if (m <= 0) {
-            throw_shape_error("ColumnParallelLayer::backward requires batch*seq > 0");
-        }
+        const int m = checked_row_count("ColumnParallelLayer::backward", batch, seq);
         if (!weight_) {
             throw_no_weight("ColumnParallelLayer");
         }
@@ -161,6 +179,7 @@ namespace cuda::neural {
         CUBLAS_CHECK(cublasSetStream(handle, stream));
         MatmulOptions opts;
         opts.handle = handle;
+        opts.stream = stream;
 
         // grad-input: dX = dY @ W^T. The input is replicated, so per-rank
         // contributions are AllReduced over the group.
@@ -320,10 +339,7 @@ namespace cuda::neural {
     }
 
     void RowParallelLayer::forward(const float* input, float* output, int batch, int seq) {
-        const int m = batch * seq;
-        if (m <= 0) {
-            throw_shape_error("RowParallelLayer::forward requires batch*seq > 0");
-        }
+        const int m = checked_row_count("RowParallelLayer::forward", batch, seq);
         if (!weight_) {
             throw_no_weight("RowParallelLayer");
         }
@@ -338,6 +354,7 @@ namespace cuda::neural {
         CUBLAS_CHECK(cublasSetStream(handle, stream));
         MatmulOptions opts;
         opts.handle = handle;
+        opts.stream = stream;
         // partial[m x out] = input[m x k_local] @ weight_[k_local x out].
         cuda::neural::matmul(input, weight_->data(), output, m, out_features_, k_local, opts);
 
@@ -359,10 +376,7 @@ namespace cuda::neural {
     }
 
     void RowParallelLayer::backward(const float* input, const float* grad_output, float* grad_input, float* grad_weight, int batch, int seq) {
-        const int m = batch * seq;
-        if (m <= 0) {
-            throw_shape_error("RowParallelLayer::backward requires batch*seq > 0");
-        }
+        const int m = checked_row_count("RowParallelLayer::backward", batch, seq);
         if (!weight_) {
             throw_no_weight("RowParallelLayer");
         }
@@ -376,6 +390,7 @@ namespace cuda::neural {
         CUBLAS_CHECK(cublasSetStream(handle, stream));
         MatmulOptions opts;
         opts.handle = handle;
+        opts.stream = stream;
 
         // grad-input is local: the input shard matches the upstream sharded
         // layout, so dX = dY @ W^T is exactly this rank's block of the full grad
@@ -482,36 +497,21 @@ namespace cuda::neural {
     }
 
     void TensorParallelMLP::forward(const float* input, float* output, int batch, int seq) {
-        // Validate batch * seq before it is narrowed to int.
-        if (batch <= 0 || seq <= 0) {
-            throw_shape_error("TensorParallelMLP::forward requires batch > 0 and seq > 0");
-        }
-        const auto product = static_cast<long long>(batch) * static_cast<long long>(seq);
-        if (product > static_cast<long long>(::std::numeric_limits<int>::max())) {
-            throw_shape_error("TensorParallelMLP::forward is too large: batch * seq does not fit the int row count the buffers are sized with");
-        }
-        const int m = static_cast<int>(product);
+        const int m = checked_row_count("TensorParallelMLP::forward", batch, seq);
+        const int tp = tp_degree();
+        const int inter_local = tp <= 1 ? intermediate_size_ : intermediate_size_ / tp;
+        const int inter_elements = checked_element_count("TensorParallelMLP::forward", m, inter_local);
 
         ensure_scratch(m);
         gate_proj_->forward(input, gate_buf_->data(), batch, seq);
         up_proj_->forward(input, up_buf_->data(), batch, seq);
-        const int tp = tp_degree();
-        const int inter_local = tp <= 1 ? intermediate_size_ : intermediate_size_ / tp;
-        cuda::neural::silu_and_mul(gate_buf_->data(), up_buf_->data(), sub_buf_->data(), m * inter_local);
+        cuda::neural::silu_and_mul(gate_buf_->data(), up_buf_->data(), sub_buf_->data(), inter_elements);
         down_proj_->forward(sub_buf_->data(), output, batch, seq);
     }
 
     void TensorParallelMLP::backward(
         const float* input, const float* grad_output, float* grad_input, float* grad_gate_weight, float* grad_up_weight, float* grad_down_weight, int batch, int seq) {
-        // Validate batch * seq before it is narrowed to int.
-        if (batch <= 0 || seq <= 0) {
-            throw_shape_error("TensorParallelMLP::backward requires batch > 0 and seq > 0");
-        }
-        const auto product = static_cast<long long>(batch) * static_cast<long long>(seq);
-        if (product > static_cast<long long>(::std::numeric_limits<int>::max())) {
-            throw_shape_error("TensorParallelMLP::backward is too large: batch * seq does not fit the int row count the buffers are sized with");
-        }
-        const int m = static_cast<int>(product);
+        const int m = checked_row_count("TensorParallelMLP::backward", batch, seq);
 
         // forward() must have run first: the gate/up/sub activations live in the
         // scratch buffers, and backward chains through them.
@@ -522,6 +522,12 @@ namespace cuda::neural {
         }
         const int tp = tp_degree();
         const int inter_local = tp <= 1 ? intermediate_size_ : intermediate_size_ / tp;
+        if (scratch_m_ < m) {
+            throw_shape_error("TensorParallelMLP::backward: batch * seq = " + std::to_string(m) + " exceeds the forward scratch capacity of " + std::to_string(scratch_m_)
+                              + " rows");
+        }
+        const int inter_elements = checked_element_count("TensorParallelMLP::backward", m, inter_local);
+        const int hidden_elements = checked_element_count("TensorParallelMLP::backward", m, hidden_dim_);
 
         cuda::memory::Buffer<float> dsub(static_cast<size_t>(m) * inter_local);
         cuda::memory::Buffer<float> dgate(static_cast<size_t>(m) * inter_local);
@@ -532,13 +538,13 @@ namespace cuda::neural {
         // 1) down projection (row-parallel): grad-sub sharded, grad-down-weight.
         down_proj_->backward(sub_buf_->data(), grad_output, dsub.data(), grad_down_weight, batch, seq);
         // 2) gated activation backward on the sharded intermediate.
-        cuda::neural::silu_and_mul_backward(gate_buf_->data(), up_buf_->data(), dsub.data(), dgate.data(), dup.data(), m * inter_local);
+        cuda::neural::silu_and_mul_backward(gate_buf_->data(), up_buf_->data(), dsub.data(), dgate.data(), dup.data(), inter_elements);
         // 3) gate/up projections (column-parallel): their grad-inputs are each the
         //    full replicated gradient, and both consume the same input X, so the
         //    MLP grad-input is their elementwise sum.
         gate_proj_->backward(input, dgate.data(), dXg.data(), grad_gate_weight, batch, seq);
         up_proj_->backward(input, dup.data(), dXu.data(), grad_up_weight, batch, seq);
-        cuda::neural::elementwise_add(dXg.data(), dXu.data(), grad_input, m * hidden_dim_);
+        cuda::neural::elementwise_add(dXg.data(), dXu.data(), grad_input, hidden_elements);
     }
 
     void TensorParallelMLP::step(::cuda::neural::optimizers::AdamWOptimizer& gate_optimizer,

@@ -1,8 +1,10 @@
-# clangd configuration for CUDA translation units. compile_commands.json is the
-# source of truth; this file only fills gaps left by the driver.
+# clangd configuration shared by host and CUDA translation units.
+# compile_commands.json is the source of truth; this file only fills gaps left by
+# the driver.
 CompileFlags:
   Add:
-    # Parse device code for one architecture instead of the three build targets.
+    # Parse device code for one architecture instead of the three build targets
+    # (sm_75, sm_80, sm_90).
     - "--cuda-gpu-arch=sm_80"
     - "-I/usr/local/cuda/include"
   Remove:

@@ -2,6 +2,7 @@
 #include <cuda/inference/block_manager.h>
 #include <cuda/stream/stream.h>
 #include <cuda/device/error.h>
+#include <string>
 
 namespace cuda::inference::test {
 
@@ -218,9 +219,10 @@ namespace cuda::inference::test {
 
     // Buffer sizes must match the configured attention geometry; FlashAttention::forward throws
     // on short buffers rather than returning silently.
-    inline size_t required_attention_elements(const BlockManagerConfig& config) {
+    inline size_t required_attention_elements(const BlockManagerConfig& config, int batch = -1) {
         const auto& a = config.attention_config;
-        return static_cast<size_t>(std::max(1, a.batch_size)) * static_cast<size_t>(std::max(1, a.seq_len)) * static_cast<size_t>(std::max(1, a.num_heads))
+        const int effective_batch = batch > 0 ? batch : std::max(1, a.batch_size);
+        return static_cast<size_t>(effective_batch) * static_cast<size_t>(std::max(1, a.seq_len)) * static_cast<size_t>(std::max(1, a.num_heads))
                * static_cast<size_t>(std::max(1, a.head_dim));
     }
 
@@ -270,7 +272,7 @@ namespace cuda::inference::test {
         manager->create_sequence(2, 64);
         manager->create_sequence(3, 64);
 
-        const size_t attn_elements = required_attention_elements(config_);
+        const size_t attn_elements = required_attention_elements(config_, 3);
         memory::Buffer<float> query(attn_elements);
         memory::Buffer<float> output(attn_elements);
 
@@ -362,6 +364,125 @@ namespace cuda::inference::test {
 
         std::vector<int64_t> batch = {1, 999};
         EXPECT_THROW(manager->forward_batch(batch, query, output, *stream_), std::runtime_error);
+    }
+
+    TEST_F(BlockManagerEdgeTest, ForwardBatchUsesRuntimeBatchNotConfiguredBatchSize) {
+        config_.attention_config.batch_size = 4;
+        auto manager = std::make_unique<BlockManager>(config_);
+        manager->create_sequence(1, 64);
+
+        const size_t attn_elements = required_attention_elements(config_, 1);
+        memory::Buffer<float> query(attn_elements);
+        memory::Buffer<float> output(attn_elements);
+        query.fill(0.5f);
+        output.fill(-12345.0f);
+
+        EXPECT_NO_THROW(manager->forward_batch({1}, query, output, *stream_)) << "an active batch smaller than the configured maximum must run";
+        CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
+        std::vector<float> host(output.size());
+        output.copy_to(host.data(), host.size());
+        bool wrote = false;
+        for (float value : host) {
+            if (value != -12345.0f) {
+                wrote = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(wrote);
+    }
+
+    TEST_F(BlockManagerEdgeTest, ForwardBatchRejectsGqaExplicitly) {
+        config_.attention_config.num_kv_heads = 2;
+        auto manager = std::make_unique<BlockManager>(config_);
+        manager->create_sequence(1, 64);
+
+        const size_t attn_elements = required_attention_elements(config_, 1);
+        memory::Buffer<float> query(attn_elements);
+        memory::Buffer<float> output(attn_elements);
+
+        try {
+            manager->forward_batch({1}, query, output, *stream_);
+            FAIL() << "GQA must fail explicitly instead of aliasing query as K/V";
+        } catch (const std::runtime_error& error) {
+            EXPECT_NE(std::string(error.what()).find("GQA"), std::string::npos) << error.what();
+        }
+    }
+
+    TEST_F(BlockManagerEdgeTest, ForwardBatchRejectsStoredKvExplicitly) {
+        auto manager = std::make_unique<BlockManager>(config_);
+        manager->create_sequence(1, 64);
+        manager->append_tokens(1, 1);
+
+        const size_t attn_elements = required_attention_elements(config_, 1);
+        memory::Buffer<float> query(attn_elements);
+        memory::Buffer<float> output(attn_elements);
+
+        try {
+            manager->forward_batch({1}, query, output, *stream_);
+            FAIL() << "stored KV tokens cannot be ignored silently";
+        } catch (const std::runtime_error& error) {
+            EXPECT_NE(std::string(error.what()).find("stored KV"), std::string::npos) << error.what();
+        }
+    }
+
+    TEST_F(BlockManagerEdgeTest, ForwardBatchIsBatchInvariant) {
+        BlockManagerConfig config = small_block_manager_config();
+        config.max_model_len = 32;
+        config.block_size = 16;
+        config.num_cpu_blocks = 8;
+        config.num_gpu_blocks = 8;
+        config.kv_cache_config = memory::KVCacheAllocatorConfig {
+            .num_heads = 2, .head_dim = 8, .block_size_tokens = 16, .num_blocks = 32, .num_layers = 1, .eviction_threshold_pct = 10, .enable_prefix_caching = false};
+        config.attention_config =
+            algo::FlashAttentionConfig {.num_heads = 2, .num_kv_heads = 2, .head_dim = 8, .seq_len = 4, .batch_size = 4, .dropout_rate = 0.0f, .causal = true, .is_fp16 = false};
+        auto manager = std::make_unique<BlockManager>(config);
+        manager->create_sequence(1, 16);
+        manager->create_sequence(2, 16);
+
+        const size_t slice = required_attention_elements(config, 1);
+        std::vector<float> h_slice1(slice);
+        std::vector<float> h_slice2(slice);
+        for (size_t i = 0; i < slice; ++i) {
+            h_slice1[i] = static_cast<float>(i % 9) * 0.25f - 1.0f;
+            h_slice2[i] = static_cast<float>((i * 3) % 11) * 0.2f - 0.5f;
+        }
+
+        auto run = [&](const std::vector<int64_t>& batch, const std::vector<float>& host_query) {
+            memory::Buffer<float> query(host_query.size());
+            memory::Buffer<float> output(host_query.size());
+            query.copy_from(host_query.data(), host_query.size());
+            manager->forward_batch(batch, query, output, *stream_);
+            CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
+            std::vector<float> result(output.size());
+            output.copy_to(result.data(), result.size());
+            return result;
+        };
+
+        const auto single1 = run({1}, h_slice1);
+        const auto single2 = run({2}, h_slice2);
+        std::vector<float> combined_query = h_slice1;
+        combined_query.insert(combined_query.end(), h_slice2.begin(), h_slice2.end());
+        const auto combined = run({1, 2}, combined_query);
+        ASSERT_EQ(combined.size(), 2 * slice);
+        for (size_t i = 0; i < slice; ++i) {
+            EXPECT_NEAR(combined[i], single1[i], 1e-5f) << "sequence 1 output changed with batch composition";
+            EXPECT_NEAR(combined[slice + i], single2[i], 1e-5f) << "sequence 2 output changed with batch composition";
+        }
+    }
+
+    TEST_F(BlockManagerEdgeTest, MaybeEvictUsesAllocatorCapacityForThreshold) {
+        BlockManagerConfig config = small_block_manager_config();
+        config.max_model_len = 2048;
+        config.num_cpu_blocks = 8;
+        config.num_gpu_blocks = 10;
+        config.kv_cache_config = memory::KVCacheAllocatorConfig {
+            .num_heads = 1, .head_dim = 8, .block_size_tokens = 16, .num_blocks = 100, .num_layers = 1, .eviction_threshold_pct = 10, .enable_prefix_caching = false};
+        auto manager = std::make_unique<BlockManager>(config);
+        manager->create_sequence(1, 95 * 16);
+        EXPECT_EQ(manager->get_num_free_blocks(), 5);
+
+        manager->maybe_evict();
+        EXPECT_GE(manager->get_num_free_blocks(), 10) << "threshold must use allocator capacity (100 blocks * 10%), not num_gpu_blocks (10)";
     }
 
     TEST_F(BlockManagerEdgeTest, MaybeEvictDoesNotThrow) {
@@ -472,7 +593,7 @@ namespace cuda::inference::test {
         manager->create_sequence(1, 64);
         manager->create_sequence(2, 64);
 
-        const size_t attn_elements = required_attention_elements(config);
+        const size_t attn_elements = required_attention_elements(config, 2);
         memory::Buffer<float> query(attn_elements);
         memory::Buffer<float> output(attn_elements);
 
@@ -501,7 +622,7 @@ namespace cuda::inference::test {
         EXPECT_GT(stats.allocated_blocks, 0) << "Creating sequences must allocate KV blocks under CUDA-graph config";
 
         // KV cache is usable when CUDA graphs are enabled: forward does not throw.
-        const size_t attn_elements = required_attention_elements(config);
+        const size_t attn_elements = required_attention_elements(config, 2);
         memory::Buffer<float> query(attn_elements);
         memory::Buffer<float> output(attn_elements);
         std::vector<int64_t> batch = {1, 2};
@@ -744,7 +865,8 @@ namespace cuda::inference::test {
         memory::Buffer<float> output(attn_elements);
 
         std::vector<int64_t> batch = {1, 2};
-        EXPECT_NO_THROW(manager->forward_batch(batch, query, output, *stream_));
+        EXPECT_THROW(manager->forward_batch(batch, query, output, *stream_), std::runtime_error)
+            << "sequences with stored KV tokens must be refused until KV-cache feeding is implemented";
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
     }
 
@@ -853,7 +975,8 @@ namespace cuda::inference::test {
         memory::Buffer<float> output(attn_elements);
 
         std::vector<int64_t> batch = {1, 2};
-        EXPECT_NO_THROW(manager->forward_batch(batch, query, output, *stream_));
+        EXPECT_THROW(manager->forward_batch(batch, query, output, *stream_), std::runtime_error)
+            << "sequences with stored KV tokens must be refused until KV-cache feeding is implemented";
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
     }
 
@@ -1007,7 +1130,8 @@ namespace cuda::inference::test {
         memory::Buffer<float> output(attn_elements);
 
         std::vector<int64_t> batch = {1, 2, 3, 4, 5};
-        EXPECT_NO_THROW(manager->forward_batch(batch, query, output, *stream_));
+        EXPECT_THROW(manager->forward_batch(batch, query, output, *stream_), std::runtime_error)
+            << "sequences with stored KV tokens must be refused until KV-cache feeding is implemented";
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
     }
 

@@ -34,6 +34,27 @@ namespace cuda::topology {
         EXPECT_EQ(map.classify_path(0, "node0"), PathType::IntraNode);
     }
 
+    TEST_F(TopologyMapTest, EmptyHostnamesDoNotMatchAsTheSameHost) {
+        TopologyMap map;
+        map.node_id = 0;
+        EXPECT_EQ(map.classify_path(1, ""), PathType::InterNode);
+        map.hostname = "node0";
+        EXPECT_EQ(map.classify_path(1, ""), PathType::InterNode);
+    }
+
+    TEST_F(TopologyMapTest, ValidateTopologyChecksTheLocalNodeAndDuplicates) {
+        TopologyMap local;
+        local.hostname = "node0";
+        TopologyMap remote;
+        remote.hostname = "node1";
+
+        EXPECT_NO_THROW(validate_topology(local, {local, remote}));
+        EXPECT_THROW(validate_topology(TopologyMap {}, {local}), std::runtime_error);
+        EXPECT_THROW(validate_topology(local, {}), std::runtime_error);
+        EXPECT_THROW(validate_topology(local, {remote}), std::runtime_error);
+        EXPECT_THROW(validate_topology(local, {local, local}), std::runtime_error);
+    }
+
     TEST_F(TopologyMapTest, PathClassificationInterNode) {
         TopologyMap map;
         map.node_id = 0;

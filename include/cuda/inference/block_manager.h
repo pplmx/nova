@@ -59,11 +59,17 @@ namespace cuda::inference {
         const Sequence* get_sequence(int64_t sequence_id) const;
         void free_sequence(int64_t sequence_id);
 
-        /// Publish the listed sequences' block tables to the GPU and run them.
+        /// Publish the listed sequences' block tables to the GPU and run self-attention.
+        /// The runtime batch is sequence_ids.size(); query/output hold one
+        /// [seq_len][num_heads][head_dim] slice per sequence. Only sequences with no stored KV
+        /// tokens and num_heads == num_kv_heads are supported; GQA/MQA and stored KV throw
+        /// because no K/V inputs or KV-cache block layout are wired into attention yet.
         /// Each sequence table must fit its slot (ceil(max_model_len / block_size) ints);
         /// building longer tables is allowed, but publishing one is rejected.
         /// @throws std::out_of_range if a table exceeds its slot or a slot index is past
         ///         num_cpu_blocks
+        /// @throws std::runtime_error if a sequence is missing, has stored KV tokens, or the
+        ///         attention config uses GQA/MQA
         void forward_batch(const std::vector<int64_t>& sequence_ids, const memory::Buffer<float>& query, memory::Buffer<float>& output, const stream::Stream& stream);
 
         void sync_block_tables(const stream::Stream& stream);

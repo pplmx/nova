@@ -175,4 +175,31 @@ namespace memory_safety_validator_test {
         validator.enable();
     }
 
+    TEST_F(MemorySafetyValidatorTest, MisalignedAccessIsCountedAsAnError) {
+        auto& validator = cuda::testing::MemorySafetyValidator::instance();
+        validator.reset();
+        validator.enable();
+
+        std::vector<unsigned char> storage(512, 0);
+        const void* misaligned = storage.data() + 1;
+
+        EXPECT_FALSE(validator.validate_access(misaligned));
+        EXPECT_EQ(validator.validation_count(), 1u);
+        EXPECT_EQ(validator.error_count(), 1u);
+        EXPECT_FALSE(validator.validate().valid);
+    }
+
+    TEST_F(MemorySafetyValidatorTest, FailedPointerQueryLeavesNoStickyCudaError) {
+        auto& validator = cuda::testing::MemorySafetyValidator::instance();
+        validator.reset();
+        validator.enable();
+        (void)cudaGetLastError();
+
+        const void* bogus = reinterpret_cast<const void*>(static_cast<uintptr_t>(1));
+        const bool result = validator.validate_allocation(bogus);
+
+        EXPECT_FALSE(result);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "a failed pointer query must not leave a sticky error for the next caller";
+    }
+
 }  // namespace memory_safety_validator_test

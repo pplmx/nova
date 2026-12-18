@@ -140,4 +140,23 @@ namespace cuda::mpi {
 #endif
     }
 
+    TEST_F(MpiContextTest, LocalTopologyIsConsistent) {
+#if NOVA_MPI_ENABLED
+        auto& ctx = MpiContext::instance();
+        if (!ctx.initialized()) {
+            ctx.initialize();
+        }
+        ASSERT_TRUE(ctx.initialized());
+        EXPECT_FALSE(ctx.hostname().empty());
+        EXPECT_GE(ctx.local_size(), 1);
+        EXPECT_LE(ctx.local_size(), ctx.world_size());
+        EXPECT_GE(ctx.local_rank(), 0);
+        EXPECT_LT(ctx.local_rank(), ctx.local_size());
+        EXPECT_GE(ctx.node_id(), 0);
+        EXPECT_LT(ctx.node_id(), ctx.world_size());
+#else
+        GTEST_SKIP() << "MPI not enabled in this build";
+#endif
+    }
+
 }  // namespace cuda::mpi

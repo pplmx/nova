@@ -94,4 +94,17 @@ namespace singleton_isolation_order_test {
         EXPECT_THROW(cuda::testing::ScopedTestIsolation::current(), std::logic_error) << "after the scope closes, current() must report again";
     }
 
+    TEST(ScopedTestIsolationTest, NestedGuardsRestoreTheOuterGuard) {
+        {
+            cuda::testing::ScopedTestIsolation outer;
+            EXPECT_EQ(&cuda::testing::ScopedTestIsolation::current(), &outer);
+            {
+                cuda::testing::ScopedTestIsolation inner;
+                EXPECT_EQ(&cuda::testing::ScopedTestIsolation::current(), &inner);
+            }
+            EXPECT_EQ(&cuda::testing::ScopedTestIsolation::current(), &outer) << "destroying the inner guard must restore the outer one";
+        }
+        EXPECT_THROW(cuda::testing::ScopedTestIsolation::current(), std::logic_error);
+    }
+
 }  // namespace singleton_isolation_order_test

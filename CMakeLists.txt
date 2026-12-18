@@ -5,7 +5,7 @@
 # Build Options:
 #   -DNOVA_ENABLE_NCCL=ON|OFF         Enable NCCL multi-GPU collectives (default: ON)
 #   -DNOVA_ENABLE_MPI=ON|OFF           Enable MPI multi-node support (default: OFF)
-#   -DNOVA_ENABLE_UNITY_BUILD=ON|OFF    Faster compilation via unity builds (default: ON)
+#   -DNOVA_ENABLE_UNITY_BUILD=ON|OFF    Tune unity build batch size (default: OFF)
 #
 # Generators:
 #   Ninja (recommended): cmake -G Ninja -B build -D<options>
@@ -102,8 +102,11 @@ endif()
 option(NOVA_ENABLE_NCCL "Enable NCCL for optimized multi-GPU collectives" ON)
 
 # MPI support (optional)
-# Enable multi-node training with MPI-based NCCL bootstrapping
+# Enable multi-node training with MPI-based NCCL bootstrapping.
 option(NOVA_ENABLE_MPI "Enable MPI for multi-node support" OFF)
+if(NOVA_ENABLE_MPI)
+    find_package(MPI 3.1 REQUIRED)
+endif()
 
 # Examples, tests and benchmarks (optional)
 #
@@ -112,8 +115,9 @@ option(NOVA_ENABLE_MPI "Enable MPI for multi-node support" OFF)
 option(NOVA_BUILD_TESTS_AND_BENCHMARKS
        "Build examples, tests and benchmarks" ON)
 
-# Unity build for faster compilation (CMake 3.16+)
-option(NOVA_ENABLE_UNITY_BUILD "Enable unity build to speed up compilation" ON)
+# Unity batch-size tuning. CMAKE_UNITY_BUILD must be enabled separately; the
+# tree is not currently unity-clean (duplicate TU-local helpers), so keep both off.
+option(NOVA_ENABLE_UNITY_BUILD "Tune unity build batch size when CMAKE_UNITY_BUILD is ON" OFF)
 
 # ccache support for faster rebuilds
 option(NOVA_USE_CCACHE "Enable ccache (or sccache) compiler launcher for faster rebuilds" ON)
@@ -271,7 +275,7 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=-DNOVA_DEVICE_REACHABLE=1")
 endif()
 
-# Enable Unity build batch size based on CPU cores
+# Tune the unity batch size based on CPU cores when CMAKE_UNITY_BUILD is enabled.
 if(NOVA_ENABLE_UNITY_BUILD AND NCPU GREATER_EQUAL 64)
     set_property(GLOBAL PROPERTY UNITY_BUILD_BATCH_SIZE 64)
 elseif(NOVA_ENABLE_UNITY_BUILD AND NCPU GREATER_EQUAL 32)
@@ -903,7 +907,7 @@ if(NOVA_ENABLE_NCCL)
     endif()
 endif()
 set(NOVA_MPI_ENABLED_AT_CONFIGURE OFF)
-if(NOVA_ENABLE_MPI AND MPI_CXX_FOUND)
+if(NOVA_ENABLE_MPI AND MPI_FOUND AND TARGET MPI::MPI_CXX)
     set(NOVA_MPI_ENABLED_AT_CONFIGURE ON)
 endif()
 

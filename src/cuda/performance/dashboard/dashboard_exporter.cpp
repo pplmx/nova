@@ -1,4 +1,5 @@
 #include <cuda/performance/dashboard/dashboard_exporter.h>
+#include <cuda/utility/json_escape.h>
 #include <algorithm>
 
 #include <sstream>
@@ -66,6 +67,9 @@ namespace cuda::performance::dashboard {
     }
 
     void DashboardExporter::populate_roofline(DashboardData& data) const {
+        if (!config_.include_roofline) {
+            return;
+        }
         for (const auto& model : roofline_models_) {
             const auto& peaks = model.peaks();
             data.roofline.peak_fp64_gflops = std::max(data.roofline.peak_fp64_gflops, peaks.fp64_gflops);
@@ -82,6 +86,9 @@ namespace cuda::performance::dashboard {
     }
 
     void DashboardExporter::populate_fusion(DashboardData& data) const {
+        if (!config_.include_fusion) {
+            return;
+        }
         data.fusion.opportunity_count = fusion_recommendations_.size();
         for (const auto& rec : fusion_recommendations_) {
             switch (rec.confidence()) {
@@ -101,6 +108,9 @@ namespace cuda::performance::dashboard {
     }
 
     void DashboardExporter::populate_bandwidth(DashboardData& data) const {
+        if (!config_.include_bandwidth) {
+            return;
+        }
         for (const auto& tracker : bandwidth_trackers_) {
             data.bandwidth.average_bandwidth_gbs = std::max(data.bandwidth.average_bandwidth_gbs, tracker.average_bandwidth_gbs());
             data.bandwidth.peak_bandwidth_gbs = std::max(data.bandwidth.peak_bandwidth_gbs, tracker.peak_bandwidth_gbs());
@@ -111,13 +121,17 @@ namespace cuda::performance::dashboard {
     }
 
     void DashboardExporter::populate_kernels(DashboardData& data) const {
+        if (!config_.include_kernel_metrics) {
+            return;
+        }
         // Preserve the recorded count; no per-kernel metrics are aggregated yet.
         data.kernels.kernel_count = std::max(data.kernels.kernel_count, data_.kernels.kernel_count);
     }
 
     DashboardData DashboardExporter::get_data() const {
-        // Merge stored accumulators with values computed from registered models and trackers.
-        DashboardData d = data_;
+        // Start from an empty snapshot so disabled sections stay zero; the stored
+        // accumulators are copied into their section by populate_kernels().
+        DashboardData d;
         populate_header(d);
         populate_roofline(d);
         populate_fusion(d);
@@ -127,49 +141,61 @@ namespace cuda::performance::dashboard {
     }
 
     std::string DashboardExporter::to_json() const {
-        auto data = get_data();
+        const auto data = get_data();
 
         std::ostringstream oss;
         oss << "{\n";
         oss << "  \"header\": {\n";
-        oss << "    \"title\": \"" << data.header.title << "\",\n";
-        oss << "    \"version\": \"" << data.header.version << "\",\n";
-        oss << "    \"timestamp\": \"" << data.header.timestamp << "\",\n";
-        oss << "    \"gpu\": \"" << data.header.gpu_name << "\"\n";
-        oss << "  },\n";
+        oss << "    \"title\": \"" << cuda::utility::escape_json_string(data.header.title) << "\",\n";
+        oss << "    \"version\": \"" << cuda::utility::escape_json_string(data.header.version) << "\",\n";
+        oss << "    \"timestamp\": \"" << cuda::utility::escape_json_string(data.header.timestamp) << "\",\n";
+        oss << "    \"gpu\": \"" << cuda::utility::escape_json_string(data.header.gpu_name) << "\"\n";
+        oss << "  }";
 
-        oss << "  \"roofline\": {\n";
-        oss << "    \"peak_fp64_gflops\": " << std::fixed << std::setprecision(1) << data.roofline.peak_fp64_gflops << ",\n";
-        oss << "    \"peak_fp32_gflops\": " << data.roofline.peak_fp32_gflops << ",\n";
-        oss << "    \"peak_bandwidth_gbs\": " << data.roofline.peak_bandwidth_gbs << ",\n";
-        oss << "    \"ridge_point\": " << std::setprecision(2) << data.roofline.ridge_point << ",\n";
-        oss << "    \"points\": " << data.roofline.point_count << ",\n";
-        oss << "    \"memory_bound\": " << data.roofline.memory_bound_count << ",\n";
-        oss << "    \"compute_bound\": " << data.roofline.compute_bound_count << "\n";
-        oss << "  },\n";
+        if (config_.include_roofline) {
+            oss << ",\n";
+            oss << "  \"roofline\": {\n";
+            oss << "    \"peak_fp64_gflops\": " << std::fixed << std::setprecision(1) << data.roofline.peak_fp64_gflops << ",\n";
+            oss << "    \"peak_fp32_gflops\": " << std::fixed << std::setprecision(1) << data.roofline.peak_fp32_gflops << ",\n";
+            oss << "    \"peak_bandwidth_gbs\": " << data.roofline.peak_bandwidth_gbs << ",\n";
+            oss << "    \"ridge_point\": " << std::setprecision(2) << data.roofline.ridge_point << ",\n";
+            oss << "    \"points\": " << data.roofline.point_count << ",\n";
+            oss << "    \"memory_bound\": " << data.roofline.memory_bound_count << ",\n";
+            oss << "    \"compute_bound\": " << data.roofline.compute_bound_count << "\n";
+            oss << "  }";
+        }
 
-        oss << "  \"fusion\": {\n";
-        oss << "    \"opportunities\": " << data.fusion.opportunity_count << ",\n";
-        oss << "    \"high_confidence\": " << data.fusion.high_confidence_count << ",\n";
-        oss << "    \"medium_confidence\": " << data.fusion.medium_confidence_count << ",\n";
-        oss << "    \"low_confidence\": " << data.fusion.low_confidence_count << ",\n";
-        oss << "    \"total_latency_saved_us\": " << std::setprecision(0) << data.fusion.total_latency_saved_us << ",\n";
-        oss << "    \"best_speedup\": " << std::setprecision(2) << data.fusion.best_speedup << "\n";
-        oss << "  },\n";
+        if (config_.include_fusion) {
+            oss << ",\n";
+            oss << "  \"fusion\": {\n";
+            oss << "    \"opportunities\": " << data.fusion.opportunity_count << ",\n";
+            oss << "    \"high_confidence\": " << data.fusion.high_confidence_count << ",\n";
+            oss << "    \"medium_confidence\": " << data.fusion.medium_confidence_count << ",\n";
+            oss << "    \"low_confidence\": " << data.fusion.low_confidence_count << ",\n";
+            oss << "    \"total_latency_saved_us\": " << std::setprecision(0) << data.fusion.total_latency_saved_us << ",\n";
+            oss << "    \"best_speedup\": " << std::setprecision(2) << data.fusion.best_speedup << "\n";
+            oss << "  }";
+        }
 
-        oss << "  \"bandwidth\": {\n";
-        oss << "    \"average_gbs\": " << std::setprecision(2) << data.bandwidth.average_bandwidth_gbs << ",\n";
-        oss << "    \"peak_gbs\": " << data.bandwidth.peak_bandwidth_gbs << ",\n";
-        oss << "    \"utilization_percent\": " << data.bandwidth.utilization_percent << ",\n";
-        oss << "    \"samples\": " << data.bandwidth.sample_count << ",\n";
-        oss << "    \"low_utilization_warning\": " << (data.bandwidth.has_low_utilization_warning ? "true" : "false") << "\n";
-        oss << "  },\n";
+        if (config_.include_bandwidth) {
+            oss << ",\n";
+            oss << "  \"bandwidth\": {\n";
+            oss << "    \"average_gbs\": " << std::setprecision(2) << data.bandwidth.average_bandwidth_gbs << ",\n";
+            oss << "    \"peak_gbs\": " << data.bandwidth.peak_bandwidth_gbs << ",\n";
+            oss << "    \"utilization_percent\": " << data.bandwidth.utilization_percent << ",\n";
+            oss << "    \"samples\": " << data.bandwidth.sample_count << ",\n";
+            oss << "    \"low_utilization_warning\": " << (data.bandwidth.has_low_utilization_warning ? "true" : "false") << "\n";
+            oss << "  }";
+        }
 
-        oss << "  \"kernels\": {\n";
-        oss << "    \"count\": " << data.kernels.kernel_count << "\n";
-        oss << "  }\n";
-        oss << "}\n";
+        if (config_.include_kernel_metrics) {
+            oss << ",\n";
+            oss << "  \"kernels\": {\n";
+            oss << "    \"count\": " << data.kernels.kernel_count << "\n";
+            oss << "  }";
+        }
 
+        oss << "\n}\n";
         return oss.str();
     }
 
@@ -177,20 +203,35 @@ namespace cuda::performance::dashboard {
         std::ostringstream oss;
         oss << "section,metric,value\n";
 
-        auto data = get_data();
+        const auto data = get_data();
 
-        oss << "roofline,peak_fp64_gflops," << std::fixed << std::setprecision(1) << data.roofline.peak_fp64_gflops << "\n";
-        oss << "roofline,peak_bandwidth_gbs," << data.roofline.peak_bandwidth_gbs << "\n";
-        oss << "roofline,ridge_point," << std::setprecision(2) << data.roofline.ridge_point << "\n";
-        oss << "roofline,points," << data.roofline.point_count << "\n";
+        if (config_.include_roofline) {
+            oss << "roofline,peak_fp64_gflops," << std::fixed << std::setprecision(1) << data.roofline.peak_fp64_gflops << "\n";
+            oss << "roofline,peak_fp32_gflops," << data.roofline.peak_fp32_gflops << "\n";
+            oss << "roofline,peak_bandwidth_gbs," << data.roofline.peak_bandwidth_gbs << "\n";
+            oss << "roofline,ridge_point," << std::setprecision(2) << data.roofline.ridge_point << "\n";
+            oss << "roofline,points," << data.roofline.point_count << "\n";
+        }
 
-        oss << "fusion,opportunities," << data.fusion.opportunity_count << "\n";
-        oss << "fusion,total_latency_saved_us," << std::setprecision(0) << data.fusion.total_latency_saved_us << "\n";
+        if (config_.include_fusion) {
+            oss << "fusion,opportunities," << data.fusion.opportunity_count << "\n";
+            oss << "fusion,total_latency_saved_us," << std::setprecision(0) << data.fusion.total_latency_saved_us << "\n";
+        }
 
-        oss << "bandwidth,average_gbs," << std::setprecision(2) << data.bandwidth.average_bandwidth_gbs << "\n";
-        oss << "bandwidth,utilization_percent," << data.bandwidth.utilization_percent << "\n";
+        if (config_.include_bandwidth) {
+            oss << "bandwidth,average_gbs," << std::setprecision(2) << data.bandwidth.average_bandwidth_gbs << "\n";
+            oss << "bandwidth,utilization_percent," << data.bandwidth.utilization_percent << "\n";
+        }
+
+        if (config_.include_kernel_metrics) {
+            oss << "kernels,count," << data.kernels.kernel_count << "\n";
+        }
 
         return oss.str();
+    }
+
+    std::string DashboardExporter::serialize() const {
+        return config_.output_format == "csv" ? to_csv() : to_json();
     }
 
     DashboardGenerator::DashboardGenerator() {}

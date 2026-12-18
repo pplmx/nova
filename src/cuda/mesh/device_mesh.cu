@@ -71,39 +71,31 @@ namespace cuda::mesh {
         return instance;
     }
 
-    DeviceMesh::DeviceMesh()
-        : device_count_(0),
-          initialized_(false) {}
+    DeviceMesh::DeviceMesh() = default;
+
+    void DeviceMesh::ensure_initialized() const {
+        std::call_once(init_flag_, [this]() {
+            DeviceMesh* self = const_cast<DeviceMesh*>(this);
+            int count = 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess) {
+                (void)cudaGetLastError();
+                count = 0;
+            }
+            // Single-GPU or no-GPU setups still expose one logical entry so callers
+            // get a real CUDA error downstream instead of an empty mesh.
+            self->device_count_ = count > 0 ? count : 1;
+            self->peer_capabilities_.initialize(self->device_count_);
+        });
+    }
 
     void DeviceMesh::initialize() {
-        // Atomic check-and-set so concurrent initialize() callers cannot race on
-        // device_count_ and peer_capabilities_.
-        bool expected = false;
-        if (!initialized_.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            return;  // Another thread already initialized
-        }
-
-        // Query device count
-        cudaError_t err = cudaGetDeviceCount(&device_count_);
-        if (err != cudaSuccess) {
-            // Single-GPU or no GPU systems may have issues
-            device_count_ = 0;
-        }
-
-        // Handle single-GPU case gracefully: report 1 even when enumeration
-        // fails, so callers get a real CUDA error downstream instead of an
-        // empty mesh.
-        if (device_count_ <= 0) {
-            device_count_ = 1;
-        }
-
-        // Initialize peer capability map
-        peer_capabilities_.initialize(device_count_);
+        ensure_initialized();
     }
 
     std::vector<PeerInfo> DeviceMesh::get_mesh_devices() const {
+        ensure_initialized();
         std::vector<PeerInfo> devices;
-        devices.reserve(device_count_);
+        devices.reserve(static_cast<size_t>(device_count_));
 
         for (int i = 0; i < device_count_; ++i) {
             PeerInfo info;
@@ -132,6 +124,7 @@ namespace cuda::mesh {
     }
 
     bool DeviceMesh::can_access_peer(int src, int dst) const {
+        ensure_initialized();
         // Self-access is always true
         if (src == dst) {
             return true;

@@ -83,8 +83,9 @@ namespace cuda::inference {
 
     private:
         void prune_completed();
-        void recompose_batch();
-        void recompose_batch_static();
+        void release_finished_blocks();
+        void recompose_batch(bool release_blocks = true);
+        void recompose_batch_static(bool release_blocks = true);
         bool should_preempt() const;
 
         SchedulerConfig config_;
@@ -94,6 +95,7 @@ namespace cuda::inference {
 
         std::vector<int64_t> active_batch_;
         std::vector<int64_t> pending_requests_;
+        std::vector<int64_t> pending_release_;
         int current_batch_size_ = 0;
     };
 
@@ -220,18 +222,26 @@ namespace cuda::inference {
                                                                .head_dim = config.head_dim,
                                                                .block_size_tokens = config.block_size,
                                                                .num_blocks = config.max_batch_size * 64,
-                                                               .num_layers = config.num_layers},
+                                                               .num_layers = config.num_layers,
+                                                               .enable_prefix_caching = config.enable_prefix_caching},
                                              .attention_config {.num_heads = config.num_heads,
                                                                 .num_kv_heads = config.num_kv_heads,
                                                                 .head_dim = config.head_dim,
                                                                 .seq_len = config.max_sequence_length,
                                                                 .batch_size = config.max_batch_size}}) {}
 
-    inline Scheduler::~Scheduler() = default;
+    inline Scheduler::~Scheduler() {
+        release_finished_blocks();
+    }
 
     inline int64_t Scheduler::add_request(int max_tokens) {
         const int64_t seq_id = seq_manager_.add_sequence(max_tokens);
-        block_manager_.create_sequence(seq_id, max_tokens);
+        try {
+            block_manager_.create_sequence(seq_id, max_tokens);
+        } catch (...) {
+            seq_manager_.remove_sequence(seq_id);
+            throw;
+        }
         pending_requests_.push_back(seq_id);
         return seq_id;
     }
@@ -275,26 +285,32 @@ namespace cuda::inference {
 
     inline void Scheduler::on_sequence_complete(int64_t seq_id) {
         seq_manager_.complete_sequence(seq_id);
+        if (block_manager_.get_sequence(seq_id) != nullptr && std::find(pending_release_.begin(), pending_release_.end(), seq_id) == pending_release_.end()) {
+            pending_release_.push_back(seq_id);
+        }
 
         auto it = std::find(active_batch_.begin(), active_batch_.end(), seq_id);
         if (it != active_batch_.end()) {
             active_batch_.erase(it);
         }
 
+        // Keep the completed sequence's metadata queryable until the next batch/step; block
+        // release happens in release_finished_blocks().
         if (config_.enable_continuous_batching) {
-            recompose_batch();
+            recompose_batch(false);
         }
     }
 
     inline void Scheduler::step() {
         if (config_.enable_continuous_batching) {
-            recompose_batch();
+            recompose_batch(true);
         } else {
-            recompose_batch_static();
+            recompose_batch_static(true);
         }
     }
 
     inline void Scheduler::forward_batch(const memory::Buffer<float>& query, memory::Buffer<float>& output, const stream::Stream& stream) {
+        release_finished_blocks();
         if (active_batch_.empty()) {
             return;
         }
@@ -308,6 +324,9 @@ namespace cuda::inference {
             const SequenceState state = seq_manager_.get_state(seq_id);
             if (state == SequenceState::Finished || state == SequenceState::Evicted) {
                 to_remove.push_back(seq_id);
+                if (std::find(pending_release_.begin(), pending_release_.end(), seq_id) == pending_release_.end()) {
+                    pending_release_.push_back(seq_id);
+                }
             }
         }
 
@@ -319,8 +338,18 @@ namespace cuda::inference {
         }
     }
 
-    inline void Scheduler::recompose_batch() {
+    inline void Scheduler::release_finished_blocks() {
+        for (const int64_t seq_id : pending_release_) {
+            block_manager_.free_sequence(seq_id);
+        }
+        pending_release_.clear();
+    }
+
+    inline void Scheduler::recompose_batch(bool release_blocks) {
         prune_completed();
+        if (release_blocks) {
+            release_finished_blocks();
+        }
 
         const int slots_available = config_.max_batch_size - static_cast<int>(active_batch_.size());
 
@@ -336,10 +365,13 @@ namespace cuda::inference {
         current_batch_size_ = static_cast<int>(active_batch_.size());
     }
 
-    inline void Scheduler::recompose_batch_static() {
+    inline void Scheduler::recompose_batch_static(bool release_blocks) {
         // Non-continuous batching: prune finished sequences and compose a fresh
         // cohort only after the current batch fully drains.
         prune_completed();
+        if (release_blocks) {
+            release_finished_blocks();
+        }
 
         if (active_batch_.empty()) {
             for (int i = 0; i < config_.max_batch_size && !pending_requests_.empty(); ++i) {

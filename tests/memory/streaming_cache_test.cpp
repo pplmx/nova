@@ -239,6 +239,50 @@ namespace cuda::memory {
         EXPECT_TRUE(blocks2.empty());
     }
 
+    TEST_F(StreamingCacheTest, EvictImportanceWeightedFreesOnlyNeededBlocks) {
+        KVCacheAllocatorConfig config {
+            .num_heads = 4,
+            .head_dim = 64,
+            .block_size_tokens = 16,
+            .num_blocks = 16,
+            .num_layers = 1,
+        };
+        auto local_allocator = std::make_unique<KVCacheAllocator>(config);
+        auto local_manager = std::make_unique<StreamingCacheManager>(local_allocator.get(),
+                                                                     StreamingCacheConfig {
+                                                                         .enable_async_eviction = true,
+                                                                         .eviction_policy = 1,
+                                                                     });
+
+        local_allocator->allocate(1, 80);  // 5 blocks
+        local_allocator->allocate(2, 32);  // 2 blocks
+        local_manager->update_importance(1, 0.1f);
+        local_manager->update_importance(2, 10.0f);
+
+        const int free_before = local_allocator->get_num_free_blocks();
+        local_manager->evict_importance_weighted(2);
+
+        EXPECT_EQ(local_allocator->get_num_free_blocks(), free_before + 2);
+        EXPECT_EQ(local_allocator->get_blocks(1).size(), 3u) << "only the deficit was freed from the low-importance sequence";
+        EXPECT_EQ(local_allocator->get_blocks(2).size(), 2u) << "the high-importance sequence must stay intact";
+    }
+
+    TEST_F(StreamingCacheTest, EvictImportanceWeightedFallbackFreesDeficit) {
+        auto config = StreamingCacheConfig {
+            .enable_prefetch = true,
+            .enable_async_eviction = true,
+            .eviction_policy = 0,
+        };
+        auto local_manager = std::make_unique<StreamingCacheManager>(allocator.get(), config);
+
+        allocator->allocate(1, 32);
+        const int free_before = allocator->get_num_free_blocks();
+
+        local_manager->evict_importance_weighted(1);
+
+        EXPECT_EQ(allocator->get_num_free_blocks(), free_before + 1);
+    }
+
     TEST_F(StreamingCacheTest, FragmentationMonitoringThreshold) {
         auto config = StreamingCacheConfig {
             .enable_prefetch = true,

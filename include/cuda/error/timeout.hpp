@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -283,6 +284,9 @@ namespace nova::error {
         timeout_manager();
         ~timeout_manager();
 
+        void start_watchdog_locked();
+        void stop_watchdog_locked(std::vector<std::jthread>& threads_to_join);
+        void wake_watchdog();
         void watchdog_loop();
         void check_timeouts();
 
@@ -296,6 +300,9 @@ namespace nova::error {
         std::vector<std::jthread> watchdog_threads_;
         std::atomic<int64_t> watchdog_interval_ms_ {100};
         size_t max_concurrent_ {10000};
+        bool watchdog_enabled_ {true};
+        std::mutex watchdog_wait_mutex_;
+        std::condition_variable watchdog_wait_cv_;
     };
 
     /**

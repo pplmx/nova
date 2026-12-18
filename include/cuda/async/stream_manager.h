@@ -84,16 +84,15 @@ namespace cuda::async {
             return handle;
         }
 
+        /// Pre-create up to num_streams streams spread over the priority range,
+        /// capped so no requested priority exceeds max_priority (clamped to range).
         void initialize(int num_streams, int max_priority = 0) {
-            auto range = get_stream_priority_range();
-            int range_size = range.max_priority - range.min_priority + 1;
-
-            if (range_size <= 0) {
-                for (int i = 0; i < num_streams; ++i) {
-                    get_stream(i);
-                }
+            if (num_streams <= 0) {
                 return;
             }
+            auto range = get_stream_priority_range();
+            const int capped_max = std::clamp(max_priority, range.min_priority, range.max_priority);
+            const int range_size = capped_max - range.min_priority + 1;
 
             for (int i = 0; i < num_streams; ++i) {
                 int offset = (range_size * i) / num_streams;

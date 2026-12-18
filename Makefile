@@ -7,7 +7,7 @@ APP_NAME := nova
 NINJA_BUILD := build-ninja
 
 # Source directories covered by clang-format and clang-tidy, shared by fmt and
-# fmt-check. data/ is omitted because it holds third-party headers verbatim.
+# fmt-check. data/ is omitted because it holds test-pattern support headers verbatim.
 SOURCE_DIRS := src include tests benchmark examples
 SOURCE_GLOBS := -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.cu' -o -name '*.cuh'
 
@@ -152,9 +152,12 @@ NOVA_SANITIZE_ASAN_OPTIONS ?= protect_shadow_gap=0:detect_leaks=1:detect_stack_u
 # keeps per-communicator bookkeeping until process exit).
 NOVA_SANITIZE_LSAN_OPTIONS ?= suppressions=$(CURDIR)/scripts/sanitize/lsan.supp
 
+# nvcc forwards host compiler options through -Xcompiler; device kernels cannot
+# be instrumented by host sanitizers.
 sanitize:
 	@cmake -G Ninja -B build-san \
 		-DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+		-DCMAKE_CUDA_FLAGS="-Xcompiler=-fsanitize=address -Xcompiler=-fsanitize=undefined -Xcompiler=-fno-omit-frame-pointer" \
 		-DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
 		-DNOVA_ENABLE_NCCL=OFF -DNOVA_ENABLE_MPI=OFF
 	@cmake --build build-san --parallel
@@ -164,11 +167,13 @@ sanitize:
 		ctest --test-dir build-san --output-on-failure -j8
 
 # ThreadSanitizer. Separate from `sanitize` because TSan cannot be combined with
-# ASan. The library is instrumented too, so races inside it are reported.
+# ASan. Host code in C++ and CUDA translation units is instrumented; device
+# kernels are not.
 tsan:
 	@cmake -G Ninja -B build-tsan \
 		-DCMAKE_BUILD_TYPE=Debug \
 		-DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g" \
+		-DCMAKE_CUDA_FLAGS="-Xcompiler=-fsanitize=thread -Xcompiler=-fno-omit-frame-pointer -Xcompiler=-g" \
 		-DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
 		-DNOVA_ENABLE_NCCL=OFF -DNOVA_ENABLE_MPI=OFF
 	@cmake --build build-tsan --parallel

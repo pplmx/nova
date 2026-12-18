@@ -157,14 +157,29 @@ namespace cuda::inference {
             }
 
             Sequence* seq = it->second.get();
+            if (seq->num_tokens > 0) {
+                throw std::runtime_error("BlockManager::forward_batch: sequence " + std::to_string(seq_id)
+                                         + " has stored KV tokens; feeding KV-cache blocks into attention is not implemented");
+            }
             update_block_table_gpu(seq, stream);
         }
 
         sync_block_tables(stream);
 
-        memory::Buffer<float> softmax_lse(config_.attention_config.num_heads * sequence_ids.size());
+        const auto& attention_config = config_.attention_config;
+        if (attention_config.num_heads != attention_config.num_kv_heads) {
+            throw std::runtime_error("BlockManager::forward_batch: GQA/MQA (num_heads=" + std::to_string(attention_config.num_heads)
+                                     + ", num_kv_heads=" + std::to_string(attention_config.num_kv_heads) + ") requires explicit K/V inputs; refusing to alias query as K/V");
+        }
 
-        attention_->forward(output, softmax_lse, query, query, query, stream);
+        // Geometry is per active sequence, not the configured maximum batch size. With no K/V
+        // inputs and no stored KV, the supported operation is self-attention over each query slice.
+        algo::FlashAttentionConfig runtime_config = attention_config;
+        runtime_config.batch_size = static_cast<int>(sequence_ids.size());
+        auto attention = algo::create_flash_attention(runtime_config);
+        memory::Buffer<float> softmax_lse(static_cast<size_t>(runtime_config.batch_size) * static_cast<size_t>(runtime_config.num_heads));
+
+        attention->forward(output, softmax_lse, query, query, query, stream);
     }
 
     void BlockManager::sync_block_tables(const stream::Stream& stream) {
@@ -177,7 +192,8 @@ namespace cuda::inference {
         std::unique_lock lock(sequence_mutex_);
 
         const int free_blocks = kv_cache_->get_num_free_blocks();
-        const int threshold = config_.num_gpu_blocks * config_.kv_cache_config.eviction_threshold_pct / 100;
+        const int total_blocks = config_.kv_cache_config.num_blocks;
+        const int threshold = total_blocks * config_.kv_cache_config.eviction_threshold_pct / 100;
 
         if (free_blocks < threshold) {
             const int blocks_needed = threshold - free_blocks;
@@ -206,17 +222,26 @@ namespace cuda::inference {
             throw std::runtime_error("Failed to allocate " + std::to_string(num_blocks) + " blocks for sequence " + std::to_string(seq->id));
         }
 
+        // Fill the first unreserved slots so growing a table after a forked prefix keeps it.
+        size_t write_index = 0;
         for (int i = 0; i < num_blocks; ++i) {
             if (blocks[i] == nullptr) {
                 throw std::runtime_error("Allocated block is null at index " + std::to_string(i));
             }
-            seq->block_table[i] = blocks[i]->block_id;
+            while (write_index < seq->block_table.size() && seq->block_table[write_index] != -1) {
+                ++write_index;
+            }
+            if (write_index >= seq->block_table.size()) {
+                throw std::runtime_error("No free block-table slot for sequence " + std::to_string(seq->id));
+            }
+            seq->block_table[write_index++] = blocks[i]->block_id;
         }
     }
 
     void BlockManager::validate_block_index(int block_idx) const {
-        if (block_idx < 0 || block_idx >= config_.num_gpu_blocks) {
-            throw std::out_of_range("Block index " + std::to_string(block_idx) + " out of bounds [0, " + std::to_string(config_.num_gpu_blocks) + ")");
+        const int total_blocks = config_.kv_cache_config.num_blocks;
+        if (block_idx < 0 || block_idx >= total_blocks) {
+            throw std::out_of_range("Block index " + std::to_string(block_idx) + " out of bounds [0, " + std::to_string(total_blocks) + ")");
         }
     }
 

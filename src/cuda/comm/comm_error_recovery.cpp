@@ -72,13 +72,15 @@ namespace nova::comm {
                     // a shared lock would race concurrent get_status() readers.
                     std::unique_lock lock(impl_->state_mutex);
                     callback = impl_->error_callback;
+                    const auto now = std::chrono::steady_clock::now();
                     for (auto& [comm_id, state] : impl_->comm_states) {
+                        (void)comm_id;
                         cudaError_t result = cudaStreamQuery(state.stream);
                         if (result == cudaErrorNotReady) {
                             state.consecutive_not_ready++;
-                            auto elapsed = std::chrono::steady_clock::now() - state.last_check;
+                            const auto elapsed = now - state.last_check;
                             if (elapsed > impl_->timeout_threshold && state.consecutive_not_ready >= impl_->stall_confirmations_required) {
-                                if (!state.is_stalled && callback) {
+                                if (!state.is_stalled) {
                                     state.is_healthy = false;
                                     state.is_stalled = true;
 
@@ -89,15 +91,33 @@ namespace nova::comm {
                                                     + std::to_string(state.consecutive_not_ready) + " confirmations)";
                                     error.device_id = 0;
                                     error.stream = state.stream;
-                                    error.timestamp = std::chrono::steady_clock::now();
+                                    error.timestamp = now;
                                     to_report.push_back(std::move(error));
                                 }
                             }
                         } else if (result == cudaSuccess) {
-                            state.last_check = std::chrono::steady_clock::now();
+                            state.last_check = now;
                             state.is_healthy = true;
                             state.is_stalled = false;
                             state.consecutive_not_ready = 0;
+                        } else {
+                            // Any other query result is a real stream error, not "not ready".
+                            const bool report_error = state.is_healthy || state.is_stalled;
+                            state.consecutive_not_ready = 0;
+                            state.is_stalled = false;
+                            if (report_error) {
+                                state.is_healthy = false;
+
+                                CommError error;
+                                error.category =
+                                    (result == cudaErrorInvalidValue || result == cudaErrorInvalidResourceHandle) ? ErrorCategory::InvalidArgument : ErrorCategory::HardwareError;
+                                error.severity = ErrorSeverity::Permanent;
+                                error.message = std::string("Communicator stream error: ") + cudaGetErrorString(result);
+                                error.device_id = 0;
+                                error.stream = state.stream;
+                                error.timestamp = now;
+                                to_report.push_back(std::move(error));
+                            }
                         }
                     }
                 }

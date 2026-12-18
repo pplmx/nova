@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <stdexcept>
+
 #include "cuda/neural/tensor_parallel_matmul.h"
 #include "cuda/neural/tensor_parallel_profile.h"
 
@@ -62,6 +64,48 @@ TEST_F(TensorParallelTest, ADegreeOrDimensionThatIsNotPositiveReturnsZeroInstead
 
     // And the valid path still answers.
     EXPECT_GT(TensorParallelProfiler::estimate_memory_per_gpu(4096, 4), 0u);
+}
+
+TEST_F(TensorParallelTest, ProfileRejectsNonPositiveArguments) {
+    EXPECT_THROW(TensorParallelProfiler::profile(0, 128, 768, 2), std::invalid_argument);
+    EXPECT_THROW(TensorParallelProfiler::profile(32, 0, 768, 2), std::invalid_argument);
+    EXPECT_THROW(TensorParallelProfiler::profile(32, 128, 0, 2), std::invalid_argument);
+    EXPECT_THROW(TensorParallelProfiler::profile(32, 128, 768, 0), std::invalid_argument);
+    EXPECT_THROW(TensorParallelProfiler::profile(-1, 128, 768, 2), std::invalid_argument);
+    EXPECT_THROW(TensorParallelProfiler::profile(32, 128, 768, -2), std::invalid_argument);
+}
+
+TEST_F(TensorParallelTest, RecommendationRejectsNonPositiveArguments) {
+    EXPECT_THROW(TensorParallelProfiler::recommend_tp_degree(0, 128, 768), std::invalid_argument);
+    EXPECT_THROW(TensorParallelProfiler::recommend_tp_degree(32, 0, 768), std::invalid_argument);
+    EXPECT_THROW(TensorParallelProfiler::recommend_tp_degree(32, 128, 0), std::invalid_argument);
+    EXPECT_THROW(TensorParallelProfiler::recommend_tp_degree(-1, 128, 768), std::invalid_argument);
+}
+
+TEST_F(TensorParallelTest, MaxTpForBudgetRejectsNonPositiveHidden) {
+    EXPECT_THROW(TensorParallelProfiler::max_tp_for_budget(0, static_cast<size_t>(1) << 20), std::invalid_argument);
+    EXPECT_THROW(TensorParallelProfiler::max_tp_for_budget(-1, static_cast<size_t>(1) << 20), std::invalid_argument);
+}
+
+TEST_F(TensorParallelTest, AvailableMemoryRestoresTheActiveDevice) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+        (void)cudaGetLastError();
+        GTEST_SKIP() << "requires at least two CUDA devices";
+    }
+    int original = 0;
+    ASSERT_EQ(cudaGetDevice(&original), cudaSuccess);
+    const int probe = original == 0 ? 1 : 0;
+    ASSERT_EQ(cudaSetDevice(probe), cudaSuccess);
+
+    const size_t available = TensorParallelProfiler::available_memory(original);
+    int restored = -1;
+    const cudaError_t err = cudaGetDevice(&restored);
+    (void)cudaSetDevice(original);
+
+    ASSERT_EQ(err, cudaSuccess);
+    EXPECT_EQ(restored, probe) << "available_memory must restore the caller's active device";
+    EXPECT_GT(available, 0u);
 }
 
 TEST_F(TensorParallelTest, StrategyEnumValues) {

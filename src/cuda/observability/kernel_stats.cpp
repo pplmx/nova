@@ -145,22 +145,29 @@ namespace cuda::observability {
 
         if (err == cudaSuccess) {
             metrics.active_blocks_per_sm = static_cast<size_t>(active_blocks_per_sm);
+        } else {
+            (void)cudaGetLastError();
         }
 
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, query_device) == cudaSuccess) {
-            int block_size = 256;
-            err = cudaOccupancyMaxPotentialBlockSize(&block_size, &active_blocks_per_sm, kernel_func, dynamic_smem, block_size);
+            int min_grid_size = 0;
+            int recommended_block_size = 0;
+            err = cudaOccupancyMaxPotentialBlockSize(&min_grid_size, &recommended_block_size, kernel_func, dynamic_smem, 0);
+            (void)min_grid_size;
 
             if (err == cudaSuccess) {
-                metrics.max_blocks_per_sm = static_cast<size_t>(active_blocks_per_sm);
-                int threads_per_block = block_size;
-                int max_blocks;
-                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks, kernel_func, threads_per_block, dynamic_smem));
-
-                int max_threads_per_sm = prop.maxThreadsPerMultiProcessor;
-                int threads_per_block_for_occupancy = threads_per_block * max_blocks;
-                metrics.theoretical_occupancy = static_cast<double>(threads_per_block_for_occupancy) / max_threads_per_sm;
+                int max_blocks = 0;
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks, kernel_func, recommended_block_size, dynamic_smem) == cudaSuccess) {
+                    metrics.max_blocks_per_sm = static_cast<size_t>(max_blocks);
+                    const int max_threads_per_sm = prop.maxThreadsPerMultiProcessor;
+                    const int threads_per_block_for_occupancy = recommended_block_size * max_blocks;
+                    metrics.theoretical_occupancy = static_cast<double>(threads_per_block_for_occupancy) / max_threads_per_sm;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            } else {
+                (void)cudaGetLastError();
             }
         }
 

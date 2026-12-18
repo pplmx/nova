@@ -4,8 +4,8 @@
  * @file nccl_all_gather.h
  * @brief NCCL-based all-gather collective operation
  *
- * Provides stream-based all-gather using NCCL when available,
- * falling back to P2P implementation when not.
+ * Provides stream-based all-gather using NCCL when available. Returns an error
+ * NcclResult when this build has NCCL disabled.
  */
 
 #include "cuda/nccl/nccl_collective.h"
@@ -30,12 +30,12 @@ namespace cuda::nccl {
      * ctx.initialize();
      *
      * NcclAllGather gather(ctx);
-     * size_t recv_count = 1024;
-     * size_t recv_size = NcclAllGather::required_recv_buffer_size(recv_count, ctx.device_count());
+     * size_t send_count = 1024;
+     * size_t recv_size = NcclAllGather::required_recv_buffer_size(send_count, ctx.device_count());
      * cuda::memory::Buffer<float> recv_buffer(recv_size);
      *
      * auto result = gather.all_gather_async(
-     *     send_buffer.data(), recv_buffer.data(), recv_count,
+     *     send_buffer.data(), recv_buffer.data(), send_count,
      *     ncclFloat32, ctx.get_stream(0));
      * @endcode
      */

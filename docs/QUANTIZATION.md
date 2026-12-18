@@ -44,9 +44,11 @@ nova::quantize::cuda::quantize_f32_to_int8(
 
 ## FP8
 
-`nova::quantize::FP8E4M3` and `FP8E5M2` provide conversion and arithmetic helpers.
+`nova::quantize::FP8E4M3` and `FP8E5M2` provide conversion helpers (`float_to_fp8`,
+`fp8_to_float`, `from_bits`) and an explicit `operator float()`. They do not define
+arithmetic operators.
 `FP8GEMM::Config(scale_a, scale_b, scale_out)` configures `FP8GEMM::forward`;
-`FP8GEMM::get_workspace_size` reports scratch requirements.
+`FP8GEMM::get_workspace_size(m, k, n, config)` reports scratch requirements.
 
 ```cpp
 #include <cuda/quantize/fp8_gemm.hpp>

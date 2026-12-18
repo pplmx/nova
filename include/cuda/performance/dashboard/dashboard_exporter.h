@@ -75,6 +75,8 @@ namespace cuda::performance::dashboard {
 
         [[nodiscard]] std::string to_json() const;
         [[nodiscard]] std::string to_csv() const;
+        /// Serializes using config().output_format ("csv" selects CSV, otherwise JSON).
+        [[nodiscard]] std::string serialize() const;
 
         [[nodiscard]] DashboardData get_data() const;
 

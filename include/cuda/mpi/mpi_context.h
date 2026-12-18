@@ -124,8 +124,6 @@ namespace cuda::mpi {
         MpiContext() = default;
         ~MpiContext();
 
-        void compute_local_rank();
-        void compute_node_id();
         void gather_hostnames();
 
         int world_rank_ = 0;

@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <thread>
 #include <mutex>
 #include <shared_mutex>
@@ -14,9 +16,26 @@
 
 namespace nova::memory {
 
+    namespace {
+        thread_local const DeviceHealthMonitor* monitor_thread_owner = nullptr;
+
+        int64_t steady_now_ns() {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+    }  // namespace
+
     struct DeviceHealthMonitor::Impl {
         std::atomic<bool> running {false};
         std::thread monitor_thread;
+
+        // Lifecycle serialization and join coordination for start/stop_monitoring().
+        std::mutex lifecycle_mutex;
+        std::condition_variable lifecycle_cv;
+        bool joining {false};
+
+        // Wakes the monitor loop promptly when stopped or reconfigured.
+        std::mutex wait_mutex;
+        std::condition_variable wait_cv;
 
         // Read by the monitor thread and assigned by setters concurrently; interval is in ms.
         std::atomic<int64_t> check_interval_ms {5000};
@@ -28,7 +47,6 @@ namespace nova::memory {
 
         std::unordered_map<int, DeviceHealth> health_cache;
         mutable std::shared_mutex cache_mutex;
-        std::chrono::steady_clock::time_point start_time;
     };
 
     DeviceHealthMonitor& DeviceHealthMonitor::instance() {
@@ -42,40 +60,75 @@ namespace nova::memory {
     }
 
     DeviceHealthMonitor::~DeviceHealthMonitor() {
+        if (!impl_) {
+            return;
+        }
         stop_monitoring();
+        std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+        if (impl_->monitor_thread.joinable() && impl_->monitor_thread.get_id() == std::this_thread::get_id()) {
+            impl_->monitor_thread.detach();
+        }
     }
 
     void DeviceHealthMonitor::start_monitoring() {
-        if (impl_->running.load()) {
+        if (monitor_thread_owner == this) {
             return;
         }
 
-        impl_->start_time = std::chrono::steady_clock::now();
-        impl_->running.store(true);
+        std::unique_lock<std::mutex> lock(impl_->lifecycle_mutex);
+        impl_->lifecycle_cv.wait(lock, [this]() { return !impl_->joining; });
+        if (impl_->running.load() && impl_->monitor_thread.joinable()) {
+            return;
+        }
 
+        if (impl_->monitor_thread.joinable()) {
+            std::thread stale = std::move(impl_->monitor_thread);
+            if (stale.get_id() == std::this_thread::get_id()) {
+                stale.detach();
+            } else {
+                impl_->joining = true;
+                lock.unlock();
+                stale.join();
+                lock.lock();
+                impl_->joining = false;
+                impl_->lifecycle_cv.notify_all();
+            }
+        }
+
+        impl_->running.store(true);
         impl_->monitor_thread = std::thread([this]() {
+            monitor_thread_owner = this;
+            const auto sleep_interval = [this]() {
+                auto interval = std::chrono::milliseconds {impl_->check_interval_ms.load()};
+                if (interval.count() <= 0) {
+                    interval = std::chrono::milliseconds {1};
+                }
+                std::unique_lock<std::mutex> wait_lock(impl_->wait_mutex);
+                impl_->wait_cv.wait_for(wait_lock, interval, [this]() { return !impl_->running.load(); });
+            };
+
             while (impl_->running.load()) {
                 int device_count = 0;
                 cudaError_t err = cudaGetDeviceCount(&device_count);
 
                 if (err != cudaSuccess) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds {impl_->check_interval_ms.load()});
+                    sleep_interval();
                     continue;
                 }
 
-                for (int i = 0; i < device_count; ++i) {
+                for (int i = 0; i < device_count && impl_->running.load(); ++i) {
                     DeviceHealth health;
                     health.device_id = i;
 
                     cudaError_t set_err = cudaSetDevice(i);
                     if (set_err != cudaSuccess) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds {impl_->check_interval_ms.load()});
+                        sleep_interval();
                         continue;
                     }
 
                     size_t free_mem = 0, total_mem = 0;
                     if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds {impl_->check_interval_ms.load()});
+                        sleep_interval();
                         continue;
                     }
 
@@ -97,14 +150,14 @@ namespace nova::memory {
                     }
 
                     {
-                        std::unique_lock lock(impl_->cache_mutex);
+                        std::unique_lock cache_lock(impl_->cache_mutex);
                         impl_->health_cache[i] = health;
                     }
 
                     // Copy under callback_mutex and invoke outside it to allow re-entry.
                     HealthCallback callback;
                     {
-                        std::lock_guard lock(impl_->callback_mutex);
+                        std::lock_guard callback_lock(impl_->callback_mutex);
                         callback = impl_->health_callback;
                     }
                     if (callback) {
@@ -112,16 +165,50 @@ namespace nova::memory {
                     }
                 }
 
-                std::this_thread::sleep_for(std::chrono::milliseconds {impl_->check_interval_ms.load()});
+                if (!impl_->running.load()) {
+                    break;
+                }
+                sleep_interval();
             }
+            monitor_thread_owner = nullptr;
         });
     }
 
     void DeviceHealthMonitor::stop_monitoring() {
-        impl_->running.store(false);
-        if (impl_->monitor_thread.joinable()) {
-            impl_->monitor_thread.join();
+        if (!impl_) {
+            return;
         }
+        const auto request_stop = [this]() {
+            {
+                std::lock_guard<std::mutex> wait_lock(impl_->wait_mutex);
+                impl_->running.store(false);
+            }
+            impl_->wait_cv.notify_all();
+        };
+
+        if (monitor_thread_owner == this) {
+            // Cannot join the calling thread; the loop exits after the callback returns.
+            request_stop();
+            return;
+        }
+
+        std::unique_lock<std::mutex> lock(impl_->lifecycle_mutex);
+        impl_->lifecycle_cv.wait(lock, [this]() { return !impl_->joining; });
+        request_stop();
+
+        std::thread to_join;
+        if (impl_->monitor_thread.joinable()) {
+            to_join = std::move(impl_->monitor_thread);
+            impl_->joining = true;
+        }
+        if (!to_join.joinable()) {
+            return;
+        }
+        lock.unlock();
+        to_join.join();
+        lock.lock();
+        impl_->joining = false;
+        impl_->lifecycle_cv.notify_all();
     }
 
     DeviceHealthMonitor::DeviceHealth DeviceHealthMonitor::get_health(int device_id) {
@@ -185,7 +272,7 @@ namespace nova::memory {
         std::atomic<int> recoverable_errors {0};
         std::atomic<int> reductions_triggered {0};
         std::atomic<size_t> peak_memory_usage {0};
-        std::chrono::steady_clock::time_point start_time;
+        std::atomic<int64_t> start_time_ns {steady_now_ns()};
 
         std::vector<std::function<void(const MemoryError&)>> error_callbacks;
         std::mutex callback_mutex;
@@ -204,7 +291,7 @@ namespace nova::memory {
     }
 
     void MemoryErrorHandler::initialize() {
-        impl_->start_time = std::chrono::steady_clock::now();
+        impl_->start_time_ns.store(steady_now_ns());
         DeviceHealthMonitor::instance().start_monitoring();
     }
 
@@ -313,7 +400,9 @@ namespace nova::memory {
         tel.recoverable_errors = impl_->recoverable_errors.load();
         tel.reductions_triggered = impl_->reductions_triggered.load();
         tel.peak_memory_usage = impl_->peak_memory_usage.load();
-        tel.uptime = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - impl_->start_time);
+        const int64_t start_ns = impl_->start_time_ns.load();
+        const int64_t elapsed_ns = std::max<int64_t>(0, steady_now_ns() - start_ns);
+        tel.uptime = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::nanoseconds {elapsed_ns});
         return tel;
     }
 
@@ -323,6 +412,7 @@ namespace nova::memory {
         impl_->recoverable_errors.store(0);
         impl_->reductions_triggered.store(0);
         impl_->peak_memory_usage.store(0);
+        impl_->start_time_ns.store(steady_now_ns());
     }
 
     CudaErrorDetector& CudaErrorDetector::instance() {

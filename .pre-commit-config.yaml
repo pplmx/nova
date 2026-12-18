@@ -34,7 +34,7 @@ repos:
         language: system
         entry: clang-format --dry-run --Werror --style=file
         files: \.(cpp|cc|cxx|cu|cuh|h|hpp)$
-        # data/ holds vendored support files kept out of the formatting scope.
+        # data/ holds test-pattern support headers kept out of the formatting scope.
         exclude: ^data/
         pass_filenames: true
         require_serial: true

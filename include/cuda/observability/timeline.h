@@ -69,6 +69,7 @@ namespace cuda::observability {
         void clear() {
             std::lock_guard<std::mutex> lock(mutex_);
             events_.clear();
+            event_stack_.clear();
             // Restore the default pid, discarding any set_process_id() override.
             pid_ = detail::current_process_id();
         }

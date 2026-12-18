@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <optional>
+#include <utility>
 
 #include "cuda/device/error.h"
 
@@ -29,6 +30,7 @@ namespace cuda::production {
         /// persistence_size_ moves with the rest so is_active() and size stay consistent.
         L2PersistenceManager(L2PersistenceManager&& other) noexcept
             : saved_config_(std::exchange(other.saved_config_, std::nullopt)),
+              saved_limit_(std::exchange(other.saved_limit_, std::nullopt)),
               active_(std::exchange(other.active_, false)),
               persistence_size_(std::exchange(other.persistence_size_, 0)) {}
 
@@ -36,6 +38,7 @@ namespace cuda::production {
             if (this != &other) {
                 restore_defaults();
                 saved_config_ = std::exchange(other.saved_config_, std::nullopt);
+                saved_limit_ = std::exchange(other.saved_limit_, std::nullopt);
                 active_ = std::exchange(other.active_, false);
                 persistence_size_ = std::exchange(other.persistence_size_, 0);
             }
@@ -43,7 +46,8 @@ namespace cuda::production {
         }
 
         void set_persistence_size(size_t bytes);
-        void restore_defaults();
+        /// Restores the saved L2 limit and cache configuration. Never throws.
+        void restore_defaults() noexcept;
 
         [[nodiscard]] bool is_active() const { return active_; }
         [[nodiscard]] size_t persistence_size() const { return persistence_size_; }
@@ -51,6 +55,7 @@ namespace cuda::production {
 
     private:
         std::optional<cudaFuncCache> saved_config_;
+        std::optional<size_t> saved_limit_;
         bool active_ = false;
         size_t persistence_size_ = 0;
     };

@@ -20,7 +20,7 @@ namespace cuda::testing::test {
         using cuda::testing::FPDeterminismControl;
 
         FPDeterminismControl::DeterminismResult check(const std::vector<double>& values, size_t iterations) {
-            return FPDeterminismControl::instance().verify_determinism(values.empty() ? nullptr : values.data(), values.size(), iterations);
+            return FPDeterminismControl::instance().verify_determinism(values.empty() ? nullptr : values.data(), values.size() * sizeof(double), iterations);
         }
 
     }  // namespace
@@ -103,6 +103,36 @@ namespace cuda::testing::test {
         // size == 0 is its own early-return condition, independent of the null check.
         double dummy = 1.0;
         const auto result = FPDeterminismControl::instance().verify_determinism(static_cast<const void*>(&dummy), 0, 8);
+
+        EXPECT_FALSE(result.verified);
+        EXPECT_FALSE(result.deterministic);
+    }
+
+    TEST(FpDeterminismVerdictTest, ComparisonsAreLimitedToTheSuppliedByteSize) {
+        const std::vector<double> values = {2.5, 2.5, 2.5, 2.5};
+
+        // Only two doubles fit in the supplied two-double byte range.
+        const auto result = FPDeterminismControl::instance().verify_determinism(values.data(), 2 * sizeof(double), 4);
+
+        EXPECT_TRUE(result.verified);
+        EXPECT_TRUE(result.deterministic);
+        EXPECT_EQ(result.iteration_count, 2u) << "the comparison must stop at size / sizeof(double)";
+    }
+
+    TEST(FpDeterminismVerdictTest, ABufferTooSmallForTwoSamplesIsUnverified) {
+        const double value = 1.0;
+        const auto result = FPDeterminismControl::instance().verify_determinism(&value, sizeof(double), 4);
+
+        EXPECT_FALSE(result.verified);
+        EXPECT_FALSE(result.deterministic);
+        EXPECT_EQ(result.iteration_count, 1u);
+    }
+
+    TEST(FpDeterminismVerdictTest, MisalignedBufferIsRejectedInsteadOfCast) {
+        std::vector<unsigned char> storage(4 * sizeof(double) + 1, 0);
+        const void* misaligned = storage.data() + 1;
+
+        const auto result = FPDeterminismControl::instance().verify_determinism(misaligned, 4 * sizeof(double), 4);
 
         EXPECT_FALSE(result.verified);
         EXPECT_FALSE(result.deterministic);

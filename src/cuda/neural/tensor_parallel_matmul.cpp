@@ -82,6 +82,7 @@ namespace cuda::neural {
         if (tp_degree <= 1) {
             MatmulOptions opts;
             opts.handle = get_cublas_handle();
+            opts.stream = stream;
             cuda::neural::matmul(A, B, C, m, n, k, opts);
             return;
         }

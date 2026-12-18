@@ -68,8 +68,8 @@ namespace cuda::nccl {
         NcclGroupHandle(const NcclGroupHandle&) = delete;
         NcclGroupHandle& operator=(const NcclGroupHandle&) = delete;
 
-        // Move construction is available; move assignment is deleted because ctx_ is a reference.
-        NcclGroupHandle(NcclGroupHandle&&) = default;
+        // Non-movable: queued operations capture this, so moving would leave dangling captures.
+        NcclGroupHandle(NcclGroupHandle&&) = delete;
         NcclGroupHandle& operator=(NcclGroupHandle&&) = delete;
 
         /**

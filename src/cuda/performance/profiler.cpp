@@ -18,16 +18,21 @@ namespace cuda::performance {
             return;
         }
 
-        // Guard event creation so a failure releases any event already created.
+        // Guard event creation so a failure releases every event already created.
         CUDA_CHECK(cudaEventCreate(&start_));
         cudaError_t err = cudaEventCreate(&stop_);
         if (err == cudaSuccess) {
             err = cudaEventRecord(start_, 0);
         }
         if (err != cudaSuccess) {
-            cudaEventDestroy(start_);
-            start_ = nullptr;
-            stop_ = nullptr;
+            if (start_ != nullptr) {
+                (void)cudaEventDestroy(start_);
+                start_ = nullptr;
+            }
+            if (stop_ != nullptr) {
+                (void)cudaEventDestroy(stop_);
+                stop_ = nullptr;
+            }
             // Throw directly: CUDA_CHECK's parameter would shadow this local `err`.
             throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
         }
@@ -43,16 +48,23 @@ namespace cuda::performance {
         // (C++11 destructors default to noexcept). Event cleanup failures are
         // non-critical — the process is likely already in error state if these
         // fail.
-        cudaEventRecord(stop_, 0);
-        cudaEventSynchronize(stop_);
+        if (cudaEventRecord(stop_, 0) == cudaSuccess && cudaEventSynchronize(stop_) == cudaSuccess) {
+            float time_ms = 0.0f;
+            if (cudaEventElapsedTime(&time_ms, start_, stop_) == cudaSuccess) {
+                // The timer name is caller-owned; report it only when valid.
+                profiler_.record_kernel(name_ != nullptr ? name_ : "", time_ms);
+            }
+        }
+        (void)cudaGetLastError();
 
-        float time_ms = 0.0f;
-        cudaEventElapsedTime(&time_ms, start_, stop_);
-
-        profiler_.record_kernel(name_, time_ms);
-
-        cudaEventDestroy(start_);
-        cudaEventDestroy(stop_);
+        if (start_ != nullptr) {
+            (void)cudaEventDestroy(start_);
+            start_ = nullptr;
+        }
+        if (stop_ != nullptr) {
+            (void)cudaEventDestroy(stop_);
+            stop_ = nullptr;
+        }
     }
 
     Profiler& Profiler::instance() {
@@ -89,8 +101,24 @@ namespace cuda::performance {
         CUDA_CHECK(cudaEventRecord(timer.start, 0));
         timer.cpu_start = std::chrono::steady_clock::now();
 
-        active_timers_[name] = std::move(timer);
+        cudaEvent_t replaced_start = nullptr;
+        cudaEvent_t replaced_stop = nullptr;
+        const auto existing = active_timers_.find(name);
+        if (existing != active_timers_.end()) {
+            replaced_start = existing->second.start;
+            replaced_stop = existing->second.stop;
+        }
+
+        active_timers_[name] = timer;
         pending.handed_off = true;
+
+        // Replacing an active timer with the same name must not leak its old events.
+        if (replaced_start != nullptr) {
+            (void)cudaEventDestroy(replaced_start);
+        }
+        if (replaced_stop != nullptr) {
+            (void)cudaEventDestroy(replaced_stop);
+        }
     }
 
     void Profiler::stop_timer(const char* name) {
@@ -105,7 +133,21 @@ namespace cuda::performance {
             return;
         }
 
-        auto& timer = it->second;
+        ActiveTimer timer = it->second;
+        active_timers_.erase(it);
+
+        struct EventPairGuard {
+            ActiveTimer& timer;
+            ~EventPairGuard() noexcept {
+                if (timer.start != nullptr) {
+                    (void)cudaEventDestroy(timer.start);
+                }
+                if (timer.stop != nullptr) {
+                    (void)cudaEventDestroy(timer.stop);
+                }
+            }
+        } guard {timer};
+
         CUDA_CHECK(cudaEventRecord(timer.stop, 0));
         CUDA_CHECK(cudaEventSynchronize(timer.stop));
 
@@ -115,9 +157,21 @@ namespace cuda::performance {
         // Append directly rather than calling record_kernel(), which would re-lock mutex_.
         kernel_metrics_.push_back({std::string(name), time_ms, 0, 0.0f});
 
-        CUDA_CHECK(cudaEventDestroy(timer.start));
-        CUDA_CHECK(cudaEventDestroy(timer.stop));
-        active_timers_.erase(it);
+        cudaError_t destroy_error = cudaSuccess;
+        if (timer.start != nullptr) {
+            destroy_error = cudaEventDestroy(timer.start);
+            timer.start = nullptr;
+        }
+        if (timer.stop != nullptr) {
+            const cudaError_t stop_error = cudaEventDestroy(timer.stop);
+            timer.stop = nullptr;
+            if (destroy_error == cudaSuccess) {
+                destroy_error = stop_error;
+            }
+        }
+        if (destroy_error != cudaSuccess) {
+            throw ::cuda::device::CudaException(destroy_error, __FILE__, __LINE__);
+        }
     }
 
     void Profiler::record_kernel(const char* name, float time_ms) {
@@ -234,6 +288,15 @@ namespace cuda::performance {
 
     void Profiler::reset() {
         std::lock_guard lock(mutex_);
+        for (auto& [name, timer] : active_timers_) {
+            (void)name;
+            if (timer.start != nullptr) {
+                (void)cudaEventDestroy(timer.start);
+            }
+            if (timer.stop != nullptr) {
+                (void)cudaEventDestroy(timer.stop);
+            }
+        }
         kernel_metrics_.clear();
         collective_metrics_.clear();
         active_timers_.clear();

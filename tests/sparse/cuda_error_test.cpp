@@ -76,6 +76,12 @@ namespace nova::error::test {
         EXPECT_EQ(hint, kGenericHint);
     }
 
+    TEST(CudaErrorTest, MakeErrorCodeUsesTheCudaCategory) {
+        const std::error_code ec = make_error_code(cudaErrorInvalidValue);
+        EXPECT_EQ(ec.category(), cuda_category());
+        EXPECT_EQ(ec.value(), static_cast<int>(cudaErrorInvalidValue));
+    }
+
     TEST(CudaErrorTest, ErrorInfoFormatsOperationFileLineAndDevice) {
         cuda_error_info info {};
         info.code = cudaErrorMemoryAllocation;
@@ -236,6 +242,38 @@ namespace nova::error::test {
         EXPECT_STREQ(cublas_status_name(CUBLAS_STATUS_NOT_INITIALIZED), "CUBLAS_STATUS_NOT_INITIALIZED");
         EXPECT_STREQ(cublas_status_name(CUBLAS_STATUS_EXECUTION_FAILED), "CUBLAS_STATUS_EXECUTION_FAILED");
         EXPECT_STREQ(cublas_status_name(static_cast<cublasStatus_t>(9999)), "CUBLAS_STATUS_UNKNOWN");
+    }
+
+    TEST(CublasErrorTest, ErrorInfoMessageIncludesAvailableContext) {
+        cublas_error_info info {};
+        info.status = CUBLAS_STATUS_INVALID_VALUE;
+        info.operation = "cublasSgemm";
+        info.file = "gemm.cu";
+        info.line = 21;
+
+        const std::string message(info.message());
+        EXPECT_NE(message.find("cublasSgemm"), std::string::npos);
+        EXPECT_NE(message.find(cublas_status_name(CUBLAS_STATUS_INVALID_VALUE)), std::string::npos);
+        EXPECT_NE(message.find("gemm.cu:21"), std::string::npos);
+
+        cublas_error_info file_only {};
+        file_only.status = CUBLAS_STATUS_ALLOC_FAILED;
+        file_only.file = "alloc.cu";
+        file_only.line = 7;
+        EXPECT_NE(std::string(file_only.message()).find("alloc.cu:7"), std::string::npos);
+    }
+
+    TEST(CublasErrorTest, GuardKeepsTheFirstRecordedFailure) {
+        cublas_error_guard guard("cublasSgemm", __FILE__, __LINE__);
+
+        EXPECT_THROW(guard.check(CUBLAS_STATUS_ALLOC_FAILED), cublas_exception);
+        ASSERT_FALSE(guard.ok());
+        ASSERT_EQ(guard.info().status, CUBLAS_STATUS_ALLOC_FAILED);
+
+        // Subsequent checks are ignored, matching the documented guard contract.
+        EXPECT_NO_THROW(guard.check(CUBLAS_STATUS_INVALID_VALUE));
+        EXPECT_NO_THROW(guard.check(CUBLAS_STATUS_SUCCESS));
+        EXPECT_EQ(guard.info().status, CUBLAS_STATUS_ALLOC_FAILED);
     }
 
 }  // namespace nova::error::test

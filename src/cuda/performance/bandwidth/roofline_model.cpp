@@ -164,8 +164,8 @@ namespace cuda::performance::bandwidth {
         oss << "kernel_name,arithmetic_intensity,performance_gflops,flops,bytes,latency_us\n";
 
         for (const auto& p : points_) {
-            oss << "\"" << cuda::utility::csv_quote_field(p.kernel_name) << "\"," << std::fixed << std::setprecision(4) << p.arithmetic_intensity << "," << p.performance_gflops
-                << "," << p.flops << "," << p.bytes_accessed << "," << (p.latency_ns / 1000.0) << "\n";
+            oss << cuda::utility::csv_quote_field(p.kernel_name) << "," << std::fixed << std::setprecision(4) << p.arithmetic_intensity << "," << p.performance_gflops << ","
+                << p.flops << "," << p.bytes_accessed << "," << (p.latency_ns / 1000.0) << "\n";
         }
 
         return oss.str();
@@ -279,7 +279,7 @@ namespace cuda::performance::bandwidth {
     }
 
     bool BandwidthUtilizationTracker::has_low_utilization_warning() const {
-        return get_min_utilization() < 50.0;
+        return !samples_.empty() && get_min_utilization() < 50.0;
     }
 
     double BandwidthUtilizationTracker::get_min_utilization() const {
@@ -288,7 +288,19 @@ namespace cuda::performance::bandwidth {
         }
         double min_util = 100.0;
         for (const auto& s : samples_) {
-            double util = (peak_d2d_ > 0.0) ? (s.bandwidth_gbs / peak_d2d_) * 100.0 : 0.0;
+            double peak = peak_d2d_;
+            switch (s.direction) {
+                case TransferDirection::H2D:
+                    peak = peak_h2d_;
+                    break;
+                case TransferDirection::D2H:
+                    peak = peak_d2h_;
+                    break;
+                case TransferDirection::D2D:
+                    peak = peak_d2d_;
+                    break;
+            }
+            const double util = (peak > 0.0) ? (s.bandwidth_gbs / peak) * 100.0 : 0.0;
             min_util = std::min(min_util, util);
         }
         return min_util;

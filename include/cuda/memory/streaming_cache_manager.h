@@ -1,7 +1,6 @@
 #pragma once
 
 #include "cuda/memory/kv_cache_allocator.h"
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -56,7 +55,6 @@ namespace cuda::memory {
         std::unordered_map<int64_t, float> importance_weights_;
         std::vector<PrefetchRequest> pending_prefetch_;
         mutable std::mutex prefetch_mutex_;
-        std::atomic<uint64_t> prefetch_id_ {0};
     };
 
 }  // namespace cuda::memory

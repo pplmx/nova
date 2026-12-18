@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include "cuda/inference/beam_search.h"
 #include "cuda/inference/block_manager.h"
 
@@ -74,11 +75,13 @@ namespace cuda::inference {
         memory::Buffer<float> embeddings(16);
         stream::Stream stream;
 
-        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>&, const stream::Stream&) {
+        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, const stream::Stream&) {
             const int vocab = 32;
-            std::vector<float> h(static_cast<size_t>(vocab), -5.0f);
-            h[0] = 0.0f;  // deterministic argmax-ish preference for token 0
-            logits.copy_from(h.data(), static_cast<size_t>(vocab));
+            std::vector<float> h(static_cast<size_t>(vocab) * seq_ids.size(), -5.0f);
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                h[i * static_cast<size_t>(vocab)] = 0.0f;  // deterministic preference for token 0
+            }
+            logits.copy_from(h.data(), h.size());
         };
 
         auto result = beam_manager->search(embeddings, 1, 32, stream, forward_fn);
@@ -294,11 +297,13 @@ namespace cuda::inference {
         stream::Stream stream;
 
         // Token 3 (the EOS id) is the argmax at every step.
-        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>&, const stream::Stream&) {
+        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, const stream::Stream&) {
             const int vocab = 8;
-            std::vector<float> h(static_cast<size_t>(vocab), -10.0f);
-            h[3] = 0.0f;
-            logits.copy_from(h.data(), static_cast<size_t>(vocab));
+            std::vector<float> h(static_cast<size_t>(vocab) * seq_ids.size(), -10.0f);
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                h[i * static_cast<size_t>(vocab) + 3] = 0.0f;
+            }
+            logits.copy_from(h.data(), h.size());
         };
 
         const auto result = beam_manager->search(embeddings, 1, 8, stream, forward_fn);
@@ -327,11 +332,13 @@ namespace cuda::inference {
         stream::Stream stream;
 
         // Token 0 wins every step; the EOS id is last.
-        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>&, const stream::Stream&) {
+        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, const stream::Stream&) {
             const int vocab = 8;
-            std::vector<float> h(static_cast<size_t>(vocab), -10.0f);
-            h[0] = 0.0f;
-            logits.copy_from(h.data(), static_cast<size_t>(vocab));
+            std::vector<float> h(static_cast<size_t>(vocab) * seq_ids.size(), -10.0f);
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                h[i * static_cast<size_t>(vocab)] = 0.0f;
+            }
+            logits.copy_from(h.data(), h.size());
         };
 
         const auto result = beam_manager->search(embeddings, 1, 8, stream, forward_fn);
@@ -398,6 +405,125 @@ namespace cuda::inference {
         EXPECT_GE(stats.avg_beam_width, 0);
         EXPECT_EQ(stats.avg_score, 0.0f);
         EXPECT_EQ(stats.avg_length_norm, 0.0f);
+    }
+
+    // Logits must be sampled per active sequence row, not reused across beams.
+    TEST_F(BeamSearchTest, PerSequenceLogitsAreSampledIndependently) {
+        BeamSearchConfig config;
+        config.max_beams = 2;
+        config.max_length = 2;  // prompt 1 -> one decode step
+        config.top_k = 1;
+        config.temperature = 1.0f;
+        config.eos_token_id = -1;
+        config.enable_reuse = false;
+        beam_manager->configure(config);
+
+        memory::Buffer<float> embeddings(16);
+        stream::Stream stream;
+
+        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, const stream::Stream&) {
+            const int vocab = 8;
+            std::vector<float> h(static_cast<size_t>(vocab) * seq_ids.size(), -10.0f);
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                h[i * static_cast<size_t>(vocab) + static_cast<size_t>(i + 1)] = 0.0f;
+            }
+            logits.copy_from(h.data(), h.size());
+        };
+
+        const auto result = beam_manager->search(embeddings, 1, 8, stream, forward_fn);
+        ASSERT_EQ(result.size(), 2u);
+        std::vector<int> first_tokens;
+        for (const auto& hyp : result) {
+            ASSERT_EQ(hyp.tokens.size(), 1u);
+            first_tokens.push_back(hyp.tokens[0]);
+        }
+        std::sort(first_tokens.begin(), first_tokens.end());
+        EXPECT_EQ(first_tokens, (std::vector<int> {1, 2}));
+    }
+
+    // A finished hypothesis is not forwarded or expanded again.
+    TEST_F(BeamSearchTest, FinishedBeamsAreNotExpanded) {
+        BeamSearchConfig config;
+        config.max_beams = 2;
+        config.max_length = 5;
+        config.top_k = 1;
+        config.temperature = 1.0f;
+        config.eos_token_id = 3;
+        config.enable_reuse = false;
+        beam_manager->configure(config);
+
+        memory::Buffer<float> embeddings(16);
+        stream::Stream stream;
+        std::vector<size_t> active_counts;
+
+        auto forward_fn = [&](memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, const stream::Stream&) {
+            active_counts.push_back(seq_ids.size());
+            const int vocab = 8;
+            std::vector<float> h(static_cast<size_t>(vocab) * seq_ids.size(), -10.0f);
+            // Sequence order is beam order: finish the first beam at the first step.
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                const int token = (active_counts.size() == 1 && i == 0) ? 3 : 1;
+                h[i * static_cast<size_t>(vocab) + static_cast<size_t>(token)] = 0.0f;
+            }
+            logits.copy_from(h.data(), h.size());
+        };
+
+        const auto result = beam_manager->search(embeddings, 1, 8, stream, forward_fn);
+        ASSERT_EQ(result.size(), 2u);
+        ASSERT_FALSE(active_counts.empty());
+        EXPECT_EQ(active_counts[0], 2u);
+        for (size_t i = 1; i < active_counts.size(); ++i) {
+            EXPECT_EQ(active_counts[i], 1u) << "a finished beam must not be forwarded again";
+        }
+
+        bool found_finished = false;
+        bool found_running = false;
+        for (const auto& hyp : result) {
+            if (hyp.finished) {
+                found_finished = true;
+                EXPECT_EQ(hyp.tokens.size(), 1u) << "finished beam must not be expanded";
+            } else {
+                found_running = true;
+                EXPECT_EQ(hyp.tokens.size(), 4u);
+            }
+        }
+        EXPECT_TRUE(found_finished);
+        EXPECT_TRUE(found_running);
+    }
+
+    // Beam sequences passed to forward_fn are registered in BlockManager and released afterwards.
+    TEST_F(BeamSearchTest, RegistersAndCleansUpBeamSequences) {
+        BeamSearchConfig config;
+        config.max_beams = 2;
+        config.max_length = 4;
+        config.top_k = 1;
+        config.temperature = 1.0f;
+        config.enable_reuse = true;
+        beam_manager->configure(config);
+
+        const int free_before = block_manager->get_num_free_blocks();
+        memory::Buffer<float> embeddings(16);
+        stream::Stream stream;
+        bool saw_forward = false;
+
+        auto forward_fn = [&](memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, const stream::Stream&) {
+            saw_forward = true;
+            for (const int64_t seq_id : seq_ids) {
+                EXPECT_NE(block_manager->get_sequence(seq_id), nullptr) << "forwarded beam sequence must be registered";
+            }
+            const int vocab = 8;
+            std::vector<float> h(static_cast<size_t>(vocab) * seq_ids.size(), -10.0f);
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                h[i * static_cast<size_t>(vocab)] = 0.0f;
+            }
+            logits.copy_from(h.data(), h.size());
+        };
+
+        const auto result = beam_manager->search(embeddings, 1, 8, stream, forward_fn);
+        EXPECT_TRUE(saw_forward);
+        ASSERT_FALSE(result.empty());
+        EXPECT_TRUE(block_manager->get_active_sequences().empty()) << "beam search leaked sequences";
+        EXPECT_EQ(block_manager->get_num_free_blocks(), free_before) << "beam search leaked KV blocks";
     }
 
     TEST_F(BeamSearchTest, ConfigurationPersistence) {

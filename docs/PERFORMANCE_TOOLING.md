@@ -51,11 +51,14 @@ float occupancy = cuda::performance::OccupancyCalculator::calculate_theoretical_
 
 ## Roofline and Bandwidth
 
-`RooflineModel` records `(name, flops, bytes, time)` points and classifies them as
-memory-bound, balanced, or compute-bound. `BandwidthUtilizationTracker` records H2D,
-D2H, and D2D measurements and compares them with configured or device-query peaks.
-`CacheAnalyzer` reports unavailable counters rather than inventing hit rates when the
-device does not expose them.
+`RooflineModel` records `(name, flops, bytes, elapsed_ns)` points. `classify_point()`
+returns memory-bound, compute-bound, or unknown (within +/-10% of the ridge), while
+`get_memory_bound_points()` and `get_compute_bound_points()` partition points at the
+ridge. `BandwidthUtilizationTracker` records H2D, D2H, and D2D measurements and
+compares each direction against peaks set with `set_peak_bandwidth()`; its default
+peaks are placeholders and it does not query the device. `CacheAnalyzer` reports
+unavailable counters rather than inventing hit rates when the device does not expose
+them.
 
 ## Dashboard and Flame Graphs
 

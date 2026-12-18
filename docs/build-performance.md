@@ -13,8 +13,8 @@ ctest --preset dev
 | Preset    | Build type | Notes                                     |
 | --------- | ---------- | ----------------------------------------- |
 | `dev`     | Debug      | NCCL/MPI off, ccache on, unity off        |
-| `release` | Release    | Optimized release build                   |
-| `ci`      | Release    | NCCL/MPI off, unity build on              |
+| `release` | Release    | Optimized release build, unity off        |
+| `ci`      | Release    | NCCL/MPI off, unity off                   |
 
 Override cache variables with `-D<name>=<value>` as needed.
 
@@ -33,9 +33,13 @@ found.
 
 ## Unity Builds
 
-`NOVA_ENABLE_UNITY_BUILD` sets `UNITY_BUILD_BATCH_SIZE` for large machines, but
-unity builds require `CMAKE_UNITY_BUILD=ON` (set by the `ci` preset). Keep Nova
-headers before libcu++/Thrust includes; see [include-order.md](include-order.md).
+Unity builds are currently unsupported: several translation units define
+identical anonymous-namespace helpers, so merging them breaks the build. Keep
+`CMAKE_UNITY_BUILD=OFF`. `NOVA_ENABLE_UNITY_BUILD` (default `OFF`) only tunes
+`UNITY_BUILD_BATCH_SIZE` when `CMAKE_UNITY_BUILD=ON`. Keep Nova headers before
+libcu++/Thrust includes; an early `<cuda/std/...>` include creates `cuda::std`
+and can shadow unqualified `std::` inside `namespace cuda`; see
+[include-order.md](include-order.md).
 
 ## Ninja and Parallelism
 
@@ -50,7 +54,7 @@ GPU memory.
 ## Troubleshooting
 
 - **No cache found**: install `sccache` or `ccache`, or set `NOVA_USE_CCACHE=OFF`.
-- **Unity build errors**: rebuild with `-DCMAKE_UNITY_BUILD=OFF` to isolate the
-  translation unit, and check include ordering.
+- **Unity build errors**: rebuild with `-DCMAKE_UNITY_BUILD=OFF` and
+  `-DNOVA_ENABLE_UNITY_BUILD=OFF`; unity builds are not currently supported.
 - **Slow CUDA builds**: keep `sccache` enabled; avoid changing `NOVA_ENABLE_NCCL`
   between runs unless needed.

@@ -2,8 +2,10 @@
 
 ## Prerequisites
 
-- CUDA Toolkit 13.3+, CMake 4.0+, a C++23 host compiler, and a CUDA-capable GPU
-- Optional: NCCL 2.25+ for multi-GPU collectives
+- CUDA Toolkit 13.3+, CMake 4.0+, a C++23 host compiler matching the CUDA host
+  compiler, OpenSSL development headers (`libssl-dev`), and a CUDA-capable GPU
+- Optional: Ninja, NCCL 2.25+ for multi-GPU collectives, MPI 3.1+ for multi-node
+  support
 
 ## Build
 

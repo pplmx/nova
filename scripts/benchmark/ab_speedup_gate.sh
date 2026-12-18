@@ -32,7 +32,7 @@ for bin in "$BASELINE_BIN" "$CURRENT_BIN"; do
     fi
 done
 
-FILTER='BM_AlgoReduceSum/1048576$|BM_SortOddEven/(1024|16384)$'
+FILTER='BM_AlgoReduceSum/1048576$|BM_RadixSort/(1024|16384)$'
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -66,6 +66,11 @@ import sys
 work = pathlib.Path(sys.argv[1])
 sort_min = float(os.environ.get("NOVA_GATE_SORT_MIN", sys.argv[2]))
 reduce_min = float(os.environ.get("NOVA_GATE_REDUCE_MIN", "10"))
+thresholds = {
+    "BM_AlgoReduceSum/1048576": reduce_min,
+    "BM_RadixSort/1024": sort_min,
+    "BM_RadixSort/16384": sort_min,
+}
 
 
 def medians(path):
@@ -82,14 +87,19 @@ current = medians(work / "current.json")
 baseline2 = medians(work / "baseline2.json")
 current2 = medians(work / "current2.json")
 
+missing = sorted(name for name in thresholds if name not in baseline or name not in current)
+if missing:
+    print("error: benchmark(s) missing from a binary: " + ", ".join(missing), file=sys.stderr)
+    sys.exit(2)
+
 failed = False
 print(f"\n{'benchmark':<38} {'baseline us':>12} {'current us':>12} {'ratio':>9} {'min':>6}")
-for name in sorted(set(baseline) & set(current)):
+for name in sorted(thresholds):
     # The slower of the two baseline readings is the conservative denominator.
     before = max(baseline[name], baseline2.get(name, 0.0))
     after = min(current[name], current2.get(name, 0.0))
     ratio = before / after if after > 0 else float("inf")
-    threshold = reduce_min if "Reduce" in name else sort_min
+    threshold = thresholds[name]
     status = "PASS" if ratio >= threshold else "FAIL"
     if ratio < threshold:
         failed = True

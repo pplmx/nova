@@ -160,6 +160,7 @@ namespace nova::checkpoint {
         bool auto_checkpoint_on_error = true;
         int last_checkpoint_step = -1;
         std::string latest_checkpoint_path;
+        CheckpointManager::StateProvider state_provider;
     };
 
     CheckpointManager& CheckpointManager::instance() {
@@ -175,6 +176,12 @@ namespace nova::checkpoint {
     void CheckpointManager::initialize(std::shared_ptr<StorageBackend> backend, cudaStream_t stream) {
         impl_->backend = std::move(backend);
         impl_->stream = stream;
+        impl_->last_checkpoint_step = -1;
+        impl_->latest_checkpoint_path.clear();
+    }
+
+    void CheckpointManager::set_state_provider(StateProvider provider) {
+        impl_->state_provider = std::move(provider);
     }
 
     void CheckpointManager::set_checkpoint_interval(int steps) {
@@ -550,8 +557,32 @@ namespace nova::checkpoint {
         return load_checkpoint(impl.latest_checkpoint_path, model_params, optimizer_states);
     }
 
+    bool CheckpointManager::collect_state_for_checkpoint(std::map<std::string, std::vector<float>>& model_params, std::map<std::string, std::vector<float>>& optimizer_states) {
+        auto& impl = *impl_;
+        model_params.clear();
+        optimizer_states.clear();
+
+        if (impl.state_provider) {
+            impl.state_provider(model_params, optimizer_states);
+            return !(model_params.empty() && optimizer_states.empty());
+        }
+
+        // Without a provider, reuse the most recent non-empty persisted state instead of
+        // overwriting real checkpoints with empty tensors.
+        if (impl.latest_checkpoint_path.empty()) {
+            return false;
+        }
+        if (!load_checkpoint(impl.latest_checkpoint_path, model_params, optimizer_states)) {
+            return false;
+        }
+        return !(model_params.empty() && optimizer_states.empty());
+    }
+
     void CheckpointManager::on_step_complete(int step) {
         auto& impl = *impl_;
+        if (!impl.backend) {
+            return;
+        }
 
         // A backwards step counter starts a new run instead of suppressing saves.
         if (step < impl.last_checkpoint_step) {
@@ -561,23 +592,28 @@ namespace nova::checkpoint {
             return;
         }
 
-        std::map<std::string, std::vector<float>> dummy_model;
-        std::map<std::string, std::vector<float>> dummy_optimizer;
-        save_checkpoint(step, dummy_model, dummy_optimizer);
+        std::map<std::string, std::vector<float>> model;
+        std::map<std::string, std::vector<float>> optimizer;
+        if (!collect_state_for_checkpoint(model, optimizer)) {
+            return;
+        }
+        save_checkpoint(step, model, optimizer);
     }
 
     void CheckpointManager::trigger_emergency_checkpoint() {
         auto& impl = *impl_;
-
-        if (!impl.auto_checkpoint_on_error) {
+        if (!impl.auto_checkpoint_on_error || !impl.backend) {
             return;
         }
 
-        std::map<std::string, std::vector<float>> dummy_model;
-        std::map<std::string, std::vector<float>> dummy_optimizer;
+        std::map<std::string, std::vector<float>> model;
+        std::map<std::string, std::vector<float>> optimizer;
+        if (!collect_state_for_checkpoint(model, optimizer)) {
+            return;
+        }
 
         int emergency_step = (impl.last_checkpoint_step >= 0) ? impl.last_checkpoint_step + 1 : 0;
-        save_checkpoint(emergency_step, dummy_model, dummy_optimizer);
+        save_checkpoint(emergency_step, model, optimizer);
     }
 
     std::optional<CheckpointInfo> CheckpointManager::get_checkpoint_info(int step) const {

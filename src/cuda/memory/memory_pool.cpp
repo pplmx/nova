@@ -104,17 +104,6 @@ namespace cuda::memory {
         return &blocks_.back();
     }
 
-    void MemoryPool::free_block(Block& block) {
-        if (block.ptr) {
-            CUDA_CHECK(cudaFree(block.ptr));
-            total_available_ -= (block.size - block.offset);
-            block.ptr = nullptr;
-            block.size = 0;
-            block.offset = 0;
-            block.high_water = 0;
-        }
-    }
-
     MemoryPool::Block* MemoryPool::find_block_for_size(size_t bytes) {
         for (auto& block : blocks_) {
             if (block.ptr && (block.size - block.offset) >= bytes) {
@@ -332,10 +321,12 @@ namespace cuda::memory {
 
         std::unordered_map<int, size_t> result;
         for (const auto& [ptr, info] : allocation_map_) {
-            if (info.block_idx < blocks_.size()) {
-                const Block& block = blocks_[info.block_idx];
-                result[info.stream_id] += block.offset;
+            (void)ptr;
+            // Match get_metrics(): the default stream id (-1) is not counted as an active stream.
+            if (info.stream_id < 0 || info.block_idx >= blocks_.size()) {
+                continue;
             }
+            result[info.stream_id] += info.bytes;
         }
         return result;
     }

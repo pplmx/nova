@@ -56,8 +56,9 @@ namespace cuda::benchmark {
         ~Benchmark() = default;
 
         template <typename Kernel, typename... Args>
-        BenchmarkResult run(Kernel&& kernel, Args&&... /* args */) {
-            warmup(kernel);
+        BenchmarkResult run(Kernel&& kernel, Args&&... args) {
+            auto invoke = [&]() { kernel(args...); };
+            warmup(invoke);
 
             std::vector<double> measurements;
             measurements.reserve(static_cast<size_t>(options_.measurement_iterations));
@@ -72,7 +73,7 @@ namespace cuda::benchmark {
                 for (int i = 0; i < options_.measurement_iterations; ++i) {
                     CUDA_CHECK(cudaEventRecord(start, nullptr));
 
-                    kernel();
+                    invoke();
 
                     CUDA_CHECK(cudaEventRecord(stop, nullptr));
                     CUDA_CHECK(cudaEventSynchronize(stop));
@@ -102,15 +103,19 @@ namespace cuda::benchmark {
                 return true;
             }
 
-            double baseline_mean = baseline_.value().mean_ms;
-            double current_mean = current.mean_ms;
+            const double baseline_mean = baseline_.value().mean_ms;
+            const double current_mean = current.mean_ms;
 
             // An empty measurement set has mean 0; treat it as having nothing to regress against.
-            if (!(baseline_mean > 0.0)) {
+            if (!(baseline_mean > 0.0) || !std::isfinite(baseline_mean)) {
                 return true;  // nothing to regress against
             }
+            if (!std::isfinite(current_mean)) {
+                return false;
+            }
 
-            double delta_percent = std::abs((current_mean - baseline_mean) / baseline_mean) * 100.0;
+            // Only a slowdown is a regression; faster results are improvements.
+            const double delta_percent = ((current_mean - baseline_mean) / baseline_mean) * 100.0;
             return delta_percent <= options_.tolerance_percent;
         }
 
@@ -119,9 +124,9 @@ namespace cuda::benchmark {
                 return "No baseline set";
             }
 
-            double baseline_mean = baseline_.value().mean_ms;
-            double current_mean = current.mean_ms;
-            if (!(baseline_mean > 0.0)) {
+            const double baseline_mean = baseline_.value().mean_ms;
+            const double current_mean = current.mean_ms;
+            if (!(baseline_mean > 0.0) || !std::isfinite(baseline_mean)) {
                 return "Current: " + current.format() + "\nBaseline: " + baseline_.value().format() + "\nDelta: not comparable (the baseline holds no measurement)";
             }
             double delta_percent = ((current_mean - baseline_mean) / baseline_mean) * 100.0;

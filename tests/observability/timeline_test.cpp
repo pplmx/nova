@@ -158,6 +158,20 @@ namespace cuda::observability::test {
         EXPECT_EQ(TimelineExporter::instance().event_count(), 0);
     }
 
+    TEST_F(TimelineTest, ClearDropsOpenEventStack) {
+        auto& timeline = TimelineExporter::instance();
+        timeline.begin_event("open", "cat");
+        timeline.clear();
+
+        // Closing the cleared event must not index into the empty event vector.
+        EXPECT_NO_THROW(timeline.end_event("open", "cat"));
+        EXPECT_EQ(timeline.event_count(), 0u);
+
+        timeline.record_event("after", "cat", 1);
+        EXPECT_NO_THROW(timeline.end_event("open", "cat"));
+        EXPECT_EQ(timeline.event_count(), 1u);
+    }
+
     // begin/end pairs must export one complete "X" event rather than unmatched "E" records.
     TEST_F(TimelineTest, BeginEndProduceCompleteEventsNotUnpairedEnds) {
         auto& timeline = TimelineExporter::instance();

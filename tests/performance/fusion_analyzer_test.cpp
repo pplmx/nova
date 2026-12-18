@@ -255,6 +255,22 @@ namespace cuda::performance::fusion::test {
         KernelFusionAnalyzer analyzer;
     };
 
+    TEST_F(FusionRecommendationTest, RecommendationCarriesTheModelProfitabilityScore) {
+        analyzer.add_operation(make_op("matmul", OpType::Matmul, 100));
+        analyzer.add_operation(make_op("bias", OpType::ElementWise, 50));
+        auto opportunities = analyzer.detect_opportunities();
+        ASSERT_FALSE(opportunities.empty());
+
+        FusionProfitabilityModel model;
+        const double expected = model.profitability_score(opportunities[0]);
+        FusionRecommendation direct(opportunities[0], ConfidenceLevel::HIGH);
+        EXPECT_NEAR(direct.profitability_score(), expected, 1e-9);
+
+        const auto recommendations = engine.generate_recommendations(opportunities);
+        ASSERT_FALSE(recommendations.empty());
+        EXPECT_NEAR(recommendations[0].profitability_score(), model.profitability_score(recommendations[0].opportunity()), 1e-9);
+    }
+
     TEST_F(FusionRecommendationTest, GenerateRecommendations) {
         analyzer.add_operation(make_op("matmul", OpType::Matmul, 100));
         analyzer.add_operation(make_op("bias", OpType::ElementWise, 50));

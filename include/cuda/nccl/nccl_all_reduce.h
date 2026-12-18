@@ -4,8 +4,8 @@
  * @file nccl_all_reduce.h
  * @brief NCCL-based all-reduce collective operation
  *
- * Provides stream-based all-reduce using NCCL when available,
- * falling back to the P2P implementation when not.
+ * Provides stream-based all-reduce using NCCL when available. Returns an error
+ * NcclResult when this build has NCCL disabled.
  */
 
 #include "cuda/nccl/nccl_collective.h"
@@ -35,8 +35,8 @@ namespace cuda::nccl {
      * // NCCL enums are C-style: use ncclSum, not ncclRedOp_t::ncclSum.
      * auto result = reduce.all_reduce_async(
      *     send_data, recv_data, count,
-     *     ncclSum,
      *     ncclFloat32,
+     *     ncclSum,
      *     ctx.get_stream(0)
      * );
      * @endcode

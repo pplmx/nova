@@ -574,6 +574,30 @@ TEST_F(TransformerBlockTest, ForwardRejectsAnElementCountThatOverflows) {
         << "the backward path sizes the same product and must refuse it before allocating scratch";
 }
 
+// backward() must reject a missing forward or a row count beyond the saved scratch.
+TEST_F(TransformerBlockTest, BackwardRejectsMissingOrSmallerForwardScratch) {
+    const int hidden = 8, heads = 4, hd = 2, inter = 16, qkv = hidden;
+    const int m = 4;
+
+    TransformerBlock fresh(uninitialized_ctx(), hidden, heads, hd, inter, 1e-5f);
+    EXPECT_THROW(fresh.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m, 1),
+                 std::runtime_error);
+
+    std::vector<float> l1g(hidden, 1.0f), l1b(hidden, 0.0f), l2g(hidden, 1.0f), l2b(hidden, 0.0f);
+    std::vector<float> Wq(static_cast<size_t>(hidden) * qkv, 0.1f), Wk(static_cast<size_t>(hidden) * qkv, 0.1f), Wv(static_cast<size_t>(hidden) * qkv, 0.1f);
+    std::vector<float> Wo(static_cast<size_t>(qkv) * hidden, 0.1f);
+    std::vector<float> Wg(static_cast<size_t>(hidden) * inter, 0.1f), Wu(static_cast<size_t>(hidden) * inter, 0.1f), Wd(static_cast<size_t>(inter) * hidden, 0.1f);
+
+    TransformerBlock block(uninitialized_ctx(), hidden, heads, hd, inter, 1e-5f);
+    block.set_weight(l1g.data(), l1b.data(), Wq.data(), Wk.data(), Wv.data(), Wo.data(), l2g.data(), l2b.data(), Wg.data(), Wu.data(), Wd.data());
+    cuda::memory::Buffer<float> d_x(m * hidden), d_y(m * hidden);
+    d_x.fill(0.5f);
+    block.forward(d_x.data(), d_y.data(), m, 1);
+    EXPECT_THROW(block.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m + 1, 1),
+                 std::invalid_argument)
+        << "rows beyond the forward scratch cannot be differentiated";
+}
+
 // Device block backward == host fp64 block reference (grad-input + 11 grads).
 TEST_F(TransformerBlockTest, BlockBackwardMatchesHostReference) {
     const int m = 8, hidden = 8, heads = 4, hd = 2, inter = 16, qkv = hidden;

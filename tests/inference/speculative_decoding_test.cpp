@@ -606,8 +606,31 @@ namespace cuda::inference {
 
         auto draft_tokens = spec_runner->generate_draft_tokens(embeddings, 32, stream, forward_fn);
         EXPECT_EQ(static_cast<int>(draft_tokens.size()), 1);
+        EXPECT_EQ(draft_tokens[0], 127) << "temperature <= 0 must sample greedily, not fall back to 0.8";
         EXPECT_GE(draft_tokens[0], 0);
         EXPECT_LT(draft_tokens[0], 128);
+    }
+
+    TEST_F(SpeculativeDecodingTest, ZeroTemperatureVerificationUsesGreedyProbabilities) {
+        const int vocab_size = 4;
+        SpeculativeDecodingConfig config;
+        config.vocab_size = vocab_size;
+        config.temperature = 0.0f;
+        config.acceptance_threshold = 0.8f;
+        spec_runner->configure(config);
+
+        std::vector<float> flat(vocab_size, 0.0f);
+        memory::Buffer<float> draft_logits(vocab_size);
+        memory::Buffer<float> target_logits(vocab_size);
+        draft_logits.copy_from(flat.data(), flat.size());
+        target_logits.copy_from(flat.data(), flat.size());
+
+        stream::Stream stream;
+        const auto result = spec_runner->verify_draft_tokens({0}, draft_logits, target_logits, stream);
+        ASSERT_EQ(result.tokens.size(), 1u);
+        EXPECT_FLOAT_EQ(result.tokens[0].draft_prob, 1.0f) << "tie breaks to the lowest token under greedy temperature";
+        EXPECT_FLOAT_EQ(result.tokens[0].target_prob, 1.0f);
+        EXPECT_TRUE(result.tokens[0].accepted);
     }
 
     TEST_F(SpeculativeDecodingTest, TemperaturePositiveSampling) {

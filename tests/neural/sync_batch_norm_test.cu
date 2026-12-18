@@ -143,6 +143,105 @@ namespace cuda::neural {
         cudaFree(d_output);
     }
 
+    // The free forward_training entry point takes device pointers, must update the
+    // caller's running statistics in place, and must write saved stats back.
+    TEST_F(SyncBatchNormTest, FreeForwardTrainingUsesDeviceStateAndWritesOutputs) {
+        auto& mesh = mesh::DeviceMesh::instance();
+        mesh.initialize();
+        if (mesh.device_count() != 1) {
+            GTEST_SKIP() << "Requires single GPU (multi-GPU covered by MultiGpu_MatchesGlobalBatchReference)";
+        }
+
+        const int batch_size = 2;
+        const int num_features = 3;
+        const int spatial_size = 4;
+        const int n = batch_size * num_features * spatial_size;
+        const int per_feature = batch_size * spatial_size;
+        const float eps = 1e-5f;
+        const float momentum = 0.25f;
+
+        std::vector<float> input(n);
+        for (int i = 0; i < n; ++i) {
+            input[i] = static_cast<float>(i % 7) * 0.5f - 1.0f;
+        }
+        const std::vector<float> gamma = {2.0f, 0.5f, -1.5f};
+        const std::vector<float> beta = {0.25f, -0.5f, 1.0f};
+        const std::vector<float> initial_mean = {1.5f, -2.0f, 0.75f};
+        const std::vector<float> initial_var = {3.0f, 0.25f, 4.5f};
+
+        cuda::memory::Buffer<float> d_in(n), d_out(n);
+        cuda::memory::Buffer<float> d_saved_mean(num_features), d_saved_var(num_features);
+        cuda::memory::Buffer<float> d_gamma(num_features), d_beta(num_features);
+        cuda::memory::Buffer<float> d_running_mean(num_features), d_running_var(num_features);
+        d_in.copy_from(input.data(), n);
+        d_gamma.copy_from(gamma.data(), num_features);
+        d_beta.copy_from(beta.data(), num_features);
+        d_running_mean.copy_from(initial_mean.data(), num_features);
+        d_running_var.copy_from(initial_var.data(), num_features);
+        const std::vector<float> sentinel(num_features, -999.0f);
+        d_saved_mean.copy_from(sentinel.data(), num_features);
+        d_saved_var.copy_from(sentinel.data(), num_features);
+
+        cudaStream_t stream = nullptr;
+        ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+        ASSERT_NO_THROW(sync_batch_norm_forward_training(d_in.data(),
+                                                         d_out.data(),
+                                                         d_saved_mean.data(),
+                                                         d_saved_var.data(),
+                                                         d_gamma.data(),
+                                                         d_beta.data(),
+                                                         d_running_mean.data(),
+                                                         d_running_var.data(),
+                                                         batch_size,
+                                                         num_features,
+                                                         spatial_size,
+                                                         eps,
+                                                         momentum,
+                                                         stream));
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+
+        std::vector<float> out(n), saved_mean(num_features), saved_var(num_features), running_mean(num_features), running_var(num_features);
+        d_out.copy_to(out.data(), n);
+        d_saved_mean.copy_to(saved_mean.data(), num_features);
+        d_saved_var.copy_to(saved_var.data(), num_features);
+        d_running_mean.copy_to(running_mean.data(), num_features);
+        d_running_var.copy_to(running_var.data(), num_features);
+
+        for (int f = 0; f < num_features; ++f) {
+            float mean = 0.0f;
+            for (int b = 0; b < batch_size; ++b) {
+                for (int s = 0; s < spatial_size; ++s) {
+                    mean += input[(b * num_features + f) * spatial_size + s];
+                }
+            }
+            mean /= static_cast<float>(per_feature);
+            float var = 0.0f;
+            for (int b = 0; b < batch_size; ++b) {
+                for (int s = 0; s < spatial_size; ++s) {
+                    const float diff = input[(b * num_features + f) * spatial_size + s] - mean;
+                    var += diff * diff;
+                }
+            }
+            var /= static_cast<float>(per_feature);
+            const float inv_std = 1.0f / std::sqrt(var + eps);
+            const float expected_running_mean = (1.0f - momentum) * initial_mean[f] + momentum * mean;
+            const float expected_running_var = (1.0f - momentum) * initial_var[f] + momentum * var;
+
+            EXPECT_NEAR(saved_mean[f], mean, 1e-4f) << "feature " << f;
+            EXPECT_NEAR(saved_var[f], var, 1e-4f) << "feature " << f;
+            EXPECT_NEAR(running_mean[f], expected_running_mean, 1e-4f) << "feature " << f;
+            EXPECT_NEAR(running_var[f], expected_running_var, 1e-4f) << "feature " << f;
+            for (int b = 0; b < batch_size; ++b) {
+                for (int s = 0; s < spatial_size; ++s) {
+                    const int idx = (b * num_features + f) * spatial_size + s;
+                    const float expected = (input[idx] - mean) * inv_std * gamma[f] + beta[f];
+                    EXPECT_NEAR(out[idx], expected, 1e-4f) << "element " << idx;
+                }
+            }
+        }
+    }
+
     TEST_F(SyncBatchNormTest, SingleGPU_ForwardInference) {
         auto& mesh = mesh::DeviceMesh::instance();
         mesh.initialize();
@@ -586,6 +685,25 @@ namespace cuda::neural {
 
         EXPECT_THROW(bn.forward_training(in.data(), out.data(), 0, 8, nullptr), std::invalid_argument) << "batch_size 0 divides by zero in inv_n";
         EXPECT_THROW(bn.forward_training(in.data(), out.data(), 4, 0, nullptr), std::invalid_argument) << "spatial_size 0 divides by zero in inv_n";
+    }
+
+    // The free entry point must reject bad extents before treating caller pointers as device state.
+    TEST(SyncBatchNormBoundsTest, FreeForwardTrainingRejectsBadExtentsBeforeCopies) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "no CUDA device";
+        }
+        (void)cudaGetLastError();
+
+        float placeholder = 0.0f;
+        EXPECT_THROW(sync_batch_norm_forward_training(
+                         &placeholder, &placeholder, &placeholder, &placeholder, &placeholder, &placeholder, &placeholder, &placeholder, 0, 4, 8, 1e-5f, 0.1f, nullptr),
+                     std::invalid_argument);
+        EXPECT_THROW(sync_batch_norm_forward_training(
+                         &placeholder, &placeholder, &placeholder, &placeholder, &placeholder, &placeholder, &placeholder, &placeholder, 2, 2, 1073741824, 1e-5f, 0.1f, nullptr),
+                     std::invalid_argument);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     }
 
     // forward_inference must reject non-positive extents before launching.

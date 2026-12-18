@@ -58,7 +58,8 @@ namespace cuda::testing {
     }
 
     bool BoundaryConditionTest::test_alignment(size_t alignment) {
-        return is_memory_aligned(reinterpret_cast<const void*>(alignment));
+        // An alignment value is valid when it is a non-zero power of two.
+        return alignment != 0 && (alignment & (alignment - 1)) == 0;
     }
 
     bool BoundaryConditionTest::test_grid_size(dim3 grid) {
@@ -89,12 +90,15 @@ namespace cuda::testing {
                     succeeded = test_allocation(bc.value);
                     break;
                 case BoundaryKind::Alignment:
-                    // An alignment value is legal when it is a non-zero power of two.
-                    succeeded = (bc.value != 0) && ((bc.value & (bc.value - 1)) == 0);
+                    succeeded = test_alignment(bc.value);
                     break;
                 case BoundaryKind::Compute:
-                    // Thread counts above the per-block limit are invalid.
-                    succeeded = bc.value <= CUDA_MAX_THREADS_PER_BLOCK;
+                    if (bc.value <= CUDA_MAX_THREADS_PER_BLOCK) {
+                        succeeded = test_block_size(dim3 {static_cast<unsigned int>(bc.value), 1, 1});
+                    } else {
+                        const unsigned int grid_x = bc.value > 65535 ? 65536u : static_cast<unsigned int>(bc.value);
+                        succeeded = test_grid_size(dim3 {grid_x, 1, 1});
+                    }
                     break;
                 case BoundaryKind::SharedMemory:
                     succeeded = test_shared_memory(bc.value);
@@ -162,8 +166,7 @@ namespace cuda::testing {
     }
 
     std::vector<BoundaryConditionTest::TestResult> test_sm_boundaries() {
-        BoundaryConditionTest test;
-        return test.run_all_boundaries();
+        return run_kind(BoundaryKind::Compute);
     }
 
     bool is_warp_aligned(size_t size) {

@@ -365,3 +365,78 @@ TEST_F(TimeoutTest, TimeoutContextReportsWhetherItWasTracked) {
 
     manager.set_config(timeout_config {});
 }
+
+TEST_F(TimeoutTest, CancelOperationReleasesCapacity) {
+    auto& manager = timeout_manager::instance();
+    timeout_config config;
+    config.max_concurrent_operations = 1;
+    manager.set_config(config);
+
+    const auto cancelled = manager.start_operation("cancelled", std::chrono::seconds(60));
+    ASSERT_NE(cancelled, 0u);
+    manager.cancel_operation(cancelled);
+
+    EXPECT_EQ(manager.active_count(), 0u) << "cancellation must free the slot";
+    EXPECT_FALSE(manager.is_tracked(cancelled));
+    EXPECT_TRUE(manager.is_cancelled(cancelled));
+
+    const auto replacement = manager.start_operation("replacement", std::chrono::seconds(60));
+    EXPECT_NE(replacement, 0u) << "the released slot must be reusable";
+    manager.end_operation(replacement);
+    manager.set_config(timeout_config {});
+}
+
+TEST_F(TimeoutTest, TimeoutGuardCancelReleasesCapacity) {
+    auto& manager = timeout_manager::instance();
+    timeout_config config;
+    config.max_concurrent_operations = 1;
+    manager.set_config(config);
+
+    {
+        timeout_guard guard("cancelled", std::chrono::seconds(60));
+        ASSERT_NE(guard.id(), 0u);
+        guard.cancel();
+        EXPECT_EQ(manager.active_count(), 0u) << "guard cancellation must free the slot before destruction";
+        EXPECT_TRUE(manager.is_cancelled(guard.id()));
+    }
+    EXPECT_EQ(manager.active_count(), 0u);
+    manager.set_config(timeout_config {});
+}
+
+TEST_F(TimeoutTest, GetConfigSnapshotsAllFields) {
+    auto& manager = timeout_manager::instance();
+    timeout_config config;
+    config.default_timeout = std::chrono::milliseconds {1234};
+    config.watchdog_interval = std::chrono::milliseconds {56};
+    config.watchdog_enabled = false;
+    config.max_concurrent_operations = 7;
+    manager.set_config(config);
+
+    const timeout_config snapshot = manager.get_config();
+    EXPECT_EQ(snapshot.default_timeout, config.default_timeout);
+    EXPECT_EQ(snapshot.watchdog_interval, config.watchdog_interval);
+    EXPECT_FALSE(snapshot.watchdog_enabled);
+    EXPECT_EQ(snapshot.max_concurrent_operations, config.max_concurrent_operations);
+
+    manager.set_config(timeout_config {});
+}
+
+TEST_F(TimeoutTest, DefaultWatchdogStartsForTrackedOperations) {
+    auto& manager = timeout_manager::instance();
+    manager.reset();
+
+    std::atomic<bool> invoked {false};
+    manager.set_callback([&](operation_id, std::error_code) { invoked.store(true); });
+
+    const auto id = manager.start_operation("default_watchdog", std::chrono::milliseconds {5});
+    ASSERT_NE(id, 0u);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {15};
+    while (!invoked.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds {2});
+    }
+    EXPECT_TRUE(invoked.load()) << "the default enabled watchdog must run without an explicit set_config()";
+
+    manager.end_operation(id);
+    manager.reset();
+}

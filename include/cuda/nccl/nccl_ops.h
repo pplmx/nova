@@ -6,7 +6,8 @@
  * @file nccl_ops.h
  * @brief Unified NCCL operations API
  *
- * Unified NCCL collective interface with fallback to P2P when NCCL is unavailable.
+ * Unified NCCL collective interface. Operations report an error NcclResult when
+ * NCCL is unavailable.
  */
 
 #include "cuda/nccl/nccl_context.h"
@@ -20,7 +21,7 @@
 namespace cuda::nccl {
 
     /**
-     * @brief Single entry point for NCCL collectives with fallback handling.
+     * @brief Single entry point for NCCL collectives with uniform error results.
      *
      * @example
      * @code

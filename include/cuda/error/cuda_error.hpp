@@ -91,8 +91,7 @@ namespace nova::error {
      * @return std::error_code for the CUDA error
      * @ingroup error
      */
-    inline std::error_code make_error_code(
-        cudaError_t err, const char* operation = nullptr, const char* file = nullptr, int line = 0, int device = -1, void* stream = nullptr) noexcept {
+    inline std::error_code make_error_code(cudaError_t err) noexcept {
         return std::error_code(static_cast<int>(err), cuda_category());
     }
 

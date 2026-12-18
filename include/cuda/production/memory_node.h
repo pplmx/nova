@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "cuda/device/error.h"
@@ -41,6 +42,30 @@ namespace cuda::production {
     class GraphMemoryManager {
     public:
         GraphMemoryManager() = default;
+        ~GraphMemoryManager() { cleanup(); }
+
+        GraphMemoryManager(const GraphMemoryManager&) = delete;
+        GraphMemoryManager& operator=(const GraphMemoryManager&) = delete;
+
+        GraphMemoryManager(GraphMemoryManager&& other) noexcept
+            : allocations_(std::move(other.allocations_)),
+              total_allocated_(other.total_allocated_),
+              released_count_(other.released_count_) {
+            other.total_allocated_ = 0;
+            other.released_count_ = 0;
+        }
+
+        GraphMemoryManager& operator=(GraphMemoryManager&& other) noexcept {
+            if (this != &other) {
+                cleanup();
+                allocations_ = std::move(other.allocations_);
+                total_allocated_ = other.total_allocated_;
+                released_count_ = other.released_count_;
+                other.total_allocated_ = 0;
+                other.released_count_ = 0;
+            }
+            return *this;
+        }
 
         /// Allocate and anchor a no-op node in @p cuda_graph, tracked by this manager.
         [[nodiscard]] MemoryNode add_device_allocation(cudaGraph_t cuda_graph, size_t size);
@@ -53,7 +78,7 @@ namespace cuda::production {
         void free_host(void* ptr);
         void free_managed(void* ptr);
 
-        void cleanup();
+        void cleanup() noexcept;
 
         [[nodiscard]] size_t total_allocated() const { return total_allocated_; }
         [[nodiscard]] size_t allocation_count() const { return allocations_.size(); }
@@ -66,7 +91,10 @@ namespace cuda::production {
             void* ptr;
             size_t size;
             MemoryType type;
+            void* peer {nullptr};
         };
+
+        void release_allocation(void* ptr, MemoryType fallback_type);
 
         std::vector<Allocation> allocations_;
         size_t total_allocated_ = 0;

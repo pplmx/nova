@@ -326,6 +326,73 @@ namespace cuda::inference::test {
         }
     }
 
+    // Completed sequences release their KV blocks on the next scheduler step while status
+    // queries remain available.
+    TEST_F(SchedulerEdgeTest, FinishedSequenceBlocksAreReleasedOnNextStep) {
+        auto scheduler = std::make_unique<Scheduler>(config_);
+        const int64_t seq_id = scheduler->add_request(64);
+        ASSERT_EQ(scheduler->get_batch().size(), 1u);
+
+        const int free_before = scheduler->get_block_manager().get_num_free_blocks();
+        scheduler->on_sequence_complete(seq_id);
+
+        EXPECT_EQ(scheduler->get_sequence_manager().get_state(seq_id), SequenceState::Finished);
+        EXPECT_NE(scheduler->get_block_manager().get_sequence(seq_id), nullptr) << "status/metadata stays queryable until the next scheduler advance";
+        EXPECT_EQ(scheduler->get_block_manager().get_num_free_blocks(), free_before);
+
+        scheduler->step();
+        EXPECT_EQ(scheduler->get_sequence_manager().get_state(seq_id), SequenceState::Finished);
+        EXPECT_EQ(scheduler->get_block_manager().get_sequence(seq_id), nullptr);
+        EXPECT_GT(scheduler->get_block_manager().get_num_free_blocks(), free_before) << "finished sequence blocks must be returned to the allocator";
+    }
+
+    TEST_F(SchedulerEdgeTest, ForwardBatchForFewerThanMaxBatchUsesActiveGeometry) {
+        SchedulerConfig config = config_;
+        config.max_batch_size = 4;
+        config.max_sequence_length = 8;
+        config.num_heads = 4;
+        config.num_kv_heads = 4;
+        config.head_dim = 8;
+        config.block_size = 16;
+        config.num_layers = 1;
+
+        Scheduler scheduler(config);
+        scheduler.add_request(8);
+        ASSERT_EQ(scheduler.get_batch().size(), 1u);
+
+        const size_t elements = static_cast<size_t>(config.max_sequence_length) * static_cast<size_t>(config.num_heads) * static_cast<size_t>(config.head_dim);
+        memory::Buffer<float> query(elements);
+        memory::Buffer<float> output(elements);
+        query.fill(0.5f);
+        output.fill(-12345.0f);
+        EXPECT_NO_THROW(scheduler.forward_batch(query, output, *stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
+    }
+
+    TEST_F(SchedulerEdgeTest, PrefixCachingConfigIsForwarded) {
+        auto check = [&](bool enabled) {
+            SchedulerConfig config = config_;
+            config.enable_prefix_caching = enabled;
+            Scheduler scheduler(config);
+            const int64_t seq_id = scheduler.add_request(config.block_size);
+            auto* kv_cache = scheduler.get_block_manager().get_kv_cache();
+            ASSERT_NE(kv_cache, nullptr);
+
+            const int num_tokens = config.block_size;
+            std::vector<float> data(static_cast<size_t>(num_tokens) * config.num_kv_heads * config.head_dim, 0.25f);
+            kv_cache->update_prefix_cache(seq_id, data.data(), num_tokens);
+            const auto match = kv_cache->find_prefix_match(data.data(), num_tokens);
+            if (enabled) {
+                ASSERT_TRUE(match.has_value());
+                EXPECT_EQ(match->num_matching_tokens, num_tokens);
+            } else {
+                EXPECT_FALSE(match.has_value());
+            }
+        };
+        check(true);
+        check(false);
+    }
+
     // Scheduler must pass num_layers through to the KV cache geometry instead of hardcoding 32
     // layers; block size is num_layers * num_heads * head_dim * 2 * sizeof(float).
     TEST_F(SchedulerEdgeTest, TheKvCacheIsSizedFromTheConfiguredLayerCount) {

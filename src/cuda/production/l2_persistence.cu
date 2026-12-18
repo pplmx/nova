@@ -7,22 +7,44 @@ namespace cuda::production {
     }
 
     void L2PersistenceManager::set_persistence_size(size_t bytes) {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
         cudaDeviceProp prop;
-        CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
 
-        size_t l2_size = prop.persistingL2CacheMaxSize;
-        size_t max_bytes = l2_size;
-
+        const size_t max_bytes = prop.persistingL2CacheMaxSize;
+        if (max_bytes == 0) {
+            // The device exposes no persisting L2 cache; leave it disabled.
+            persistence_size_ = 0;
+            active_ = false;
+            return;
+        }
         size_t config_size = bytes;
         if (config_size > max_bytes) {
             config_size = max_bytes;
         }
 
-        int percent = static_cast<int>((config_size * 100) / max_bytes);
-        if (percent > 100) {
-            percent = 100;
+        if (!saved_limit_.has_value()) {
+            size_t current_limit = 0;
+            if (cudaDeviceGetLimit(&current_limit, cudaLimitPersistingL2CacheSize) == cudaSuccess) {
+                saved_limit_ = current_limit;
+            } else {
+                (void)cudaGetLastError();
+                saved_limit_ = size_t {0};
+            }
+        }
+        if (!saved_config_.has_value()) {
+            cudaFuncCache current;
+            if (cudaDeviceGetCacheConfig(&current) == cudaSuccess) {
+                saved_config_ = current;
+            } else {
+                (void)cudaGetLastError();
+            }
         }
 
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, config_size));
+
+        const int percent = static_cast<int>((static_cast<long double>(config_size) * 100.0L) / static_cast<long double>(max_bytes));
         cudaFuncCache cache_config;
         if (percent >= 48) {
             cache_config = cudaFuncCachePreferShared;
@@ -31,31 +53,38 @@ namespace cuda::production {
         } else {
             cache_config = cudaFuncCachePreferNone;
         }
-
         CUDA_CHECK(cudaDeviceSetCacheConfig(cache_config));
 
-        if (!saved_config_.has_value()) {
-            cudaFuncCache current;
-            CUDA_CHECK(cudaDeviceGetCacheConfig(&current));
-            saved_config_ = current;
-        }
-
         persistence_size_ = config_size;
-        active_ = true;
+        active_ = config_size > 0;
     }
 
-    void L2PersistenceManager::restore_defaults() {
+    void L2PersistenceManager::restore_defaults() noexcept {
+        if (saved_limit_.has_value()) {
+            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, saved_limit_.value()) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            saved_limit_.reset();
+        } else if (active_) {
+            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
         if (saved_config_.has_value()) {
-            CUDA_CHECK(cudaDeviceSetCacheConfig(saved_config_.value()));
-            saved_config_ = std::nullopt;
+            if (cudaDeviceSetCacheConfig(saved_config_.value()) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            saved_config_.reset();
         }
         active_ = false;
         persistence_size_ = 0;
     }
 
     size_t L2PersistenceManager::max_persistence_size() const {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
         cudaDeviceProp prop;
-        CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
         return prop.persistingL2CacheMaxSize;
     }
 

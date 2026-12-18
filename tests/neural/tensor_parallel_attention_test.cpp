@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "cuda/neural/tensor_parallel_attention.h"
@@ -299,6 +300,45 @@ TEST_F(TensorParallelAttentionTest, ForwardMatchesReference) {
     EXPECT_EQ(attn.head_dim(), hd);
     EXPECT_EQ(attn.hidden_dim(), hidden);
     EXPECT_EQ(attn.tp_degree(), 1);
+}
+
+// forward()/backward() must reject non-positive, wrapped, and overflowing shapes.
+TEST_F(TensorParallelAttentionTest, RejectsNonPositiveAndOverflowingShapes) {
+    const int heads = 2, hd = 3, hidden = 6;
+    TensorParallelMultiHeadAttention attn(uninitialized_ctx(), heads, hd, hidden);
+
+    EXPECT_THROW(attn.forward(nullptr, nullptr, 65536, 65536), std::invalid_argument);
+    EXPECT_THROW(attn.forward(nullptr, nullptr, 46341, 46341), std::invalid_argument);
+    EXPECT_THROW(attn.forward(nullptr, nullptr, -1, 8), std::invalid_argument);
+    EXPECT_THROW(attn.forward(nullptr, nullptr, 8, 0), std::invalid_argument);
+    EXPECT_THROW(attn.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 65536, 65536), std::invalid_argument);
+    EXPECT_THROW(attn.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 46341, 46341), std::invalid_argument);
+
+    // rows * hidden past INT_MAX must be refused before buffers or kernels are sized.
+    TensorParallelMultiHeadAttention big(uninitialized_ctx(), 4, 2, 4096);
+    EXPECT_THROW(big.forward(nullptr, nullptr, 1000, 1000), std::invalid_argument);
+    EXPECT_THROW(big.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1000, 1000), std::invalid_argument);
+}
+
+// backward() needs saved forward activations with enough capacity for m rows.
+TEST_F(TensorParallelAttentionTest, BackwardRejectsMissingOrSmallerForwardScratch) {
+    const int m = 4, heads = 2, hd = 3, hidden = 6;
+    const int qkv = heads * hd;
+    std::vector<float> Wq(static_cast<size_t>(hidden) * qkv, 0.1f);
+    std::vector<float> Wk(static_cast<size_t>(hidden) * qkv, 0.1f);
+    std::vector<float> Wv(static_cast<size_t>(hidden) * qkv, 0.1f);
+    std::vector<float> Wo(static_cast<size_t>(qkv) * hidden, 0.1f);
+
+    TensorParallelMultiHeadAttention fresh(uninitialized_ctx(), heads, hd, hidden);
+    EXPECT_THROW(fresh.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m, 1), std::runtime_error);
+
+    TensorParallelMultiHeadAttention attn(uninitialized_ctx(), heads, hd, hidden);
+    attn.set_weight(Wq.data(), Wk.data(), Wv.data(), Wo.data());
+    cuda::memory::Buffer<float> d_x(m * hidden), d_out(m * hidden);
+    d_x.fill(0.5f);
+    attn.forward(d_x.data(), d_out.data(), m, 1);
+    EXPECT_THROW(attn.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m + 1, 1), std::invalid_argument)
+        << "rows beyond the forward scratch cannot be differentiated";
 }
 
 // Direct SDPA grad check: sdpa_forward/backward must match a host reference.

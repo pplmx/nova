@@ -8,6 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #include "cuda/device/error.h"
@@ -65,6 +67,32 @@ namespace cuda::mesh {
         auto& instance2 = DeviceMesh::instance();
 
         EXPECT_EQ(&instance1, &instance2) << "DeviceMesh::instance() should return the same object";
+    }
+
+    TEST_F(DeviceMeshTest, ConcurrentInitializePublishesACompleteMesh) {
+        auto& mesh = DeviceMesh::instance();
+        std::atomic<bool> go {false};
+        std::atomic<int> ready {0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.emplace_back([&] {
+                ready.fetch_add(1);
+                while (!go.load(std::memory_order_acquire)) {}
+                mesh.initialize();
+                (void)mesh.device_count();
+                (void)mesh.can_access_peer(0, 0);
+                (void)mesh.peer_capabilities().device_count();
+            });
+        }
+        while (ready.load() < 8) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        EXPECT_GT(mesh.device_count(), 0);
+        EXPECT_EQ(mesh.peer_capabilities().device_count(), mesh.device_count());
     }
 
     TEST_F(DeviceMeshTest, LazyInitializationIdempotent) {

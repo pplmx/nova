@@ -85,6 +85,11 @@ namespace cuda::memory {
         std::vector<KVCacheBlock*> append(int64_t sequence_id, int num_tokens);
         void free(int64_t sequence_id);
 
+        /// Release up to num_blocks blocks from the tail of a sequence.
+        /// @return Number of blocks returned to the free list.
+        int evict_sequence_blocks(int64_t sequence_id, int num_blocks);
+
+        /// Free at least num_blocks_needed additional blocks, oldest sequence first.
         void evict(int num_blocks_needed);
         std::vector<const KVCacheBlock*> get_blocks(int64_t sequence_id) const;
 
@@ -173,7 +178,8 @@ namespace cuda::memory {
         uint64_t compute_prefix_hash(const void* tokens, int num_tokens) const;
         void add_to_sequence(int64_t sequence_id, int block_idx);
         void remove_from_sequence(int64_t sequence_id);
-        int find_oldest_sequence() const;
+        void invalidate_prefix_entries_for_block(int block_idx);
+        std::optional<int64_t> find_oldest_sequence() const;
 
         KVCacheAllocatorConfig config_;
         std::vector<KVCacheBlock> blocks_;
@@ -183,6 +189,7 @@ namespace cuda::memory {
         struct PrefixCacheEntry {
             int first_block;
             int num_tokens;
+            uint64_t order = 0;
         };
         std::unordered_map<uint64_t, PrefixCacheEntry> prefix_cache_;
         mutable std::recursive_mutex mutex_;
@@ -258,19 +265,26 @@ namespace cuda::memory {
             return {};
         }
 
+        auto seq_it = sequence_blocks_.find(sequence_id);
+        KVCacheBlock* last_block = (seq_it != sequence_blocks_.end() && !seq_it->second.empty()) ? &blocks_[seq_it->second.back()] : nullptr;
         std::vector<KVCacheBlock*> result;
         result.reserve(num_blocks_needed);
 
         for (int i = 0; i < num_blocks_needed; ++i) {
             const int block_idx = free_list_.back();
             free_list_.pop_back();
+            invalidate_prefix_entries_for_block(block_idx);
 
             KVCacheBlock& block = blocks_[block_idx];
             block.in_use = true;
             block.sequence_id = sequence_id;
             block.last_access = ++access_counter_;
-            block.prev = nullptr;
+            block.prev = last_block;
             block.next = nullptr;
+            if (last_block != nullptr) {
+                last_block->next = &block;
+            }
+            last_block = &block;
             // A reused block must not inherit the sharing or sink state of its previous life.
             block.ref_count = 1;
             block.shared_by.clear();
@@ -329,6 +343,7 @@ namespace cuda::memory {
         for (int i = 0; i < new_blocks_needed; ++i) {
             const int block_idx = free_list_.back();
             free_list_.pop_back();
+            invalidate_prefix_entries_for_block(block_idx);
 
             KVCacheBlock& block = blocks_[block_idx];
             block.in_use = true;
@@ -372,6 +387,7 @@ namespace cuda::memory {
             block.sink_position = -1;
         }
 
+        invalidate_prefix_entries_for_block(block_idx);
         block.in_use = false;
         block.sequence_id = -1;
         block.prev = nullptr;
@@ -420,13 +436,14 @@ namespace cuda::memory {
     }
 
     inline void KVCacheAllocator::evict(int num_blocks_needed) {
-        while (static_cast<int>(free_list_.size()) < num_blocks_needed && !sequence_blocks_.empty()) {
-            const int oldest_seq = find_oldest_sequence();
-            if (oldest_seq < 0) {
+        const int target_free = static_cast<int>(free_list_.size()) + std::max(0, num_blocks_needed);
+        while (static_cast<int>(free_list_.size()) < target_free && !sequence_blocks_.empty()) {
+            const std::optional<int64_t> oldest_seq = find_oldest_sequence();
+            if (!oldest_seq.has_value()) {
                 break;
             }
 
-            auto it = sequence_blocks_.find(oldest_seq);
+            auto it = sequence_blocks_.find(*oldest_seq);
             if (it == sequence_blocks_.end()) {
                 break;
             }
@@ -436,7 +453,7 @@ namespace cuda::memory {
 
             KVCacheBlock& block = blocks_[block_to_free];
 
-            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), oldest_seq);
+            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), *oldest_seq);
             if (shared != block.shared_by.end()) {
                 block.shared_by.erase(shared);
             }
@@ -462,6 +479,53 @@ namespace cuda::memory {
         }
 
         stats_.used_memory = stats_.allocated_blocks * block_memory_size_;
+    }
+
+    inline int KVCacheAllocator::evict_sequence_blocks(int64_t sequence_id, int num_blocks) {
+        if (num_blocks <= 0) {
+            return 0;
+        }
+
+        std::unique_lock lock(mutex_);
+
+        auto it = sequence_blocks_.find(sequence_id);
+        if (it == sequence_blocks_.end()) {
+            return 0;
+        }
+
+        const int free_before = static_cast<int>(free_list_.size());
+        int remaining = num_blocks;
+        while (remaining > 0 && !it->second.empty()) {
+            const int block_to_free = it->second.back();
+            it->second.pop_back();
+            --remaining;
+
+            KVCacheBlock& block = blocks_[block_to_free];
+            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
+            if (shared != block.shared_by.end()) {
+                block.shared_by.erase(shared);
+            }
+
+            if (block.ref_count > 1) {
+                --block.ref_count;
+                if (!block.shared_by.empty()) {
+                    block.sequence_id = block.shared_by.back();
+                }
+                continue;
+            }
+
+            free_block_internal(block_to_free);
+            stats_.evictions++;
+        }
+
+        if (it->second.empty()) {
+            sequence_blocks_.erase(it);
+        } else {
+            blocks_[it->second.back()].next = nullptr;
+        }
+
+        stats_.used_memory = stats_.allocated_blocks * block_memory_size_;
+        return static_cast<int>(free_list_.size()) - free_before;
     }
 
     inline std::vector<int64_t> KVCacheAllocator::get_sequence_ids() const {
@@ -517,18 +581,37 @@ namespace cuda::memory {
 
         std::unique_lock lock(mutex_);
 
+        if (prefix_tokens == nullptr || prefix_length <= 0) {
+            stats_.prefix_cache_misses++;
+            return std::nullopt;
+        }
+
         const uint64_t hash = compute_prefix_hash(prefix_tokens, prefix_length);
         auto it = prefix_cache_.find(hash);
 
         if (it != prefix_cache_.end()) {
-            const KVCacheBlock& block = blocks_[it->second.first_block];
-
-            if (block.in_use && block.sequence_id >= 0) {
-                stats_.prefix_cache_hits++;
-                // Report the registered prefix length, capped by the requested prefix length.
-                const int matching_tokens = std::min(prefix_length, it->second.num_tokens);
-                return PrefixMatch {.sequence_id = block.sequence_id, .num_matching_tokens = matching_tokens, .first_block_index = 0};
+            const int first_block = it->second.first_block;
+            if (first_block < 0 || first_block >= static_cast<int>(blocks_.size())) {
+                prefix_cache_.erase(it);
+                stats_.prefix_cache_misses++;
+                return std::nullopt;
             }
+
+            const KVCacheBlock& block = blocks_[first_block];
+            if (block.in_use && block.sequence_id >= 0) {
+                const auto seq_it = sequence_blocks_.find(block.sequence_id);
+                const int available_tokens = seq_it != sequence_blocks_.end() ? static_cast<int>(seq_it->second.size()) * config_.block_size_tokens : 0;
+                const bool still_valid =
+                    seq_it != sequence_blocks_.end() && !seq_it->second.empty() && seq_it->second.front() == first_block && it->second.num_tokens <= available_tokens;
+                if (still_valid) {
+                    stats_.prefix_cache_hits++;
+                    // Report the registered prefix length, capped by the requested prefix length.
+                    const int matching_tokens = std::min(prefix_length, it->second.num_tokens);
+                    return PrefixMatch {.sequence_id = block.sequence_id, .num_matching_tokens = matching_tokens, .first_block_index = 0};
+                }
+            }
+
+            prefix_cache_.erase(it);
         }
 
         stats_.prefix_cache_misses++;
@@ -543,13 +626,42 @@ namespace cuda::memory {
         std::unique_lock lock(mutex_);
 
         auto it = sequence_blocks_.find(sequence_id);
-        if (it == sequence_blocks_.end()) {
+        if (it == sequence_blocks_.end() || it->second.empty() || data == nullptr || num_tokens <= 0) {
+            return;
+        }
+
+        const auto blocks_for_tokens = [this](int tokens) { return (tokens + config_.block_size_tokens - 1) / config_.block_size_tokens; };
+
+        const int entry_blocks = blocks_for_tokens(num_tokens);
+        if (config_.max_prefix_blocks <= 0 || entry_blocks > config_.max_prefix_blocks) {
             return;
         }
 
         const uint64_t hash = compute_prefix_hash(data, num_tokens);
         const int first_block = it->second.front();
-        prefix_cache_[hash] = PrefixCacheEntry {.first_block = first_block, .num_tokens = num_tokens};
+
+        if (const auto existing = prefix_cache_.find(hash); existing != prefix_cache_.end()) {
+            prefix_cache_.erase(existing);
+        }
+
+        int cached_blocks = 0;
+        for (const auto& [entry_hash, entry] : prefix_cache_) {
+            (void)entry_hash;
+            cached_blocks += blocks_for_tokens(entry.num_tokens);
+        }
+
+        while (!prefix_cache_.empty() && cached_blocks + entry_blocks > config_.max_prefix_blocks) {
+            auto oldest = prefix_cache_.end();
+            for (auto candidate = prefix_cache_.begin(); candidate != prefix_cache_.end(); ++candidate) {
+                if (oldest == prefix_cache_.end() || candidate->second.order < oldest->second.order) {
+                    oldest = candidate;
+                }
+            }
+            cached_blocks -= blocks_for_tokens(oldest->second.num_tokens);
+            prefix_cache_.erase(oldest);
+        }
+
+        prefix_cache_[hash] = PrefixCacheEntry {.first_block = first_block, .num_tokens = num_tokens, .order = ++access_counter_};
     }
 
     inline KVCacheStats KVCacheAllocator::get_stats() const {
@@ -606,14 +718,14 @@ namespace cuda::memory {
         sequence_blocks_.erase(sequence_id);
     }
 
-    inline int KVCacheAllocator::find_oldest_sequence() const {
+    inline std::optional<int64_t> KVCacheAllocator::find_oldest_sequence() const {
         uint64_t oldest_access = UINT64_MAX;
-        int64_t oldest_sequence = -1;
+        std::optional<int64_t> oldest_sequence;
 
         for (const auto& [seq_id, blocks] : sequence_blocks_) {
             if (!blocks.empty()) {
                 const uint64_t last_access = blocks_[blocks.back()].last_access;
-                if (last_access < oldest_access) {
+                if (!oldest_sequence.has_value() || last_access < oldest_access) {
                     oldest_access = last_access;
                     oldest_sequence = seq_id;
                 }
@@ -621,6 +733,16 @@ namespace cuda::memory {
         }
 
         return oldest_sequence;
+    }
+
+    inline void KVCacheAllocator::invalidate_prefix_entries_for_block(int block_idx) {
+        for (auto it = prefix_cache_.begin(); it != prefix_cache_.end();) {
+            if (it->second.first_block == block_idx) {
+                it = prefix_cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     inline std::vector<KVCacheBlock*> KVCacheAllocator::fork_prefix_blocks(int64_t source_sequence_id, int64_t new_sequence_id, int num_prefix_blocks) {
@@ -780,59 +902,134 @@ namespace cuda::memory {
     inline void KVCacheAllocator::compact() {
         std::unique_lock lock(mutex_);
 
-        std::vector<int> allocated_blocks;
-        std::unordered_map<int64_t, std::vector<int>> new_sequence_blocks;
-        for (const auto& [seq_id, blocks] : sequence_blocks_) {
-            for (const int block_idx : blocks) {
-                allocated_blocks.push_back(block_idx);
+        std::vector<int> order;
+        order.reserve(config_.num_blocks);
+        std::vector<char> seen(config_.num_blocks, 0);
+
+        // Keep each sequence's blocks contiguous and in sequence order.
+        for (const auto& [sequence_id, sequence] : sequence_blocks_) {
+            (void)sequence_id;
+            for (const int old_idx : sequence) {
+                if (old_idx < 0 || old_idx >= config_.num_blocks || seen[old_idx] || !blocks_[old_idx].in_use) {
+                    continue;
+                }
+                seen[old_idx] = 1;
+                order.push_back(old_idx);
+            }
+        }
+        for (int i = 0; i < config_.num_blocks; ++i) {
+            if (blocks_[i].in_use && !seen[i]) {
+                seen[i] = 1;
+                order.push_back(i);
             }
         }
 
-        if (allocated_blocks.empty()) {
+        if (order.empty()) {
             return;
         }
 
-        std::sort(allocated_blocks.begin(), allocated_blocks.end());
-
-        // Keep the old-to-new mapping: compaction rewrites allocated_blocks in place.
-        std::unordered_map<int, int> old_to_new;
-        old_to_new.reserve(allocated_blocks.size());
-        for (size_t i = 0; i < allocated_blocks.size(); ++i) {
-            old_to_new.emplace(allocated_blocks[i], static_cast<int>(i));
+        const int allocated_count = static_cast<int>(order.size());
+        std::vector<int> old_to_new(config_.num_blocks, -1);
+        for (int i = 0; i < allocated_count; ++i) {
+            old_to_new[order[i]] = i;
         }
-
-        for (size_t i = 0; i < allocated_blocks.size(); ++i) {
-            const int src_idx = allocated_blocks[i];
-            const int dst_idx = static_cast<int>(i);
-
-            if (src_idx != dst_idx) {
-                std::swap(blocks_[src_idx].data, blocks_[dst_idx].data);
-                std::swap(blocks_[src_idx].sequence_id, blocks_[dst_idx].sequence_id);
-                std::swap(blocks_[src_idx].in_use, blocks_[dst_idx].in_use);
-                std::swap(blocks_[src_idx].ref_count, blocks_[dst_idx].ref_count);
-                blocks_[src_idx].block_id = src_idx;
-                blocks_[dst_idx].block_id = dst_idx;
+        int free_slot = allocated_count;
+        for (int i = 0; i < config_.num_blocks; ++i) {
+            if (!seen[i]) {
+                old_to_new[i] = free_slot++;
             }
         }
 
-        for (auto& [seq_id, blocks] : sequence_blocks_) {
-            for (int& block_idx : blocks) {
-                // Missing mapping means the sequence was freed; drop the stale entry.
-                const auto it = old_to_new.find(block_idx);
-                if (it == old_to_new.end()) {
+        std::vector<KVCacheBlock> old_blocks = std::move(blocks_);
+        std::vector<int> old_sink_indices;
+        old_sink_indices.reserve(sink_blocks_.size());
+        for (const KVCacheBlock* sink : sink_blocks_) {
+            const ptrdiff_t old_idx = sink - old_blocks.data();
+            if (old_idx >= 0 && old_idx < config_.num_blocks) {
+                old_sink_indices.push_back(static_cast<int>(old_idx));
+            }
+        }
+
+        blocks_.assign(config_.num_blocks, KVCacheBlock {});
+        for (int old_idx = 0; old_idx < config_.num_blocks; ++old_idx) {
+            const int new_idx = old_to_new[old_idx];
+            blocks_[new_idx] = old_blocks[old_idx];
+            blocks_[new_idx].block_id = new_idx;
+        }
+
+        const auto remap_pointer = [&](KVCacheBlock* ptr) -> KVCacheBlock* {
+            if (ptr == nullptr) {
+                return nullptr;
+            }
+            const ptrdiff_t old_idx = ptr - old_blocks.data();
+            if (old_idx < 0 || old_idx >= config_.num_blocks) {
+                return nullptr;
+            }
+            const int new_idx = old_to_new[old_idx];
+            return new_idx >= 0 && new_idx < allocated_count ? &blocks_[new_idx] : nullptr;
+        };
+        for (int i = 0; i < allocated_count; ++i) {
+            blocks_[i].prev = remap_pointer(blocks_[i].prev);
+            blocks_[i].next = remap_pointer(blocks_[i].next);
+        }
+        for (int i = allocated_count; i < config_.num_blocks; ++i) {
+            blocks_[i].prev = nullptr;
+            blocks_[i].next = nullptr;
+            blocks_[i].in_use = false;
+            blocks_[i].sequence_id = -1;
+            blocks_[i].ref_count = 1;
+            blocks_[i].shared_by.clear();
+            blocks_[i].is_attention_sink = false;
+            blocks_[i].sink_position = -1;
+        }
+
+        for (auto seq_it = sequence_blocks_.begin(); seq_it != sequence_blocks_.end();) {
+            std::vector<int> remapped;
+            remapped.reserve(seq_it->second.size());
+            for (const int block_idx : seq_it->second) {
+                if (block_idx < 0 || block_idx >= config_.num_blocks) {
                     continue;
                 }
-                block_idx = it->second;
+                const int new_idx = old_to_new[block_idx];
+                if (new_idx >= 0 && new_idx < allocated_count) {
+                    remapped.push_back(new_idx);
+                }
             }
-            new_sequence_blocks[seq_id] = blocks;
+            if (remapped.empty()) {
+                seq_it = sequence_blocks_.erase(seq_it);
+                continue;
+            }
+            seq_it->second = std::move(remapped);
+            ++seq_it;
         }
-        sequence_blocks_ = std::move(new_sequence_blocks);
+
+        sink_blocks_.clear();
+        for (const int old_idx : old_sink_indices) {
+            const int new_idx = old_to_new[old_idx];
+            if (new_idx >= 0 && new_idx < allocated_count && blocks_[new_idx].is_attention_sink
+                && std::find(sink_blocks_.begin(), sink_blocks_.end(), &blocks_[new_idx]) == sink_blocks_.end()) {
+                sink_blocks_.push_back(&blocks_[new_idx]);
+            }
+        }
+
+        for (auto prefix_it = prefix_cache_.begin(); prefix_it != prefix_cache_.end();) {
+            const int old_first = prefix_it->second.first_block;
+            if (old_first < 0 || old_first >= config_.num_blocks) {
+                prefix_it = prefix_cache_.erase(prefix_it);
+                continue;
+            }
+            const int new_first = old_to_new[old_first];
+            if (new_first < 0 || new_first >= allocated_count) {
+                prefix_it = prefix_cache_.erase(prefix_it);
+            } else {
+                prefix_it->second.first_block = new_first;
+                ++prefix_it;
+            }
+        }
 
         free_list_.clear();
-        for (int i = 0; i < config_.num_blocks; ++i) {
-            if (!blocks_[i].in_use) {
-                free_list_.push_back(i);
-            }
+        for (int i = allocated_count; i < config_.num_blocks; ++i) {
+            free_list_.push_back(i);
         }
     }
 
@@ -870,6 +1067,9 @@ namespace cuda::memory {
     inline void KVCacheAllocator::promote_to_sink(int block_idx, int position) {
         std::unique_lock lock(mutex_);
 
+        if (block_idx < 0 || block_idx >= static_cast<int>(blocks_.size())) {
+            return;
+        }
         KVCacheBlock& block = blocks_[block_idx];
         if (!config_.enable_sink_separation || block.is_attention_sink) {
             return;
@@ -885,6 +1085,9 @@ namespace cuda::memory {
     inline void KVCacheAllocator::demote_from_sink(int block_idx) {
         std::unique_lock lock(mutex_);
 
+        if (block_idx < 0 || block_idx >= static_cast<int>(blocks_.size())) {
+            return;
+        }
         KVCacheBlock& block = blocks_[block_idx];
         if (!block.is_attention_sink) {
             return;
@@ -900,6 +1103,10 @@ namespace cuda::memory {
     }
 
     inline bool KVCacheAllocator::is_sink_block(int block_idx) const {
+        std::unique_lock lock(mutex_);
+        if (block_idx < 0 || block_idx >= static_cast<int>(blocks_.size())) {
+            return false;
+        }
         return blocks_[block_idx].is_attention_sink;
     }
 
@@ -919,24 +1126,40 @@ namespace cuda::memory {
     }
 
     inline std::vector<KVCacheBlock*> KVCacheAllocator::allocate_with_dynamic_size(int64_t sequence_id, int num_tokens) {
-        int block_size = select_optimal_block_size(num_tokens);
-        int num_blocks = (num_tokens + block_size - 1) / block_size;
+        const int block_size = select_optimal_block_size(num_tokens);
+        const int num_blocks = (num_tokens + block_size - 1) / block_size;
 
         std::unique_lock lock(mutex_);
 
         if (static_cast<int>(free_list_.size()) < num_blocks) {
-            evict(num_blocks - free_list_.size());
+            evict(num_blocks - static_cast<int>(free_list_.size()));
         }
 
+        if (static_cast<int>(free_list_.size()) < num_blocks) {
+            stats_.allocation_failures++;
+            return {};
+        }
+
+        auto seq_it = sequence_blocks_.find(sequence_id);
+        KVCacheBlock* last_block = (seq_it != sequence_blocks_.end() && !seq_it->second.empty()) ? &blocks_[seq_it->second.back()] : nullptr;
+
         std::vector<KVCacheBlock*> result;
+        result.reserve(num_blocks);
         for (int i = 0; i < num_blocks; ++i) {
             const int block_idx = free_list_.back();
             free_list_.pop_back();
+            invalidate_prefix_entries_for_block(block_idx);
 
             KVCacheBlock& block = blocks_[block_idx];
             block.in_use = true;
             block.sequence_id = sequence_id;
             block.last_access = ++access_counter_;
+            block.prev = last_block;
+            block.next = nullptr;
+            if (last_block != nullptr) {
+                last_block->next = &block;
+            }
+            last_block = &block;
             block.ref_count = 1;
             block.shared_by.clear();
             block.is_attention_sink = false;
@@ -950,69 +1173,73 @@ namespace cuda::memory {
         }
 
         stats_.allocation_requests++;
+        stats_.used_memory = stats_.allocated_blocks * block_memory_size_;
         return result;
     }
 
     inline void KVCacheAllocator::prefill_chunk(int64_t sequence_id, const ChunkedPrefill& chunk, const stream::Stream& stream) {
+        if (chunk.offset < 0 || chunk.length <= 0) {
+            return;
+        }
+
         std::unique_lock lock(mutex_);
 
+        const int block_size = config_.block_size_tokens;
+        const int required_blocks = (chunk.offset + chunk.length + block_size - 1) / block_size;
+
         auto it = sequence_blocks_.find(sequence_id);
-        std::vector<KVCacheBlock*> blocks;
-
-        // `offset` is the chunk's position in the sequence's token stream (0 for the first).
-        const int already_held = chunk.offset > 0 ? chunk.offset : 0;
-
         if (it == sequence_blocks_.end()) {
-            blocks = allocate_with_dynamic_size(sequence_id, already_held + chunk.length);
-        } else {
-            // append() grows by the needed block count; re-find the sequence afterwards.
-            auto new_blocks = append(sequence_id, chunk.length);
-            (void)new_blocks;
+            allocate_with_dynamic_size(sequence_id, chunk.offset + chunk.length);
+            it = sequence_blocks_.find(sequence_id);
+        } else if (static_cast<int>(it->second.size()) < required_blocks) {
+            const int missing = required_blocks - static_cast<int>(it->second.size());
+            append(sequence_id, missing * block_size);
             it = sequence_blocks_.find(sequence_id);
         }
 
-        // The chunk writes to the last blocks of the sequence, in order.
-        // A chunk starting mid-block touches enough blocks for the tokens before it as well.
-        const int tokens_before_in_first_block = already_held % config_.block_size_tokens;
-
-        if (it != sequence_blocks_.end()) {
-            const size_t blocks_for_chunk = static_cast<size_t>((tokens_before_in_first_block + chunk.length + config_.block_size_tokens - 1) / config_.block_size_tokens);
-            const size_t total = it->second.size();
-            const size_t start = total > blocks_for_chunk ? total - blocks_for_chunk : 0;
-            for (size_t i = start; i < total; ++i) {
-                blocks.push_back(&blocks_[it->second[i]]);
-            }
+        if (it == sequence_blocks_.end()) {
+            return;
         }
 
-        if (!blocks.empty()) {
-            const float* embedding_data = chunk.embedding.data();
-            const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
-            const size_t bytes_per_token = elements_per_token * sizeof(float);
+        const int start_block = chunk.offset / block_size;
+        const int end_block = std::min(required_blocks, static_cast<int>(it->second.size()));
+        if (start_block >= end_block) {
+            return;
+        }
 
-            // Skip tokens already stored when the chunk starts mid-block.
-            const int tokens_before_in_block = tokens_before_in_first_block;
+        std::vector<KVCacheBlock*> chunk_blocks;
+        chunk_blocks.reserve(static_cast<size_t>(end_block - start_block));
+        for (int b = start_block; b < end_block; ++b) {
+            chunk_blocks.push_back(&blocks_[it->second[b]]);
+        }
 
-            int token_offset = 0;
-            for (size_t b = 0; b < blocks.size(); ++b) {
-                KVCacheBlock* block = blocks[b];
-                int tokens_in_block = std::min(block->num_tokens, chunk.length - token_offset);
-                if (tokens_in_block <= 0) {
-                    break;
-                }
+        const float* embedding_data = chunk.embedding.data();
+        if (embedding_data == nullptr) {
+            return;
+        }
 
-                // Byte offset inside the block where this chunk's data starts.
-                const int block_token_start = (b == 0) ? tokens_before_in_block : 0;
-                tokens_in_block = std::min(tokens_in_block, block->num_tokens - block_token_start);
-                if (tokens_in_block <= 0) {
-                    continue;
-                }
+        const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
+        const size_t bytes_per_token = static_cast<size_t>(elements_per_token) * sizeof(float);
+        const int tokens_before_in_first_block = chunk.offset % block_size;
 
-                // chunk.embedding is device memory, so this is a device-to-device copy.
-                const float* src = embedding_data + (chunk.offset + token_offset) * elements_per_token;
-                float* dst = static_cast<float*>(block->data) + static_cast<size_t>(block_token_start) * elements_per_token;
-                CUDA_CHECK(cudaMemcpyAsync(dst, src, tokens_in_block * bytes_per_token, cudaMemcpyDeviceToDevice, stream.get()));
-                token_offset += tokens_in_block;
+        int token_offset = 0;
+        for (size_t b = 0; b < chunk_blocks.size() && token_offset < chunk.length; ++b) {
+            KVCacheBlock* block = chunk_blocks[b];
+            const int block_token_start = (b == 0) ? tokens_before_in_first_block : 0;
+            const int space = block->num_tokens - block_token_start;
+            if (space <= 0) {
+                continue;
             }
+
+            const int tokens_in_block = std::min(space, chunk.length - token_offset);
+            if (tokens_in_block <= 0) {
+                break;
+            }
+
+            const float* src = embedding_data + static_cast<size_t>(chunk.offset + token_offset) * elements_per_token;
+            float* dst = static_cast<float*>(block->data) + static_cast<size_t>(block_token_start) * elements_per_token;
+            CUDA_CHECK(cudaMemcpyAsync(dst, src, static_cast<size_t>(tokens_in_block) * bytes_per_token, cudaMemcpyDeviceToDevice, stream.get()));
+            token_offset += tokens_in_block;
         }
     }
 

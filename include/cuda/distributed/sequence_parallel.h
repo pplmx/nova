@@ -193,18 +193,11 @@ namespace cuda::distributed {
             return;
         }
 
-#if NOVA_NCCL_ENABLED
         if (config_.comm == nullptr) {
-            if (gathered_k.size() < local_k.size()) {
-                gathered_k = memory::Buffer<float>(local_k.size());
-            }
-            if (gathered_v.size() < local_v.size()) {
-                gathered_v = memory::Buffer<float>(local_v.size());
-            }
-            gathered_k.copy_from(local_k.data(), local_k.size());
-            gathered_v.copy_from(local_v.data(), local_v.size());
-            return;
+            throw std::invalid_argument("SequenceParallelAttention::gather_kv: sequence_parallel_size=" + std::to_string(config_.sequence_parallel_size)
+                                        + " requires a non-null communicator in config.comm");
         }
+#if NOVA_NCCL_ENABLED
         detail::check_comm_healthy("SequenceParallelAttention::gather_kv", config_.comm, config_.nccl_context);
 
         const size_t local_count = local_k.size();
@@ -236,11 +229,8 @@ namespace cuda::distributed {
             config_.nccl_context);
         CUDA_CHECK(cudaGetLastError());
 #else
-        (void)gathered_k;
-        (void)gathered_v;
-        (void)local_k;
-        (void)local_v;
-        (void)stream;
+        throw std::runtime_error("SequenceParallelAttention::gather_kv: sequence_parallel_size=" + std::to_string(config_.sequence_parallel_size)
+                                 + " requires NCCL, but this build has NOVA_NCCL_ENABLED=0");
 #endif
     }
 
@@ -253,25 +243,19 @@ namespace cuda::distributed {
             return;
         }
 
-#if NOVA_NCCL_ENABLED
         if (config_.comm == nullptr) {
-            if (local_output.size() < full_output.size()) {
-                local_output = memory::Buffer<float>(full_output.size());
-            }
-            local_output.copy_from(full_output.data(), full_output.size());
-            return;
+            throw std::invalid_argument("SequenceParallelAttention::scatter_output: sequence_parallel_size=" + std::to_string(config_.sequence_parallel_size)
+                                        + " requires a non-null communicator in config.comm");
         }
+#if NOVA_NCCL_ENABLED
         detail::check_comm_healthy("SequenceParallelAttention::scatter_output", config_.comm, config_.nccl_context);
 
         const size_t local_count = local_output.size();
         const size_t total_count = full_output.size();
 
-        if (total_count != local_count * config_.sequence_parallel_size) {
-            if (local_output.size() < full_output.size()) {
-                local_output = memory::Buffer<float>(full_output.size());
-            }
-            local_output.copy_from(full_output.data(), full_output.size());
-            return;
+        if (total_count != local_count * static_cast<size_t>(config_.sequence_parallel_size)) {
+            throw std::invalid_argument("SequenceParallelAttention::scatter_output: full_output size (" + std::to_string(total_count) + ") must equal local_output size ("
+                                        + std::to_string(local_count) + ") * sequence_parallel_size (" + std::to_string(config_.sequence_parallel_size) + ")");
         }
 
         if (config_.reduce_scatter_output) {
@@ -288,7 +272,11 @@ namespace cuda::distributed {
                 config_.nccl_context);
             CUDA_CHECK(cudaGetLastError());
         } else {
-            const size_t offset = config_.rank * local_count;
+            if (config_.rank < 0 || config_.rank >= config_.sequence_parallel_size) {
+                throw std::out_of_range("SequenceParallelAttention::scatter_output: config.rank " + std::to_string(config_.rank) + " is outside [0, "
+                                        + std::to_string(config_.sequence_parallel_size) + ")");
+            }
+            const size_t offset = static_cast<size_t>(config_.rank) * local_count;
             CUDA_CHECK(
                 cudaMemcpyAsync(local_output.data(), static_cast<const float*>(full_output.data()) + offset, local_count * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()));
         }
@@ -296,6 +284,8 @@ namespace cuda::distributed {
         (void)local_output;
         (void)full_output;
         (void)stream;
+        throw std::runtime_error("SequenceParallelAttention::scatter_output: sequence_parallel_size=" + std::to_string(config_.sequence_parallel_size)
+                                 + " requires NCCL, but this build has NOVA_NCCL_ENABLED=0");
 #endif
     }
 
@@ -304,10 +294,11 @@ namespace cuda::distributed {
             return;
         }
 
-#if NOVA_NCCL_ENABLED
         if (config_.comm == nullptr) {
-            return;
+            throw std::invalid_argument("SequenceParallelAttention::all_reduce_sequence: sequence_parallel_size=" + std::to_string(config_.sequence_parallel_size)
+                                        + " requires a non-null communicator in config.comm");
         }
+#if NOVA_NCCL_ENABLED
         detail::check_comm_healthy("SequenceParallelAttention::all_reduce_sequence", config_.comm, config_.nccl_context);
 
         auto dtype = detail::to_nccl_dtype(float {});
@@ -322,6 +313,8 @@ namespace cuda::distributed {
 #else
         (void)data;
         (void)stream;
+        throw std::runtime_error("SequenceParallelAttention::all_reduce_sequence: sequence_parallel_size=" + std::to_string(config_.sequence_parallel_size)
+                                 + " requires NCCL, but this build has NOVA_NCCL_ENABLED=0");
 #endif
     }
 
@@ -381,6 +374,7 @@ namespace cuda::distributed {
         (void)recv_v;
         (void)count;
         (void)stream;
+        throw std::runtime_error("RingSequenceParallelism::send_recv_kv: NCCL is not enabled in this build (NOVA_NCCL_ENABLED=0)");
 #endif
     }
 
@@ -409,15 +403,6 @@ namespace cuda::distributed {
                 "RingSequenceParallelism::ring_attention: query/key/value must have "
                 "equal sizes divisible by config.hidden_dim");
         }
-        if (config_.comm == nullptr) {
-            throw std::invalid_argument(
-                "RingSequenceParallelism::ring_attention: multi-GPU ring requires "
-                "a live communicator (config.comm)");
-        }
-#if NOVA_NCCL_ENABLED
-        // detail::check_comm_healthy exists only when NCCL is enabled.
-        detail::check_comm_healthy("RingSequenceParallelism::ring_attention", config_.comm, config_.nccl_context);
-#endif
         // The ring must walk the full parallelism degree; a mismatch would silently
         // attend only a prefix of the sequence.
         const int sp = config_.world_size;
@@ -427,6 +412,17 @@ namespace cuda::distributed {
                 "sequence_parallel_size must be equal and >= 2 for the multi-GPU "
                 "ring");
         }
+        if (config_.comm == nullptr) {
+            throw std::invalid_argument(
+                "RingSequenceParallelism::ring_attention: multi-GPU ring requires "
+                "a live communicator (config.comm)");
+        }
+#if NOVA_NCCL_ENABLED
+        // detail::check_comm_healthy exists only when NCCL is enabled.
+        detail::check_comm_healthy("RingSequenceParallelism::ring_attention", config_.comm, config_.nccl_context);
+#else
+        throw std::runtime_error("RingSequenceParallelism::ring_attention: multi-GPU ring requires NCCL, but this build has NOVA_NCCL_ENABLED=0");
+#endif
         const size_t local_seq_sz = elems / static_cast<size_t>(hidden);
         if (local_seq_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument(

@@ -70,7 +70,7 @@ Architecture, namespace rules, and dependency boundaries are described in
 | `NOVA_ENABLE_NCCL`                | ON      | Enable NCCL collectives                           |
 | `NOVA_ENABLE_MPI`                 | OFF     | Enable MPI multi-node support                     |
 | `NOVA_BUILD_TESTS_AND_BENCHMARKS` | ON      | Build examples, tests, and benchmarks             |
-| `NOVA_ENABLE_UNITY_BUILD`         | ON      | Tune unity batch size (needs `CMAKE_UNITY_BUILD`) |
+| `NOVA_ENABLE_UNITY_BUILD`         | OFF     | Tune unity batch size when `CMAKE_UNITY_BUILD=ON` |
 | `NOVA_USE_CCACHE`                 | ON      | Use sccache/ccache when available                 |
 | `NOVA_WARNINGS_AS_ERRORS`         | OFF     | Turn enabled compiler warnings into errors        |
 
@@ -108,8 +108,10 @@ split through `NOVA_CPP23_HOST`, `NOVA_DEVICE_REACHABLE`, and
 
 - CUDA Toolkit 13.3+ (targets `sm_75`, `sm_80`, `sm_90`)
 - CMake 4.0+
-- C++23 host compiler and CUDA-capable GPU
-- Optional: NCCL 2.25+, MPI 3.1+, Ninja
+- C++23 host compiler matching the CUDA host compiler
+- OpenSSL development headers (`libssl-dev`)
+- CUDA-capable GPU
+- Optional: Ninja, NCCL 2.25+, MPI 3.1+
 
 ## Examples
 

@@ -3,8 +3,9 @@
 #include <limits>
 
 #include <cuda_runtime.h>
+#include <chrono>
+#include <cmath>
 #include <stdexcept>
-#include <string>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -12,6 +13,9 @@
 #include <functional>
 #include <fstream>
 #include <mutex>
+#include <utility>
+
+#include "cuda/device/error.h"
 
 namespace cuda::performance {
 
@@ -73,38 +77,75 @@ namespace cuda::performance {
 
             best_result.best_time_ms = std::numeric_limits<float>::max();
 
+            const auto tuning_start = std::chrono::steady_clock::now();
+            const float budget_ms = config_.max_time_ms;
+            const bool has_budget = budget_ms > 0.0f && std::isfinite(budget_ms);
+            const auto elapsed_ms = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tuning_start).count(); };
+            bool measured_any = false;
+            bool budget_exhausted = false;
+
             for (int block_size : config_.block_sizes) {
+                if (budget_exhausted) {
+                    break;
+                }
                 for (int grid_size : config_.grid_sizes) {
-                    float total_time = 0.0f;
+                    if (has_budget && measured_any && elapsed_ms() >= static_cast<double>(budget_ms)) {
+                        budget_exhausted = true;
+                        break;
+                    }
 
                     for (int i = 0; i < config_.warmup_iterations; ++i) {
                         kernel_func(block_size, grid_size);
                     }
 
-                    cudaEvent_t start, stop;
-                    cudaEventCreate(&start);
-                    cudaEventCreate(&stop);
+                    cudaEvent_t start = nullptr;
+                    cudaEvent_t stop = nullptr;
+                    struct EventGuard {
+                        cudaEvent_t& start;
+                        cudaEvent_t& stop;
+                        ~EventGuard() noexcept {
+                            if (start != nullptr) {
+                                (void)cudaEventDestroy(start);
+                            }
+                            if (stop != nullptr) {
+                                (void)cudaEventDestroy(stop);
+                            }
+                        }
+                    } guard {start, stop};
 
+                    CUDA_CHECK(cudaEventCreate(&start));
+                    CUDA_CHECK(cudaEventCreate(&stop));
+
+                    float total_time = 0.0f;
+                    int measured = 0;
                     for (int i = 0; i < config_.measure_iterations; ++i) {
-                        cudaEventRecord(start);
+                        if (has_budget && measured > 0 && elapsed_ms() >= static_cast<double>(budget_ms)) {
+                            break;
+                        }
+                        CUDA_CHECK(cudaEventRecord(start, nullptr));
                         kernel_func(block_size, grid_size);
-                        cudaEventRecord(stop);
-                        cudaEventSynchronize(stop);
+                        CUDA_CHECK(cudaEventRecord(stop, nullptr));
+                        CUDA_CHECK(cudaEventSynchronize(stop));
 
-                        float elapsed;
-                        cudaEventElapsedTime(&elapsed, start, stop);
+                        float elapsed = 0.0f;
+                        CUDA_CHECK(cudaEventElapsedTime(&elapsed, start, stop));
                         total_time += elapsed;
+                        ++measured;
                     }
 
-                    cudaEventDestroy(start);
-                    cudaEventDestroy(stop);
+                    if (measured > 0) {
+                        const float avg_time = total_time / static_cast<float>(measured);
+                        if (avg_time < best_result.best_time_ms) {
+                            best_result.best_time_ms = avg_time;
+                            best_result.optimal_block_size = block_size;
+                            best_result.optimal_grid_size = grid_size;
+                        }
+                        measured_any = true;
+                    }
 
-                    float avg_time = total_time / config_.measure_iterations;
-
-                    if (avg_time < best_result.best_time_ms) {
-                        best_result.best_time_ms = avg_time;
-                        best_result.optimal_block_size = block_size;
-                        best_result.optimal_grid_size = grid_size;
+                    if (has_budget && elapsed_ms() >= static_cast<double>(budget_ms)) {
+                        budget_exhausted = true;
+                        break;
                     }
                 }
             }
@@ -148,6 +189,15 @@ namespace cuda::performance {
         std::mutex mutex_;
     };
 
-#define AUTOTUNE(kernel_name, device_id, func) cuda::performance::Autotuner::instance().tune(kernel_name, device_id, func)
+    template <typename Func>
+    AutotuneResult autotune(const std::string& kernel_name, int device_id, Func&& func) {
+        AutotuneConfig config;
+        config.kernel_name = kernel_name;
+        config.device_id = device_id;
+        Autotuner tuner(config);
+        return tuner.tune(std::forward<Func>(func));
+    }
+
+#define AUTOTUNE(kernel_name, device_id, func) cuda::performance::autotune((kernel_name), (device_id), (func))
 
 }  // namespace cuda::performance

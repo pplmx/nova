@@ -1,8 +1,8 @@
 """Bounded model of ``cuda::memory::MemoryPool`` accounting and bump allocation.
 
-Covers allocate (reject 0 and oversized requests), deallocate (uses recorded bytes,
-clamps total_allocated, rewinds offset only when the block is empty) and clear.
-At most 2 blocks of 64 bytes and 3 live allocations are modelled.
+Covers allocate (reject 0 and oversized requests) and deallocate (uses recorded
+bytes, clamps total_allocated, rewinds offset only when the block is empty). clear()
+is not modelled. At most 2 blocks of 64 bytes and 3 live allocations are modelled.
 Source: memory_pool.{h,cpp}.
 """
 
@@ -503,36 +503,36 @@ def checks() -> list[Check]:
     caller_path = symbolic_path(build_system("caller_size"), PROOF_DEPTH)
 
     proofs = [
-        ("allocated bytes equal the sum of live allocations", _inv_allocated_is_sum, "memory_pool.cpp:172-177,210-217"),
-        ("allocated + available equals the block capacity", _inv_conservation, "memory_pool.cpp:117,176-177,210-216"),
-        ("allocation sizes, offsets and counters stay in range", _inv_bounds, "memory_pool.cpp:95-120,150-172"),
-        ("every live allocation lies inside an allocated block", _inv_active_valid, "memory_pool.cpp:132-139,172-181"),
+        ("allocated bytes equal the sum of live allocations", _inv_allocated_is_sum, "memory_pool.cpp:162-163,189-197"),
+        ("allocated + available equals the block capacity", _inv_conservation, "memory_pool.cpp:102,162-163,189-197"),
+        ("allocation sizes, offsets and counters stay in range", _inv_bounds, "memory_pool.cpp:81-102,127-163,170-197"),
+        ("every live allocation lies inside an allocated block", _inv_active_valid, "memory_pool.cpp:157-163,182-191"),
         (
             "block offsets cover their live allocations",
             _inv_offset_covers,
-            "memory_pool.cpp:219-248 (rewind only when the block is empty)",
+            "memory_pool.cpp:201-211 (rewind only when the block is empty)",
         ),
-        ("live allocations never overlap", _inv_no_overlap, "commit 1c82384 / memory_pool.cpp:219-248"),
+        ("live allocations never overlap", _inv_no_overlap, "commit 1c82384 / memory_pool.cpp:201-211"),
         (
             "releasing everything returns the whole capacity",
             _inv_all_freed,
-            "memory_pool.cpp:245-248",
+            "memory_pool.cpp:208-211",
         ),
         (
             "available space is capacity minus live bytes plus holes",
             _inv_free_space_relation,
-            "memory_pool.cpp:172-177,210-216 (total_available_ vs block.tail)",
+            "memory_pool.cpp:162-163,189-197 (total_available_ vs block.tail)",
         ),
-        ("allocate moves exactly the requested bytes", _inv_allocate_step, "memory_pool.cpp:172-181"),
+        ("allocate moves exactly the requested bytes", _inv_allocate_step, "memory_pool.cpp:157-166"),
         (
             "deallocate releases the recorded size, not the reported one",
             _inv_deallocate_step,
-            "memory_pool.cpp:196-217 (it->second.bytes)",
+            "memory_pool.cpp:189-211 (it->second.bytes)",
         ),
         (
             "a stale or unknown pointer is a no-op",
             _inv_miss_step,
-            "memory_pool.cpp:191-194",
+            "memory_pool.cpp:177-180,212-214",
         ),
     ]
     for name, invariant, detail in proofs:
@@ -570,7 +570,7 @@ def checks() -> list[Check]:
                 all_freed.states[-1]["total_allocated"] + all_freed.states[-1]["total_available"]
                 == all_freed.states[-1]["blocks"] * BLOCK_SIZE,
             ),
-            detail="memory_pool.cpp:245-248",
+            detail="memory_pool.cpp:208-211",
             evidence=lambda model: (
                 f"allocated={_state_value(all_freed, model, -1, 'total_allocated')}, "
                 f"available={_state_value(all_freed, model, -1, 'total_available')}, "
@@ -598,7 +598,7 @@ def checks() -> list[Check]:
                 double_free.states[-1]["total_available"] == double_free.states[-1]["blocks"] * BLOCK_SIZE,
                 double_free.states[-1]["last"] == LAST_MISS,
             ),
-            detail="memory_pool.cpp:191-194 (allocation_map_.find misses)",
+            detail="memory_pool.cpp:177-180 (allocation_map_.find misses)",
             evidence=lambda model: (
                 f"allocated={_state_value(double_free, model, -1, 'total_allocated')}, "
                 f"available={_state_value(double_free, model, -1, 'total_available')}"

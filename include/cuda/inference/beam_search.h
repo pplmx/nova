@@ -141,7 +141,7 @@ namespace cuda::inference {
          * @param prompt_length Tokens already consumed; must be in [0, max_length)
          * @param vocab_size Logits per position; must be positive
          * @param stream Stream for the forward pass
-         * @param forward_fn Fills a logits buffer for the given sequence ids
+         * @param forward_fn Fills one vocab_size logits row per sequence id, in order
          * @return Surviving hypotheses, best first
          * @throws std::invalid_argument if prompt_length or vocab_size is out of range
          */
@@ -173,6 +173,7 @@ namespace cuda::inference {
         TraceStats get_trace_stats() const;
 
     private:
+        int64_t allocate_sequence_id();
         void initialize_beams(int prompt_length);
         void prune_beams();
         void compute_length_normalized_scores();

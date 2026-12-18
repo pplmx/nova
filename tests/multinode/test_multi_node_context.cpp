@@ -103,9 +103,9 @@ namespace cuda::multinode {
 
         MultiNodeContext::NodeConfig config;
         config.world_rank = 0;
-        config.world_size = 8;
+        config.world_size = 2;
         config.local_rank = 0;
-        config.local_size = 4;
+        config.local_size = 2;
         config.node_id = 0;
         config.hostname = "node0";
 
@@ -119,10 +119,10 @@ namespace cuda::multinode {
         auto& ctx = MultiNodeContext::instance();
 
         MultiNodeContext::NodeConfig config;
-        config.world_rank = 4;
-        config.world_size = 8;
+        config.world_rank = 1;
+        config.world_size = 2;
         config.local_rank = 0;
-        config.local_size = 4;
+        config.local_size = 2;
         config.node_id = 1;
         config.hostname = "node1";
 
@@ -132,7 +132,7 @@ namespace cuda::multinode {
         EXPECT_FALSE(ctx.is_main_process());
     }
 
-    TEST_F(MultiNodeContextTest, NumNodesCalculation) {
+    TEST_F(MultiNodeContextTest, MultiNodeConfigurationFailsFastWithoutInterNodeComm) {
         auto& ctx = MultiNodeContext::instance();
 
         MultiNodeContext::NodeConfig config;
@@ -143,12 +143,13 @@ namespace cuda::multinode {
         config.node_id = 0;
         config.hostname = "node0";
 
-        ctx.initialize(config);
-
 #if NOVA_NCCL_ENABLED
-        EXPECT_EQ(ctx.num_nodes(), 2);
+        EXPECT_THROW(ctx.initialize(config), std::runtime_error);
+        EXPECT_FALSE(ctx.is_initialized());
 #else
-        EXPECT_EQ(ctx.num_nodes(), 1);
+        ctx.initialize(config);
+        EXPECT_TRUE(ctx.is_initialized());
+        EXPECT_EQ(ctx.num_nodes(), 1) << "a multi-node request degrades to single-node without NCCL";
 #endif
     }
 
@@ -365,8 +366,9 @@ namespace cuda::multinode {
         }
     }
 
-    // The valid configuration the rejection above must not break: 4 ranks over 2 per node.
-    TEST_F(MultiNodeContextTest, ValidMultiNodeConfigurationIsAccepted) {
+    // With NCCL the multi-node request cannot be bootstrapped without an inter-node mechanism;
+    // without NCCL it degrades to single-node as before.
+    TEST_F(MultiNodeContextTest, MultiNodeConfigurationIsRejectedWithNcclEnabled) {
         auto& ctx = MultiNodeContext::instance();
         ASSERT_FALSE(ctx.is_initialized());
 
@@ -376,16 +378,12 @@ namespace cuda::multinode {
         config.local_rank = 1;
         config.local_size = 2;
 
+#if NOVA_NCCL_ENABLED
+        EXPECT_THROW(ctx.initialize(config), std::runtime_error);
+        EXPECT_FALSE(ctx.is_initialized());
+#else
         ASSERT_NO_THROW(ctx.initialize(config));
         EXPECT_TRUE(ctx.is_initialized());
-
-        // Without NCCL a multi-node request degrades to single-node; with NCCL the requested
-        // sizes are reported.
-#if NOVA_NCCL_ENABLED
-        EXPECT_EQ(ctx.global_size(), 4);
-        EXPECT_EQ(ctx.local_size(), 2);
-        EXPECT_EQ(ctx.num_nodes(), 2) << "4 ranks over 2 per node is 2 nodes";
-#else
         EXPECT_EQ(ctx.global_size(), 1) << "a multi-node request degrades to single-node without NCCL";
         EXPECT_EQ(ctx.num_nodes(), 1);
 #endif

@@ -161,4 +161,22 @@ namespace cuda::testing::test {
         EXPECT_FALSE(harness.test_shared_memory(48 * 1024 + 1));
     }
 
+    TEST(BoundaryConditionTestDataTest, AlignmentValuesAreValidatedAsPowerOfTwo) {
+        BoundaryConditionTest harness;
+
+        EXPECT_TRUE(harness.test_alignment(CUDA_MEMORY_ALIGNMENT));
+        EXPECT_TRUE(harness.test_alignment(CUDA_WARP_SIZE));
+        EXPECT_TRUE(harness.test_alignment(4096));
+        EXPECT_FALSE(harness.test_alignment(255));
+        EXPECT_FALSE(harness.test_alignment(0));
+    }
+
+    TEST(BoundaryConditionHarnessTest, ComputeCategoryHelperReportsOnlyComputeConditions) {
+        const auto compute = test_sm_boundaries();
+        ASSERT_EQ(compute.size(), 4u);
+        for (const auto& result : compute) {
+            EXPECT_TRUE(result.passed) << result.condition_name;
+        }
+    }
+
 }  // namespace cuda::testing::test

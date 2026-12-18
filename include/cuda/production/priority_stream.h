@@ -43,6 +43,8 @@ namespace cuda::production {
      */
     class PriorityStreamPool {
     public:
+        // Fallback numeric bounds used only when the device cannot report its range.
+        // CUDA orders priorities numerically: a smaller value is a higher priority.
         static constexpr int MIN_PRIORITY = -2;
         static constexpr int MAX_PRIORITY = 0;
 

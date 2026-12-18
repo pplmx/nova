@@ -382,3 +382,43 @@ TEST(GraphMemoryManagerExceptionSafetyTest, AHostAllocationThatCannotBeAnchoredR
 
     EXPECT_EQ(manager.total_allocated(), 0u) << "both the pinned host buffer and its device mirror must be released";
 }
+
+TEST(GraphMemoryManagerTest, FreeHostReleasesThePairedDeviceMirrorAndUpdatesStats) {
+    cuda::production::GraphExecutor executor;
+    cuda::production::GraphMemoryManager manager;
+
+    executor.begin_capture();
+    cudaGraph_t graph = executor.end_capture();
+    auto node = manager.add_host_allocation(graph, 2048);
+    ASSERT_NE(node.ptr(), nullptr);
+    ASSERT_EQ(manager.allocation_count(), 2u);
+    ASSERT_EQ(manager.total_allocated(), 4096u);
+
+    manager.free_host(node.ptr());
+
+    EXPECT_EQ(manager.allocation_count(), 0u) << "the pinned host buffer and its device mirror are one pair";
+    EXPECT_EQ(manager.total_allocated(), 0u);
+    EXPECT_EQ(manager.released_count(), 2u);
+}
+
+TEST(GraphMemoryManagerTest, FreeAndCleanupMaintainTheAccounting) {
+    cuda::production::GraphExecutor executor;
+    cuda::production::GraphMemoryManager manager;
+
+    executor.begin_capture();
+    cudaGraph_t graph = executor.end_capture();
+    auto device_node = manager.add_device_allocation(graph, 512);
+    auto managed_node = manager.add_managed_allocation(graph, 256);
+    ASSERT_NE(device_node.ptr(), nullptr);
+    ASSERT_NE(managed_node.ptr(), nullptr);
+
+    manager.free_device(device_node.ptr());
+    EXPECT_EQ(manager.total_allocated(), 256u);
+    EXPECT_EQ(manager.allocation_count(), 1u);
+    EXPECT_EQ(manager.released_count(), 1u);
+
+    manager.cleanup();
+    EXPECT_EQ(manager.total_allocated(), 0u);
+    EXPECT_EQ(manager.allocation_count(), 0u);
+    EXPECT_EQ(manager.released_count(), 2u);
+}

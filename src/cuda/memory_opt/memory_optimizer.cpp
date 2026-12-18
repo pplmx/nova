@@ -38,19 +38,23 @@ namespace cuda::memory_opt {
     }
 
     size_t CheckpointCompressor::compress(const void* input, size_t input_size, void* output, size_t output_capacity) {
-        // Report bytes written, or 0 when output cannot hold the result.
-        const auto record = [this](size_t written) {
+        // Snapshot the configuration so a concurrent set_config() cannot race these reads.
+        CompressionConfig config;
+        {
             std::lock_guard<std::mutex> lock(mutex_);
+            config = config_;
+        }
+
+        // Report bytes written, or 0 when output cannot hold the result; update counters only
+        // after a successful write.
+        const auto record = [this, input_size](size_t written) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            total_original_bytes_ += input_size;
             total_compressed_bytes_ += written;
             compression_ratio_ = total_compressed_bytes_ > 0 ? static_cast<float>(total_original_bytes_) / total_compressed_bytes_ : 1.0f;
         };
 
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            total_original_bytes_ += input_size;
-        }
-
-        if (!config_.enable_compression || input_size < config_.min_size_for_compression) {
+        if (!config.enable_compression || input_size < config.min_size_for_compression) {
             if (input_size > output_capacity) {
                 return 0;
             }
@@ -62,7 +66,7 @@ namespace cuda::memory_opt {
         size_t compressed_size = 0;
 
 #if NOVA_USE_ZSTD
-        compressed_size = ZSTD_compress(output, output_capacity, input, input_size, config_.compression_level);
+        compressed_size = ZSTD_compress(output, output_capacity, input, input_size, config.compression_level);
         if (ZSTD_isError(compressed_size)) {
             // Codec did not fit; fall back to a copy if it fits, otherwise refuse.
             if (input_size > output_capacity) {
@@ -119,6 +123,11 @@ namespace cuda::memory_opt {
     float CheckpointCompressor::get_average_compression_ratio() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return compression_ratio_;
+    }
+
+    size_t CheckpointCompressor::get_total_original_bytes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return total_original_bytes_;
     }
 
     GradientAccumulator::GradientAccumulator(int max_accumulation_steps)
@@ -278,22 +287,7 @@ namespace cuda::memory_opt {
 
     int MemoryDefragmenter::get_fragment_count() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (blocks_.empty()) {
-            return 0;
-        }
-
-        int count = 0;
-        size_t prev_end = 0;
-
-        for (const auto& block : blocks_) {
-            size_t block_start = reinterpret_cast<size_t>(block.ptr);
-            if (block_start > prev_end) {
-                count++;
-            }
-            prev_end = block_start + block.size;
-        }
-
-        return count;
+        return static_cast<int>(free_gaps_locked().size());
     }
 
     void MemoryDefragmenter::set_reallocate_callback(ReallocateCallback callback) {

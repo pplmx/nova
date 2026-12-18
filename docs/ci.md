@@ -12,7 +12,8 @@
     - doc example, link, member, and CMake-name checks
     - CMake option read checks
     - fuzz corpus integrity check
-- `benchmark.yml` verifies the benchmark harness scripts and quick benchmark path.
+- `benchmark.yml` validates the benchmark harness files, Python syntax, and CMake
+  target wiring on a CPU-only runner; it does not run GPU benchmarks.
 - `docker.yml` builds the container image; `release.yml` handles tagged releases.
 
 ## What Does Not Run in CI
@@ -50,8 +51,11 @@ bash scripts/coverage/generate_coverage.sh build-coverage
 bash scripts/coverage/coverage_summary.sh build-coverage
 ```
 
-Sanitizer builds run tests with the options in `Makefile`; TSan uses `-j2` to keep
-device-reset tests isolated. Coverage uses the gcov-compatible pipeline.
+Sanitizer builds run tests with the options in `Makefile`; both pass the sanitizer
+through `-Xcompiler` to CUDA host code, while device kernels are not instrumented.
+TSan uses `-j2` to keep device-reset tests isolated. Coverage uses the
+gcov-compatible pipeline; both `generate_coverage.sh` and `coverage_summary.sh`
+enforce `NOVA_COVERAGE_MIN` and fail when no line coverage data was captured.
 
 ## Compiler Warnings
 

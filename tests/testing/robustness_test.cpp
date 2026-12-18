@@ -66,6 +66,32 @@ namespace cuda::testing::test {
         EXPECT_FALSE(is_memory_aligned(misaligned));
     }
 
+    TEST_F(BoundaryTest, AlignmentValuesAreValidatedAsPowerOfTwo) {
+        BoundaryConditionTest harness;
+
+        EXPECT_TRUE(harness.test_alignment(32));
+        EXPECT_TRUE(harness.test_alignment(256));
+        EXPECT_TRUE(harness.test_alignment(4096));
+        EXPECT_FALSE(harness.test_alignment(255));
+        EXPECT_FALSE(harness.test_alignment(0));
+    }
+
+    TEST_F(LayerErrorInjectionTest, ScopedInjectionResetsOnlyItsTarget) {
+        auto& injector = LayerAwareErrorInjector::instance();
+        injector.reset_all();
+        injector.inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation, cudaErrorMemoryAllocation);
+
+        {
+            ScopedLayerErrorInjection scope(LayerBoundary::Memory, cuda::production::ErrorTarget::Launch, cudaErrorLaunchFailure);
+            EXPECT_TRUE(injector.should_inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Launch));
+        }
+
+        EXPECT_FALSE(injector.should_inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Launch));
+        EXPECT_TRUE(injector.should_inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation))
+            << "the scoped injector must not clear other targets on the same layer";
+        injector.reset_all();
+    }
+
     TEST_F(BoundaryTest, IsValidBlockSize) {
         EXPECT_TRUE(is_valid_block_size(dim3(256, 1, 1)));
         EXPECT_TRUE(is_valid_block_size(dim3(16, 16, 1)));

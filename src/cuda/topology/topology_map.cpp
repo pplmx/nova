@@ -70,7 +70,11 @@ namespace {
 namespace cuda::topology {
 
     PathType TopologyMap::classify_path(int other_node_id, const std::string& other_hostname) const {
-        if (node_id == other_node_id || hostname == other_hostname) {
+        if (node_id == other_node_id) {
+            return PathType::IntraNode;
+        }
+        // Missing hostnames carry no identity; two empty strings are not the same host.
+        if (!hostname.empty() && !other_hostname.empty() && hostname == other_hostname) {
             return PathType::IntraNode;
         }
         return PathType::InterNode;
@@ -205,7 +209,8 @@ namespace cuda::topology {
         if (*speed < 0) {
             return 0;
         }
-        return static_cast<uint64_t>(*speed);
+        // sysfs reports Mbps; NicInfo::bandwidth_gbps is in Gbps.
+        return static_cast<uint64_t>(*speed) / 1000;
     }
 
     bool TopologyDetector::is_rdma_capable(const std::string& iface) {
@@ -393,9 +398,6 @@ namespace cuda::topology {
     }
 
     CollectiveProfiler::BenchmarkResult CollectiveProfiler::profile_allreduce(const void* send_buf, void* recv_buf, size_t count, cudaStream_t stream) {
-        BenchmarkResult result;
-        result.algorithm = CollectiveAlgorithm::Ring;
-
         // Guard destroys both events on any exit path.
         cudaEvent_t start = nullptr;
         cudaEvent_t stop = nullptr;
@@ -417,20 +419,12 @@ namespace cuda::topology {
 
         CUDA_CHECK(cudaEventRecord(start, stream));
 
-#if NOVA_NCCL_ENABLED && NOVA_MPI_ENABLED
-        NCCL_CHECK(ncclAllReduce(send_buf, recv_buf, count, ncclFloat, ncclSum, NCCL_COMM_NULL, stream));
-#endif
-
-        CUDA_CHECK(cudaEventRecord(stop, stream));
-        CUDA_CHECK(cudaEventSynchronize(stop));
-
-        float ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-
-        result.latency_us = ms * 1000.0;
-        result.bandwidth_gbps = (count * sizeof(float)) / (ms * 1e-3) / 1e9;
-
-        return result;
+        // This API has no communicator handle, so no collective can actually be run.
+        // Never invoke NCCL with NCCL_COMM_NULL or report an empty timing as a benchmark.
+        (void)send_buf;
+        (void)recv_buf;
+        (void)count;
+        throw std::runtime_error("CollectiveProfiler::profile_allreduce: no NCCL communicator is available");
     }
 
     void CollectiveProfiler::generate_report(const std::vector<BenchmarkResult>& results) {
@@ -441,21 +435,30 @@ namespace cuda::topology {
     }
 
     void validate_topology(const TopologyMap& local, const std::vector<TopologyMap>& all_nodes) {
-        (void)local;
+        if (local.hostname.empty()) {
+            throw std::runtime_error("Local topology has an empty hostname");
+        }
         if (all_nodes.empty()) {
             throw std::runtime_error("Empty topology list");
         }
 
         std::set<std::string> hostnames;
+        bool local_found = false;
         for (const auto& node : all_nodes) {
             if (node.hostname.empty()) {
                 throw std::runtime_error("Node with empty hostname in topology");
+            }
+            if (node.hostname == local.hostname) {
+                local_found = true;
             }
             hostnames.insert(node.hostname);
         }
 
         if (hostnames.size() != all_nodes.size()) {
             throw std::runtime_error("Duplicate hostnames in topology");
+        }
+        if (!local_found) {
+            throw std::runtime_error("Local topology hostname is not present in all_nodes");
         }
     }
 

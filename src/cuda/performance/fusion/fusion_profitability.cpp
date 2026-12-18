@@ -51,6 +51,9 @@ namespace cuda::performance::fusion {
     }
 
     FusionRecommendation::FusionRecommendation(const FusionOpportunity& opp, ConfidenceLevel confidence)
+        : FusionRecommendation(opp, confidence, FusionProfitabilityModel {}.profitability_score(opp)) {}
+
+    FusionRecommendation::FusionRecommendation(const FusionOpportunity& opp, ConfidenceLevel confidence, double profitability_score)
         : opportunity_(opp),
           confidence_(confidence) {
         pattern_name_ = opp.pattern().name;
@@ -69,7 +72,7 @@ namespace cuda::performance::fusion {
             latency_saved_us_ = 0;
         }
         speedup_factor_ = speedup;
-        profitability_score_ = speedup;
+        profitability_score_ = profitability_score;
     }
 
     std::string FusionRecommendation::to_json() const {
@@ -113,7 +116,7 @@ namespace cuda::performance::fusion {
             }
 
             ConfidenceLevel conf = determine_confidence(opp);
-            FusionRecommendation rec(opp, conf);
+            FusionRecommendation rec(opp, conf, score);
 
             rec.set_suggestion(generate_suggestion(opp, conf));
             recommendations.push_back(rec);

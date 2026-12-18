@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <sstream>
 #include <iomanip>
@@ -44,29 +45,8 @@ namespace cuda::performance {
     }
 
     void NVBloxMetricsCollector::add_sample(const std::string& name, double value) {
-        uint64_t timestamp = 0;
-        // Local guard releases any created events on every exit, including throws.
-        struct EventPair {
-            cudaEvent_t start = nullptr;
-            cudaEvent_t stop = nullptr;
-            ~EventPair() noexcept {
-                if (start != nullptr) {
-                    cudaEventDestroy(start);
-                }
-                if (stop != nullptr) {
-                    cudaEventDestroy(stop);
-                }
-            }
-        } events;
-
-        if (cudaEventCreate(&events.start) == cudaSuccess && cudaEventCreate(&events.stop) == cudaSuccess) {
-            CUDA_CHECK(cudaEventRecord(events.start));
-            CUDA_CHECK(cudaEventRecord(events.stop));
-            CUDA_CHECK(cudaEventSynchronize(events.stop));
-            float dummy_time_ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&dummy_time_ms, events.start, events.stop));
-            timestamp = static_cast<uint64_t>(dummy_time_ms * 1e6);
-        }
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        const uint64_t timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 
         std::lock_guard<std::mutex> lock(mutex_);
         metric_samples_[name].push_back({value, timestamp});

@@ -85,6 +85,18 @@ namespace cuda::performance::test {
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "the event created before the failure must be destroyed";
     }
 
+    TEST_F(NVBloxMetricsTest, SampleTimestampsAreRealAndMonotonic) {
+        auto& collector = NVBloxMetricsCollector::instance();
+        collector.register_metric("latency", MetricType::Latency);
+        collector.add_sample("latency", 1.0);
+        collector.add_sample("latency", 2.0);
+
+        const auto samples = collector.get_metric_samples("latency");
+        ASSERT_EQ(samples.size(), 2u);
+        EXPECT_GT(samples[0].timestamp_ns, 0u);
+        EXPECT_GE(samples[1].timestamp_ns, samples[0].timestamp_ns);
+    }
+
     TEST_F(NVBloxMetricsTest, RecordKernel) {
         auto& collector = NVBloxMetricsCollector::instance();
 

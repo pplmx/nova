@@ -169,17 +169,19 @@ namespace cuda::testing {
         : context_(TestIsolationContext::create()) {
         context_->reset_singletons();
         context_->reset_cuda_context();
+        previous_ = active_guard();
         active_guard() = this;
     }
 
     ScopedTestIsolation::~ScopedTestIsolation() {
-        // Destructors cannot throw; a failure to synchronise here is recorded by the context and
-        // surfaces through the next check rather than as a terminate().
+        // Destructors cannot throw; a synchronisation failure must not terminate the process.
         if (context_) {
-            context_->synchronize();
+            try {
+                context_->synchronize();
+            } catch (...) {}
         }
         if (active_guard() == this) {
-            active_guard() = nullptr;
+            active_guard() = previous_;
         }
     }
 

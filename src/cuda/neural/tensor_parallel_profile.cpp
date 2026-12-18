@@ -6,10 +6,26 @@
 #include "cuda/neural/tensor_parallel_profile.h"
 
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 
 namespace cuda::neural {
 
+    namespace {
+
+        void require_positive(const char* function, const char* name, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument(std::string("TensorParallelProfiler::") + function + ": " + name + " must be positive, got " + std::to_string(value));
+            }
+        }
+
+    }  // namespace
+
     TensorParallelProfile TensorParallelProfiler::profile(int batch, int seq, int hidden_dim, int tp_degree) {
+        require_positive("profile", "batch", batch);
+        require_positive("profile", "seq", seq);
+        require_positive("profile", "hidden_dim", hidden_dim);
+        require_positive("profile", "tp_degree", tp_degree);
         constexpr size_t BYTES_PER_FLOAT = sizeof(float);
 
         size_t qkv_weight = static_cast<size_t>(hidden_dim) * static_cast<size_t>(hidden_dim) * 3 * BYTES_PER_FLOAT / tp_degree;
@@ -36,6 +52,9 @@ namespace cuda::neural {
     }
 
     int TensorParallelProfiler::recommend_tp_degree(int batch, int seq, int hidden_dim) {
+        require_positive("recommend_tp_degree", "batch", batch);
+        require_positive("recommend_tp_degree", "seq", seq);
+        require_positive("recommend_tp_degree", "hidden_dim", hidden_dim);
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
             // Device count unavailable: conservatively assume a single device.
@@ -61,8 +80,23 @@ namespace cuda::neural {
     }
 
     size_t TensorParallelProfiler::available_memory(int device) {
+        int previous_device = -1;
+        if (cudaGetDevice(&previous_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        struct DeviceGuard {
+            int device;
+            ~DeviceGuard() { (void)cudaSetDevice(device); }
+        } guard {previous_device};
+
+        if (cudaSetDevice(device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
         size_t free_mem = 0, total_mem = 0;
-        if (cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) {
+        if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) {
+            (void)cudaGetLastError();
             return 0;
         }
         return free_mem;
@@ -80,6 +114,7 @@ namespace cuda::neural {
     }
 
     int TensorParallelProfiler::max_tp_for_budget(int hidden_dim, size_t memory_budget_bytes) {
+        require_positive("max_tp_for_budget", "hidden_dim", hidden_dim);
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
             // Device count unavailable: conservatively assume a single device.

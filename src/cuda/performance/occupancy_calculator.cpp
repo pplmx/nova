@@ -21,21 +21,32 @@ namespace cuda::performance {
                 + std::to_string(threads_per_block));
         }
 
-        int threads_per_block_clamped = std::min(threads_per_block, prop.maxThreadsPerBlock);
-        int max_blocks_per_sm = std::min(prop.maxThreadsPerMultiProcessor / threads_per_block_clamped, prop.maxBlocksPerMultiProcessor);
+        const int threads_per_block_clamped = std::min(threads_per_block, prop.maxThreadsPerBlock);
+        if (prop.maxThreadsPerMultiProcessor <= 0) {
+            return 0.0f;
+        }
+        int max_blocks_per_sm = prop.maxThreadsPerMultiProcessor / threads_per_block_clamped;
+        if (prop.maxBlocksPerMultiProcessor > 0) {
+            max_blocks_per_sm = std::min(max_blocks_per_sm, prop.maxBlocksPerMultiProcessor);
+        }
 
+        // Occupancy is bounded by per-SM resources, not per-block limits.
         // A kernel compiled without register pressure reports 0; treat that as "no
         // register limit" rather than dividing by zero.
-        int registers_per_block = registers_per_thread * threads_per_block_clamped;
-        int max_blocks_by_registers = (prop.regsPerBlock > 0 && registers_per_block > 0) ? prop.regsPerBlock / registers_per_block : prop.maxBlocksPerMultiProcessor;
-        max_blocks_per_sm = std::min(max_blocks_per_sm, max_blocks_by_registers);
+        const long long registers_per_block = static_cast<long long>(registers_per_thread) * threads_per_block_clamped;
+        if (prop.regsPerMultiprocessor > 0 && registers_per_block > 0) {
+            const int max_blocks_by_registers = static_cast<int>(prop.regsPerMultiprocessor / registers_per_block);
+            max_blocks_per_sm = std::min(max_blocks_per_sm, max_blocks_by_registers);
+        }
 
-        if (prop.sharedMemPerBlock > 0) {
-            int max_blocks_by_shared = static_cast<int>(prop.sharedMemPerBlock / std::max(shared_mem_bytes, 1));
+        if (prop.sharedMemPerMultiprocessor > 0) {
+            const int shared_per_block = std::max(shared_mem_bytes, 1);
+            const int max_blocks_by_shared = static_cast<int>(prop.sharedMemPerMultiprocessor / shared_per_block);
             max_blocks_per_sm = std::min(max_blocks_per_sm, max_blocks_by_shared);
         }
 
-        int active_threads = max_blocks_per_sm * threads_per_block_clamped;
+        max_blocks_per_sm = std::max(max_blocks_per_sm, 0);
+        const int active_threads = max_blocks_per_sm * threads_per_block_clamped;
         return static_cast<float>(active_threads) / static_cast<float>(prop.maxThreadsPerMultiProcessor);
     }
 

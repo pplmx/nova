@@ -14,6 +14,30 @@
 
 namespace cuda::pipeline {
 
+    namespace {
+
+        /// Restores the caller's device on scope exit, including exceptional exits.
+        class DeviceRestore {
+        public:
+            DeviceRestore()
+                : had_previous_(cudaGetDevice(&previous_) == cudaSuccess) {}
+
+            ~DeviceRestore() {
+                if (had_previous_) {
+                    (void)cudaSetDevice(previous_);
+                }
+            }
+
+            DeviceRestore(const DeviceRestore&) = delete;
+            DeviceRestore& operator=(const DeviceRestore&) = delete;
+
+        private:
+            int previous_ = -1;
+            bool had_previous_ = false;
+        };
+
+    }  // namespace
+
     P2PSendRecv::P2PSendRecv(int src_device, int dst_device)
         : src_device_(src_device),
           dst_device_(dst_device),
@@ -103,48 +127,58 @@ namespace cuda::pipeline {
         if (!peer_access_) {
             throw std::runtime_error("P2PSendRecv::send_async: no peer access between device " + std::to_string(src_device_) + " and " + std::to_string(dst_device_));
         }
-        if (dst_ptr_ == nullptr) {
+        if (!recv_registered_) {
             throw std::runtime_error(
                 "P2PSendRecv::send_async: no destination registered; call "
                 "recv_async() with the destination buffer before sending");
         }
-        // Enforce the receive buffer size recorded by recv_async().
-        if (bytes_ != 0 && bytes > bytes_) {
+        // Enforce the receive buffer size recorded by recv_async(), including zero.
+        if (bytes > bytes_) {
             throw std::runtime_error("P2PSendRecv::send_async: send size " + std::to_string(bytes) + " exceeds the registered receive buffer of " + std::to_string(bytes_)
                                      + " bytes");
         }
-
-        int previous_device = -1;
-        const bool had_previous = cudaGetDevice(&previous_device) == cudaSuccess;
-        CUDA_CHECK(cudaSetDevice(src_device_));
-        CUDA_CHECK(cudaMemcpyPeerAsync(dst_ptr_, dst_device_, data, src_device_, bytes, stream));
-        CUDA_CHECK(cudaEventRecord(send_event_, stream));
-        if (had_previous) {
-            cudaSetDevice(previous_device);
+        if (bytes > 0 && dst_ptr_ == nullptr) {
+            throw std::runtime_error("P2PSendRecv::send_async: registered destination is null");
         }
+
+        DeviceRestore restore;
+        CUDA_CHECK(cudaSetDevice(src_device_));
+        if (bytes > 0) {
+            CUDA_CHECK(cudaMemcpyPeerAsync(dst_ptr_, dst_device_, data, src_device_, bytes, stream));
+        }
+        CUDA_CHECK(cudaEventRecord(send_event_, stream));
+
+        // Chain the destination stream to the source copy so recv_event_ completes
+        // only after the peer copy issued by this send has completed.
+        CUDA_CHECK(cudaSetDevice(dst_device_));
+        CUDA_CHECK(cudaStreamWaitEvent(recv_stream_, send_event_, 0));
+        CUDA_CHECK(cudaEventRecord(recv_event_, recv_stream_));
     }
 
     void P2PSendRecv::recv_async(void* data, size_t bytes, cudaStream_t stream) {
         if (!peer_access_) {
             throw std::runtime_error("P2PSendRecv::recv_async: no peer access between device " + std::to_string(src_device_) + " and " + std::to_string(dst_device_));
         }
+        if (data == nullptr && bytes > 0) {
+            throw std::runtime_error("P2PSendRecv::recv_async: null destination with non-zero size");
+        }
+
+        DeviceRestore restore;
+        CUDA_CHECK(cudaSetDevice(dst_device_));
+        CUDA_CHECK(cudaEventRecord(recv_event_, stream));
 
         dst_ptr_ = data;
         bytes_ = bytes;
-
-        int previous_device = -1;
-        const bool had_previous = cudaGetDevice(&previous_device) == cudaSuccess;
-        CUDA_CHECK(cudaSetDevice(dst_device_));
-        CUDA_CHECK(cudaEventRecord(recv_event_, stream));
-        if (had_previous) {
-            cudaSetDevice(previous_device);
-        }
+        recv_stream_ = stream;
+        recv_registered_ = true;
     }
 
     void P2PSendRecv::wait_send() {
         if (!peer_access_) {
             return;
         }
+        DeviceRestore restore;
+        CUDA_CHECK(cudaSetDevice(src_device_));
         CUDA_CHECK(cudaEventSynchronize(send_event_));
     }
 
@@ -152,6 +186,8 @@ namespace cuda::pipeline {
         if (!peer_access_) {
             return;
         }
+        DeviceRestore restore;
+        CUDA_CHECK(cudaSetDevice(dst_device_));
         CUDA_CHECK(cudaEventSynchronize(recv_event_));
     }
 

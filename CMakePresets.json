@@ -1,8 +1,8 @@
 {
   "version": 10,
   "cmakeMinimumRequired": {
-    "major": 3,
-    "minor": 28,
+    "major": 4,
+    "minor": 0,
     "patch": 0
   },
   "configurePresets": [
@@ -16,7 +16,7 @@
     {
       "name": "dev",
       "displayName": "Development",
-      "description": "Debug build with ccache and verbose output",
+      "description": "Debug build with ccache",
       "binaryDir": "${sourceDir}/build",
       "inherits": ["base"],
       "cacheVariables": {
@@ -34,8 +34,7 @@
       "binaryDir": "${sourceDir}/build-release",
       "inherits": ["base"],
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "NOVA_ENABLE_UNITY_BUILD": "ON"
+        "CMAKE_BUILD_TYPE": "Release"
       }
     },
     {
@@ -47,9 +46,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "NOVA_ENABLE_NCCL": "OFF",
-        "NOVA_ENABLE_MPI": "OFF",
-        "NOVA_ENABLE_UNITY_BUILD": "ON",
-        "CMAKE_UNITY_BUILD": "ON"
+        "NOVA_ENABLE_MPI": "OFF"
       }
     }
   ],

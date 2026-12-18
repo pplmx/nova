@@ -113,7 +113,18 @@ namespace cuda::distributed {
         auto& mesh = cuda::mesh::DeviceMesh::instance();
         mesh.initialize();
 
-        // Single-GPU fallback; the caller's stream is honored.
+#if NOVA_NCCL_ENABLED
+        if (mesh.device_count() > 1) {
+            const cuda::nccl::NcclResult result = matmul_multi_gpu(A, B, C, m, n, k, options);
+            if (!result.ok()) {
+                throw cuda::nccl::NcclException(result.error_message.c_str(), result.code, "DistributedMatmul::matmul_async", __FILE__, __LINE__);
+            }
+            return;
+        }
+#endif
+
+        // Local GEMM when there is one device or NCCL is not compiled in;
+        // the caller's stream is honored.
         matmul_single_gpu(A, B, C, m, n, k, options, stream);
     }
 
@@ -205,7 +216,7 @@ namespace cuda::distributed {
             neural_opts.beta = options.beta;
             neural_opts.trans_a = CUBLAS_OP_N;
             neural_opts.trans_b = CUBLAS_OP_N;
-            CUBLAS_CHECK(cublasSetStream(neural_opts.handle, stream));
+            neural_opts.stream = stream;
             cuda::neural::matmul(A + static_cast<size_t>(start_row) * k, B, local.data(), local_m, n, k, neural_opts);
 
             cuda::nccl::NcclAllGather gather(ctx);

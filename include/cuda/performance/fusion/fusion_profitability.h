@@ -40,6 +40,7 @@ namespace cuda::performance::fusion {
     public:
         FusionRecommendation() = default;
         explicit FusionRecommendation(const FusionOpportunity& opp, ConfidenceLevel confidence);
+        FusionRecommendation(const FusionOpportunity& opp, ConfidenceLevel confidence, double profitability_score);
 
         [[nodiscard]] const FusionOpportunity& opportunity() const { return opportunity_; }
         [[nodiscard]] ConfidenceLevel confidence() const { return confidence_; }

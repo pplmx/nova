@@ -36,6 +36,7 @@ namespace cuda::testing {
 
     private:
         std::unique_ptr<TestIsolationContext> context_;
+        ScopedTestIsolation* previous_ {nullptr};
     };
 
     void reset_all_cuda_state();

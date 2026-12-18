@@ -76,6 +76,7 @@ namespace cuda::multinode {
         void* global_comm_ = nullptr;
         void* local_comm_ = nullptr;
 #endif
+        bool owns_global_comm_ = false;
 
         cudaStream_t global_stream_ = nullptr;
         cudaStream_t local_stream_ = nullptr;

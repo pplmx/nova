@@ -149,4 +149,25 @@ namespace cuda::distributed::test {
         EXPECT_EQ(gathered_v.size(), local_v.size());
     }
 
+    TEST_F(SequenceParallelTest, MultiGpuOperationsRequireACommunicator) {
+        SequenceParallelConfig config {.num_model_parallel_gpus = 2, .sequence_parallel_size = 2, .reduce_scatter_output = true, .rank = 0, .world_size = 2, .comm = nullptr};
+
+        SequenceParallelAttention sp_attn(config);
+        memory::Buffer<float> local_k(8), local_v(8), gathered_k(16), gathered_v(16);
+        memory::Buffer<float> local_out(8), full_out(16), data(8);
+
+        EXPECT_THROW(sp_attn.gather_kv(gathered_k, gathered_v, local_k, local_v, *stream_), std::invalid_argument);
+        EXPECT_THROW(sp_attn.scatter_output(local_out, full_out, *stream_), std::invalid_argument);
+        EXPECT_THROW(sp_attn.all_reduce_sequence(data, *stream_), std::invalid_argument);
+    }
+
+    TEST_F(SequenceParallelTest, MultiGpuRingRequiresACommunicator) {
+        SequenceParallelConfig config {.num_model_parallel_gpus = 2, .sequence_parallel_size = 2, .rank = 0, .world_size = 2, .comm = nullptr, .hidden_dim = 8};
+
+        RingSequenceParallelism ring_attn(config);
+        memory::Buffer<float> query(8), key(8), value(8), output(8);
+
+        EXPECT_THROW(ring_attn.ring_attention(query, key, value, output, *stream_), std::invalid_argument);
+    }
+
 }  // namespace cuda::distributed::test

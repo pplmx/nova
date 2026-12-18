@@ -51,7 +51,7 @@ target_compile_options(memory_pool_fuzz PRIVATE -fsanitize=fuzzer)
 target_link_options(memory_pool_fuzz PRIVATE -fsanitize=fuzzer)
 
 add_custom_target(fuzz_memory_pool
-    COMMAND memory_pool_fuzz $<TARGET_FILE:memory_pool_fuzz> ${CMAKE_SOURCE_DIR}/tests/fuzz/corpus/memory_pool -max_total_time=60
+    COMMAND $<TARGET_FILE:memory_pool_fuzz> ${CMAKE_SOURCE_DIR}/tests/fuzz/corpus/memory_pool -max_total_time=60
     DEPENDS memory_pool_fuzz
     COMMENT "Running memory pool fuzzing tests"
     VERBATIM
@@ -73,7 +73,7 @@ target_compile_options(algorithm_fuzz PRIVATE -fsanitize=fuzzer)
 target_link_options(algorithm_fuzz PRIVATE -fsanitize=fuzzer)
 
 add_custom_target(fuzz_algorithms
-    COMMAND algorithm_fuzz $<TARGET_FILE:algorithm_fuzz> ${CMAKE_SOURCE_DIR}/tests/fuzz/corpus/algorithm -max_total_time=60
+    COMMAND $<TARGET_FILE:algorithm_fuzz> ${CMAKE_SOURCE_DIR}/tests/fuzz/corpus/algorithm -max_total_time=60
     DEPENDS algorithm_fuzz
     COMMENT "Running algorithm fuzzing tests"
     VERBATIM
@@ -95,7 +95,7 @@ target_compile_options(matmul_fuzz PRIVATE -fsanitize=fuzzer)
 target_link_options(matmul_fuzz PRIVATE -fsanitize=fuzzer)
 
 add_custom_target(fuzz_matmul
-    COMMAND matmul_fuzz $<TARGET_FILE:matmul_fuzz> ${CMAKE_SOURCE_DIR}/tests/fuzz/corpus/matmul -max_total_time=60
+    COMMAND $<TARGET_FILE:matmul_fuzz> ${CMAKE_SOURCE_DIR}/tests/fuzz/corpus/matmul -max_total_time=60
     DEPENDS matmul_fuzz
     COMMENT "Running matmul fuzzing tests"
     VERBATIM

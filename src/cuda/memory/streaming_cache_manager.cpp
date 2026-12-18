@@ -21,6 +21,9 @@ namespace cuda::memory {
             if (config.eviction_policy != 0 && config.eviction_policy != 1) {
                 throw std::invalid_argument(std::string(fn) + ": eviction_policy must be 0 (LRU) or 1 (importance-weighted), got " + std::to_string(config.eviction_policy));
             }
+            if (config.eviction_batch_size < 1) {
+                throw std::invalid_argument(std::string(fn) + ": eviction_batch_size must be at least 1, got " + std::to_string(config.eviction_batch_size));
+            }
         }
 
     }  // namespace
@@ -54,6 +57,9 @@ namespace cuda::memory {
     // Importance-weighted eviction frees lowest-importance sequences; falls back to LRU.
     void StreamingCacheManager::evict_importance_weighted(int num_blocks) {
         validate_block_count(num_blocks, "StreamingCacheManager::evict_importance_weighted");
+        if (num_blocks == 0) {
+            return;
+        }
 
         if (!config_.enable_async_eviction || config_.eviction_policy != 1) {
             allocator_->evict(num_blocks);
@@ -78,15 +84,30 @@ namespace cuda::memory {
         });
 
         const int free_blocks_before = allocator_->get_num_free_blocks();
-        for (const auto& candidate : candidates) {
-            if (allocator_->get_num_free_blocks() - free_blocks_before >= num_blocks) {
-                return;
+        const auto freed_so_far = [&]() { return allocator_->get_num_free_blocks() - free_blocks_before; };
+        const int batch = std::max(1, config_.eviction_batch_size);
+
+        // Evict in batches from the lowest-importance sequences first, stopping at the deficit.
+        while (freed_so_far() < num_blocks && !candidates.empty()) {
+            bool progressed = false;
+            for (const auto& candidate : candidates) {
+                const int remaining = num_blocks - freed_so_far();
+                if (remaining <= 0) {
+                    break;
+                }
+                const int want = std::min(remaining, batch);
+                const int freed = allocator_->evict_sequence_blocks(candidate.sequence_id, want);
+                if (freed > 0) {
+                    progressed = true;
+                }
             }
-            allocator_->free(candidate.sequence_id);
+            if (!progressed) {
+                break;
+            }
         }
 
         // Let the allocator's LRU free any remaining shortfall.
-        const int freed = allocator_->get_num_free_blocks() - free_blocks_before;
+        const int freed = freed_so_far();
         if (freed < num_blocks) {
             allocator_->evict(num_blocks - freed);
         }

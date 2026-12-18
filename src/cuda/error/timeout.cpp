@@ -7,14 +7,18 @@
 
 namespace nova::error {
 
-    timeout_manager::timeout_manager() = default;
+    timeout_manager::timeout_manager() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        start_watchdog_locked();
+    }
 
     timeout_manager::~timeout_manager() {
+        std::vector<std::jthread> threads_to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            watchdog_running_ = false;
+            stop_watchdog_locked(threads_to_join);
         }
-        watchdog_threads_.clear();
+        threads_to_join.clear();
     }
 
     timeout_manager& timeout_manager::instance() {
@@ -42,6 +46,10 @@ namespace nova::error {
 
         operations_.emplace(id, std::move(ctx));
 
+        if (watchdog_enabled_ && watchdog_threads_.empty()) {
+            start_watchdog_locked();
+        }
+
         return id;
     }
 
@@ -55,7 +63,8 @@ namespace nova::error {
     }
 
     void timeout_manager::cancel_operation(operation_id id) {
-        // Invoke the callback outside mutex_: user code may re-enter the manager.
+        // Cancellation releases the slot immediately; is_cancelled() reports true for
+        // both a cancelled entry and an untracked id.
         timeout_callback callback;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -64,6 +73,7 @@ namespace nova::error {
                 return;
             }
             it->second.cancelled = true;
+            operations_.erase(it);
             callback = callback_;
         }
         if (callback) {
@@ -125,13 +135,16 @@ namespace nova::error {
             default_timeout_ = config.default_timeout;
             max_concurrent_ = config.max_concurrent_operations;
             watchdog_interval_ms_ = config.watchdog_interval.count();
+            watchdog_enabled_ = config.watchdog_enabled;
 
-            if (config.watchdog_enabled && watchdog_threads_.empty()) {
-                watchdog_running_ = true;
-                watchdog_threads_.emplace_back([this]() { watchdog_loop(); });
-            } else if (!config.watchdog_enabled) {
-                watchdog_running_ = false;
-                threads_to_join.swap(watchdog_threads_);
+            if (config.watchdog_enabled) {
+                if (watchdog_threads_.empty()) {
+                    start_watchdog_locked();
+                } else {
+                    wake_watchdog();
+                }
+            } else {
+                stop_watchdog_locked(threads_to_join);
             }
         }
         threads_to_join.clear();
@@ -141,6 +154,8 @@ namespace nova::error {
         std::lock_guard<std::mutex> lock(mutex_);
         timeout_config config;
         config.default_timeout = default_timeout_;
+        config.watchdog_interval = std::chrono::milliseconds {watchdog_interval_ms_.load()};
+        config.watchdog_enabled = watchdog_enabled_;
         config.max_concurrent_operations = max_concurrent_;
         return config;
     }
@@ -151,24 +166,53 @@ namespace nova::error {
     }
 
     void timeout_manager::reset() {
+        std::vector<std::jthread> threads_to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            watchdog_running_ = false;
+            stop_watchdog_locked(threads_to_join);
             operations_.clear();
             callback_ = nullptr;
+            const timeout_config defaults;
+            default_timeout_ = defaults.default_timeout;
+            watchdog_interval_ms_ = defaults.watchdog_interval.count();
+            max_concurrent_ = defaults.max_concurrent_operations;
+            watchdog_enabled_ = defaults.watchdog_enabled;
         }
-        // Join watchdog threads so any running thread observes watchdog_running_ == false and exits.
-        watchdog_threads_.clear();
+        // Join watchdog threads after releasing mutex_ so check_timeouts() can finish.
+        threads_to_join.clear();
+    }
+
+    void timeout_manager::start_watchdog_locked() {
+        watchdog_running_.store(true);
+        watchdog_threads_.emplace_back([this]() { watchdog_loop(); });
+    }
+
+    void timeout_manager::stop_watchdog_locked(std::vector<std::jthread>& threads_to_join) {
+        {
+            std::lock_guard<std::mutex> wait_lock(watchdog_wait_mutex_);
+            watchdog_running_.store(false);
+        }
+        watchdog_wait_cv_.notify_all();
+        threads_to_join.swap(watchdog_threads_);
+    }
+
+    void timeout_manager::wake_watchdog() {
+        { std::lock_guard<std::mutex> wait_lock(watchdog_wait_mutex_); }
+        watchdog_wait_cv_.notify_all();
     }
 
     void timeout_manager::watchdog_loop() {
-        while (watchdog_running_) {
+        while (watchdog_running_.load()) {
             check_timeouts();
             auto interval = std::chrono::milliseconds(watchdog_interval_ms_.load());
             if (interval.count() <= 0) {
                 interval = std::chrono::milliseconds {1};
             }
-            std::this_thread::sleep_for(interval);
+            std::unique_lock<std::mutex> wait_lock(watchdog_wait_mutex_);
+            if (!watchdog_running_.load()) {
+                break;
+            }
+            watchdog_wait_cv_.wait_for(wait_lock, interval);
         }
     }
 

@@ -195,6 +195,16 @@ TEST_F(MemoryPressureTest, SetLimit) {
     EXPECT_EQ(pressure.remaining(), 1536u);
 }
 
+TEST_F(MemoryPressureTest, LoweringTheLimitBelowUsageDoesNotUnderflow) {
+    cuda::production::MemoryPressureTest pressure(1024);
+    ASSERT_TRUE(pressure.allocate(512));
+
+    pressure.set_limit(128);
+    EXPECT_EQ(pressure.remaining(), 0u);
+    EXPECT_FALSE(pressure.allocate(1)) << "usage above the new limit must refuse further allocations";
+    EXPECT_FALSE(pressure.allocate(0));
+}
+
 class StressTest : public ::testing::Test {
 protected:
     void SetUp() override { reset(); }

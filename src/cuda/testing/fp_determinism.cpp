@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 #include <cmath>
+#include <cstdint>
 
 namespace cuda::testing {
 
@@ -78,6 +79,21 @@ namespace cuda::testing {
             return result;
         }
 
+        if ((reinterpret_cast<uintptr_t>(data) % alignof(double)) != 0) {
+            result.deterministic = false;
+            result.verified = false;
+            return result;
+        }
+
+        const size_t available = size / sizeof(double);
+        const size_t samples = std::min(iterations, available);
+        result.iteration_count = samples;
+        if (samples < 2) {
+            result.deterministic = false;
+            result.verified = false;
+            return result;
+        }
+
         result.verified = true;
 
         const double* values = static_cast<const double*>(data);
@@ -85,14 +101,14 @@ namespace cuda::testing {
         double max_diff = 0.0;
         double sum_diff = 0.0;
 
-        for (size_t i = 1; i < iterations; ++i) {
+        for (size_t i = 1; i < samples; ++i) {
             double diff = std::fabs(values[i] - values[0]);
             max_diff = std::max(max_diff, diff);
             sum_diff += diff;
         }
 
         result.max_difference = max_diff;
-        result.mean_difference = sum_diff / static_cast<double>(iterations - 1);
+        result.mean_difference = sum_diff / static_cast<double>(samples - 1);
         result.deterministic = (max_diff == 0.0);
 
         return result;

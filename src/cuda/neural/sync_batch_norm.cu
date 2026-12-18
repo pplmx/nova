@@ -546,10 +546,23 @@ namespace cuda::neural {
                                           float momentum,
                                           cudaStream_t stream) {
         SyncBatchNorm bn(num_features, eps, momentum);
-        CUDA_CHECK(cudaMemcpy(bn.mutable_gamma(), gamma, num_features * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(bn.mutable_beta(), beta, num_features * sizeof(float), cudaMemcpyHostToDevice));
+        if (batch_size <= 0 || spatial_size <= 0) {
+            throw ::std::invalid_argument("sync_batch_norm_forward_training: batch_size and spatial_size must be positive, got batch_size=" + ::std::to_string(batch_size)
+                                          + " spatial_size=" + ::std::to_string(spatial_size));
+        }
+        (void)checked_element_count("sync_batch_norm_forward_training", batch_size, num_features, spatial_size);
+        const size_t state_bytes = static_cast<size_t>(num_features) * sizeof(float);
+        CUDA_CHECK(cudaMemcpyAsync(bn.mutable_gamma(), gamma, state_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(bn.mutable_beta(), beta, state_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(bn.mutable_running_mean(), running_mean, state_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(bn.mutable_running_var(), running_var, state_bytes, cudaMemcpyDeviceToDevice, stream));
 
         bn.forward_training(input, output, batch_size, spatial_size, stream);
+
+        CUDA_CHECK(cudaMemcpyAsync(saved_mean, bn.mutable_saved_mean(), state_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(saved_var, bn.mutable_saved_var(), state_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(running_mean, bn.mutable_running_mean(), state_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(running_var, bn.mutable_running_var(), state_bytes, cudaMemcpyDeviceToDevice, stream));
     }
 
     void sync_batch_norm_forward_inference(const float* input,

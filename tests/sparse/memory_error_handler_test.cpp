@@ -14,8 +14,20 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace nova::memory::test {
+
+    namespace {
+        bool has_cuda_device() {
+            int count = 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            return count > 0;
+        }
+    }  // namespace
 
     // ------------------------------------------------------- CudaErrorDetector --
 
@@ -471,6 +483,63 @@ namespace nova::memory::test {
         EXPECT_THROW(monitor.set_check_interval(std::chrono::milliseconds {0}), std::invalid_argument) << "a zero interval busy-polls the device";
         EXPECT_THROW(monitor.set_check_interval(std::chrono::milliseconds {-5}), std::invalid_argument);
         EXPECT_NO_THROW(monitor.set_check_interval(std::chrono::milliseconds {250}));
+    }
+
+    TEST(DeviceHealthMonitorTest, ConcurrentStartAndStopAreSafe) {
+        auto& monitor = DeviceHealthMonitor::instance();
+        monitor.stop_monitoring();
+        monitor.set_check_interval(std::chrono::milliseconds {1});
+
+        std::vector<std::thread> workers;
+        for (int i = 0; i < 4; ++i) {
+            workers.emplace_back([&monitor] {
+                for (int iter = 0; iter < 5; ++iter) {
+                    monitor.start_monitoring();
+                    std::this_thread::sleep_for(std::chrono::milliseconds {1});
+                    monitor.stop_monitoring();
+                }
+            });
+        }
+        for (auto& worker : workers) {
+            worker.join();
+        }
+        EXPECT_NO_THROW(monitor.stop_monitoring());
+        monitor.set_check_interval(std::chrono::milliseconds {5000});
+    }
+
+    TEST(DeviceHealthMonitorTest, StopFromHealthCallbackDoesNotJoinItself) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+        auto& monitor = DeviceHealthMonitor::instance();
+        monitor.stop_monitoring();
+        monitor.set_check_interval(std::chrono::milliseconds {1});
+
+        std::atomic<bool> callback_ran {false};
+        monitor.set_health_callback([&](const DeviceHealthMonitor::DeviceHealth&) {
+            if (!callback_ran.exchange(true)) {
+                monitor.stop_monitoring();
+            }
+        });
+        monitor.start_monitoring();
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+        while (!callback_ran.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {5});
+        }
+        EXPECT_TRUE(callback_ran.load());
+        EXPECT_NO_THROW(monitor.stop_monitoring());
+        monitor.set_health_callback(nullptr);
+        monitor.set_check_interval(std::chrono::milliseconds {5000});
+    }
+
+    TEST(MemoryErrorHandlerTest, TelemetryUptimeStartsFreshAfterReset) {
+        auto& handler = MemoryErrorHandler::instance();
+        handler.reset_telemetry();
+        const auto telemetry = handler.get_telemetry();
+
+        EXPECT_GE(telemetry.uptime.count(), 0);
+        EXPECT_LT(telemetry.uptime.count(), 5) << "reset_telemetry() must reset the uptime start time";
     }
 
 }  // namespace nova::memory::test

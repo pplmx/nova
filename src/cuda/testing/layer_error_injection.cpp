@@ -89,6 +89,14 @@ namespace cuda::testing {
         }
     }
 
+    void LayerAwareErrorInjector::reset_target_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target) {
+        size_t idx = static_cast<size_t>(layer);
+        if (idx < kLayerCount) {
+            // Clear only this target's configuration, leaving other targets on the layer intact.
+            injectors_[idx].inject_random(target, cudaSuccess, 0.0);
+        }
+    }
+
     void LayerAwareErrorInjector::reset_all() {
         for (auto& injector : injectors_) {
             injector.reset();
@@ -131,10 +139,13 @@ namespace cuda::testing {
         : layer_(layer),
           target_(target) {
         LayerAwareErrorInjector::instance().inject_once_at_layer(layer, target, error);
+        armed_ = true;
     }
 
     ScopedLayerErrorInjection::~ScopedLayerErrorInjection() {
-        LayerAwareErrorInjector::instance().reset_layer(layer_);
+        if (armed_) {
+            LayerAwareErrorInjector::instance().reset_target_at_layer(layer_, target_);
+        }
     }
 
 }  // namespace cuda::testing

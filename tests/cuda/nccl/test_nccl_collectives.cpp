@@ -7,6 +7,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <type_traits>
 #include <vector>
 #include <thread>
 #include <mutex>
@@ -27,6 +28,9 @@
 
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
+
+static_assert(!std::is_move_constructible_v<cuda::nccl::NcclGroupHandle>, "NcclGroupHandle queues lambdas capturing this and must not be movable");
+static_assert(!std::is_move_assignable_v<cuda::nccl::NcclGroupHandle>, "NcclGroupHandle must not be move-assignable");
 
 #if NOVA_NCCL_ENABLED
 
@@ -245,6 +249,25 @@ namespace cuda::nccl {
         }
         EXPECT_TRUE(context_->has_nccl());
         EXPECT_FALSE(context_->broken());
+    }
+
+    TEST_F(NcclCollectivesTest, ContextHonorsTimeoutConfig) {
+        context_->destroy();
+        cuda::nccl::NcclContextConfig config;
+        config.timeout_ms = 1234;
+
+        ASSERT_NO_THROW(context_->initialize(config));
+        EXPECT_EQ(context_->timeout_ms(), 1234);
+        EXPECT_FALSE(context_->debug_enabled());
+    }
+
+    TEST_F(NcclCollectivesTest, ContextRejectsNonPositiveTimeout) {
+        context_->destroy();
+        cuda::nccl::NcclContextConfig config;
+        config.timeout_ms = 0;
+
+        EXPECT_THROW(context_->initialize(config), std::invalid_argument);
+        EXPECT_FALSE(context_->initialized());
     }
 
     // Type conversion tests

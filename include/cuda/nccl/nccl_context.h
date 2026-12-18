@@ -130,10 +130,10 @@ namespace cuda::nccl {
         /** Specific device IDs to include (empty = all available) */
         std::vector<int> device_ids;
 
-        /** Enable NCCL debug output */
+        /** Print NCCL context initialization diagnostics to stderr */
         bool debug = false;
 
-        /** Timeout for NCCL operations in milliseconds */
+        /** Timeout in milliseconds for async collective error polling; must be positive */
         int timeout_ms = 30000;
     };
 
@@ -151,7 +151,8 @@ namespace cuda::nccl {
      * @code
      * NcclContext ctx;
      * ctx.initialize();
-     * NcclContext::NcclResult result = ctx.get_comm(0);
+     * ncclComm_t comm = ctx.get_comm(0);
+     * cudaStream_t stream = ctx.get_stream(0);
      * @endcode
      *
      * @example Singleton (simple cases):
@@ -264,6 +265,16 @@ namespace cuda::nccl {
         }
 
         /**
+         * @brief Configured async collective error-poll timeout in milliseconds.
+         */
+        [[nodiscard]] int timeout_ms() const noexcept { return timeout_ms_.load(std::memory_order_relaxed); }
+
+        /**
+         * @brief Whether initialization diagnostics were requested.
+         */
+        [[nodiscard]] bool debug_enabled() const noexcept { return debug_.load(std::memory_order_relaxed); }
+
+        /**
          * @brief Get device count
          * @return Number of devices in NCCL group
          */
@@ -334,6 +345,8 @@ namespace cuda::nccl {
         std::vector<int> device_ids_;
         bool initialized_ = false;
         std::atomic<bool> broken_ {false};
+        std::atomic<int> timeout_ms_ {30000};
+        std::atomic<bool> debug_ {false};
         mutable std::mutex init_mutex_;
     };
 

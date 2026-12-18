@@ -16,7 +16,7 @@ namespace cuda::nccl {
     NcclGroupHandle::NcclGroupHandle(NcclContext& ctx, cudaStream_t stream)
         : ctx_(ctx),
           stream_(stream) {
-#ifndef NOVA_NCCL_ENABLED
+#if !NOVA_NCCL_ENABLED
         return;
 #else
         // No ncclGroupStart() here: execute_internal() opens and closes the
@@ -37,7 +37,13 @@ namespace cuda::nccl {
 
     void NcclGroupHandle::add_all_reduce(const void* send_data, void* recv_data, size_t count, ncclDataType_t dtype, ncclRedOp_t op) {
         operations_.push_back([this, send_data, recv_data, count, dtype, op]() -> NcclResult {
-#ifndef NOVA_NCCL_ENABLED
+#if !NOVA_NCCL_ENABLED
+            (void)this;
+            (void)send_data;
+            (void)recv_data;
+            (void)count;
+            (void)dtype;
+            (void)op;
             return NcclResult {.code = ncclInternalError, .error_message = "NCCL not enabled"};
 #else
             if (!ctx_.has_nccl()) {
@@ -49,14 +55,20 @@ namespace cuda::nccl {
             } catch (const std::exception& e) {
                 return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
             }
-            return safe_nccl_call([&]() { return ncclAllReduce(send_data, recv_data, count, dtype, op, comm, stream_); }, comm, 30000, &ctx_);
+            return safe_nccl_call([&]() { return ncclAllReduce(send_data, recv_data, count, dtype, op, comm, stream_); }, comm, ctx_.timeout_ms(), &ctx_);
 #endif
         });
     }
 
     void NcclGroupHandle::add_broadcast(const void* send_data, void* recv_data, size_t count, ncclDataType_t dtype, int root) {
         operations_.push_back([this, send_data, recv_data, count, dtype, root]() -> NcclResult {
-#ifndef NOVA_NCCL_ENABLED
+#if !NOVA_NCCL_ENABLED
+            (void)this;
+            (void)send_data;
+            (void)recv_data;
+            (void)count;
+            (void)dtype;
+            (void)root;
             return NcclResult {.code = ncclInternalError, .error_message = "NCCL not enabled"};
 #else
             if (!ctx_.has_nccl()) {
@@ -68,14 +80,19 @@ namespace cuda::nccl {
             } catch (const std::exception& e) {
                 return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
             }
-            return safe_nccl_call([&]() { return ncclBroadcast(send_data, recv_data, count, dtype, root, comm, stream_); }, comm, 30000, &ctx_);
+            return safe_nccl_call([&]() { return ncclBroadcast(send_data, recv_data, count, dtype, root, comm, stream_); }, comm, ctx_.timeout_ms(), &ctx_);
 #endif
         });
     }
 
     void NcclGroupHandle::add_all_gather(const void* send_data, void* recv_data, size_t send_count, ncclDataType_t dtype) {
         operations_.push_back([this, send_data, recv_data, send_count, dtype]() -> NcclResult {
-#ifndef NOVA_NCCL_ENABLED
+#if !NOVA_NCCL_ENABLED
+            (void)this;
+            (void)send_data;
+            (void)recv_data;
+            (void)send_count;
+            (void)dtype;
             return NcclResult {.code = ncclInternalError, .error_message = "NCCL not enabled"};
 #else
             if (!ctx_.has_nccl()) {
@@ -87,14 +104,20 @@ namespace cuda::nccl {
             } catch (const std::exception& e) {
                 return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
             }
-            return safe_nccl_call([&]() { return ncclAllGather(send_data, recv_data, send_count, dtype, comm, stream_); }, comm, 30000, &ctx_);
+            return safe_nccl_call([&]() { return ncclAllGather(send_data, recv_data, send_count, dtype, comm, stream_); }, comm, ctx_.timeout_ms(), &ctx_);
 #endif
         });
     }
 
     void NcclGroupHandle::add_reduce_scatter(const void* send_data, void* recv_data, size_t recv_count, ncclDataType_t dtype, ncclRedOp_t op) {
         operations_.push_back([this, send_data, recv_data, recv_count, dtype, op]() -> NcclResult {
-#ifndef NOVA_NCCL_ENABLED
+#if !NOVA_NCCL_ENABLED
+            (void)this;
+            (void)send_data;
+            (void)recv_data;
+            (void)recv_count;
+            (void)dtype;
+            (void)op;
             return NcclResult {.code = ncclInternalError, .error_message = "NCCL not enabled"};
 #else
             if (!ctx_.has_nccl()) {
@@ -106,7 +129,7 @@ namespace cuda::nccl {
             } catch (const std::exception& e) {
                 return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
             }
-            return safe_nccl_call([&]() { return ncclReduceScatter(send_data, recv_data, recv_count, dtype, op, comm, stream_); }, comm, 30000, &ctx_);
+            return safe_nccl_call([&]() { return ncclReduceScatter(send_data, recv_data, recv_count, dtype, op, comm, stream_); }, comm, ctx_.timeout_ms(), &ctx_);
 #endif
         });
     }
@@ -121,7 +144,7 @@ namespace cuda::nccl {
             return NcclResult {.code = ncclInternalError, .error_message = "Already executed"};
         }
 
-#ifndef NOVA_NCCL_ENABLED
+#if !NOVA_NCCL_ENABLED
         executed_ = true;
         if (operations_.empty()) {
             return NcclResult {.code = ncclSuccess};

@@ -1,7 +1,44 @@
 #include "cuda/production/priority_stream.h"
 #include "cuda/device/error.h"
 
+#include <algorithm>
+#include <utility>
+
 namespace cuda::production {
+
+    namespace {
+
+        struct StreamPriorityRange {
+            int highest;  // numerically smallest
+            int lowest;   // numerically largest
+        };
+
+        StreamPriorityRange query_stream_priority_range() {
+            int least_priority = PriorityStreamPool::MAX_PRIORITY;
+            int greatest_priority = PriorityStreamPool::MIN_PRIORITY;
+            if (cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return {PriorityStreamPool::MIN_PRIORITY, PriorityStreamPool::MAX_PRIORITY};
+            }
+            if (greatest_priority > least_priority) {
+                std::swap(greatest_priority, least_priority);
+            }
+            return {greatest_priority, least_priority};
+        }
+
+        int cuda_priority_for(StreamPriority priority, const StreamPriorityRange& range) {
+            switch (priority) {
+                case StreamPriority::High:
+                    return range.highest;
+                case StreamPriority::Low:
+                    return range.lowest;
+                case StreamPriority::Normal:
+                default:
+                    return std::clamp(0, range.highest, range.lowest);
+            }
+        }
+
+    }  // namespace
 
     PriorityStreamPool::PriorityStreamPool(size_t pool_size)
         : pool_size_(pool_size) {
@@ -14,21 +51,11 @@ namespace cuda::production {
         std::vector<PriorityStream> streams;
         streams.reserve(count);
 
+        const StreamPriorityRange range = query_stream_priority_range();
+        const int cuda_priority = cuda_priority_for(priority, range);
+
         for (size_t i = 0; i < count; ++i) {
             cudaStream_t stream = nullptr;
-            int cuda_priority = 0;
-
-            switch (priority) {
-                case StreamPriority::Low:
-                    cuda_priority = MIN_PRIORITY;
-                    break;
-                case StreamPriority::Normal:
-                    cuda_priority = 0;
-                    break;
-                case StreamPriority::High:
-                    cuda_priority = MAX_PRIORITY;
-                    break;
-            }
 
             cudaError_t err = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, cuda_priority);
             if (err == cudaSuccess && stream != nullptr) {
@@ -51,7 +78,7 @@ namespace cuda::production {
         }
 
         cudaStream_t new_stream = nullptr;
-        int cuda_priority = (priority == StreamPriority::Low) ? MIN_PRIORITY : (priority == StreamPriority::High) ? MAX_PRIORITY : 0;
+        const int cuda_priority = cuda_priority_for(priority, query_stream_priority_range());
 
         CUDA_CHECK(cudaStreamCreateWithPriority(&new_stream, cudaStreamNonBlocking, cuda_priority));
 

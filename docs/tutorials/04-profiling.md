@@ -9,7 +9,7 @@ cmake -G Ninja -B build
 cmake --build build
 
 ./build/bin/nova_benchmarks
-./build/bin/nova_benchmarks --benchmark_filter=Memory
+./build/bin/nova_benchmarks --benchmark_filter='BM_.*Memory.*'
 ./build/bin/nova_benchmarks --benchmark_format=csv > results.csv
 ```
 
@@ -28,7 +28,7 @@ CMake defines `NOVA_NVTX_ENABLED=1` for `nova_benchmarks` when `nvtx3/nvtx3.hpp`
 is found; otherwise benchmarks build without NVTX annotations.
 
 ```sh
-ncu --set full ./build/bin/nova_benchmarks --benchmark_filter=Reduce
+ncu --set full ./build/bin/nova_benchmarks --benchmark_filter='.*Reduce.*'
 ```
 
 ## Performance Metrics

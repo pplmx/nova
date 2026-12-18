@@ -271,18 +271,19 @@ add_test(NAME property.stream.reset
 
 # Combined property test target
 add_custom_target(property_all
-    COMMAND property_mathematical
-    COMMAND property_algorithmic
-    COMMAND property_numerical
+    COMMAND $<TARGET_FILE:property_mathematical>
+    COMMAND $<TARGET_FILE:property_algorithmic>
+    COMMAND $<TARGET_FILE:property_numerical>
     DEPENDS property_mathematical property_algorithmic property_numerical
     COMMENT "Running all property-based tests"
 )
 
 # Run property tests with seed for reproducibility
+set(SEED "12345" CACHE STRING "Seed for run_property_tests")
 add_custom_target(run_property_tests
-    COMMAND property_mathematical $<TARGET_FILE:property_mathematical> ${SEED}
-    COMMAND property_algorithmic $<TARGET_FILE:property_algorithmic> ${SEED}
-    COMMAND property_numerical $<TARGET_FILE:property_numerical> ${SEED}
+    COMMAND $<TARGET_FILE:property_mathematical> ${SEED}
+    COMMAND $<TARGET_FILE:property_algorithmic> ${SEED}
+    COMMAND $<TARGET_FILE:property_numerical> ${SEED}
     DEPENDS property_mathematical property_algorithmic property_numerical
     COMMENT "Running property tests with seed ${SEED}"
 )

@@ -12,6 +12,7 @@
 #include "cuda/testing/test_isolation.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 
@@ -46,9 +47,15 @@ namespace cuda::nccl {
           communicators_(std::move(other.communicators_)),
           streams_(std::move(other.streams_)),
           device_ids_(std::move(other.device_ids_)),
-          initialized_(other.initialized_) {
+          initialized_(other.initialized_),
+          broken_(other.broken_.load(std::memory_order_acquire)),
+          timeout_ms_(other.timeout_ms_.load(std::memory_order_relaxed)),
+          debug_(other.debug_.load(std::memory_order_relaxed)) {
         other.initialized_ = false;
         other.device_count_ = 0;
+        other.broken_.store(false, std::memory_order_release);
+        other.timeout_ms_.store(30000, std::memory_order_relaxed);
+        other.debug_.store(false, std::memory_order_relaxed);
     }
 
     NcclContext& NcclContext::operator=(NcclContext&& other) noexcept {
@@ -59,8 +66,14 @@ namespace cuda::nccl {
             streams_ = std::move(other.streams_);
             device_ids_ = std::move(other.device_ids_);
             initialized_ = other.initialized_;
+            broken_.store(other.broken_.load(std::memory_order_acquire), std::memory_order_release);
+            timeout_ms_.store(other.timeout_ms_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            debug_.store(other.debug_.load(std::memory_order_relaxed), std::memory_order_relaxed);
             other.initialized_ = false;
             other.device_count_ = 0;
+            other.broken_.store(false, std::memory_order_release);
+            other.timeout_ms_.store(30000, std::memory_order_relaxed);
+            other.debug_.store(false, std::memory_order_relaxed);
         }
         return *this;
     }
@@ -91,18 +104,32 @@ namespace cuda::nccl {
         if (initialized_) {
             return;  // Idempotent
         }
-
-        // Use provided device IDs or detect from mesh.
-        if (!config.device_ids.empty()) {
-            device_ids_ = config.device_ids;
-            device_count_ = static_cast<int>(device_ids_.size());
-        } else {
-            initialize_from_mesh();
+        if (config.timeout_ms <= 0) {
+            throw std::invalid_argument("NcclContextConfig::timeout_ms must be positive");
         }
 
-        create_streams_and_comms();
+        timeout_ms_.store(config.timeout_ms, std::memory_order_relaxed);
+        debug_.store(config.debug, std::memory_order_relaxed);
+
+        try {
+            // Use provided device IDs or detect from mesh.
+            if (!config.device_ids.empty()) {
+                device_ids_ = config.device_ids;
+                device_count_ = static_cast<int>(device_ids_.size());
+            } else {
+                initialize_from_mesh();
+            }
+
+            create_streams_and_comms();
+        } catch (...) {
+            cleanup();
+            throw;
+        }
 
         initialized_ = true;
+        if (debug_.load(std::memory_order_relaxed)) {
+            std::fprintf(stderr, "NcclContext: initialized %d device(s), timeout_ms=%d\n", device_count_, timeout_ms_.load(std::memory_order_relaxed));
+        }
     }
 
     void NcclContext::initialize_from_mesh() {
@@ -163,41 +190,16 @@ namespace cuda::nccl {
         }
 
         if (first_error) {
-            // Clean up partially created resources so initialize() can be retried.
-            for (auto& comm : communicators_) {
-                if (comm != nullptr) {
-                    ncclCommDestroy(comm);
-                }
-            }
-            for (auto& s : streams_) {
-                if (s != nullptr && s != cudaStreamDefault) {
-                    cudaStreamDestroy(s);
-                }
-            }
-            communicators_.clear();
-            streams_.clear();
+            // Cleanup happens in initialize()'s unwind path.
             std::rethrow_exception(first_error);
         }
 #else
         // Without NCCL, create per-device streams so callers can use get_stream();
         // communicators_ stays nullptr and NCCL paths are guarded out.
-        //
-        // Release partially created streams if a cudaStreamCreate fails.
-        try {
-            for (int i = 0; i < device_count_; ++i) {
-                int device = device_ids_[i];
-                CUDA_CHECK(cudaSetDevice(device));
-                CUDA_CHECK(cudaStreamCreate(&streams_[i]));
-            }
-        } catch (...) {
-            for (auto& s : streams_) {
-                if (s != nullptr && s != cudaStreamDefault) {
-                    cudaStreamDestroy(s);
-                    s = nullptr;
-                }
-            }
-            streams_.clear();
-            throw;
+        for (int i = 0; i < device_count_; ++i) {
+            int device = device_ids_[i];
+            CUDA_CHECK(cudaSetDevice(device));
+            CUDA_CHECK(cudaStreamCreate(&streams_[i]));
         }
 #endif
     }
@@ -341,27 +343,19 @@ namespace cuda::nccl {
 #endif
     }
 
-    void NcclContext::destroy() {
-        std::lock_guard<std::mutex> lock(init_mutex_);
-
-        if (!initialized_) {
-            return;
-        }
-
-        // Destroy streams
+    void NcclContext::cleanup() {
         for (auto& stream : streams_) {
-            if (stream != cudaStreamDefault && stream != nullptr) {
-                cudaStreamDestroy(stream);
+            if (stream != nullptr && stream != cudaStreamDefault) {
+                (void)cudaStreamDestroy(stream);
             }
         }
         streams_.clear();
 
 #if NOVA_NCCL_ENABLED
-        // Destroy NCCL communicators (aborted ones were nulled by the error layer
-        // via mark_comm_aborted, so this only touches live comms).
+        // Aborted communicators were nulled by the error layer via mark_comm_aborted.
         for (auto& comm : communicators_) {
             if (comm != nullptr) {
-                ncclCommDestroy(comm);
+                (void)ncclCommDestroy(comm);
             }
         }
 #endif
@@ -369,8 +363,19 @@ namespace cuda::nccl {
         communicators_.clear();
         device_count_ = 0;
         device_ids_.clear();
-        broken_.store(false, std::memory_order_release);
         initialized_ = false;
+        broken_.store(false, std::memory_order_release);
+        timeout_ms_.store(30000, std::memory_order_relaxed);
+        debug_.store(false, std::memory_order_relaxed);
+    }
+
+    void NcclContext::destroy() {
+        std::lock_guard<std::mutex> lock(init_mutex_);
+
+        if (!initialized_) {
+            return;
+        }
+        cleanup();
     }
 
 }  // namespace cuda::nccl

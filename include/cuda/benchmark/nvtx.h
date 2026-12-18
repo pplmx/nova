@@ -42,12 +42,15 @@ namespace cuda::benchmark::nvtx {
     template <typename Domain = BenchmarkDomain>
     class ScopedRange {
     public:
-        explicit ScopedRange(const char* name) { nvtx3::mark(name); }
+        explicit ScopedRange(const char* name)
+            : name_(name),
+              range_(name) {}
 
-        void set_payload(int64_t payload) { nvtx3::mark(name_, nvtx3::payload {payload}); }
+        void set_payload(int64_t payload) { nvtx3::mark_in<Domain>(name_, nvtx3::payload {payload}); }
 
     private:
         const char* name_;
+        nvtx3::scoped_range_in<Domain> range_;
     };
 
     template <typename Domain = BenchmarkDomain>
@@ -61,17 +64,22 @@ namespace cuda::benchmark::nvtx {
     }
 
     inline void push_range(const char* name, uint32_t color = 0xFF88CC) {
-        nvtx3::scoped_range range {name};
         (void)color;
+        (void)nvtxRangePushA(name);
     }
 
-    inline void pop_range() {}
+    inline void pop_range() {
+        (void)nvtxRangePop();
+    }
 
 }  // namespace cuda::benchmark::nvtx
 
-#define NOVA_NVTX_SCOPED_RANGE(name) cuda::benchmark::nvtx::ScopedRange<> _nova_nvtx_range_(name)
+#define NOVA_NVTX_CONCAT_IMPL(a, b) a##b
+#define NOVA_NVTX_CONCAT(a, b) NOVA_NVTX_CONCAT_IMPL(a, b)
 
-#define NOVA_NVTX_SCOPED_RANGE_DOMAIN(domain, name) cuda::benchmark::nvtx::ScopedRange<cuda::benchmark::nvtx::domain> _nova_nvtx_range_(name)
+#define NOVA_NVTX_SCOPED_RANGE(name) cuda::benchmark::nvtx::ScopedRange<> NOVA_NVTX_CONCAT(_nova_nvtx_range_, __LINE__)(name)
+
+#define NOVA_NVTX_SCOPED_RANGE_DOMAIN(domain, name) cuda::benchmark::nvtx::ScopedRange<cuda::benchmark::nvtx::domain> NOVA_NVTX_CONCAT(_nova_nvtx_range_, __LINE__)(name)
 
 #define NOVA_NVTX_MARK(name) cuda::benchmark::nvtx::mark(name)
 
@@ -110,13 +118,20 @@ namespace cuda::benchmark::nvtx {
 
 }  // namespace cuda::benchmark::nvtx
 
+#ifndef NOVA_NVTX_CONCAT_IMPL
+#define NOVA_NVTX_CONCAT_IMPL(a, b) a##b
+#endif
+#ifndef NOVA_NVTX_CONCAT
+#define NOVA_NVTX_CONCAT(a, b) NOVA_NVTX_CONCAT_IMPL(a, b)
+#endif
+
 #define NOVA_NVTX_SCOPED_RANGE(name) \
     if (false)                       \
-    cuda::benchmark::nvtx::ScopedRange<> _nova_nvtx_range_(name)
+    cuda::benchmark::nvtx::ScopedRange<> NOVA_NVTX_CONCAT(_nova_nvtx_range_, __LINE__)(name)
 
 #define NOVA_NVTX_SCOPED_RANGE_DOMAIN(domain, name) \
     if (false)                                      \
-    cuda::benchmark::nvtx::ScopedRange<cuda::benchmark::nvtx::domain> _nova_nvtx_range_(name)
+    cuda::benchmark::nvtx::ScopedRange<cuda::benchmark::nvtx::domain> NOVA_NVTX_CONCAT(_nova_nvtx_range_, __LINE__)(name)
 
 #define NOVA_NVTX_MARK(name) \
     do {                     \

@@ -50,7 +50,9 @@ namespace cuda::distributed {
         /// Distributed matrix multiply (synchronous). A/B/C are device pointers.
         static void matmul(const float* A, const float* B, float* C, int m, int n, int k, DistributedMatmulOptions options = {});
 
-        /// Render row-split matmul on @p stream.
+        /// Multi-GPU when more than one device is visible in an NCCL build (row-split via
+        /// matmul_multi_gpu, throwing cuda::nccl::NcclException on failure). Local GEMM on
+        /// @p stream for single-device or non-NCCL builds.
         static void matmul_async(const float* A, const float* B, float* C, int m, int n, int k, cudaStream_t stream, DistributedMatmulOptions options = {});
 
         /// Local GEMM on the current device, submitted on @p stream (nullptr = the null stream).

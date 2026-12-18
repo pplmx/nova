@@ -124,6 +124,33 @@ namespace cuda::performance::dashboard::test {
         EXPECT_EQ(events[1].tid, 2);
     }
 
+    TEST_F(FlameGraphGeneratorTest, ParserSupportsChromeTraceWrapperObjects) {
+        NVTraceParser parser;
+        const std::string json = R"({
+            "displayTimeUnit": "ns",
+            "traceEvents": [
+                {"name": "kernel_a", "cat": "gpu", "ph": "X", "ts": 10, "dur": 100, "pid": 1, "tid": 2},
+                {"name": "kernel_b", "cat": "gpu", "ph": "X", "ts": 20, "dur": 200, "pid": 1, "tid": 3}
+            ]
+        })";
+
+        const auto events = parser.parse_json(json);
+        ASSERT_EQ(events.size(), 2u);
+        EXPECT_EQ(events[0].name, "kernel_a");
+        EXPECT_EQ(events[0].dur, 100u);
+        EXPECT_EQ(events[1].name, "kernel_b");
+        EXPECT_EQ(events[1].tid, 3);
+    }
+
+    TEST_F(FlameGraphGeneratorTest, ParserDecodesJsonStringEscapes) {
+        NVTraceParser parser;
+        const std::string json = R"([{"name": "a\"b\\c\nA\u0042", "cat": "gpu", "ph": "X", "ts": 1, "dur": 2}])";
+
+        const auto events = parser.parse_json(json);
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events[0].name, std::string("a\"b\\c\nAB"));
+    }
+
     TEST_F(FlameGraphGeneratorTest, ParserReportsNothingForAMissingFile) {
         NVTraceParser parser;
         EXPECT_TRUE(parser.parse_file("/tmp/nova-no-such-trace-file.json").empty());
@@ -150,6 +177,45 @@ namespace cuda::performance::dashboard::test {
     TEST_F(DashboardExporterTest, Clear) {
         exporter.clear();
         EXPECT_TRUE(exporter.is_empty());
+    }
+
+    TEST_F(DashboardExporterTest, ConfigFlagsControlExportedSections) {
+        DashboardConfig config;
+        config.include_roofline = false;
+        config.include_fusion = false;
+        config.include_bandwidth = false;
+        config.include_kernel_metrics = false;
+        DashboardExporter filtered(config);
+
+        bandwidth::RooflineModel model;
+        model.add_point("kernel", 1024, 64, 1000);
+        filtered.add_roofline_data(model);
+        filtered.add_kernel_count(42);
+
+        const auto data = filtered.get_data();
+        EXPECT_EQ(data.roofline.point_count, 0u);
+        EXPECT_EQ(data.kernels.kernel_count, 0u);
+
+        const std::string json = filtered.to_json();
+        EXPECT_NE(json.find("header"), std::string::npos);
+        EXPECT_EQ(json.find("\"roofline\""), std::string::npos);
+        EXPECT_EQ(json.find("\"fusion\""), std::string::npos);
+        EXPECT_EQ(json.find("\"bandwidth\""), std::string::npos);
+        EXPECT_EQ(json.find("\"kernels\""), std::string::npos);
+
+        const std::string csv = filtered.to_csv();
+        EXPECT_EQ(csv.find("roofline"), std::string::npos);
+        EXPECT_EQ(csv.find("bandwidth"), std::string::npos);
+    }
+
+    TEST_F(DashboardExporterTest, SerializeHonorsTheConfiguredFormat) {
+        DashboardConfig config;
+        config.output_format = "csv";
+        exporter.set_config(config);
+        EXPECT_EQ(exporter.serialize(), exporter.to_csv());
+        config.output_format = "json";
+        exporter.set_config(config);
+        EXPECT_EQ(exporter.serialize(), exporter.to_json());
     }
 
     class FlameGraphTest : public ::testing::Test {

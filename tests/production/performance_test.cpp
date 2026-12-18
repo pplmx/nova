@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "cuda/production/l2_persistence.h"
 #include "cuda/production/priority_stream.h"
 
@@ -31,6 +33,31 @@ TEST_F(L2PersistenceTest, SetPersistenceSize) {
     manager.set_persistence_size(max_size / 2);
     EXPECT_TRUE(manager.is_active());
     EXPECT_GT(manager.persistence_size(), 0u);
+}
+
+TEST_F(L2PersistenceTest, SetPersistenceSizeProgramsTheDeviceLimitAndRestoresIt) {
+    cuda::production::L2PersistenceManager manager;
+
+    size_t original_limit = 0;
+    ASSERT_EQ(cudaDeviceGetLimit(&original_limit, cudaLimitPersistingL2CacheSize), cudaSuccess);
+
+    const auto max_size = manager.max_persistence_size();
+    if (max_size == 0) {
+        GTEST_SKIP() << "persisting L2 cache is not supported on this device";
+    }
+
+    manager.set_persistence_size(max_size / 2);
+    ASSERT_TRUE(manager.is_active());
+    ASSERT_GT(manager.persistence_size(), 0u);
+
+    size_t applied_limit = 0;
+    ASSERT_EQ(cudaDeviceGetLimit(&applied_limit, cudaLimitPersistingL2CacheSize), cudaSuccess);
+    EXPECT_EQ(applied_limit, manager.persistence_size());
+
+    manager.restore_defaults();
+    size_t restored_limit = 0;
+    ASSERT_EQ(cudaDeviceGetLimit(&restored_limit, cudaLimitPersistingL2CacheSize), cudaSuccess);
+    EXPECT_EQ(restored_limit, original_limit);
 }
 
 TEST_F(L2PersistenceTest, RestoreDefaults) {

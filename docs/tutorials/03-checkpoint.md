@@ -34,22 +34,33 @@ if (!manager.load_latest_checkpoint(loaded_params, loaded_optimizer_states)) {
 }
 ```
 
-`save_checkpoint()` is synchronous. `FileStorageBackend` writes atomically via
-rename and stores tensor blobs uncompressed; checksum/integrity validation happens on
-load. `trigger_emergency_checkpoint()` forces a save from another point in the loop.
+`save_checkpoint()` is synchronous and stores each step under `ckpt_<step>/` in the
+backend's base path. `FileStorageBackend` writes each file atomically via rename and
+stores tensor blobs uncompressed; checksum validation happens on load.
+`trigger_emergency_checkpoint()` saves an emergency checkpoint only when automatic
+error checkpointing is enabled (the default).
+
+`load_latest_checkpoint()` uses the latest checkpoint saved through this manager
+instance. To resume in a fresh process, scan `available_checkpoints()` and call
+`load_checkpoint("ckpt_<step>", model_params, optimizer_states)` for the chosen step.
 
 ## Training Loop Hook
 
 ```cpp
+manager.save_checkpoint(step, model_params, optimizer_states);
 manager.on_step_complete(step);
 ```
 
-`on_step_complete()` saves when the configured step interval is reached.
+`on_step_complete()` saves when the configured step interval is reached, but it (and
+`trigger_emergency_checkpoint()`) calls `save_checkpoint()` with empty state maps.
+Call `save_checkpoint()` with the current maps when the checkpoint must contain model
+and optimizer state.
 
 ## Troubleshooting
 
-- Verify the checkpoint directory exists and is writable.
+- `FileStorageBackend` creates its base path, but the parent directory must be writable.
 - Use `FileStorageBackend` with a persistent path; keep previous checkpoints as backup.
+- Use `set_max_checkpoints_to_keep()` to control how many old `ckpt_*` directories remain.
 
 ## Next Steps
 

@@ -89,6 +89,7 @@ namespace cuda::memory {
         };
 
         void initialize_pools();
+        void clear_noexcept() noexcept;
         /// Queries one device, restoring the calling thread's device afterwards.
         DeviceMemory query_device_memory(int device_id) const;
     };

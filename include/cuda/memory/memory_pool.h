@@ -116,7 +116,6 @@ namespace cuda::memory {
         bool throw_on_failure_ = true;
 
         Block* allocate_block();
-        void free_block(Block& block);
         Block* find_block_for_size(size_t bytes);
     };
 

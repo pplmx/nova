@@ -110,6 +110,19 @@ namespace cuda::memory_opt::test {
 
         EXPECT_EQ(defragmenter.get_total_fragmentation(), 0u) << "the address of the first block is not free space";
         EXPECT_EQ(defragmenter.get_largest_free_block(), 0u);
+        EXPECT_EQ(defragmenter.get_fragment_count(), 0);
+    }
+
+    TEST_F(MemoryOptimizerTest, FragmentCountHandlesNonZeroStartUnsortedAndOverlappingBlocks) {
+        std::vector<char> slab(4000);
+        MemoryDefragmenter defragmenter(0);
+
+        defragmenter.register_allocation(slab.data() + 2000, 1000);
+        defragmenter.register_allocation(slab.data(), 1000);
+        defragmenter.register_allocation(slab.data() + 500, 200);
+
+        EXPECT_EQ(defragmenter.get_fragment_count(), 1);
+        EXPECT_EQ(defragmenter.get_total_fragmentation(), 1000u);
     }
 
     TEST_F(MemoryOptimizerTest, CheckpointCompressorStats) {
@@ -448,7 +461,7 @@ namespace cuda::memory_opt::test {
 
         // Enough registrations to force blocks_ to reallocate several times while the reader walks it.
         for (size_t i = 0; i < 2000; ++i) {
-            defragmenter.register_allocation(slab.data() + (i * 8) % (slab.size() - 8), 8);
+            defragmenter.register_allocation(slab.data() + (i * 32) % (slab.size() - 32), 8);
         }
         stop = true;
         reader.join();

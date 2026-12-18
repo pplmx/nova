@@ -92,6 +92,11 @@ namespace nova::checkpoint {
         void set_full_checkpoint_interval(int steps);
         void set_auto_checkpoint_on_error(bool enabled);
 
+        /// Supplies the model and optimizer tensors for scheduled/emergency checkpoints.
+        /// Returning empty maps is refused rather than persisting an empty checkpoint.
+        using StateProvider = std::function<void(std::map<std::string, std::vector<float>>&, std::map<std::string, std::vector<float>>&)>;
+        void set_state_provider(StateProvider provider);
+
         void save_checkpoint(int step, const std::map<std::string, std::vector<float>>& model_params, const std::map<std::string, std::vector<float>>& optimizer_states);
 
         bool load_checkpoint(const std::string& path, std::map<std::string, std::vector<float>>& model_params, std::map<std::string, std::vector<float>>& optimizer_states);
@@ -114,6 +119,10 @@ namespace nova::checkpoint {
         ~CheckpointManager() = default;
         CheckpointManager(const CheckpointManager&) = delete;
         CheckpointManager& operator=(const CheckpointManager&) = delete;
+
+        /// Fills model/optimizer from the registered provider or the latest persisted
+        /// checkpoint. Returns false when no non-empty state is available.
+        bool collect_state_for_checkpoint(std::map<std::string, std::vector<float>>& model_params, std::map<std::string, std::vector<float>>& optimizer_states);
 
         struct Impl;
         std::unique_ptr<Impl> impl_;

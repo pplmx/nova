@@ -723,4 +723,43 @@ namespace cuda::memory::test {
         EXPECT_FLOAT_EQ(read_token(1, 11), 27.0f) << "the last token of the prompt";
     }
 
+    TEST_F(KVCacheAllocatorTest, PrefillChunkOnNewSequenceUsesOffsetBlock) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+
+        const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
+        const int total_tokens = 36;
+        memory::Buffer<float> prompt(static_cast<size_t>(total_tokens) * elements_per_token);
+        std::vector<float> values(prompt.size());
+        for (int t = 0; t < total_tokens; ++t) {
+            for (int e = 0; e < elements_per_token; ++e) {
+                values[static_cast<size_t>(t) * elements_per_token + e] = static_cast<float>(t);
+            }
+        }
+        prompt.copy_from(values.data(), values.size());
+
+        KVCacheAllocator::ChunkedPrefill chunk;
+        chunk.embedding = std::move(prompt);
+        chunk.offset = 20;
+        chunk.length = 16;
+
+        stream::Stream stream;
+        allocator->prefill_chunk(1, chunk, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+
+        const auto blocks = allocator->get_blocks(1);
+        ASSERT_EQ(blocks.size(), 3u);
+
+        auto read_token = [&](size_t block_index, int token_in_block) {
+            std::vector<float> token(static_cast<size_t>(elements_per_token));
+            const float* base = static_cast<const float*>(blocks[block_index]->data) + static_cast<size_t>(token_in_block) * elements_per_token;
+            CUDA_CHECK(cudaMemcpy(token.data(), base, token.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            return token[0];
+        };
+
+        EXPECT_FLOAT_EQ(read_token(1, 4), 20.0f) << "offset 20 starts at slot 4 of block 1";
+        EXPECT_FLOAT_EQ(read_token(1, 15), 31.0f);
+        EXPECT_FLOAT_EQ(read_token(2, 0), 32.0f) << "the chunk spills into block 2";
+        EXPECT_FLOAT_EQ(read_token(2, 3), 35.0f);
+    }
+
 }  // namespace cuda::memory::test

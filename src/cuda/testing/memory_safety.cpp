@@ -29,6 +29,12 @@ namespace cuda::testing {
         cudaError_t err = cudaPointerGetAttributes(&attrs, ptr);
 
         if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            error_count_++;
+            return false;
+        }
+
+        if (attrs.type != cudaMemoryTypeDevice && attrs.type != cudaMemoryTypeManaged) {
             error_count_++;
             return false;
         }
@@ -42,6 +48,8 @@ namespace cuda::testing {
         }
 
         if (!is_memory_aligned(ptr)) {
+            validation_count_++;
+            error_count_++;
             return false;
         }
 
@@ -65,6 +73,7 @@ namespace cuda::testing {
         // region as unsafe rather than crashing.
         std::vector<uint8_t> host_buf(size);
         if (cudaMemcpy(host_buf.data(), ptr, size, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
             error_count_++;
             return false;
         }
@@ -144,7 +153,9 @@ namespace cuda::testing {
             std::vector<uint8_t> poison(size_, POISON_BYTE);
             // Best effort: a destructor cannot report a failure, and poisoning a block that has
             // already been released is not worth terminating the process over.
-            (void)cudaMemcpy(const_cast<void*>(ptr_), poison.data(), size_, cudaMemcpyHostToDevice);
+            if (cudaMemcpy(const_cast<void*>(ptr_), poison.data(), size_, cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
         }
     }
 

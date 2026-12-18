@@ -28,9 +28,9 @@
 
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -128,7 +128,10 @@ namespace cuda::mesh {
          * @brief Get the number of CUDA devices
          * @return Device count
          */
-        int device_count() const { return device_count_; }
+        int device_count() const {
+            ensure_initialized();
+            return device_count_;
+        }
 
         /**
          * @brief Get information about all devices in the mesh
@@ -149,7 +152,10 @@ namespace cuda::mesh {
          * @brief Get the cached peer capability map
          * @return Reference to the PeerCapabilityMap
          */
-        const PeerCapabilityMap& peer_capabilities() const { return peer_capabilities_; }
+        const PeerCapabilityMap& peer_capabilities() const {
+            ensure_initialized();
+            return peer_capabilities_;
+        }
 
         /**
          * @brief Initialize the device mesh (lazy initialization)
@@ -169,9 +175,11 @@ namespace cuda::mesh {
         DeviceMesh();
         ~DeviceMesh() = default;
 
+        void ensure_initialized() const;
+
         int device_count_ = 0;
         PeerCapabilityMap peer_capabilities_;
-        std::atomic<bool> initialized_ {false};
+        mutable std::once_flag init_flag_;
     };
 
     /**

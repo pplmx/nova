@@ -60,7 +60,7 @@ namespace cuda::memory_opt {
         size_t decompress(const void* input, size_t input_size, void* output, size_t output_capacity);
 
         float get_average_compression_ratio() const;
-        size_t get_total_original_bytes() const { return total_original_bytes_; }
+        size_t get_total_original_bytes() const;
 
     private:
         CheckpointCompressor();

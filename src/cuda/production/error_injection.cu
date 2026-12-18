@@ -145,10 +145,11 @@ namespace cuda::production {
 
     bool MemoryPressureTest::allocate(size_t bytes) const {
         // Check and reserve atomically so concurrent callers cannot over-commit.
+        const size_t limit = limit_bytes_.load(std::memory_order_acquire);
         size_t current = used_bytes_.load(std::memory_order_relaxed);
         for (;;) {
-            // Overflow-safe: `current + bytes` could wrap.
-            if (bytes > limit_bytes_ - current) {
+            // A lowered limit can be below current usage; refuse rather than underflowing.
+            if (current > limit || bytes > limit - current) {
                 return false;
             }
             if (used_bytes_.compare_exchange_weak(current, current + bytes, std::memory_order_acq_rel, std::memory_order_relaxed)) {
@@ -159,18 +160,22 @@ namespace cuda::production {
     }
 
     size_t MemoryPressureTest::remaining() const {
-        size_t current = used_bytes_.load(std::memory_order_relaxed);
-        // Same overflow guard as allocate().
-        return (current >= limit_bytes_) ? 0 : (limit_bytes_ - current);
+        const size_t limit = limit_bytes_.load(std::memory_order_acquire);
+        const size_t current = used_bytes_.load(std::memory_order_relaxed);
+        // Same guard as allocate() for a limit that was lowered under current usage.
+        return (current >= limit) ? 0 : (limit - current);
     }
 
     bool MemoryPressureTest::is_under_pressure() const {
-        size_t current = used_bytes_.load(std::memory_order_relaxed);
-        return current >= (limit_bytes_ * 9) / 10;
+        const size_t limit = limit_bytes_.load(std::memory_order_acquire);
+        const size_t current = used_bytes_.load(std::memory_order_relaxed);
+        // Compute floor(limit * 9 / 10) without overflowing.
+        const size_t threshold = (limit / 10) * 9 + ((limit % 10) * 9) / 10;
+        return current >= threshold;
     }
 
     void MemoryPressureTest::set_limit(size_t bytes) {
-        limit_bytes_ = bytes;
+        limit_bytes_.store(bytes, std::memory_order_release);
     }
 
     void MemoryPressureTest::release() {

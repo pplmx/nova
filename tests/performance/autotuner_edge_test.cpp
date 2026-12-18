@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <thread>
 #include <fstream>
 #include <string>
 #include <cuda/performance/autotuner.h>
@@ -203,6 +205,38 @@ namespace cuda::performance::test {
             }
             std::filesystem::remove(path);
         }
+    }
+
+    TEST_F(AutotunerEdgeCaseTest, MaxTimeBudgetStopsTheSearch) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "no CUDA device";
+        }
+        (void)cudaGetLastError();
+
+        AutotuneConfig config;
+        config.block_sizes = {64, 128, 256, 512};
+        config.grid_sizes = {1};
+        config.warmup_iterations = 0;
+        config.measure_iterations = 10;
+        config.max_time_ms = 2.0f;
+        config.config_path = "/tmp/nova_autotuner_maxtime.json";
+
+        int calls = 0;
+        AutotuneResult result;
+        {
+            Autotuner tuner(config);
+            result = tuner.tune([&](int, int) {
+                ++calls;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            });
+        }
+        std::filesystem::remove(config.config_path);
+
+        EXPECT_LT(calls, 4 * 10) << "the max_time_ms budget must stop evaluating remaining configurations";
+        EXPECT_TRUE(std::isfinite(result.best_time_ms));
+        EXPECT_GT(result.best_time_ms, 0.0f);
     }
 
     // Registry cache parsing must also tolerate damaged fields.

@@ -91,7 +91,7 @@ namespace cuda::production {
         void release();
 
     private:
-        size_t limit_bytes_;
+        std::atomic<size_t> limit_bytes_ {0};
         mutable std::atomic<size_t> used_bytes_ {0};
     };
 

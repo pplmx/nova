@@ -28,9 +28,11 @@ namespace cuda::pipeline {
      * @example
      * @code
      * P2PSendRecv p2p(0, 1);
-     * p2p.send_async(data, size, stream);
-     * // On destination GPU:
-     * p2p.recv_async(buffer, size, stream);
+     * // On destination GPU: register the destination buffer first.
+     * p2p.recv_async(buffer, size, dst_stream);
+     * // On source GPU: copy into the registered destination.
+     * p2p.send_async(data, size, src_stream);
+     * p2p.wait_recv();
      * @endcode
      */
     class P2PSendRecv {
@@ -52,25 +54,25 @@ namespace cuda::pipeline {
          * @brief Send data asynchronously to peer GPU
          * @param data Source data pointer
          * @param bytes Size in bytes
-         * @param stream CUDA stream
+         * @param stream CUDA stream on @p src_device
          */
         void send_async(const void* data, size_t bytes, cudaStream_t stream);
 
         /**
-         * @brief Receive data asynchronously from peer GPU
+         * @brief Register the destination buffer for a subsequent send_async()
          * @param data Destination data pointer
-         * @param bytes Size in bytes
-         * @param stream CUDA stream
+         * @param bytes Size in bytes (may be zero)
+         * @param stream CUDA stream on @p dst_device
          */
         void recv_async(void* data, size_t bytes, cudaStream_t stream);
 
         /**
-         * @brief Wait for send to complete
+         * @brief Wait for the last send_async() copy to complete
          */
         void wait_send();
 
         /**
-         * @brief Wait for receive to complete
+         * @brief Wait for the registered receive to be filled by the peer copy
          */
         void wait_recv();
 
@@ -96,6 +98,8 @@ namespace cuda::pipeline {
         bool peer_access_;
         void* dst_ptr_ = nullptr;
         size_t bytes_ = 0;
+        cudaStream_t recv_stream_ = nullptr;
+        bool recv_registered_ = false;
         cudaEvent_t send_event_ = nullptr;
         cudaEvent_t recv_event_ = nullptr;
     };

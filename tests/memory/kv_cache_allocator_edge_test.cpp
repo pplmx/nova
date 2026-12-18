@@ -243,8 +243,34 @@ namespace cuda::memory::test {
         allocator->evict(50);
 
         auto stats_after = allocator->get_stats();
-        EXPECT_GT(stats_after.free_blocks, stats_before.free_blocks);
-        EXPECT_GE(stats_after.evictions, 0);
+        EXPECT_EQ(stats_after.free_blocks, stats_before.free_blocks + 50);
+        EXPECT_EQ(stats_after.evictions, 50);
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, EvictFreesTheRequestedDeficitEvenWhenFreeBlocksExist) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+
+        for (int i = 0; i < 10; ++i) {
+            allocator->allocate(i, 16);
+        }
+        const int free_before = allocator->get_num_free_blocks();
+
+        allocator->evict(3);
+
+        EXPECT_EQ(allocator->get_num_free_blocks(), free_before + 3);
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, EvictHandlesLargeSequenceIds) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+        const int64_t large_id = (int64_t {1} << 40) + 5;
+
+        allocator->allocate(large_id, 16);
+        allocator->allocate(2, 16);
+
+        allocator->evict(1);
+
+        EXPECT_TRUE(allocator->get_blocks(large_id).empty());
+        EXPECT_EQ(allocator->get_blocks(2).size(), 1u);
     }
 
     TEST_F(KVCacheAllocatorEdgeTest, FreeNonExistentSequence) {
@@ -338,6 +364,39 @@ namespace cuda::memory::test {
 
         auto match = allocator->find_prefix_match(data.data(), 32);
         EXPECT_FALSE(match.has_value());
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, ReusedBlockInvalidatesPrefixEntry) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+        const int prefix_tokens = 16;
+
+        allocator->allocate(1, prefix_tokens);
+        std::vector<float> data(prefix_tokens * config_.num_heads * config_.head_dim, 0.5f);
+        allocator->update_prefix_cache(1, data.data(), prefix_tokens);
+        ASSERT_TRUE(allocator->find_prefix_match(data.data(), prefix_tokens).has_value());
+
+        allocator->free(1);
+        allocator->allocate(2, prefix_tokens);
+
+        EXPECT_FALSE(allocator->find_prefix_match(data.data(), prefix_tokens).has_value());
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, PrefixCacheEnforcesMaxPrefixBlocks) {
+        auto config = config_;
+        config.max_prefix_blocks = 1;
+        auto allocator = std::make_unique<KVCacheAllocator>(config);
+        const int prefix_tokens = 16;
+
+        allocator->allocate(1, prefix_tokens);
+        allocator->allocate(2, prefix_tokens);
+
+        std::vector<float> data1(prefix_tokens * config.num_heads * config.head_dim, 0.25f);
+        std::vector<float> data2(prefix_tokens * config.num_heads * config.head_dim, 0.75f);
+        allocator->update_prefix_cache(1, data1.data(), prefix_tokens);
+        allocator->update_prefix_cache(2, data2.data(), prefix_tokens);
+
+        EXPECT_FALSE(allocator->find_prefix_match(data1.data(), prefix_tokens).has_value());
+        EXPECT_TRUE(allocator->find_prefix_match(data2.data(), prefix_tokens).has_value());
     }
 
     TEST_F(KVCacheAllocatorEdgeTest, ConcurrentAllocationThreads) {
@@ -625,6 +684,77 @@ namespace cuda::memory::test {
         auto stats = allocator->get_stats();
         EXPECT_EQ(stats.allocated_blocks, 7);
         EXPECT_EQ(stats.free_blocks, config_.num_blocks - 7);
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, CompactMovesAllMetadataAndRemapsSinkAndPrefix) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+
+        allocator->allocate(1, 16);
+        auto seq2 = allocator->allocate(2, 32);
+        ASSERT_EQ(seq2.size(), 2u);
+        allocator->free(1);
+        allocator->promote_to_sink(seq2[0]->block_id, 2);
+        allocator->fork_prefix_blocks(2, 3, 1);
+
+        const int prefix_tokens = 16;
+        std::vector<float> prefix_data(prefix_tokens * config_.num_heads * config_.head_dim, 0.5f);
+        allocator->update_prefix_cache(2, prefix_data.data(), prefix_tokens);
+
+        allocator->compact();
+
+        const auto blocks2 = allocator->get_blocks(2);
+        ASSERT_EQ(blocks2.size(), 2u);
+        EXPECT_EQ(blocks2[0]->block_id, 0);
+        EXPECT_EQ(blocks2[1]->block_id, 1);
+        EXPECT_EQ(blocks2[0]->sequence_id, 2);
+        EXPECT_EQ(blocks2[1]->sequence_id, 2);
+        EXPECT_TRUE(blocks2[0]->is_attention_sink);
+        EXPECT_EQ(blocks2[0]->sink_position, 2);
+        EXPECT_EQ(blocks2[0]->ref_count, 2);
+        ASSERT_EQ(blocks2[0]->shared_by.size(), 1u);
+        EXPECT_EQ(blocks2[0]->shared_by[0], 3);
+        EXPECT_EQ(blocks2[0]->prev, nullptr);
+        EXPECT_EQ(blocks2[0]->next, blocks2[1]);
+        EXPECT_EQ(blocks2[1]->prev, blocks2[0]);
+        EXPECT_EQ(blocks2[1]->next, nullptr);
+
+        ASSERT_EQ(allocator->get_sink_blocks().size(), 1u);
+        EXPECT_EQ(allocator->get_sink_blocks()[0], blocks2[0]);
+        EXPECT_TRUE(allocator->is_sink_block(0));
+
+        const auto match = allocator->find_prefix_match(prefix_data.data(), prefix_tokens);
+        ASSERT_TRUE(match.has_value());
+        EXPECT_EQ(match->sequence_id, 2);
+
+        const auto blocks3 = allocator->get_blocks(3);
+        ASSERT_EQ(blocks3.size(), 1u);
+        EXPECT_EQ(blocks3[0], blocks2[0]);
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, DynamicAllocationFailureIsCountedWithoutTouchingFreeList) {
+        auto config = config_;
+        config.num_blocks = 4;
+        auto allocator = std::make_unique<KVCacheAllocator>(config);
+
+        const auto blocks = allocator->allocate_with_dynamic_size(1, 5 * config.block_size_tokens);
+
+        EXPECT_TRUE(blocks.empty());
+        auto stats = allocator->get_stats();
+        EXPECT_EQ(stats.allocation_failures, 1);
+        EXPECT_EQ(stats.allocated_blocks, 0);
+        EXPECT_EQ(stats.free_blocks, 4);
+        EXPECT_EQ(stats.used_memory, 0u);
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, DynamicAllocationUpdatesUsedMemory) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+
+        const auto blocks = allocator->allocate_with_dynamic_size(1, 32);
+
+        ASSERT_EQ(blocks.size(), 2u);
+        auto stats = allocator->get_stats();
+        const size_t block_bytes = stats.total_memory / static_cast<size_t>(stats.total_blocks);
+        EXPECT_EQ(stats.used_memory, 2 * block_bytes);
     }
 
     TEST_F(KVCacheAllocatorEdgeTest, L2PersistenceHintNoOpWhenDisabled) {

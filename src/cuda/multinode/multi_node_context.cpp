@@ -13,6 +13,14 @@ namespace cuda::multinode {
 
         MultiNodeContext* global_instance = nullptr;
 
+#if NOVA_NCCL_ENABLED
+        [[noreturn]] void throw_inter_node_unavailable(int num_nodes, int world_size, int local_size) {
+            throw ::std::runtime_error("MultiNodeContext::initialize: inter-node NCCL communicator cannot be created for " + ::std::to_string(num_nodes)
+                                       + " nodes (world_size=" + ::std::to_string(world_size) + ", local_size=" + ::std::to_string(local_size)
+                                       + "); multi-node bootstrap requires an MPI environment, which is not available");
+        }
+#endif
+
         // Byte size of one element for ncclDataType_t, used by the null-comms
         // fallback. Switches on the names so values cannot drift apart.
         size_t nccl_type_size(int dtype) {
@@ -92,12 +100,19 @@ namespace cuda::multinode {
                                         + ")");
         }
 
+        const int requested_nodes = config.world_size / config.local_size;
+#if NOVA_NCCL_ENABLED
+        if (requested_nodes > 1) {
+            throw_inter_node_unavailable(requested_nodes, config.world_size, config.local_size);
+        }
+#endif
+
         global_rank_ = config.world_rank;
         global_size_ = config.world_size;
         local_rank_ = config.local_rank;
         local_size_ = config.local_size;
         node_id_ = config.node_id;
-        num_nodes_ = config.world_size / config.local_size;
+        num_nodes_ = requested_nodes;
 
         CUDA_CHECK(cudaSetDevice(local_rank_));
 
@@ -129,6 +144,18 @@ namespace cuda::multinode {
             initialize_inter_node_comm();
         } catch (...) {
             release_streams();
+            if (owns_global_comm_ && global_comm_ != nullptr) {
+                (void)ncclCommDestroy(global_comm_);
+            }
+            global_comm_ = nullptr;
+            local_comm_ = nullptr;
+            owns_global_comm_ = false;
+            global_rank_ = 0;
+            global_size_ = 1;
+            local_rank_ = 0;
+            local_size_ = 1;
+            num_nodes_ = 1;
+            node_id_ = 0;
             throw;
         }
 #else
@@ -156,8 +183,16 @@ namespace cuda::multinode {
 
     void MultiNodeContext::initialize_inter_node_comm() {
 #if NOVA_NCCL_ENABLED
+        if (num_nodes_ > 1) {
+            throw_inter_node_unavailable(num_nodes_, global_size_, local_size_);
+        }
         if (global_size_ > 1) {
-            std::fprintf(stderr, "Inter-node NCCL communicator requires MPI environment\n");
+            if (local_comm_ == nullptr) {
+                throw std::runtime_error("MultiNodeContext::initialize: single-node global communicator requires an initialized local NCCL communicator");
+            }
+            // Every rank is on this node, so the intra-node communicator spans the whole group.
+            global_comm_ = local_comm_;
+            owns_global_comm_ = false;
         }
 #else
         (void)global_rank_;
@@ -170,11 +205,13 @@ namespace cuda::multinode {
         }
 
 #if NOVA_NCCL_ENABLED
-        if (global_comm_ != nullptr) {
+        if (global_comm_ != nullptr && owns_global_comm_) {
             ncclCommDestroy(global_comm_);
-            global_comm_ = nullptr;
         }
 #endif
+        global_comm_ = nullptr;
+        local_comm_ = nullptr;
+        owns_global_comm_ = false;
 
         if (global_stream_) {
             cudaStreamDestroy(global_stream_);
@@ -185,6 +222,12 @@ namespace cuda::multinode {
             local_stream_ = nullptr;
         }
 
+        global_rank_ = 0;
+        global_size_ = 1;
+        local_rank_ = 0;
+        local_size_ = 1;
+        num_nodes_ = 1;
+        node_id_ = 0;
         initialized_ = false;
     }
 
@@ -238,8 +281,20 @@ namespace cuda::multinode {
             CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
         if (global_comm_) {
-            int dummy = 0;
-            NCCL_CHECK(ncclAllReduce(&dummy, &dummy, 1, ncclInt, ncclMin, static_cast<ncclComm_t>(global_comm_), stream_));
+            // NCCL requires device memory; a host stack int is invalid here.
+            void* dummy = nullptr;
+            CUDA_CHECK(cudaMalloc(&dummy, sizeof(int)));
+            struct FreeGuard {
+                void* ptr;
+                ~FreeGuard() {
+                    if (ptr != nullptr) {
+                        (void)cudaFree(ptr);
+                    }
+                }
+            } guard {dummy};
+            CUDA_CHECK(cudaMemsetAsync(dummy, 0, sizeof(int), stream_));
+            NCCL_CHECK(ncclAllReduce(dummy, dummy, 1, ncclInt, ncclMin, static_cast<ncclComm_t>(global_comm_), stream_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
 #endif
     }

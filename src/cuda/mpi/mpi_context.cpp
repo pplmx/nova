@@ -70,14 +70,8 @@ namespace cuda::mpi {
         MPI_CHECK(MPI_Comm_rank(MPI_COMM_WORLD, &world_rank_));
         MPI_CHECK(MPI_Comm_size(MPI_COMM_WORLD, &world_size_));
 
-        char name[MPI_MAX_PROCESSOR_NAME];
-        int len;
-        MPI_CHECK(MPI_Get_processor_name(name, &len));
-        hostname_ = std::string(name, len);
-
         config_ = config;
-        compute_local_rank();
-        compute_node_id();
+        gather_hostnames();
 #else
         (void)config;
         world_rank_ = 0;
@@ -110,14 +104,8 @@ namespace cuda::mpi {
         MPI_CHECK(MPI_Comm_rank(MPI_COMM_WORLD, &world_rank_));
         MPI_CHECK(MPI_Comm_size(MPI_COMM_WORLD, &world_size_));
 
-        char name[MPI_MAX_PROCESSOR_NAME];
-        int len;
-        MPI_CHECK(MPI_Get_processor_name(name, &len));
-        hostname_ = std::string(name, len);
-
         config_ = config;
-        compute_local_rank();
-        compute_node_id();
+        gather_hostnames();
 #else
         (void)argc;
         (void)argv;
@@ -152,69 +140,66 @@ namespace cuda::mpi {
         world_size_ = 1;
         local_rank_ = 0;
         local_size_ = 1;
-    }
-
-    void MpiContext::compute_local_rank() {
-#if NOVA_MPI_ENABLED
-        gather_hostnames();
-
-        std::vector<int> ranks(world_size_);
-        std::vector<int> displs(world_size_);
-        std::vector<char> all_names(MPI_MAX_PROCESSOR_NAME * world_size_);
-
-        for (int i = 0; i < world_size_; ++i) {
-            displs[i] = i * MPI_MAX_PROCESSOR_NAME;
-        }
-
-        MPI_CHECK(MPI_Allgatherv(hostname_.c_str(), static_cast<int>(hostname_.size()), MPI_CHAR, all_names.data(), nullptr, displs.data(), MPI_CHAR, MPI_COMM_WORLD));
-
-        std::string my_hostname_padded = hostname_;
-        my_hostname_padded.resize(MPI_MAX_PROCESSOR_NAME, '\0');
-
-        local_rank_ = 0;
-        for (int i = 0; i < world_rank_; ++i) {
-            std::string other(&all_names[i * MPI_MAX_PROCESSOR_NAME], MPI_MAX_PROCESSOR_NAME);
-            if (other == my_hostname_padded) {
-                local_rank_++;
-            }
-        }
-#endif
+        node_id_ = 0;
+        hostname_.clear();
     }
 
     void MpiContext::gather_hostnames() {
 #if NOVA_MPI_ENABLED
-        char my_name[MPI_MAX_PROCESSOR_NAME];
-        int my_len;
-        MPI_Get_processor_name(my_name, &my_len);
-        hostname_ = std::string(my_name, my_len);
+        char my_name[MPI_MAX_PROCESSOR_NAME] = {};
+        int my_len = 0;
+        MPI_CHECK(MPI_Get_processor_name(my_name, &my_len));
+        if (my_len < 0) {
+            my_len = 0;
+        } else if (my_len > MPI_MAX_PROCESSOR_NAME) {
+            my_len = MPI_MAX_PROCESSOR_NAME;
+        }
+        hostname_.assign(my_name, static_cast<size_t>(my_len));
 
-        std::vector<int> recvcounts(world_size_, MPI_MAX_PROCESSOR_NAME);
-        std::vector<int> displs(world_size_);
+        std::vector<int> recvcounts(static_cast<size_t>(world_size_), 0);
+        MPI_CHECK(MPI_Allgather(&my_len, 1, MPI_INT, recvcounts.data(), 1, MPI_INT, MPI_COMM_WORLD));
+
+        std::vector<int> displs(static_cast<size_t>(world_size_), 0);
+        int total = 0;
         for (int i = 0; i < world_size_; ++i) {
-            displs[i] = i * MPI_MAX_PROCESSOR_NAME;
+            displs[static_cast<size_t>(i)] = total;
+            total += recvcounts[static_cast<size_t>(i)];
         }
 
-        std::vector<char> all_names(MPI_MAX_PROCESSOR_NAME * world_size_);
-        MPI_Allgatherv(my_name, MPI_MAX_PROCESSOR_NAME, MPI_CHAR, all_names.data(), recvcounts.data(), displs.data(), MPI_CHAR, MPI_COMM_WORLD);
+        std::vector<char> all_names(static_cast<size_t>(total > 0 ? total : 1));
+        MPI_CHECK(MPI_Allgatherv(my_name, my_len, MPI_CHAR, all_names.data(), recvcounts.data(), displs.data(), MPI_CHAR, MPI_COMM_WORLD));
 
-        std::set<std::string> unique_nodes;
+        std::vector<std::string> names;
+        names.reserve(static_cast<size_t>(world_size_));
         for (int i = 0; i < world_size_; ++i) {
-            std::string name(&all_names[i * MPI_MAX_PROCESSOR_NAME], my_len);
-            unique_nodes.insert(name);
-            if (i == world_rank_) {
-                node_id_ = static_cast<int>(unique_nodes.size()) - 1;
+            const int count = recvcounts[static_cast<size_t>(i)];
+            if (count > 0) {
+                names.emplace_back(all_names.data() + displs[static_cast<size_t>(i)], static_cast<size_t>(count));
+            } else {
+                names.emplace_back();
             }
         }
-        local_size_ = static_cast<int>(unique_nodes.size());
-#endif
-    }
 
-    void MpiContext::compute_node_id() {
-#if NOVA_MPI_ENABLED
-        gather_hostnames();
-#else
+        std::map<std::string, int> node_ids;
+        local_rank_ = 0;
+        local_size_ = 0;
         node_id_ = 0;
-        local_size_ = 1;
+        for (int i = 0; i < world_size_; ++i) {
+            const std::string& name = names[static_cast<size_t>(i)];
+            const auto it = node_ids.emplace(name, static_cast<int>(node_ids.size())).first;
+            if (name == hostname_) {
+                ++local_size_;
+                if (i < world_rank_) {
+                    ++local_rank_;
+                }
+                node_id_ = it->second;
+            }
+        }
+        if (local_size_ == 0) {
+            // Defensive: the local rank must appear in its own gathered table.
+            local_size_ = 1;
+            local_rank_ = 0;
+        }
 #endif
     }
 

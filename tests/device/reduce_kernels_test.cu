@@ -35,6 +35,42 @@ namespace cuda::device::test {
             return (n + 2 * REDUCE_BLOCK_SIZE - 1) / (2 * REDUCE_BLOCK_SIZE);
         }
 
+        __global__ void block_reduce_kernel_probe(const float* input, float* output, int count, ReduceOp op) {
+            __shared__ float shared[256];
+            const int tid = threadIdx.x;
+            const float value = tid < count ? input[tid] : 0.0f;
+            const float result = block_reduce(value, op, shared);
+            if (tid == 0) {
+                *output = result;
+            }
+        }
+
+        __global__ void block_reduce_small_kernel_probe(float* output, ReduceOp op) {
+            __shared__ float shared[16];
+            const int tid = threadIdx.x;
+            const float result = block_reduce(static_cast<float>(tid + 1), op, shared);
+            if (tid == 0) {
+                *output = result;
+            }
+        }
+
+        __global__ void tile_bounds_probe(const int* input, int* output) {
+            if (threadIdx.x == 0) {
+                constexpr int kDefault = -99;
+                output[0] = load_tile(input, -1, 4, kDefault);
+                output[1] = load_tile(input, 0, 4, kDefault);
+                output[2] = load_tile(input, 4, 4, kDefault);
+
+                int local[4] = {10, 11, 12, 13};
+                store_tile(local, -1, 99, 4);
+                store_tile(local, 1, 42, 4);
+                store_tile(local, 4, 88, 4);
+                output[3] = local[0];
+                output[4] = local[1];
+                output[5] = local[3];
+            }
+        }
+
         /**
          * @brief Run one reduction kernel over `values` and return the first block result.
          * Every case is small enough to finish in a single block.
@@ -177,6 +213,80 @@ namespace cuda::device::test {
         for (const ReduceOp op : {ReduceOp::SUM, ReduceOp::MAX, ReduceOp::MIN}) {
             EXPECT_EQ(reduce(values, op, true), reduce(values, op, false)) << "the two kernels must agree for op " << static_cast<int>(op);
         }
+    }
+
+    TEST(BlockReduceTest, FullBlockSumIncludesEveryHalf) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+        std::vector<float> values(256);
+        float expected = 0.0f;
+        for (int i = 0; i < 256; ++i) {
+            values[static_cast<size_t>(i)] = static_cast<float>(i + 1);
+            expected += values[static_cast<size_t>(i)];
+        }
+
+        float* device_in = nullptr;
+        float* device_out = nullptr;
+        ASSERT_EQ(cudaMalloc(&device_in, values.size() * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&device_out, sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(device_in, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+
+        block_reduce_kernel_probe<<<1, 256>>>(device_in, device_out, 256, ReduceOp::SUM);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        float result = 0.0f;
+        ASSERT_EQ(cudaMemcpy(&result, device_out, sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_FLOAT_EQ(result, expected);
+
+        block_reduce_kernel_probe<<<1, 256>>>(device_in, device_out, 256, ReduceOp::MAX);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(&result, device_out, sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_FLOAT_EQ(result, 256.0f);
+
+        cudaFree(device_in);
+        cudaFree(device_out);
+    }
+
+    TEST(BlockReduceTest, SmallPow2BlockUsesActiveWarpMask) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+        float* device_out = nullptr;
+        ASSERT_EQ(cudaMalloc(&device_out, sizeof(float)), cudaSuccess);
+
+        block_reduce_small_kernel_probe<<<1, 16>>>(device_out, ReduceOp::SUM);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        float result = 0.0f;
+        ASSERT_EQ(cudaMemcpy(&result, device_out, sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_FLOAT_EQ(result, 136.0f);
+
+        cudaFree(device_out);
+    }
+
+    TEST(TileBoundsTest, NegativeAndOutOfRangeIndicesAreGuarded) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+        const int host_in[4] = {1, 2, 3, 4};
+        int* device_in = nullptr;
+        int* device_out = nullptr;
+        ASSERT_EQ(cudaMalloc(&device_in, sizeof(host_in)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&device_out, 6 * sizeof(int)), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(device_in, host_in, sizeof(host_in), cudaMemcpyHostToDevice), cudaSuccess);
+
+        tile_bounds_probe<<<1, 1>>>(device_in, device_out);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        int host_out[6] = {};
+        ASSERT_EQ(cudaMemcpy(host_out, device_out, sizeof(host_out), cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(host_out[0], -99);
+        EXPECT_EQ(host_out[1], 1);
+        EXPECT_EQ(host_out[2], -99);
+        EXPECT_EQ(host_out[3], 10);
+        EXPECT_EQ(host_out[4], 42);
+        EXPECT_EQ(host_out[5], 13);
+
+        cudaFree(device_in);
+        cudaFree(device_out);
     }
 
 }  // namespace cuda::device::test

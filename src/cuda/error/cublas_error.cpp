@@ -69,6 +69,8 @@ namespace nova::error {
             snprintf(buffer, sizeof(buffer), "%s failed: %s at %s:%d", operation, name, file, line);
         } else if (operation) {
             snprintf(buffer, sizeof(buffer), "%s failed: %s", operation, name);
+        } else if (file) {
+            snprintf(buffer, sizeof(buffer), "cuBLAS error: %s at %s:%d", name, file, line);
         } else {
             snprintf(buffer, sizeof(buffer), "cuBLAS error: %s", name);
         }
@@ -86,7 +88,7 @@ namespace nova::error {
     }
 
     cublas_exception::cublas_exception(cublasStatus_t status, const char* operation, const char* file, int line)
-        : std::system_error(make_error_code(status, operation, file, line), cublas_status_name(status)),
+        : std::system_error(make_error_code(status), cublas_status_name(status)),
           info_ {} {
         info_.status = status;
         info_.operation = operation;
@@ -104,6 +106,9 @@ namespace nova::error {
     cublas_error_guard::~cublas_error_guard() = default;
 
     void cublas_error_guard::check(cublasStatus_t status) {
+        if (!ok_) {
+            return;
+        }
         info_.status = status;
         if (status != CUBLAS_STATUS_SUCCESS) {
             ok_ = false;

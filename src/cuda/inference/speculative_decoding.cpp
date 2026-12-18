@@ -244,7 +244,7 @@ namespace cuda::inference {
         memory::Buffer<float> logits(vocab_size);
 
         std::mt19937 rng(static_cast<unsigned int>(seq_id));
-        float temperature = config_.temperature > 0.0f ? config_.temperature : 0.8f;
+        const float temperature = config_.temperature;
 
         for (int step = 0; step < config_.draft_depth; ++step) {
             std::vector<int64_t> seq_ids = {seq_id};
@@ -301,9 +301,8 @@ namespace cuda::inference {
             return result;
         }
 
-        // Both models share one logits row per verify; resolve temperature exactly as
-        // generate_draft_tokens() does.
-        const float sampling_temperature = config_.temperature > 0.0f ? config_.temperature : 0.8f;
+        // Both models share one logits row per verify at the configured sampling temperature.
+        const float sampling_temperature = config_.temperature;
         constexpr float epsilon = 1e-8f;
         for (size_t i = 0; i < draft_tokens.size(); ++i) {
             int token_id = draft_tokens[i];
@@ -411,8 +410,8 @@ namespace cuda::inference {
         // Verify each draft token against the logits of its own position.
         std::vector<int> output_tokens;
         int num_accepted = 0;
-        // Same resolution as generate_draft_tokens() and verify_draft_tokens().
-        const float sampling_temperature = config_.temperature > 0.0f ? config_.temperature : 0.8f;
+        // Same temperature as generate_draft_tokens() and verify_draft_tokens().
+        const float sampling_temperature = config_.temperature;
         constexpr float epsilon = 1e-8f;
         for (int j = 0; j < k; ++j) {
             const int token_id = draft_tokens_[static_cast<size_t>(j)];

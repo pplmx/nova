@@ -69,4 +69,19 @@ namespace cuda::memory {
         EXPECT_FALSE(blocks[0]->is_attention_sink);
     }
 
+    TEST_F(AttentionSinkTest, SinkHelpersRejectOutOfRangeBlockIds) {
+        auto blocks = allocator->allocate(1, 32);
+        ASSERT_GT(blocks.size(), 0);
+
+        const int out_of_range = allocator->get_stats().total_blocks;
+        EXPECT_NO_THROW(allocator->promote_to_sink(-1, 0));
+        EXPECT_NO_THROW(allocator->promote_to_sink(out_of_range, 0));
+        EXPECT_NO_THROW(allocator->demote_from_sink(-1));
+        EXPECT_NO_THROW(allocator->demote_from_sink(out_of_range));
+        EXPECT_FALSE(allocator->is_sink_block(-1));
+        EXPECT_FALSE(allocator->is_sink_block(out_of_range));
+        EXPECT_TRUE(allocator->get_sink_blocks().empty());
+        EXPECT_FALSE(blocks[0]->is_attention_sink);
+    }
+
 }  // namespace cuda::memory

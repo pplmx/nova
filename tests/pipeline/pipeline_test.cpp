@@ -1,15 +1,46 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
 
+#include "cuda/comm/comm_error_recovery.h"
+#include "cuda/pipeline/p2p_primitives.h"
 #include "cuda/pipeline/pipeline_scheduler.h"
 #include "cuda/pipeline/stage_balance.h"
 
 using namespace cuda::pipeline;
+
+namespace {
+
+    bool peer_pair_available() {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        int can_access = 0;
+        if (cudaDeviceCanAccessPeer(&can_access, 0, 1) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return can_access != 0;
+    }
+
+    void CUDART_CB block_stream_callback(cudaStream_t, cudaError_t, void* user_data) {
+        auto* release = static_cast<std::atomic<bool>*>(user_data);
+        while (!release->load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+}  // namespace
 
 class PipelineTest : public ::testing::Test {
 protected:
@@ -357,4 +388,143 @@ TEST_F(PipelineTest, RecommendMicrobatchesScalesWithStages) {
     EXPECT_GE(recommend_microbatches(4), 16);
     EXPECT_GT(recommend_microbatches(8), recommend_microbatches(4));
     EXPECT_GE(recommend_microbatches(2), recommend_microbatches(1)) << "a deeper pipeline needs at least as many microbatches";
+}
+
+TEST(PipelineP2PTest, ZeroByteRegistrationStillEnforcesTheSizeLimit) {
+    if (!peer_pair_available()) {
+        GTEST_SKIP() << "no peer access between devices 0 and 1";
+    }
+
+    const size_t source_bytes = sizeof(float);
+    void* source = nullptr;
+    void* destination = nullptr;
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&source, source_bytes), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&destination, source_bytes), cudaSuccess);
+
+    P2PSendRecv p2p(0, 1);
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    p2p.recv_async(destination, 0, nullptr);
+
+    EXPECT_THROW(p2p.send_async(source, source_bytes, nullptr), std::runtime_error) << "a zero-byte receive registration must not accept a larger send";
+    EXPECT_NO_THROW(p2p.send_async(source, 0, nullptr));
+    p2p.wait_send();
+    p2p.wait_recv();
+
+    (void)cudaSetDevice(1);
+    (void)cudaFree(destination);
+    (void)cudaSetDevice(0);
+    (void)cudaFree(source);
+    (void)cudaGetLastError();
+}
+
+TEST(PipelineP2PTest, WaitRecvWaitsForCopyIssuedByALaterSend) {
+    if (!peer_pair_available()) {
+        GTEST_SKIP() << "no peer access between devices 0 and 1";
+    }
+
+    constexpr size_t kCount = 1024;
+    const size_t bytes = kCount * sizeof(float);
+    void* source = nullptr;
+    void* destination = nullptr;
+    cudaStream_t src_stream = nullptr;
+    cudaStream_t dst_stream = nullptr;
+
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&source, bytes), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreate(&src_stream), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&destination, bytes), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreate(&dst_stream), cudaSuccess);
+    ASSERT_EQ(cudaMemset(destination, 0, bytes), cudaSuccess);
+
+    std::vector<float> expected(kCount, 3.25f);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(source, expected.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+    std::atomic<bool> release {false};
+    ASSERT_EQ(cudaStreamAddCallback(src_stream, block_stream_callback, &release, 0), cudaSuccess);
+
+    P2PSendRecv p2p(0, 1);
+    p2p.recv_async(destination, bytes, dst_stream);
+    p2p.send_async(source, bytes, src_stream);
+
+    std::atomic<bool> started {false};
+    std::atomic<bool> returned {false};
+    std::thread waiter([&] {
+        started.store(true, std::memory_order_release);
+        p2p.wait_recv();
+        returned.store(true, std::memory_order_release);
+    });
+    while (!started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool returned_while_blocked = returned.load(std::memory_order_acquire);
+    release.store(true, std::memory_order_release);
+    waiter.join();
+    p2p.wait_send();
+
+    EXPECT_FALSE(returned_while_blocked) << "wait_recv returned before the peer copy completed";
+
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    std::vector<float> received(kCount, 0.0f);
+    ASSERT_EQ(cudaMemcpy(received.data(), destination, bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(received, expected);
+
+    ASSERT_EQ(cudaStreamDestroy(dst_stream), cudaSuccess);
+    ASSERT_EQ(cudaFree(destination), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(src_stream), cudaSuccess);
+    ASSERT_EQ(cudaFree(source), cudaSuccess);
+    (void)cudaGetLastError();
+}
+
+TEST(PipelineCommMonitorTest, StalledStreamBecomesUnhealthyWithoutAnErrorCallback) {
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreate(&stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        GTEST_SKIP() << "CUDA not available";
+    }
+
+    std::atomic<bool> release {false};
+    if (cudaStreamAddCallback(stream, block_stream_callback, &release, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaStreamDestroy(stream);
+        GTEST_SKIP() << "cudaStreamAddCallback is unavailable";
+    }
+
+    auto& monitor = nova::comm::HealthMonitor::instance();
+    monitor.stop();
+    monitor.set_check_interval(std::chrono::milliseconds(1));
+    monitor.set_timeout_threshold(std::chrono::seconds(0));
+    monitor.set_stall_confirmations(1);
+    monitor.set_error_callback(nullptr);
+
+    int comm_marker = 0;
+    monitor.register_comm(&comm_marker, stream);
+    monitor.start();
+
+    bool became_unhealthy = false;
+    for (int attempt = 0; attempt < 500; ++attempt) {
+        const auto status = monitor.get_status(&comm_marker);
+        if (status && !status->is_healthy && status->is_stalled) {
+            became_unhealthy = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    release.store(true, std::memory_order_release);
+    monitor.stop();
+    monitor.unregister_comm(&comm_marker);
+    monitor.set_check_interval(std::chrono::milliseconds(1000));
+    monitor.set_timeout_threshold(std::chrono::seconds(60));
+    monitor.set_stall_confirmations(3);
+    (void)cudaStreamSynchronize(stream);
+    (void)cudaStreamDestroy(stream);
+    (void)cudaGetLastError();
+
+    EXPECT_TRUE(became_unhealthy) << "health state must update even when no error callback is registered";
 }

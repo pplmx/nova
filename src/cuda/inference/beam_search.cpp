@@ -174,21 +174,42 @@ namespace cuda::inference {
         config_ = config;
     }
 
+    int64_t BeamSearchManager::allocate_sequence_id() {
+        int64_t id = next_sequence_id_++;
+        while (block_manager_ != nullptr && block_manager_->get_sequence(id) != nullptr) {
+            id = next_sequence_id_++;
+        }
+        return id;
+    }
+
     void BeamSearchManager::initialize_beams(int prompt_length) {
         hypotheses_.clear();
         hypotheses_.reserve(config_.max_beams);
 
-        for (int i = 0; i < config_.max_beams; ++i) {
-            BeamHypothesis hyp;
-            hyp.sequence_id = next_sequence_id_++;
-            hyp.tokens = {};
-            hyp.score = 0.0f;
-            hyp.log_prob = 0.0f;
-            hyp.length = prompt_length;
-            hyp.finished = false;
-            hyp.parent_beam = -1;
-            hyp.kv_source_sequence = -1;
-            hypotheses_.push_back(hyp);
+        try {
+            for (int i = 0; i < config_.max_beams; ++i) {
+                BeamHypothesis hyp;
+                hyp.sequence_id = allocate_sequence_id();
+                hyp.tokens = {};
+                hyp.score = 0.0f;
+                hyp.log_prob = 0.0f;
+                hyp.length = prompt_length;
+                hyp.finished = false;
+                hyp.parent_beam = -1;
+                hyp.kv_source_sequence = -1;
+                hypotheses_.push_back(hyp);
+                if (block_manager_ != nullptr) {
+                    block_manager_->create_sequence(hyp.sequence_id, config_.max_length);
+                }
+            }
+        } catch (...) {
+            if (block_manager_ != nullptr) {
+                for (const auto& hyp : hypotheses_) {
+                    block_manager_->free_sequence(hyp.sequence_id);
+                }
+            }
+            hypotheses_.clear();
+            throw;
         }
     }
 
@@ -323,13 +344,62 @@ namespace cuda::inference {
         initialize_beams(prompt_length);
         clear_trace();
 
-        memory::Buffer<float> logits(vocab_size);
+        std::vector<int64_t> created_ids;
+        if (block_manager_ != nullptr) {
+            created_ids.reserve(static_cast<size_t>(config_.max_beams) * 2);
+            for (const auto& hyp : hypotheses_) {
+                created_ids.push_back(hyp.sequence_id);
+            }
+        }
+        struct SequenceCleanup {
+            BlockManager* manager;
+            std::vector<int64_t>* ids;
+            ~SequenceCleanup() {
+                if (manager != nullptr) {
+                    for (const int64_t id : *ids) {
+                        manager->free_sequence(id);
+                    }
+                }
+            }
+        } cleanup {block_manager_, &created_ids};
+
+        const auto register_sequence = [&](int64_t new_id, int64_t parent_id) {
+            if (block_manager_ == nullptr) {
+                return;
+            }
+            if (config_.enable_reuse && parent_id >= 0) {
+                auto* kv_cache = block_manager_->get_kv_cache();
+                if (kv_cache != nullptr) {
+                    block_manager_->create_sequence(new_id, 0);
+                    created_ids.push_back(new_id);
+                    const auto forked = kv_cache->fork_prefix_blocks(parent_id, new_id, 1);
+                    Sequence* child = block_manager_->get_sequence(new_id);
+                    if (child != nullptr) {
+                        child->max_tokens = config_.max_length;
+                        if (!forked.empty()) {
+                            child->block_table.clear();
+                            child->block_table.reserve(forked.size());
+                            for (const auto* block : forked) {
+                                child->block_table.push_back(block->block_id);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            block_manager_->create_sequence(new_id, config_.max_length);
+            created_ids.push_back(new_id);
+        };
 
         for (int step = 0; step < config_.max_length - prompt_length; ++step) {
+            std::vector<int> active_indices;
             std::vector<int64_t> seq_ids;
-            for (const auto& hyp : hypotheses_) {
-                if (!hyp.finished) {
-                    seq_ids.push_back(hyp.sequence_id);
+            active_indices.reserve(hypotheses_.size());
+            seq_ids.reserve(hypotheses_.size());
+            for (size_t i = 0; i < hypotheses_.size(); ++i) {
+                if (!hypotheses_[i].finished) {
+                    active_indices.push_back(static_cast<int>(i));
+                    seq_ids.push_back(hypotheses_[i].sequence_id);
                 }
             }
 
@@ -337,63 +407,62 @@ namespace cuda::inference {
                 break;
             }
 
+            memory::Buffer<float> logits(static_cast<size_t>(vocab_size) * seq_ids.size());
+            // Zero the buffer so callbacks that write fewer rows do not leave uninitialised logits.
+            logits.fill(0.0f);
             forward_fn(logits, seq_ids, stream);
 
-            next_hypotheses_.clear();
-            int beam_idx = 0;
-
-            // Stage device logits on host for host-side sampling.
-            std::vector<float> h_logits(vocab_size);
-            logits.copy_to(h_logits.data(), vocab_size);
-            const float* logits_data = h_logits.data();
-
+            // Stage device logits on host for host-side sampling: one row per active sequence.
+            std::vector<float> h_logits(static_cast<size_t>(vocab_size) * seq_ids.size());
+            logits.copy_to(h_logits.data(), h_logits.size());
             validate_sampling_inputs(vocab_size, config_.temperature, "BeamSearch::step");
-            std::vector<float> probs(static_cast<size_t>(vocab_size));
-            float max_logit = logits_data[0];
-            for (int i = 1; i < vocab_size; ++i) {
-                max_logit = std::max(max_logit, logits_data[i]);
-            }
-            float sum = 0.0f;
-            for (int i = 0; i < vocab_size; ++i) {
-                probs[i] = std::exp((logits_data[i] - max_logit) / config_.temperature);
-                sum += probs[i];
-            }
-            for (int i = 0; i < vocab_size; ++i) {
-                probs[i] /= sum;
+
+            next_hypotheses_.clear();
+            for (const auto& hyp : hypotheses_) {
+                if (hyp.finished) {
+                    next_hypotheses_.push_back(hyp);
+                }
             }
 
-            for (size_t i = 0; i < hypotheses_.size() && beam_idx < config_.max_beams; ++i) {
-                auto& hyp = hypotheses_[i];
+            for (size_t k = 0; k < active_indices.size(); ++k) {
+                const int hyp_index = active_indices[k];
+                const auto& hyp = hypotheses_[static_cast<size_t>(hyp_index)];
+                const float* logits_data = h_logits.data() + k * static_cast<size_t>(vocab_size);
 
-                uint64_t seed = static_cast<uint64_t>(step) * 1000 + beam_idx;
-                int token = sample_token(logits_data, vocab_size, seed);
+                const uint64_t seed = static_cast<uint64_t>(step) * 1000 + static_cast<uint64_t>(hyp_index);
+                const int token = sample_token(logits_data, vocab_size, seed);
 
                 BeamHypothesis new_hyp;
-                new_hyp.sequence_id = next_sequence_id_++;
+                new_hyp.sequence_id = allocate_sequence_id();
                 new_hyp.tokens = hyp.tokens;
                 new_hyp.tokens.push_back(token);
                 new_hyp.length = hyp.length + 1;
-                new_hyp.parent_beam = static_cast<int>(i);
+                new_hyp.parent_beam = hyp_index;
                 new_hyp.kv_source_sequence = hyp.sequence_id;
 
-                float token_log_prob = std::log(probs[token] + 1e-10f);
+                float max_logit = logits_data[0];
+                for (int i = 1; i < vocab_size; ++i) {
+                    max_logit = std::max(max_logit, logits_data[i]);
+                }
+                float sum = 0.0f;
+                for (int i = 0; i < vocab_size; ++i) {
+                    sum += std::exp((logits_data[i] - max_logit) / config_.temperature);
+                }
+                const float prob = std::exp((logits_data[token] - max_logit) / config_.temperature) / sum;
+                const float token_log_prob = std::log(prob + 1e-10f);
                 new_hyp.log_prob = hyp.log_prob + token_log_prob;
 
                 new_hyp.finished = (token == config_.eos_token_id);
 
-                // Reuse requires a non-null BlockManager with a KV cache.
-                if (config_.enable_reuse && block_manager_ != nullptr && hyp.sequence_id >= 0) {
-                    auto* kv_cache = block_manager_->get_kv_cache();
-                    if (kv_cache) {
-                        int num_blocks = 1;
-                        kv_cache->fork_prefix_blocks(hyp.sequence_id, new_hyp.sequence_id, num_blocks);
-                    }
+                register_sequence(new_hyp.sequence_id, hyp.sequence_id);
+                if (block_manager_ != nullptr) {
+                    block_manager_->free_sequence(hyp.sequence_id);
                 }
 
                 float normalized = new_hyp.length > 0 ? static_cast<float>(new_hyp.log_prob / std::pow(new_hyp.length, config_.length_penalty)) : new_hyp.log_prob;
 
                 BeamSearchTraceEntry entry {.step = step,
-                                            .beam_id = static_cast<int>(i),
+                                            .beam_id = hyp_index,
                                             .token = token,
                                             .score = new_hyp.log_prob,
                                             .normalized_score = normalized,
@@ -402,7 +471,6 @@ namespace cuda::inference {
                 trace_.push_back(entry);
 
                 next_hypotheses_.push_back(new_hyp);
-                beam_idx++;
             }
 
             hypotheses_ = std::move(next_hypotheses_);

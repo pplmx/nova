@@ -1,4 +1,4 @@
-service:
+services:
     nova:
         # Builds the image from the repository Dockerfile (two-stage CUDA:
         # devel to compile, runtime to run).
@@ -15,10 +15,3 @@ service:
                         -   driver: nvidia
                             count: 1
                             capabilities: [gpu]
-
-networks:
-    nova-net:
-        name: nova-net
-        ipam:
-            config:
-                -   subnet: 172.16.238.0/24

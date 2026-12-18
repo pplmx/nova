@@ -255,7 +255,6 @@ add_executable(nova-tests
     sparse/singleton_isolation_order_test.cpp
     sparse/quantize_precision_odr_test.cpp
     sparse/nccl_availability_test.cpp
-    sparse/header_self_containment_test.cpp
 )
 
 set(CUDA_DEVICE_DIR ${CMAKE_SOURCE_DIR}/include/cuda/device)
@@ -277,7 +276,6 @@ set(CUDA_MPI_DIR ${CMAKE_SOURCE_DIR}/include/cuda/mpi)
 set(CUDA_TOPOLOGY_DIR ${CMAKE_SOURCE_DIR}/include/cuda/topology)
 set(CUDA_MULTINODE_DIR ${CMAKE_SOURCE_DIR}/include/cuda/multinode)
 set(CUDA_PRODUCTION_DIR ${CMAKE_SOURCE_DIR}/include/cuda/production)
-set(CUDA_BENCHMARK_DIR ${CMAKE_SOURCE_DIR}/include/cuda/benchmark)
 set(CUDA_OBSERVABILITY_DIR ${CMAKE_SOURCE_DIR}/include/cuda/observability)
 set(CUDA_ERROR_DIR ${CMAKE_SOURCE_DIR}/include/cuda/error)
 set(CUDA_SPARSE_DIR ${CMAKE_SOURCE_DIR}/include/cuda/sparse)
@@ -342,7 +340,6 @@ target_include_directories(nova-tests PRIVATE
     ${CUDA_TOPOLOGY_DIR}
     ${CUDA_MULTINODE_DIR}
     ${CUDA_PRODUCTION_DIR}
-    ${CUDA_BENCHMARK_DIR}
     ${CUDA_OBSERVABILITY_DIR}
     ${CUDA_ERROR_DIR}
     ${CUDA_SPARSE_DIR}

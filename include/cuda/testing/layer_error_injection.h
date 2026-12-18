@@ -42,6 +42,7 @@ namespace cuda::testing {
         size_t injection_count_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target) const;
 
         void reset_layer(LayerBoundary layer);
+        void reset_target_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target);
         void reset_all();
 
         struct LayerStats {
@@ -78,6 +79,7 @@ namespace cuda::testing {
     private:
         LayerBoundary layer_;
         cuda::production::ErrorTarget target_;
+        bool armed_ {false};
     };
 
 }  // namespace cuda::testing

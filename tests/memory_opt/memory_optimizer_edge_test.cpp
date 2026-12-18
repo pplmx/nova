@@ -53,12 +53,15 @@ namespace cuda::memory_opt::test {
         config.enable_compression = false;
         compressor.set_config(config);
 
+        const size_t original_before = compressor.get_total_original_bytes();
+
         std::vector<float> input(1024, 1.0f);
         std::vector<float> output(64);
 
         size_t compressed_size = compressor.compress(input.data(), input.size() * sizeof(float), output.data(), output.size() * sizeof(float));
 
         EXPECT_EQ(compressed_size, 0);
+        EXPECT_EQ(compressor.get_total_original_bytes(), original_before) << "a failed write must not be counted";
     }
 
     TEST_F(MemoryOptimizerEdgeCaseTest, AdaptiveTunerZeroAllocations) {

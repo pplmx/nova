@@ -5,6 +5,7 @@
 #include "cuda/device/error.h"
 
 #include <algorithm>
+#include <array>
 #include <iomanip>
 #include <sstream>
 #include <numeric>
@@ -52,6 +53,7 @@ namespace cuda::tools {
     }
 
     int detect_bank_conflicts(const void* shared_mem_ptr, int num_elements, int stride) {
+        (void)shared_mem_ptr;
         // Stride <= 0 would loop forever or walk backwards out of bounds.
         if (stride <= 0) {
             throw std::invalid_argument("detect_bank_conflicts: stride must be positive");
@@ -60,18 +62,24 @@ namespace cuda::tools {
             return 0;
         }
 
-        int num_banks = 32;
-        int bank_width = 4;
-
+        constexpr int num_banks = 32;
         int conflicts = 0;
-        for (int i = 0; i < num_elements; i += stride) {
-            int bank_idx = (i * bank_width) % (num_banks * bank_width) / bank_width;
-            for (int j = i + 1; j < num_elements && j < i + stride; ++j) {
-                int other_bank = (j * bank_width) % (num_banks * bank_width) / bank_width;
-                if (bank_idx == other_bank) {
-                    conflicts++;
+
+        // Each warp's lanes access element (lane * stride); a bank conflict is a lane
+        // serialized behind another lane in the same bank. Sum the extra transactions.
+        for (int base = 0; base < num_elements; base += num_banks) {
+            const int lanes = std::min(num_banks, num_elements - base);
+            std::array<bool, num_banks> used {};
+            int distinct_banks = 0;
+            for (int lane = 0; lane < lanes; ++lane) {
+                const long long element = static_cast<long long>(base + lane) * static_cast<long long>(stride);
+                const int bank = static_cast<int>((element % num_banks + num_banks) % num_banks);
+                if (!used[static_cast<size_t>(bank)]) {
+                    used[static_cast<size_t>(bank)] = true;
+                    ++distinct_banks;
                 }
             }
+            conflicts += lanes - distinct_banks;
         }
 
         return conflicts;
@@ -129,23 +137,42 @@ namespace cuda::tools {
             return;
         }
 
-        // Hand each event to the map right before end_event() becomes responsible for it,
-        // so a throw cannot leak it or leave both guard and map owning it.
+        // Replace an active timer with the same name without leaking its old events.
+        const auto old_start_it = start_events_.find(name);
+        const auto old_end_it = end_events_.find(name);
+        cudaEvent_t old_start = old_start_it != start_events_.end() ? old_start_it->second : nullptr;
+        cudaEvent_t old_end = old_end_it != end_events_.end() ? old_end_it->second : nullptr;
+        if (old_start_it != start_events_.end()) {
+            start_events_.erase(old_start_it);
+        }
+        if (old_end_it != end_events_.end()) {
+            end_events_.erase(old_end_it);
+        }
+        cpu_starts_.erase(name);
+        if (old_start != nullptr) {
+            (void)cudaEventDestroy(old_start);
+        }
+        if (old_end != nullptr) {
+            (void)cudaEventDestroy(old_end);
+        }
+
+        // Hand each event to the map only after every insertion succeeds, so a throw
+        // cannot leak the new events or leave partial ownership.
         cudaEvent_t start = nullptr;
         cudaEvent_t end = nullptr;
-        struct PendingStart {
+        struct PendingEvent {
             cudaEvent_t& event;
             bool handed_off = false;
-            ~PendingStart() noexcept {
+            ~PendingEvent() noexcept {
                 if (!handed_off && event != nullptr) {
                     (void)cudaEventDestroy(event);
                 }
             }
         } pending_start {start};
-        struct PendingEnd {
+        struct PendingEventEnd {
             cudaEvent_t& event;
             bool handed_off = false;
-            ~PendingEnd() noexcept {
+            ~PendingEventEnd() noexcept {
                 if (!handed_off && event != nullptr) {
                     (void)cudaEventDestroy(event);
                 }
@@ -156,11 +183,18 @@ namespace cuda::tools {
         CUDA_CHECK(cudaEventCreate(&end));
         CUDA_CHECK(cudaEventRecord(start));
 
-        start_events_[name] = start;
+        try {
+            start_events_.emplace(name, start);
+            end_events_.emplace(name, end);
+            cpu_starts_.emplace(name, std::chrono::steady_clock::now());
+        } catch (...) {
+            start_events_.erase(name);
+            end_events_.erase(name);
+            cpu_starts_.erase(name);
+            throw;
+        }
         pending_start.handed_off = true;
-        end_events_[name] = end;
         pending_end.handed_off = true;
-        cpu_starts_[name] = std::chrono::steady_clock::now();
 
         if (base_timestamp_ == 0) {
             base_timestamp_ = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -326,16 +360,33 @@ namespace cuda::tools {
     }
 
     void TimelineVisualizer::clear() {
-        for (auto& [name, event] : start_events_) {
-            CUDA_CHECK(cudaEventDestroy(event));
+        cudaError_t first_error = cudaSuccess;
+        const auto drain = [&](auto& events) {
+            for (auto it = events.begin(); it != events.end();) {
+                const cudaError_t err = cudaEventDestroy(it->second);
+                if (err == cudaSuccess) {
+                    it = events.erase(it);
+                } else {
+                    if (first_error == cudaSuccess) {
+                        first_error = err;
+                    }
+                    ++it;
+                }
+            }
+        };
+
+        drain(start_events_);
+        drain(end_events_);
+
+        if (first_error != cudaSuccess) {
+            // Failed handles stay in their maps so a later clear() can retry them; the
+            // handles that were destroyed have already been erased.
+            throw ::cuda::device::CudaException(first_error, __FILE__, __LINE__);
         }
-        for (auto& [name, event] : end_events_) {
-            CUDA_CHECK(cudaEventDestroy(event));
-        }
-        start_events_.clear();
-        end_events_.clear();
+
         cpu_starts_.clear();
         events_.clear();
+        base_timestamp_ = 0;
     }
 
     void TimelineVisualizer::enable() {

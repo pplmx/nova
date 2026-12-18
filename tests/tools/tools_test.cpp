@@ -72,6 +72,17 @@ namespace cuda::tools::test {
         EXPECT_EQ(detect_bank_conflicts(nullptr, -5, 32), 0);
     }
 
+    TEST_F(ToolsTest, BankConflictDetectionFindsStrideConflicts) {
+        // Stride 1: 32 lanes visit 32 distinct banks.
+        EXPECT_EQ(detect_bank_conflicts(nullptr, 32, 1), 0);
+        // Stride 32: all 32 lanes hit bank 0, so 31 extra transactions.
+        EXPECT_EQ(detect_bank_conflicts(nullptr, 32, 32), 31);
+        // Stride 2: 32 lanes hit 16 banks, 2 lanes per bank -> 16 extra transactions.
+        EXPECT_EQ(detect_bank_conflicts(nullptr, 32, 2), 16);
+        // Two warps of stride 32 each contribute 31 conflicts.
+        EXPECT_EQ(detect_bank_conflicts(nullptr, 64, 32), 62);
+    }
+
     TEST_F(ToolsTest, BankConflictAnalysis) {
         BankConflictConfig config;
         config.block_size = 256;
@@ -132,6 +143,23 @@ namespace cuda::tools::test {
         visualizer.clear();
 
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "clear() cannot release what end_event() already dropped";
+    }
+
+    TEST_F(ToolsTest, ClearKeepsFailedDestroyHandlesForRetryWithoutDoubleDestroy) {
+        auto& visualizer = TimelineVisualizer::instance();
+        visualizer.clear();
+        visualizer.enable();
+
+        cuda_test::reset_event_count();
+        visualizer.begin_event("probe");
+
+        cuda_test::fail_event_destroy_after(1);
+        EXPECT_THROW(visualizer.clear(), std::exception);
+        cuda_test::stop_failing_event_destroys();
+
+        // The first handle was destroyed and removed; the second is still owned and must be released.
+        EXPECT_NO_THROW(visualizer.clear());
+        EXPECT_EQ(cuda_test::live_event_count(), 0) << "no event may be destroyed twice or leaked";
     }
 
     TEST_F(ToolsTest, TimelineVisualizerRecordKernel) {

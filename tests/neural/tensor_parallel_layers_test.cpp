@@ -317,6 +317,41 @@ TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_RejectsARowCountThat
     EXPECT_THROW(mlp.forward(nullptr, nullptr, -1, 4), std::invalid_argument);
 }
 
+// Column/Row parallel layers must reject wrapped and overflowing row counts too.
+TEST_F(TensorParallelLayersSingleGpuTest, ParallelLayersRejectOverflowingRowCounts) {
+    ColumnParallelLayer column(uninitialized_ctx(), 8, 16);
+    RowParallelLayer row(uninitialized_ctx(), 16, 8);
+
+    EXPECT_THROW(column.forward(nullptr, nullptr, 65536, 65536), std::invalid_argument);
+    EXPECT_THROW(column.forward(nullptr, nullptr, 46341, 46341), std::invalid_argument);
+    EXPECT_THROW(column.forward(nullptr, nullptr, -1, 8), std::invalid_argument);
+    EXPECT_THROW(column.forward(nullptr, nullptr, 8, 0), std::invalid_argument);
+    EXPECT_THROW(column.backward(nullptr, nullptr, nullptr, nullptr, 65536, 65536), std::invalid_argument);
+    EXPECT_THROW(column.backward(nullptr, nullptr, nullptr, nullptr, 46341, 46341), std::invalid_argument);
+
+    EXPECT_THROW(row.forward(nullptr, nullptr, 65536, 65536), std::invalid_argument);
+    EXPECT_THROW(row.forward(nullptr, nullptr, 46341, 46341), std::invalid_argument);
+    EXPECT_THROW(row.forward(nullptr, nullptr, -1, 8), std::invalid_argument);
+    EXPECT_THROW(row.forward(nullptr, nullptr, 8, 0), std::invalid_argument);
+    EXPECT_THROW(row.backward(nullptr, nullptr, nullptr, nullptr, 65536, 65536), std::invalid_argument);
+    EXPECT_THROW(row.backward(nullptr, nullptr, nullptr, nullptr, 46341, 46341), std::invalid_argument);
+}
+
+// backward() must not consume rows whose forward activations were never saved.
+TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_BackwardRejectsRowsLargerThanForwardScratch) {
+    const int h = 8, inter = 16;
+    TensorParallelMLP mlp(uninitialized_ctx(), h, inter);
+    std::vector<float> W_gate(static_cast<size_t>(h) * inter, 0.1f);
+    std::vector<float> W_up(static_cast<size_t>(h) * inter, 0.1f);
+    std::vector<float> W_down(static_cast<size_t>(inter) * h, 0.1f);
+    mlp.set_weight(W_gate.data(), W_up.data(), W_down.data());
+
+    cuda::memory::Buffer<float> d_x(4 * h), d_out(4 * h);
+    d_x.fill(0.5f);
+    mlp.forward(d_x.data(), d_out.data(), 4, 1);
+    EXPECT_THROW(mlp.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 5, 1), std::invalid_argument) << "rows beyond the forward scratch cannot be differentiated";
+}
+
 TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_Backward_MatchesReference) {
     const int m = 8, h = 16, inter = 48;
     std::vector<float> X(static_cast<size_t>(m) * h);

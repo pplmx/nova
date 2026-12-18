@@ -21,7 +21,7 @@ namespace cuda::memory {
     }
 
     DistributedMemoryPool::~DistributedMemoryPool() {
-        clear();
+        clear_noexcept();
     }
 
     DistributedMemoryPool::DistributedMemoryPool(DistributedMemoryPool&& other) noexcept
@@ -31,7 +31,7 @@ namespace cuda::memory {
 
     DistributedMemoryPool& DistributedMemoryPool::operator=(DistributedMemoryPool&& other) noexcept {
         if (this != &other) {
-            clear();
+            clear_noexcept();
             config_ = std::move(other.config_);
             pools_ = std::move(other.pools_);
             ownership_map_ = std::move(other.ownership_map_);
@@ -199,6 +199,15 @@ namespace cuda::memory {
         ownership_map_.clear();
         for (auto& pool : pools_) {
             pool.clear();
+        }
+    }
+
+    void DistributedMemoryPool::clear_noexcept() noexcept {
+        std::lock_guard<std::mutex> lock(ownership_mutex_);
+
+        ownership_map_.clear();
+        for (auto& pool : pools_) {
+            pool.release_noexcept();
         }
     }
 

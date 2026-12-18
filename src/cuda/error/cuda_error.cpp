@@ -74,7 +74,7 @@ namespace nova::error {
     }
 
     cuda_exception::cuda_exception(cudaError_t err, const char* operation, const char* file, int line, int device, void* stream)
-        : std::system_error(make_error_code(err, operation, file, line, device, stream), "CUDA error"),
+        : std::system_error(make_error_code(err), "CUDA error"),
           info_ {} {
         info_.code = err;
         info_.operation = operation;

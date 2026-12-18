@@ -3,6 +3,8 @@
 #include <cuda/stream/stream.h>
 #include <cuda/device/error.h>
 
+#include <cstdint>
+
 namespace cuda::distributed::test {
 
     class SequenceParallelEdgeTest : public ::testing::Test {
@@ -277,6 +279,31 @@ namespace cuda::distributed::test {
         EXPECT_TRUE(sp_attn_rs->config().reduce_scatter_output);
         EXPECT_FALSE(sp_attn_no_rs->config().reduce_scatter_output);
     }
+
+#if !NOVA_NCCL_ENABLED
+
+    TEST_F(SequenceParallelEdgeTest, MultiGpuOperationsFailFastInANoCcclBuild) {
+        SequenceParallelConfig config {.num_model_parallel_gpus = 2,
+                                       .sequence_parallel_size = 2,
+                                       .reduce_scatter_output = true,
+                                       .rank = 0,
+                                       .world_size = 2,
+                                       .comm = reinterpret_cast<void*>(static_cast<uintptr_t>(1)),
+                                       .hidden_dim = 8};
+
+        SequenceParallelAttention sp_attn(config);
+        RingSequenceParallelism ring_attn(config);
+        memory::Buffer<float> local_k(8), local_v(8), gathered_k(16), gathered_v(16);
+        memory::Buffer<float> local_out(8), full_out(16), data(8);
+        memory::Buffer<float> query(8), key(8), value(8), output(8);
+
+        EXPECT_THROW(sp_attn.gather_kv(gathered_k, gathered_v, local_k, local_v, *stream_), std::runtime_error);
+        EXPECT_THROW(sp_attn.scatter_output(local_out, full_out, *stream_), std::runtime_error);
+        EXPECT_THROW(sp_attn.all_reduce_sequence(data, *stream_), std::runtime_error);
+        EXPECT_THROW(ring_attn.ring_attention(query, key, value, output, *stream_), std::runtime_error);
+    }
+
+#endif
 
     TEST_F(SequenceParallelEdgeTest, SequenceParallelSizeAccessor) {
         SequenceParallelConfig config1 {.sequence_parallel_size = 1};

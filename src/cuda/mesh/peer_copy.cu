@@ -37,6 +37,7 @@ namespace cuda::mesh {
 
         // Multi-GPU path: validate peer access
         auto& mesh = DeviceMesh::instance();
+        mesh.initialize();
         if (!mesh.can_access_peer(src_device, dst_device)) {
             throw cuda::device::CudaException(cudaErrorPeerAccessNotEnabled, __FILE__, __LINE__);
         }
@@ -57,6 +58,7 @@ namespace cuda::mesh {
 
         // Multi-GPU path
         auto& mesh = DeviceMesh::instance();
+        mesh.initialize();
         if (!mesh.can_access_peer(src_device, dst_device)) {
             throw cuda::device::CudaException(cudaErrorPeerAccessNotEnabled, __FILE__, __LINE__);
         }
@@ -64,14 +66,25 @@ namespace cuda::mesh {
         // Ensure peer access is enabled
         enable_peer_access(src_device, dst_device);
 
-        // Perform synchronous peer copy using a temporary stream
-        cudaStream_t temp_stream;
+        // Perform synchronous peer copy using a temporary stream released on every path.
+        cudaStream_t temp_stream = nullptr;
         PEER_COPY_CHECK(cudaStreamCreate(&temp_stream));
+        struct StreamGuard {
+            cudaStream_t& stream;
+            bool released = false;
+            ~StreamGuard() noexcept {
+                if (!released && stream != nullptr) {
+                    (void)cudaStreamDestroy(stream);
+                }
+            }
+        } stream_guard {temp_stream};
 
         PEER_COPY_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, temp_stream));
 
         PEER_COPY_CHECK(cudaStreamSynchronize(temp_stream));
-        PEER_COPY_CHECK(cudaStreamDestroy(temp_stream));
+        const cudaError_t destroy_error = cudaStreamDestroy(temp_stream);
+        stream_guard.released = true;
+        PEER_COPY_CHECK(destroy_error);
     }
 
     bool PeerCopy::peer_access_available(int src_device, int dst_device) const {
@@ -82,6 +95,7 @@ namespace cuda::mesh {
 
         // Query DeviceMesh for cached capability
         auto& mesh = DeviceMesh::instance();
+        mesh.initialize();
         return mesh.can_access_peer(src_device, dst_device);
     }
 
@@ -101,11 +115,27 @@ namespace cuda::mesh {
 
         // Validate peer access capability
         auto& mesh = DeviceMesh::instance();
+        mesh.initialize();
         if (!mesh.can_access_peer(src_device, dst_device)) {
             throw cuda::device::CudaException(cudaErrorPeerAccessNotEnabled, __FILE__, __LINE__);
         }
 
-        // Track the pair so repeated calls skip the capability check.
+        // Enable access in both directions so either side may execute the transfer.
+        const auto enable_one_direction = [](int from_device, int to_device) {
+            ScopedDevice guard(from_device);
+            cudaError_t err = cudaDeviceEnablePeerAccess(to_device, 0);
+            if (err == cudaErrorPeerAccessAlreadyEnabled) {
+                (void)cudaGetLastError();
+                return;
+            }
+            if (err != cudaSuccess) {
+                throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
+            }
+        };
+        enable_one_direction(src_device, dst_device);
+        enable_one_direction(dst_device, src_device);
+
+        // Track the pair so repeated calls skip enabling again.
         enabled_peer_pairs_.insert(pair);
     }
 

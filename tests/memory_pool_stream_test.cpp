@@ -46,6 +46,26 @@ TEST_F(MemoryPoolStreamTest, GetAllocationsByStreamReturnsCorrectMap) {
 
     EXPECT_EQ(by_stream.count(10), 1);
     EXPECT_EQ(by_stream.count(20), 1);
+    EXPECT_EQ(by_stream.at(10), 256u) << "stream 10 holds two 128-byte allocations";
+    EXPECT_EQ(by_stream.at(20), 128u) << "stream 20 holds one 128-byte allocation";
+}
+
+TEST_F(MemoryPoolStreamTest, DefaultStreamIsExcludedFromPerStreamBreakdown) {
+    cuda::memory::MemoryPool::Config config;
+    config.block_size = 1024;
+    config.max_blocks = 2;
+    config.preallocate = false;
+    cuda::memory::MemoryPool pool(config);
+
+    ASSERT_NE(pool.allocate(128), nullptr);
+    ASSERT_NE(pool.allocate(64, 5), nullptr);
+
+    const auto by_stream = pool.get_allocations_by_stream();
+    const auto metrics = pool.get_metrics();
+    EXPECT_EQ(by_stream.count(-1), 0u);
+    EXPECT_EQ(by_stream.size(), 1u);
+    EXPECT_EQ(by_stream.at(5), 64u);
+    EXPECT_EQ(static_cast<size_t>(metrics.num_active_streams), by_stream.size());
 }
 
 TEST_F(MemoryPoolStreamTest, SetThrowOnFailureFalseReturnsNullptr) {

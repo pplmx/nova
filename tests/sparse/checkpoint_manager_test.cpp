@@ -562,6 +562,73 @@ namespace nova::checkpoint::test {
         EXPECT_NO_THROW(manager.set_full_checkpoint_interval(500));
     }
 
+    TEST(CheckpointManagerTest, OnStepCompleteRefusesToWriteEmptyStateWithoutAProvider) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_checkpoint_interval(1);
+        manager.set_auto_checkpoint_on_error(true);
+        manager.set_state_provider(nullptr);
+
+        manager.on_step_complete(10);
+        manager.trigger_emergency_checkpoint();
+
+        EXPECT_TRUE(manager.available_checkpoints().empty()) << "empty dummy state must not be persisted";
+        EXPECT_EQ(backend->blob_count(), 0u);
+    }
+
+    TEST(CheckpointManagerTest, OnStepCompleteUsesRegisteredStateProvider) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_checkpoint_interval(1);
+        manager.set_max_checkpoints_to_keep(10);
+        manager.set_auto_checkpoint_on_error(true);
+
+        const auto model = sample_tensors();
+        const auto optimizer = sample_tensors();
+        manager.set_state_provider([&](std::map<std::string, std::vector<float>>& m, std::map<std::string, std::vector<float>>& o) {
+            m = model;
+            o = optimizer;
+        });
+
+        manager.on_step_complete(5);
+        manager.trigger_emergency_checkpoint();
+        manager.set_state_provider(nullptr);
+
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        ASSERT_TRUE(manager.load_checkpoint("ckpt_5", loaded_model, loaded_optimizer));
+        EXPECT_EQ(loaded_model, model);
+        EXPECT_EQ(loaded_optimizer, optimizer);
+
+        std::map<std::string, std::vector<float>> emergency_model;
+        std::map<std::string, std::vector<float>> emergency_optimizer;
+        ASSERT_TRUE(manager.load_checkpoint("ckpt_6", emergency_model, emergency_optimizer));
+        EXPECT_EQ(emergency_model, model);
+        EXPECT_EQ(emergency_optimizer, optimizer);
+    }
+
+    TEST(CheckpointManagerTest, ScheduledCheckpointReusesLatestNonEmptyState) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_checkpoint_interval(50);
+        manager.set_max_checkpoints_to_keep(10);
+        manager.set_state_provider(nullptr);
+
+        const auto model = sample_tensors();
+        const auto optimizer = sample_tensors();
+        manager.save_checkpoint(1000, model, optimizer);
+        manager.on_step_complete(10);
+
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        ASSERT_TRUE(manager.load_checkpoint("ckpt_10", loaded_model, loaded_optimizer));
+        EXPECT_EQ(loaded_model, model) << "a scheduled checkpoint must not replace state with empty maps";
+        EXPECT_EQ(loaded_optimizer, optimizer);
+    }
+
     // on_step_complete() must still checkpoint when step goes backwards (a restarted or
     // resumed run), not suppress saves until the counter passes the old high-water mark.
     TEST(CheckpointManagerTest, AStepCounterGoingBackwardsDoesNotStopCheckpointing) {

@@ -14,7 +14,7 @@ ctest --test-dir build-coverage
 
 # Generate coverage report
 ./scripts/coverage/generate_coverage.sh build-coverage
-# Output: build-coverage/coverage/index.html
+# Output: build-coverage/coverage/index.html/index.html
 ```
 
 ## Scripts
@@ -36,7 +36,7 @@ ctest --test-dir build-coverage
 
 ```text
 build/coverage/
-├── index.html          # Main HTML report
+├── index.html/         # Main HTML report (index.html/index.html)
 ├── lcov/               # Raw lcov data files
 │   ├── app.info
 │   └── total.info
@@ -56,9 +56,9 @@ build/coverage/
 
 ## Threshold
 
-`coverage_summary.sh` exits non-zero when line coverage is below the minimum. The
-minimum comes from an exported `NOVA_COVERAGE_MIN`, then `NOVA_COVERAGE_MIN` in
-the build's CMakeCache.txt, then a default of 80.
+`generate_coverage.sh` and `coverage_summary.sh` exit non-zero when line coverage is
+missing or below the minimum. The minimum comes from an exported `NOVA_COVERAGE_MIN`,
+then `NOVA_COVERAGE_MIN` in the build's CMakeCache.txt, then a default of 80.
 
 ```bash
 cmake -B build-coverage -DNOVA_COVERAGE=ON -DNOVA_COVERAGE_MIN=90

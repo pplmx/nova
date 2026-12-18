@@ -43,7 +43,8 @@ namespace nova::error {
 
         /**
          * @brief Get formatted error message
-         * @return Human-readable error message including operation and error string
+         * @return Human-readable error message including operation, error string, and
+         *         file:line when available
          * @ingroup cublas_error
          */
         [[nodiscard]] std::string_view message() const noexcept;
@@ -99,7 +100,7 @@ namespace nova::error {
      * @return std::error_code for the cuBLAS status
      * @ingroup cublas_error
      */
-    inline std::error_code make_error_code(cublasStatus_t status, const char* operation = nullptr, const char* file = nullptr, int line = 0) noexcept {
+    inline std::error_code make_error_code(cublasStatus_t status) noexcept {
         return std::error_code(static_cast<int>(status), cublas_category());
     }
 

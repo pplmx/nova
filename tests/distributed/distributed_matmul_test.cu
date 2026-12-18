@@ -99,7 +99,7 @@ namespace {
     TEST_F(DistributedMatmulTest, NeedsMultiGpu) {
         int device_count = DeviceMesh::instance().device_count();
         EXPECT_GE(device_count, 1);
-        // needs_multi_gpu() reflects visible devices; matmul uses single-GPU fallback.
+        // needs_multi_gpu() reflects visible devices; matmul uses the multi-GPU path above one device.
         EXPECT_EQ(DistributedMatmul::needs_multi_gpu(), device_count > 1);
     }
 
@@ -429,6 +429,39 @@ namespace {
             EXPECT_EQ(static_cast<int>(result_t.code), static_cast<int>(ncclInvalidArgument)) << "transposed operands must be rejected on the row-split path";
         };
         run_per_rank(device_count, bad_shape);
+    }
+
+    // matmul_async must take the multi-GPU row-split path when multiple devices are visible
+    // and surface its NcclResult failure as an exception.
+    TEST_F(DistributedMatmulTest, MultiGpu_MatmulAsyncSurfacesMultiGpuErrors) {
+        int device_count = DeviceMesh::instance().device_count();
+        if (device_count < 2) {
+            GTEST_SKIP() << "Need at least 2 GPUs for multi-GPU matmul test";
+        }
+        const char* nccl_test_env = std::getenv("NCCL_TESTS_AVAILABLE");
+        if (nccl_test_env == nullptr) {
+            GTEST_SKIP() << "Multi-GPU matmul requires NCCL (set NCCL_TESTS_AVAILABLE=1)";
+        }
+        if (!multigpu_nccl_ready()) {
+            GTEST_SKIP() << "NCCL not enabled / no >= 2 GPUs (set NCCL_TESTS_AVAILABLE=1)";
+        }
+
+        const int m = 4 * device_count;
+        const int n = 8, k = 8;
+        std::vector<float> h_A(m * k, 1.0f), h_B(k * n, 1.0f);
+
+        DistributedMatmulOptions options;
+        options.trans_a = true;
+        EXPECT_THROW(run_per_rank(device_count,
+                                  [&](int d) {
+                                      (void)d;
+                                      cuda::memory::Buffer<float> d_A(m * k), d_B(k * n), d_C(m * n);
+                                      d_A.copy_from(h_A.data(), h_A.size());
+                                      d_B.copy_from(h_B.data(), h_B.size());
+                                      DistributedMatmul::matmul_async(d_A.data(), d_B.data(), d_C.data(), m, n, k, nullptr, options);
+                                  }),
+                     cuda::nccl::NcclException)
+            << "matmul_async must use the multi-GPU path (which rejects transposes) and throw on failure";
     }
 
     TEST_F(DistributedMatmulTest, SmallMatrix) {
