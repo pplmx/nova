@@ -1,23 +1,6 @@
 /**
  * @file softmax_kernel_test.cpp
  * @brief Device-correctness contracts for the softmax entry points
- *
- * tests/neural/softmax_test.cpp includes the softmax header but never calls into it:
- * its cases compute a reference distribution in host code and assert on that, so the
- * CUDA implementation was never executed by any test. That is how the defect below
- * survived.
- *
- * softmax() launched outer_dim blocks of 256 threads while its kernel writes one output
- * element per thread, with idx running over outer_dim * inner_dim. On a 64x1024 input
- * that is 16384 threads for 65536 elements, so three quarters of the output buffer was
- * never written and kept its previous contents. Measured before the fix: the row sums of
- * the result were off by up to 1.0, i.e. the output was not a distribution at all. After
- * the fix the worst deviation is 8.7e-07.
- *
- * The same measurement showed the old implementation's algorithmic cost: each thread
- * walked the whole row to compute its own denominator, so a 64x1024 input took 6.5 ms
- * against softmax_stable's 0.037 ms. softmax() now shares the row-wise reduction, so
- * the cases below assert on the result both entry points produce, not on timing.
  */
 
 #include <cuda/neural/softmax.h>
@@ -95,13 +78,13 @@ namespace cuda::neural::test {
 
     }  // namespace
 
-    // Regression: three quarters of the output buffer was never written.
+    // softmax() must write every output element; 64x1024 exposes the grid coverage.
     TEST(SoftmaxKernelTest, EveryOutputElementIsWritten) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // 64 rows of 1024, the shape that exposed the missing grid coverage.
+        // 64 rows of 1024, a shape large enough to expose incomplete grid coverage.
         constexpr int outer = 64, inner = 1024;
         std::vector<float> input(static_cast<size_t>(outer) * inner);
         for (size_t i = 0; i < input.size(); ++i) {
@@ -259,25 +242,9 @@ namespace cuda::neural::test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "an empty softmax must not leave a launch error behind";
     }
 
-    // softmax_stable() and log_softmax() had no dimension guard, while softmax() beside them
-    // did. Both launch with the row count as the grid dimension:
-    //
-    //     softmax_stable_kernel<<<outer_dim, block_size, shared_mem, stream>>>(...)
-    //
-    // so outer_dim <= 0 is an invalid launch configuration. Measured directly: a launch with
-    // a zero grid dimension returns cudaErrorInvalidConfiguration (9). A caller that passed
-    // an empty batch got that error surfaced as an exception from CUDA_CHECK, at a line that
-    // says nothing about which argument was wrong.
-    // log_softmax() launched softmax_stable_kernel -- the softmax kernel -- so it returned
-    // exp(x - max) / sum rather than log of that. It also passed 0 for the dynamic shared memory
-    // size while the same kernel's other caller passes 2 * block_size * sizeof(float):
-    //
-    //     softmax_stable: <<<outer_dim, block_size, block_size * sizeof(float) * 2, stream>>>
-    //     log_softmax:    <<<grid_size,  block_size, 0,                                 stream>>>
-    //
-    // The kernel writes shared_max[tid] for every thread, so a zero-sized dynamic allocation is an
-    // out-of-bounds write. Both defects are checked here: a two-element row of equal values has
-    // log-softmax [-ln 2, -ln 2], not the [0.5, 0.5] that a softmax returns.
+    // softmax_stable() and log_softmax() must reject non-positive dimensions, and
+    // log_softmax() must compute log-softmax (passing the dynamic shared memory size the
+    // kernel requires).
     TEST(SoftmaxKernelTest, LogSoftmaxReturnsLogProbabilities) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

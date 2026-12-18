@@ -1,18 +1,6 @@
 /**
  * @file quantize_benchmark_test.cpp
  * @brief Contracts for the quantisation precision comparison
- *
- * include/cuda/quantize/benchmark.hpp declares run_precision_comparison() and
- * src/cuda/quantize/benchmark.cpp implements every other benchmark entry point
- * but not that one. Any caller failed to link with:
- *
- *   undefined reference to
- *   nova::quantize::benchmark::run_precision_comparison(float const*, ...,
- *                                                       int, int, int)
- *
- * It is implemented now: it quantises the inputs to each precision's grid, runs
- * the product, and reports the error against the supplied float reference. The
- * tests below pin that contract.
  */
 
 #include <cuda/quantize/benchmark.hpp>
@@ -45,7 +33,7 @@ namespace nova::quantize::benchmark::test {
 
     }  // namespace
 
-    // Regression: linking this function failed before it was implemented.
+    // run_precision_comparison() must be defined and linkable.
     TEST(RunPrecisionComparisonTest, IsLinkableAndReturnsOneResultPerPrecision) {
         const int m = 2, k = 2, n = 2;
         const std::vector<float> a = {1.0f, 2.0f, 3.0f, 4.0f};

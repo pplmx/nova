@@ -1,27 +1,6 @@
 /**
  * @file profiler_deadlock_test.cpp
- * @brief Profiler::stop_timer must return
- *
- * src/cuda/performance/profiler.cpp's stop_timer took mutex_ and then called
- * record_kernel, which takes mutex_ again:
- *
- *     void Profiler::stop_timer(const char* name) {
- *         std::lock_guard lock(mutex_);
- *         ...
- *         record_kernel(name, time_ms);     // locks mutex_ a second time
- *     }
- *
- * std::mutex is not recursive, so the second acquisition is undefined behaviour and in
- * practice hangs. Measured before the fix: start_timer("probe") followed by
- * stop_timer("probe") printed nothing after "stop_timer..." and the process never
- * returned; the test binary had to be killed.
- *
- * The record is now appended directly under the lock the frame already owns.
- *
- * A deadlock cannot be asserted on by a test that would itself hang, so the cases below
- * are meaningful only in that they now complete at all. They were confirmed to hang
- * against the pre-fix source by running with a timeout, which is the evidence this fix
- * rests on.
+ * @brief Profiler::stop_timer must return without re-acquiring mutex_
  */
 
 #include <cuda/performance/profiler.h>
@@ -54,7 +33,7 @@ namespace profiler_deadlock_test {
 
     }  // namespace
 
-    // Regression: this call never returned.
+    // start_timer()/stop_timer() must not deadlock.
     TEST(ProfilerDeadlockTest, StopTimerReturns) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -70,9 +49,7 @@ namespace profiler_deadlock_test {
         SUCCEED();
     }
 
-    // start_timer() creates two events and then inserts into a map; stop_timer() is the only place
-    // that destroys them. A failed second create used to leak the first, because the insert -- the
-    // point where stop_timer() becomes responsible for them -- is reached only on success.
+    // start_timer() creates two events; if the second create fails, the first must be released.
     TEST(ProfilerLeakTest, AFailedSecondEventCreateDoesNotLeakTheFirst) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -152,11 +129,8 @@ namespace profiler_deadlock_test {
             }
         });
 
-        // Wait for the thread to announce itself, not for a fixed number of yields. My first
-        // two attempts at this waited with a bounded spin loop, which was not enough under
-        // load: the twenty timer cycles could still finish before the reader reached its first
-        // iteration, and the case then failed on reads == 0 — a scheduling artefact, not a
-        // profiler defect.
+        // Wait for the reader thread to announce itself rather than a fixed spin, which is
+        // scheduling-dependent.
         while (!reader_started.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }

@@ -1,13 +1,8 @@
 """Bounded models of CublasContext handle ownership and PriorityStreamPool lifecycle.
 
-HEAD 391a016:
-- include/cuda/device/cublas_context.h: handle created in ctor, destroyed in
-  dtor, move-only transfer nulls the source; no workspace API exists here.
-- src/cuda/production/priority_stream.cu: three priority pools, acquire pops
-  or creates, release ignores null/duplicates, caps stored streams at
-  2*pool_size, destroys overflow, cleanup idempotent; High maps to
-  MAX_PRIORITY=0, Low to -2, not the enum's +1/-1.
-Arithmetic/flags only; no CUDA/cuBLAS calls.
+CublasContext is move-only with a nulled source; priority pools pop or create,
+cap stored streams at 2*pool_size, ignore null/duplicates and map High to 0, Low
+to -2. Source: cublas_context.h, priority_stream.cu.
 """
 
 from __future__ import annotations

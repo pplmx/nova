@@ -1,54 +1,9 @@
 """Bounded models of ``cuda::memory::MemoryPool`` ownership lifecycle.
 
-Source of truth (line numbers from the tree at verification time, HEAD 66424e4):
-
-* ``include/cuda/memory/memory_pool.h:77-89`` -- ``defragment()`` contract: it
-  frees and reallocates each *used* block, so it invalidates every pointer the
-  pool handed out; the implementation therefore refuses to run while any
-  allocation is live.  Before commit ``eb4937c`` it ran anyway and moved the
-  memory out from under live pointers; the same commit records the second
-  defect: ``Block::size`` stays at the old block size, so ``total_available()``
-  advertised capacity the replacement buffer did not have.
-* ``src/memory/memory_pool.cpp:254-280`` -- ``clear()`` records the first
-  failing ``cudaFree``, walks the whole block list, clears the block list,
-  ``allocation_map_``, both totals and both hit counters, then rethrows.  Commit
-  ``9cb64ae`` records the old body: it threw on the first failing free, so every
-  block after it was leaked while the pool still reported holding them.
-* ``src/memory/memory_pool.cpp:282-300`` -- ``release_noexcept()`` drops
-  ``cudaFree`` errors, clears the same state, and is ``noexcept``.
-* ``src/memory/memory_pool.cpp:45-47`` -- the destructor calls
-  ``release_noexcept()``.  Commit ``9cb64ae`` records the pre-fix body calling
-  ``clear()``, which throws out of an implicitly ``noexcept`` destructor and
-  calls ``std::terminate``.
-* ``src/memory/memory_pool.cpp:49-93`` -- move construction and move assignment
-  transfer ``blocks_``/``allocation_map_``, the totals, ``peak_allocated_bytes_``,
-  ``hits_``, ``misses_`` and ``throw_on_failure_``, and empty the source.
-  Commit ``637c020`` records the pre-fix body: the destination started at
-  ``hits=0, misses=0, peak=0`` and ``throw_on_failure_`` reverted to its default
-  ``true``, while the moved-from pool kept its counters.
-* ``src/memory/memory_pool.cpp:72-93`` -- move assignment releases the current
-  blocks first (``release_noexcept``) and guards ``this != &other``.
-
-Two abstract systems:
-
-* ``lifecycle`` -- one pool with two blocks of 4096 bytes and two allocation
-  slots.  Modelled operations: allocate, deallocate (including a stale pointer
-  whose recorded block generation no longer matches), ``defragment``,
-  ``clear``, ``release_noexcept`` and the destructor.  A ``cudaFree`` failure is
-  a symbolic parameter of the release-like actions, so the failure paths are
-  checked, not assumed away.  ``freed``/``created`` count physical blocks over
-  the pool's whole life, which is what "released exactly once" is stated over.
-* ``move`` -- two pools A and B, one 4096-byte block and two slots each.  The
-  move constructor and move assignment, pool destructors, self-move assignment
-  and the ``set_throw_on_failure`` setter are modelled; the pre-fix move body is
-  a separate variant so commit ``637c020`` can be replayed.
-
-Abstraction limits: real device pointers are block generations plus offsets; the
-model tracks only whether a recorded pointer still belongs to the current block,
-not its numeric value.  Allocation placement is "any block with room" where the
-C++ uses first fit -- a superset of placements, so the safety proofs still
-apply.  The model uses the real 4096-byte block size so the historical traces
-show the numbers from the commit messages.
+Lifecycle tracks two blocks/slots through allocate, deallocate, defragment, clear,
+release_noexcept and destructor with symbolic cudaFree failure; move tracks two
+pools, self-move and throw_on_failure transfer. Allocation placement is any block
+with room, a superset of first-fit. Source: memory_pool.cpp.
 """
 
 from __future__ import annotations
@@ -413,8 +368,7 @@ def build_lifecycle_system(variant: LIFECYCLE_VARIANT = "fixed") -> TransitionSy
 
     def deallocate_stale(slot: int) -> Callable[[State, dict[str, Any]], dict[str, Any]]:
         def action(state: State, _params: dict[str, Any]) -> dict[str, Any]:
-            # allocation_map_ still holds the old pointer, deallocate() finds it, but the
-            # range check fails: the entry is erased and nothing else changes.
+            # Stale pointer: deallocate() finds the record, range check fails, entry erased.
             return successor(state, **{f"act{slot}": z3.BoolVal(False), "last": z3.IntVal(LAST_STALE)})
 
         return action
@@ -898,10 +852,7 @@ def lifecycle_checks() -> list[Check]:
         )
     )
 
-    # Historical defect eb4937c: defragment() without the live-allocation guard moves a
-    # 1000-byte allocation out of a 4096-byte block, leaves Block::size at 4096, and
-    # rewrites total_available_ to 4096. The pool then advertises 4096 free bytes in a
-    # 1000-byte allocation and serves allocate(3000) from memory that does not exist.
+    # Pre-fix variant: unguarded defragment moves live data and leaves Block::size stale.
     buggy_defragment = build_lifecycle_system("buggy_defragment")
     defragment_replay = concrete_path(
         buggy_defragment,
@@ -938,9 +889,7 @@ def lifecycle_checks() -> list[Check]:
         )
     )
 
-    # Historical defect 9cb64ae: clear() threw on the first failing cudaFree and never
-    # reached the cleanup at the end of the function, so every later block leaked while
-    # the counters still described it.
+    # Pre-fix variant: clear() throws on the first failing cudaFree, leaking later blocks.
     buggy_clear = build_lifecycle_system("buggy_clear")
     clear_replay = concrete_path(
         buggy_clear,
@@ -972,8 +921,7 @@ def lifecycle_checks() -> list[Check]:
         )
     )
 
-    # Historical defect 9cb64ae: the destructor called clear(); a throwing cudaFree
-    # escaped an implicitly noexcept destructor and terminated the process.
+    # Pre-fix variant: destructor calls clear(); cudaFree throw escapes noexcept.
     buggy_destructor = build_lifecycle_system("buggy_destructor")
     terminate_replay = concrete_path(
         buggy_destructor,
@@ -1250,8 +1198,7 @@ def build_move_system(variant: MOVE_VARIANT = "fixed") -> TransitionSystem:
     def move_construct(state: State, _params: dict[str, Any]) -> dict[str, Any]:
         updates = take_pool(state, "a", "b")
         if variant == "buggy_move":
-            # Commit 637c020: the old initialisers stopped after total_available_,
-            # so the destination took defaults 0/0/0 and the in-class `true`.
+            # Pre-fix variant: destination keeps default hits/misses/peak and throw policy.
             updates.update(
                 {
                     "hits_b": z3.IntVal(0),
@@ -1281,8 +1228,7 @@ def build_move_system(variant: MOVE_VARIANT = "fixed") -> TransitionSystem:
         updates = take_pool(state, "a", "b")
         released = state["blocks_b"]
         if variant == "buggy_move":
-            # clear() zeroed hits/misses but not peak; the old assignment then copied
-            # blocks/map/totals only, so B kept its old peak and failure policy.
+            # Pre-fix assignment copies blocks/map/totals only; clear() keeps peak and policy.
             updates.update(
                 {
                     "hits_b": z3.IntVal(0),
@@ -1681,9 +1627,7 @@ def move_checks() -> list[Check]:
         )
     )
 
-    # Historical defect 637c020: the old move initialisers transferred blocks/map and
-    # the two totals only. The destination kept hits=0, misses=0, peak=0 and the
-    # default throw_on_failure=true; the moved-from pool kept its hits/misses/peak.
+    # Pre-fix move transfers blocks/map and totals only; destination keeps defaults.
     buggy_move = build_move_system("buggy_move")
     move_replay = concrete_path(
         buggy_move,
@@ -1720,9 +1664,7 @@ def move_checks() -> list[Check]:
         )
     )
 
-    # Defensive mutant: removing the `this != &other` guard makes self-move-assignment
-    # release the pool's own blocks, so live allocations are silently freed and the
-    # caller's pointers are gone. The fixed model's no-op proof rejects this.
+    # Sanity: removing the self-move guard frees live blocks; fixed proof rejects it.
     self_move = concrete_path(
         build_move_system("buggy_self_move"),
         [

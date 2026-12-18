@@ -24,7 +24,7 @@ if(TARGET NCCL::nccl)
     return()
 endif()
 
-# Minimum NCCL version requirement (per STACK.md)
+# Minimum NCCL version requirement
 set(NCCL_MIN_VERSION "2.25")
 
 # Define search paths in priority order

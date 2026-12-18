@@ -13,13 +13,8 @@ namespace nova {
     namespace fuzz {
 
         namespace {
-            /// Report a violated invariant.
-            ///
-            /// libFuzzer ignores LLVMFuzzerTestOneInput's return value: only a signal or
-            /// an explicit abort is a finding. Every check below used to `return 1` with
-            /// a comment saying "Crash on error", so a disagreement between the library
-            /// and its own definition was counted as a successful run. Same defect as
-            /// memory_pool_fuzz.cpp had.
+            /// Report a violated invariant by aborting: libFuzzer ignores the return value,
+            /// so returning non-zero would silently count a failure as success.
             [[noreturn]] void fail(const char* what) {
                 std::fprintf(stderr, "algorithm_fuzz: invariant violated: %s\n", what);
                 std::abort();
@@ -32,10 +27,9 @@ namespace nova {
             // Generate operation type (0=reduce, 1=scan, 2=sort)
             auto op = provider.ConsumeIntegralInRange<int>(0, 2);
 
-            // Limit count to prevent excessive memory usage
             auto count = provider.ConsumeIntegralInRange<size_t>(1, 4096);
             if (count > 1024) {
-                count = 1024;  // Cap at reasonable size
+                count = 1024;
             }
 
             // Generate test data
@@ -47,13 +41,8 @@ namespace nova {
             switch (op) {
                 case 0: {  // reduce
                     try {
-                        // Call the library, not a copy of it: the previous body summed the input with
-                        // its own loop, so this target exercised nothing in the tree.
-                        //
-                        // The data has to be staged onto the device first. reduce_sum hands the
-                        // pointer straight to a kernel — my first version of this fix passed
-                        // input.data() and faulted, which is how the missing device-pointer warning
-                        // in cuda/algo/reduce.h was found.
+                        // Call the library; stage input on device first since reduce_sum takes a
+                        // device pointer.
                         cuda::memory::Buffer<float> d_input(input.size());
                         d_input.copy_from(input.data(), input.size());
                         const float result = cuda::algo::reduce_sum(d_input.data(), count);
@@ -65,18 +54,14 @@ namespace nova {
                 }
                 case 1: {  // scan
                     try {
-                        // Calls the library. The previous body ran its own host-side prefix-sum
-                        // loop, so this branch exercised the fuzz file rather than the tree.
-                        //
-                        // scan lives in cuda::algo and takes memory::Buffer, which is why
-                        // the data is staged on the device first.
+                        // Call the library (scan takes memory::Buffer, hence device staging).
                         cuda::memory::Buffer<float> d_in(input.size());
                         cuda::memory::Buffer<float> d_out(input.size());
                         d_in.copy_from(input.data(), input.size());
                         cuda::algo::inclusiveScan(d_in, d_out, count);
 
-                        // A prefix sum is monotone non-decreasing only for non-negative input, so the
-                        // invariant checked is the definitional one: last element equals the total.
+                        // For non-negative input the prefix sum is monotone; check that the last
+                        // element equals the total.
                         std::vector<float> scanned(count);
                         d_out.copy_to(scanned.data(), count);
                         double running = 0.0;
@@ -85,7 +70,7 @@ namespace nova {
                         }
                         const float expected = static_cast<float>(running);
                         if (!std::isfinite(expected)) {
-                            return 0;  // Accumulating fuzzed data overflows; the comparison is moot.
+                            return 0;  // Overflow makes the comparison moot.
                         }
                         if (!std::isfinite(scanned[count - 1])) {
                             return 0;
@@ -100,9 +85,7 @@ namespace nova {
                 }
                 case 2: {  // sort
                     try {
-                        // Calls the library. The previous body copied the input and called std::sort,
-                        // then checked the result — its own comment said it "proved only that the
-                        // standard library sorts".
+                        // Call the library rather than std::sort on a copy.
                         cuda::memory::Buffer<float> d_data(input.size());
                         d_data.copy_from(input.data(), input.size());
                         cuda::algo::radix_sort_keys(d_data.data(), count, cuda::algo::Order::Ascending);
@@ -110,17 +93,8 @@ namespace nova {
                         std::vector<float> sorted(count);
                         d_data.copy_to(sorted.data(), count);
 
-                        // Ordered is not sufficient. A sort that writes nothing leaves
-                        // the output buffer as it allocated it -- zeroed -- and an
-                        // all-zero vector is ordered, so the check below passed a
-                        // radix_sort_keys whose final copy had been deleted. Two
-                        // properties together are what "sorted" means:
-                        //
-                        //   ordered, and a permutation of the input.
-                        //
-                        // NaN defeats both comparisons, so an input containing one is
-                        // skipped rather than reported: the library's NaN policy is a
-                        // separate contract, not this target's subject.
+                        // Sorted means ordered AND a permutation of the input (a zeroed buffer
+                        // is ordered). Skip NaN inputs; NaN policy is a separate contract.
                         for (const float v : input) {
                             if (!std::isfinite(v)) {
                                 return 0;

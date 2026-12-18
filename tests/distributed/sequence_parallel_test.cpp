@@ -12,9 +12,8 @@ namespace cuda::distributed::test {
             stream_ = std::make_unique<stream::Stream>();
         }
 
-        // NOTE: single-GPU suite — deliberately no cudaDeviceReset() in TearDown
-        // (same shared-NcclContext rationale as SequenceParallelEdgeTest).
-        // stream_.reset() is the real cleanup.
+        // Single-GPU suite: no cudaDeviceReset() in TearDown (shared NcclContext; see
+        // SequenceParallelEdgeTest). stream_.reset() is the cleanup.
         void TearDown() override { stream_.reset(); }
 
         std::unique_ptr<stream::Stream> stream_;

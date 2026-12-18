@@ -20,19 +20,7 @@ namespace cuda::neural {
 
     namespace {
 
-        /// Element count shared by this file's entry points, checked for int overflow.
-        ///
-        /// Every one of them computes `int n = batch_size * num_features * spatial_size` and sizes
-        /// its launches from it, and each kernel then bounds itself with `if (idx >= n) return;`.
-        /// When the product wraps, those two facts combine badly: a wrapped-negative n makes every
-        /// thread return immediately, so the launch reports success while computing nothing at all.
-        /// A wrapped value that stays positive is worse still -- the pass runs over part of the
-        /// range and the tail of the caller's buffer is silently left untouched.
-        ///
-        /// backward() has carried this guard since it was fixed (and tests/sparse/
-        /// syncbn_overflow_test.cpp pins it). forward_training(), forward_inference() and the free
-        /// sync_batch_norm_forward_inference() did not, so they computed the same product unguarded;
-        /// this helper is what all four use now.
+        /// Element count batch_size * num_features * spatial_size, rejecting int overflow.
         inline int checked_element_count(const char* entry_point, int batch_size, int num_features, int spatial_size) {
             const int64_t total = static_cast<int64_t>(batch_size) * static_cast<int64_t>(num_features) * static_cast<int64_t>(spatial_size);
             if (total > static_cast<int64_t>(::std::numeric_limits<int>::max())) {
@@ -111,9 +99,7 @@ namespace cuda::neural {
 
             int feature = (idx / spatial_size) % num_features;
             T std = sqrtf(variance[feature] + eps);
-            // `input` is already mean-centered (subtract_mean_kernel ran first), so
-            // normalize by dividing by the standard deviation only — subtracting the
-            // mean again here produced (x - 2*mean)/std (task-v17c discovery).
+            // `input` is already mean-centered, so divide by std only.
             output[idx] = input[idx] / std;
         }
 
@@ -232,9 +218,7 @@ namespace cuda::neural {
             }
 
             int feature = (idx / spatial_size) % num_features;
-            // Denominator must be the standard deviation of the batch (sqrt of the
-            // batch variance), NOT d_var — the variance gradient can be negative, so
-            // sqrtf(d_var + eps) produced NaN for every element.
+            // Denominator must be sqrt(batch variance + eps), not d_var.
             T inv_var_eps = 1.0f / sqrtf(variance[feature] + eps);
 
             T dx_norm_term = d_x_norm[idx] * inv_var_eps;
@@ -320,11 +304,7 @@ namespace cuda::neural {
           saved_input_(nullptr),
           normalized_(nullptr),
           saved_output_(nullptr) {
-        // eps exists to keep sqrt(variance + eps) away from zero. A non-positive
-        // value defeats that: with a constant input (variance 0) both eps = 0 and
-        // eps < 0 produced NaN in every output element, and a negative eps also
-        // asks sqrtf() for the root of a negative number in general. Reject it here
-        // rather than let training silently go NaN.
+        // eps must be positive to keep sqrt(variance + eps) away from zero.
         if (eps_ <= 0.0f) {
             throw ::std::invalid_argument("SyncBatchNorm: eps must be positive, got " + ::std::to_string(eps_));
         }
@@ -332,19 +312,8 @@ namespace cuda::neural {
             throw ::std::invalid_argument("SyncBatchNorm: num_features must be positive, got " + ::std::to_string(num_features_));
         }
 
-        // One guard over everything that acquires: the nine device buffers and the host scratch. A
-        // throwing constructor does not run its destructor, so every acquisition before the throw has
-        // to be released here.
-        //
-        // These used to be two guards with the host allocation between them:
-        //
-        //     try { ...nine cudaMalloc...; } catch (...) { release_buffers(); throw; }
-        //     float* h_data = new float[num_features];      // between the guards
-        //     try { ...copies...; } catch (...) { delete[] h_data; throw; }
-        //
-        // A throw from the host allocation ran neither handler, leaving all nine device buffers with
-        // no owner -- measured as nine live allocations -- and the second catch released only h_data,
-        // so a failed copy leaked the same nine.
+        // Release all acquired buffers if any allocation or copy throws; a
+        // throwing constructor does not run the destructor.
         ::std::unique_ptr<float[]> h_data;
         try {
             CUDA_CHECK(cudaMalloc(&running_mean_, num_features * sizeof(float)));
@@ -416,10 +385,7 @@ namespace cuda::neural {
     }
 
     void SyncBatchNorm::forward_training(const float* input, float* output, int batch_size, int spatial_size, cudaStream_t stream) {
-        // A zero extent divides by zero in inv_n below, and the resulting inf multiplies every mean,
-        // so the saved statistics and the normalised output all become NaN with no error raised.
-        // batch_size 0 and spatial_size 0 both take that path; forward_inference in this file got the
-        // same guard earlier, this entry point did not.
+        // Reject non-positive extents; inv_n would divide by zero.
         if (batch_size <= 0 || spatial_size <= 0) {
             throw ::std::invalid_argument(
                 "SyncBatchNorm::forward_training: batch_size and spatial_size must be positive, got "
@@ -435,27 +401,16 @@ namespace cuda::neural {
 
         compute_mean_kernel<float><<<grid_size, block_size, 0, stream>>>(input, saved_mean_, batch_size, num_features_, spatial_size, inv_n);
 
-        // device_count() reports 0 until the mesh has been initialized. Deliberately left that way:
-        // this branch's guard is "more than one GPU", but what it means to ask is "more than one
-        // RANK" -- the all-reduce below aggregates across processes, and a single process driving
-        // eight GPUs is one rank. Initializing the mesh here made the guard true on an eight-GPU
-        // host and sent a single-rank call into an all-reduce that requires an NCCL context it does
-        // not have. Measured: SyncBatchNormBackwardSingleRank fails with "multi-GPU all-reduce
-        // requires an initialized NCCL context".
+        // device_count() reports 0 until the mesh is initialized; this guard is
+        // intentionally a rank count, not a GPU count (one process may drive
+        // several GPUs). Do not initialize the mesh here.
         auto& mesh = mesh::DeviceMesh::instance();
         const int device_count = mesh.device_count();
 
         if (device_count > 1) {
             distributed::DistributedReduce::all_reduce_async(saved_mean_, saved_mean_, num_features_, distributed::ReductionOp::Sum, stream);
-            // The all-reduce summed R per-rank local means; the global mean is that
-            // sum divided by R. Without this the normalize step uses R x the true
-            // mean and the multi-GPU output diverges from a single-rank global
-            // batch (task-v17c-syncbn-multigpu-backward).
-            //
-            // Constraint: dividing by the rank count is exact only when every rank
-            // passes an identically-sized batch shard (the data-parallel
-            // convention). Unequal shards would need a sample-count-weighted
-            // aggregation; callers must keep shards equal.
+            // All-reduced R local means; divide by R for the global mean.
+            // Requires identically sized batch shards on every rank.
             scale_stats_kernel<float><<<grid_size, block_size, 0, stream>>>(saved_mean_, num_features_, 1.0f / static_cast<float>(device_count));
         }
 
@@ -465,9 +420,7 @@ namespace cuda::neural {
 
         if (device_count > 1) {
             distributed::DistributedReduce::all_reduce_async(saved_var_, saved_var_, num_features_, distributed::ReductionOp::Sum, stream);
-            // Same 1/R scaling for the variance: each rank's local variance is
-            // computed around the (now-global) mean, the all-reduce sums them, and
-            // dividing by R yields the global variance.
+            // Divide the all-reduced local variances by R for the global variance.
             scale_stats_kernel<float><<<grid_size, block_size, 0, stream>>>(saved_var_, num_features_, 1.0f / static_cast<float>(device_count));
         }
 
@@ -481,11 +434,7 @@ namespace cuda::neural {
     }
 
     void SyncBatchNorm::forward_inference(const float* input, float* output, int batch_size, int spatial_size, cudaStream_t stream) {
-        // Both grids come from n, and n is zero for a zero extent: the launches are rejected, and
-        // because neither was checked the error stayed pending and surfaced on some later, unrelated
-        // call. forward_training, backward and sync_batch_norm_forward_inference all reject a
-        // non-positive extent with this same message; this member function was the one that did not,
-        // which also made the free function's comment about "every other entry point" untrue.
+        // Reject non-positive extents; n would be zero and the launches invalid.
         if (batch_size <= 0 || spatial_size <= 0) {
             throw ::std::invalid_argument(
                 "SyncBatchNorm::forward_inference: batch_size and spatial_size must be positive, "
@@ -505,11 +454,7 @@ namespace cuda::neural {
     }
 
     void SyncBatchNorm::backward(const float* input, const float* d_output, float* d_input, float* d_gamma, float* d_beta, int batch_size, int spatial_size, cudaStream_t stream) {
-        // An empty batch or spatial extent has nothing to differentiate, and both
-        // divisions below break on it: the element count is zero (zero-sized grids,
-        // which CUDA rejects as "invalid configuration argument") and
-        // batch_size * spatial_size is zero (1/0 = inf, which then multiplies every
-        // gradient). Measured before the fix: an illegal memory access for both.
+        // Reject non-positive extents; inv_n would divide by zero.
         if (batch_size <= 0 || spatial_size <= 0) {
             throw ::std::invalid_argument(
                 "SyncBatchNorm::backward: batch_size and spatial_size must be positive, "
@@ -517,44 +462,28 @@ namespace cuda::neural {
                 + ::std::to_string(batch_size) + " spatial_size=" + ::std::to_string(spatial_size));
         }
 
-        // The buffers are not this function's to allocate, so a null one is caller error --
-        // but it was accepted and passed straight into the kernels below, which dereference
-        // it. On the device that is an illegal memory access, which is a STICKY error: the
-        // context never recovers for the rest of the process, so one such call makes every
-        // later test in the same process fail with "an illegal memory access was
-        // encountered" at whatever unrelated allocation it happens to reach first.
-        // Measured: this is how SyncBnOverflowTest.ACountInsideIntIsNotReportedAsAnOverflow
-        // (which passes six null pointers and expects only a message check) left the
-        // context poisoned for the cases that followed it.
+        // Reject null pointers before launching: an illegal memory access is a
+        // sticky CUDA error that poisons the rest of the process.
         if (input == nullptr || d_output == nullptr || d_input == nullptr || d_gamma == nullptr || d_beta == nullptr) {
             throw ::std::invalid_argument(
                 "SyncBatchNorm::backward: input, d_output, d_input, d_gamma and d_beta must "
                 "all be non-null");
         }
 
-        // The element count below is an int product. This is the one failure mode here that would
-        // not announce itself: an overflow makes n negative, every kernel's `if (idx >= n) return;`
-        // then fires immediately, and the launch succeeds while doing nothing.
+        // Check the int element count product for overflow.
         const int n = checked_element_count("SyncBatchNorm::backward", batch_size, num_features_, spatial_size);
         int block_size = 256;
         int grid_size = (num_features_ + block_size - 1) / block_size;
         float inv_n = 1.0f / static_cast<float>(batch_size * spatial_size);
 
-        // On multi-GPU, d_input/d_mean/d_var gradients are normalized by the GLOBAL
-        // batch size (all ranks concatenated); each rank accumulates only its local
-        // shard, so fold 1/num_ranks into inv_n to match a single-rank global batch
-        // (task-v17c-syncbn-multigpu-backward). d_gamma/d_beta are bare sums and are
-        // all-reduced below independently of inv_n.
-        // Same guard and the same reasoning as forward_training: the count is only meaningful once
-        // the mesh is initialized, and this file does not initialize it because a GPU count is not a
-        // rank count.
+        // Gradients are normalized by the global batch size, so fold 1/R into inv_n
+        // on multi-rank. device_count is a rank count; see forward_training.
         const int device_count = mesh::DeviceMesh::instance().device_count();
         if (device_count > 1) {
             inv_n /= static_cast<float>(device_count);
         }
 
-        // RAII device buffers: the previous raw cudaMalloc/cudaFree pair leaked all
-        // already-allocated buffers if any intermediate CUDA_CHECK threw.
+        // RAII device buffers: released if any launch check throws.
         cuda::memory::unique_ptr<float> d_x_norm(n);
         cuda::memory::unique_ptr<float> centered_input(n);
         cuda::memory::unique_ptr<float> normalized_tmp(n);
@@ -565,13 +494,8 @@ namespace cuda::neural {
         compute_centered_kernel<float>
             <<<(n + block_size - 1) / block_size, block_size, 0, stream>>>(input, saved_mean_, centered_input.get(), batch_size, num_features_, spatial_size);
 
-        // compute_normalized_kernel walks ELEMENTS (idx up to batch*features*spatial),
-        // so its grid must cover that many. It used grid_size, which is derived from
-        // num_features_ for the per-feature kernels launched around it: with
-        // batch=4, features=32, spatial=8 the element count is 1024 but grid_size * 256
-        // is 256, so three quarters of normalized_tmp was never written and
-        // backward_dgamma_kernel read it. compute-sanitizer --tool initcheck reported
-        // exactly those 768 uninitialized reads.
+        // compute_normalized_kernel walks elements, so its grid spans n, not
+        // num_features_.
         const int normalized_blocks = (n + block_size - 1) / block_size;
         compute_normalized_kernel<float>
             <<<normalized_blocks, block_size, 0, stream>>>(centered_input.get(), saved_var_, normalized_tmp.get(), batch_size, num_features_, spatial_size, eps_);
@@ -581,24 +505,17 @@ namespace cuda::neural {
         backward_dvar_kernel<float>
             <<<grid_size, block_size, 0, stream>>>(d_x_norm.get(), centered_input.get(), saved_var_, d_var.get(), batch_size, num_features_, spatial_size, inv_n, eps_);
 
-        // Per-feature sum of dxhat over this rank's shard; all-reduced below so
-        // d_mean uses the GLOBAL sum (d_mean must be identical on every rank).
+        // Per-feature dxhat sum over this rank's shard; all-reduced below.
         backward_dxhat_sum_kernel<float><<<grid_size, block_size, 0, stream>>>(d_x_norm.get(), d_xhat_sum.get(), batch_size, num_features_, spatial_size);
 
-        // The mean/variance gradients are global quantities: every rank feeds them
-        // into the same d_input formula, so all-reduce the per-feature d_var and
-        // d_xhat_sum before assembling d_mean. (d_gamma/d_beta are all-reduced
-        // below.) On a single GPU these reduce to identity.
+        // d_var and d_xhat_sum are global quantities; all-reduce before d_mean.
         if (device_count > 1) {
             distributed::DistributedReduce::all_reduce_async(d_var.get(), d_var.get(), num_features_, distributed::ReductionOp::Sum, stream);
             distributed::DistributedReduce::all_reduce_async(d_xhat_sum.get(), d_xhat_sum.get(), num_features_, distributed::ReductionOp::Sum, stream);
         }
 
-        // Global mean gradient: d_mean = -sigma^{-1} * sum_dxhat. The standard BN
-        // derivation also has a term d_var * (-2/N) * sum(x - mean), which is zero
-        // over the full batch (sum(x - mean) == 0 by definition of the mean), so it
-        // is omitted; including it would require a further all-reduce of sum(x-mean)
-        // that is identically zero.
+        // d_mean = -sigma^{-1} * sum_dxhat; the d_var * sum(x - mean) term
+        // vanishes over the full batch.
         backward_dmean_global_kernel<float><<<grid_size, block_size, 0, stream>>>(d_xhat_sum.get(), saved_var_, d_mean.get(), num_features_, eps_);
 
         backward_dinput_kernel<float><<<(n + block_size - 1) / block_size, block_size, 0, stream>>>(
@@ -646,12 +563,7 @@ namespace cuda::neural {
                                            int spatial_size,
                                            float eps,
                                            cudaStream_t stream) {
-        // Every other entry point in this file validates its extents; this one did not, so an
-        // empty input produced a zero-sized grid. Measured: both batch_size == 0 and
-        // spatial_size == 0 left cudaErrorInvalidConfiguration (9) pending on the error
-        // channel. And unlike its eighteen siblings it never called CUDA_CHECK, so the error
-        // was not raised here — it surfaced at whatever CUDA call ran next, which is how a
-        // missing launch check turns into a confusing failure somewhere else.
+        // Reject non-positive extents; n would be zero and the launches invalid.
         if (batch_size <= 0 || spatial_size <= 0) {
             throw ::std::invalid_argument(
                 "sync_batch_norm_forward_inference: batch_size and spatial_size must be "

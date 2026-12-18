@@ -44,11 +44,8 @@ namespace cuda::testing {
      * Registers a reset callback for a process-wide singleton.
      *
      * `reset_all_singletons()` walks the registrations and calls each one; a singleton that
-     * does not register here is not reset by it. That distinction was invisible before this
-     * comment existed, and the registry was empty in the shipped code — the walk iterated
-     * nothing, so `reset_all_singletons()` silently did less than its name says.
-     *
-     * A singleton that holds mutable state between tests should register from its own
+     * does not register here is not reset by it. A singleton with mutable state between tests
+     * should register from its own
      * translation unit, next to the definition of its reset method:
      *
      * @code
@@ -71,11 +68,8 @@ namespace cuda::testing {
     /**
      * Removes a registration.
      *
-     * Needed because the registry is process-wide while a callback registered by a test may
-     * capture that test's locals. Leaving such a callback registered and destroying the frame it
-     * points into is what produced a SIGBUS during a shuffled run: a later reset_all_singletons()
-     * invoked a lambda whose captured int no longer existed. A test that registers should
-     * unregister before it returns — or register a callback that captures nothing.
+     * The registry is process-wide, so a callback must not outlive what it captures. A test that
+     * registers should unregister before returning or capture nothing.
      */
     void unregister_singleton_resetter(const char* name);
 

@@ -1,14 +1,8 @@
 """Bounded models of MultiNodeContext config/failure cleanup and StreamingCache prefetch.
 
-HEAD 37fe2c2:
-- src/cuda/multinode/multi_node_context.cpp:87-150: local_size/world_size/
-  ranks validated; num_nodes=world_size/local_size; failed stream creation
-  releases both streams and leaves uninitialized for retry.
-- src/cuda/memory/streaming_cache_manager.cpp:23-70,143-200: config
-  prefetch_ahead>=1, policy 0/1; prefetch clamps blocks to max and pushes one
-  request; pending queue is unbounded/not deduplicated; sync drains it;
-  should_evict_async true when free ratio <0.1.
-Arithmetic/flags only.
+MultiNode validates sizes/ranks and releases streams on failure; prefetch clamps to
+max and queues one request, and async eviction triggers at free ratio < 0.1.
+Source: multi_node_context.cpp, streaming_cache_manager.cpp.
 """
 
 from __future__ import annotations

@@ -19,12 +19,9 @@ namespace cuda::algo::sssp {
 
     template <typename Weight>
     RunStats delta_stepping(const graph::CSRGraph& graph, int source, Weight* distances, Weight delta, cudaStream_t stream) {
-        // Produce correct shortest paths via Bellman-Ford. The delta parameter
-        // only selects a parallel bucket strategy, never the answer. The previous
-        // delta-stepping implementation passed HOST CSR pointers to a device
-        // kernel, ran thrust::seq fills/copies over device memory, and never grew
-        // its frontier - it crashed and returned garbage. A real bucket-parallel
-        // delta-stepping is tracked as a follow-up (performance) task.
+        // Delegates to Bellman-Ford; delta only selects a bucket strategy and never
+        // changes the result. A bucket-parallel delta-stepping implementation is not
+        // yet available.
         (void)delta;
         return bellman_ford(graph, source, distances, stream);
     }
@@ -36,14 +33,9 @@ namespace cuda::algo::sssp {
         const int* col_indices = graph.columns;
         const float* graph_weights = graph.weights;
 
-        // Bellman-Ford relaxations read and write the distance array densely across
-        // iterations, so they cannot run as host code over the caller's device
-        // buffer (the previous implementation did exactly that, plus a
-        // thrust::fill(thrust::seq, device_ptr), which is UB and segfaults). Run the
-        // algorithm on a host vector - the CSRGraph host arrays are populated by
-        // callers before upload - then publish to the device buffer. (Use
-        // thrust::host_vector: libcu++ shadows std::vector with an incomplete
-        // cuda::std::vector in this TU.)
+        // Run Bellman-Ford on a host vector using the caller-populated CSR host arrays,
+        // then publish to the device buffer. thrust::host_vector avoids libcu++'s
+        // incomplete std::vector shadowing in this TU.
         thrust::host_vector<Weight> h_dist(static_cast<size_t>(num_vertices), static_cast<Weight>(INF));
         h_dist[source] = Weight {0};
 
@@ -77,11 +69,8 @@ namespace cuda::algo::sssp {
             }
         }
 
-        // A run that used every relaxation round without settling may still be
-        // correct (a shortest-path tree can need exactly n-1 rounds), so settle the
-        // question the definitive way: one more pass. If any edge still relaxes, the
-        // graph contains a negative cycle reachable from `source` and the distances
-        // are unbounded below, which makes every reported value meaningless.
+        // A run using all n-1 rounds may still be correct, so do one more pass: any
+        // further relaxation means a reachable negative cycle and unbounded distances.
         stats.converged = true;
         for (int u = 0; u < num_vertices && !stats.negative_cycle; ++u) {
             if (h_dist[u] == static_cast<Weight>(INF)) {
@@ -127,9 +116,7 @@ namespace cuda::algo::sssp {
     SSSPResult run(const graph::CSRGraph& graph, int source, float delta, cudaStream_t stream) {
         SSSPResult result;
         result.num_vertices = static_cast<int>(graph.num_vertices);
-        // These used to be hard-coded true/0, so a graph with a negative cycle — whose
-        // distances are unbounded below — was reported as a converged run of zero
-        // iterations. The solver now reports what it actually did.
+        // Report the solver's actual convergence and iteration count.
         result.converged = false;
         result.iterations = 0;
         result.negative_cycle = false;

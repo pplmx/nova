@@ -185,19 +185,9 @@ TEST_F(SobelTest, HighThreshold) {
     EXPECT_LE(highThresholdEdges, lowThresholdEdges);
 }
 
-// The grayscale lookup inside sobelKernel computed its index as
-//
-//     size_t idx = (row * static_cast<int>(width) + col) * 3;
-//
-// so the product ran in int even though width arrives as size_t and the result is used as a size_t.
-// Past ~716 MP the index wraps and the reads land outside the buffer, while the kernel's own
-// `x >= width || y >= height` bound check still passes because x and y are inside the image.
-//
-// A case that reproduces it needs two 2.15 GB buffers (input plus output) at the smallest size
-// where the wrap occurs, which this host cannot supply, so what is pinned here is the arithmetic
-// itself: the same index computed in 64 bits must equal the true value at a spot where the int
-// expression has already gone negative. Keeping the check next to the kernel is what stops the
-// cast coming back.
+// Sobel grayscale index must be computed in 64-bit: (row * width + col) * 3 in int overflows
+// past ~716 MP, wrapping out of bounds while the x/y bounds check still passes. Pin the 64-bit
+// arithmetic since reproducing needs 2+ GB buffers.
 TEST(SobelIndexWidthTest, TheGrayscaleIndexOfALargeRowIsNotNarrowedToInt) {
     constexpr size_t width = 30000;
     // Row 23861 of a 30000-wide image is the first row whose index exceeds INT_MAX: the int
@@ -208,9 +198,8 @@ TEST(SobelIndexWidthTest, TheGrayscaleIndexOfALargeRowIsNotNarrowedToInt) {
     constexpr size_t expected = (row * width + col) * 3;
     static_assert(expected == 2147490015ULL, "the arithmetic this case is about");
 
-    // Demonstrate that the narrow form really does differ, so the assertion below has teeth. The
-    // product is emulated in int32 arithmetic explicitly, which keeps the deliberate overflow out
-    // of the compiler's warning surface while still computing what the old expression computed.
+    // Emulate int32 arithmetic explicitly to show the narrow form differs without triggering
+    // compiler overflow warnings.
     const auto int32_mul = [](int32_t a, int32_t b) { return static_cast<int32_t>(static_cast<uint32_t>(a) * static_cast<uint32_t>(b)); };
     const auto int32_add = [](int32_t a, int32_t b) { return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b)); };
     const int32_t narrowed_product = int32_mul(static_cast<int32_t>(row), static_cast<int32_t>(width));
@@ -220,7 +209,7 @@ TEST(SobelIndexWidthTest, TheGrayscaleIndexOfALargeRowIsNotNarrowedToInt) {
     EXPECT_NE(static_cast<long long>(narrowed), static_cast<long long>(expected)) << "the pre-fix expression must be observably wrong at this row, or this case proves nothing";
     EXPECT_LT(narrowed, 0) << "the pre-fix index went negative, which is what made the read out of bounds";
 
-    // And the 64-bit form the kernel now uses is exact.
+    // The 64-bit form used by the kernel is exact.
     const size_t fixed = (row * width + col) * 3;
     EXPECT_EQ(fixed, expected);
 }

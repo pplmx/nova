@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Assert that an example kernel actually changed a PGM image.
-
-The examples were registered as ctest entries with only their exit status checked,
-which is too weak: a kernel that returned success without touching a pixel passed.
-This compares the pixel payload of the input and output, ignoring the P5 header.
+"""Assert that an example kernel changed the pixel payload of a PGM image.
 
 Usage: check_transformed.py <input.pgm> <output.pgm>
 Exit 0 when the payloads differ and both are well formed, 1 otherwise.

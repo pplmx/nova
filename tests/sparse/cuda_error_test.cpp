@@ -1,20 +1,6 @@
 /**
  * @file cuda_error_test.cpp
  * @brief Contracts for the structured CUDA error layer
- *
- * include/cuda/error/cuda_error.hpp is 300 lines of documented API — error
- * info, an std::error_category, and a throwing RAII guard — with no
- * test coverage at all. The recovery hints were written against numeric
- * literals rather than the cudaError_t enumerators, and several of them had
- * drifted:
- *
- *   - cudaErrorNotReady is 600, but the hint was attached to 500, so the most
- *     common "not done yet" error fell through to the generic message;
- *   - 201 is cudaErrorDeviceUninitialized, not InvalidContext, so a device
- *     context problem was answered with "call cudaSetDevice()";
- *   - 3 (the commented cudaErrorNotInitialized) does not exist in modern CUDA.
- *
- * These tests assert against the enumerators, so the mapping cannot drift back.
  */
 
 #include <cuda/error/cublas_error.hpp>
@@ -47,9 +33,7 @@ namespace nova::error::test {
         EXPECT_EQ(cat.message(static_cast<int>(cudaErrorMemoryAllocation)), cudaGetErrorString(cudaErrorMemoryAllocation));
     }
 
-    // Each of these errors has a specific, actionable hint. Asserting them by
-    // enumerator rather than by number is the point: the old code keyed off
-    // literals and silently attached hints to the wrong errors.
+    // Each error must have a specific hint keyed by its cudaError_t enumerator.
     TEST(CudaErrorTest, ActionableErrorsHaveSpecificHints) {
         const cudaError_t actionable[] = {
             cudaErrorInvalidValue,
@@ -70,17 +54,13 @@ namespace nova::error::test {
     }
 
     TEST(CudaErrorTest, CudaErrorNotReadyKeepsItsHint) {
-        // 600, not the 500 the literal keyed on: an async operation that has not
-        // finished is the single most common non-fatal error and must not lose its
-        // guidance.
+        // cudaErrorNotReady must retain its guidance.
         EXPECT_EQ(static_cast<int>(cudaErrorNotReady), 600);
         EXPECT_NE(hint_for(cudaErrorNotReady), kGenericHint);
     }
 
     TEST(CudaErrorTest, UninitializedDeviceGetsItsOwnHint) {
-        // 201 is cudaErrorDeviceUninitialized. The old table mapped 201 to
-        // "Invalid device context - call cudaSetDevice()", which reports a
-        // different problem than the one that occurred.
+        // cudaErrorDeviceUninitialized must map to its own hint, not InvalidContext advice.
         EXPECT_EQ(static_cast<int>(cudaErrorDeviceUninitialized), 201);
 
         const std::string_view hint = hint_for(cudaErrorDeviceUninitialized);
@@ -165,14 +145,8 @@ namespace nova::error::test {
         EXPECT_EQ(guard.info().code, cudaErrorMemoryAllocation);
     }
 
-    // The declaration of check() says "If an error has already been recorded, subsequent checks are
-    // ignored". The implementation assigned info_.code on every call, so the guard reported the LAST
-    // code it was shown while its exception had already carried the first. Measured: code 2
-    // (cudaErrorMemoryAllocation) after the first check, 1 (cudaErrorInvalidValue) after the second.
-    //
-    // The second call must not throw either: the caller is already unwinding from the first
-    // exception, and a second throw from a later check() replaces the operation, file and line of
-    // the real failure with those of a call that never ran.
+    // After recording an error, check() ignores later checks and must not throw or overwrite
+    // the first failure.
     TEST(CudaErrorTest, TheFirstRecordedFailureWins) {
         cuda_error_guard guard("first", 0, nullptr, __FILE__, __LINE__);
 
@@ -192,16 +166,8 @@ namespace nova::error::test {
         [[maybe_unused]] cudaError_t drained = cudaGetLastError();
     }
 
-    // A cuda_error_guard that had recorded a failure called cudaGetLastError() in its destructor
-    // and threw the result away.
-    //
-    // cudaGetLastError() CLEARS the sticky error it returns, so a guard consumed a failure the
-    // caller had planted and not yet read. Measured: cudaMemcpy(nullptr, ...) planted
-    // cudaErrorInvalidValue, a guard recorded a different error and went out of scope, and the
-    // caller's own cudaGetLastError() then returned cudaSuccess -- their check silently passed.
-    //
-    // The guard has no reason to touch that slot: its own failure was already thrown by check(),
-    // and whoever called the API last owns the sticky error.
+    // A guard that recorded a failure must not call cudaGetLastError() in its destructor,
+    // which would clear the caller's sticky error.
     TEST(CudaErrorTest, TheDestructorDoesNotConsumeSomeoneElsesStickyError) {
         // Start from a clean slot so the planted error is unambiguously ours.
         [[maybe_unused]] cudaError_t drained = cudaGetLastError();
@@ -230,12 +196,6 @@ namespace nova::error::test {
     }
 
     // ---------------------------------------------------------------- cuBLAS ----
-    //
-    // The same defect lived in the cuBLAS table: it was keyed on literals that did
-    // not match the enumerators (11 is MAPPING_ERROR, not INTERNAL_ERROR; 13 is
-    // EXECUTION_FAILED, not INVALID_HANDLE; 14 is INTERNAL_ERROR, not
-    // INVALID_POINTER), and two of the statuses it named do not exist in the
-    // modern API.
 
     TEST(CublasErrorTest, EveryNamedStatusHasItsOwnHint) {
         const cublasStatus_t statuses[] = {
@@ -261,7 +221,7 @@ namespace nova::error::test {
     TEST(CublasErrorTest, HintsAreNotAttachedToTheWrongStatus) {
         const auto& cat = static_cast<const cublas_error_category&>(cublas_category());
 
-        // 13 is EXECUTION_FAILED. The old table answered it with handle advice.
+        // CUBLAS_STATUS_EXECUTION_FAILED must map to its own hint, not handle advice.
         EXPECT_EQ(static_cast<int>(CUBLAS_STATUS_EXECUTION_FAILED), 13);
         EXPECT_EQ(cat.recovery_hint(13).find("handle"), std::string_view::npos) << "execution failure is not a handle problem: " << cat.recovery_hint(13);
 

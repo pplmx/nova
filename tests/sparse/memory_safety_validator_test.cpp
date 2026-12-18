@@ -1,23 +1,6 @@
 /**
  * @file memory_safety_validator_test.cpp
- * @brief MemoryPoisonGuard touched device memory from the host, and two checks could not fail
- *
- * Three defects in one small header:
- *
- *   MemoryPoisonGuard::is_poisoned()  read the pointee byte by byte with a host loop, and the
- *                                     destructor memset it the same way. The pointee is device
- *                                     memory — check_uninitialized in the same file stages a
- *                                     host copy and says why in a comment. Measured before the
- *                                     fix: constructing a guard over a cudaMalloc'd block and
- *                                     letting it run segfaulted, exit code 139, in both
- *                                     is_poisoned() and the destructor.
- *
- *   check_double_free(ptr)            `return true;` unconditionally. It reported nothing.
- *
- *   validate()                        set valid = true and returned. A validation that cannot
- *                                     fail is indistinguishable from no validation.
- *
- * Nothing in the tree called any of these, so no existing test noticed.
+ * @brief Contracts for MemoryPoisonGuard and MemorySafetyValidator on device memory
  */
 
 #include <cuda/device/error.h>
@@ -61,25 +44,9 @@ namespace memory_safety_validator_test {
         ASSERT_EQ(cudaMalloc(&device_ptr, 256), cudaSuccess);
 
         {
-            // Both the scan and the destructor used to dereference device_ptr from the host.
-            //
-            // What this case is for -- as the file comment states -- is that neither the scan nor
-            // the destructor faults on device memory. It used to also assert
-            //
-            //     EXPECT_FALSE(guard.is_poisoned()) << "a fresh allocation holds no poison byte";
-            //
-            // and that assertion is not sound: is_poisoned() returns true when ANY of the size_
-            // bytes equals POISON_BYTE (0xFE), and cudaMalloc gives no guarantee about the contents
-            // of the block it hands back. Measured: the case failed roughly one run in fifteen of
-            // the batch that precedes it in `--gtest_filter='MemoryOptimizer*:*Memory*:*Buffer*'`,
-            // with "Actual: true", while passing 40 of 40 standalone runs -- the recycled block
-            // sometimes carries a 0xFE from earlier use, and nothing the guard promises rules that
-            // out.
-            //
-            // The sound way to exercise the same code path is to decide the contents first: fill
-            // the block with a value that is not the poison byte and assert the scan reports false,
-            // then fill it with the poison byte and assert it reports true. Both directions then
-            // test the scan rather than the allocator.
+            // is_poisoned() and the destructor must not host-dereference device memory.
+            // Fill the block deterministically (non-poison, then poison) so both directions
+            // test the scan rather than cudaMalloc's contents.
             ASSERT_EQ(cudaMemset(device_ptr, 0, 256), cudaSuccess);
             {
                 cuda::testing::MemoryPoisonGuard clean(device_ptr, 256);
@@ -199,8 +166,7 @@ namespace memory_safety_validator_test {
         validator.reset();
         validator.disable();
 
-        // A disabled validator short-circuits every check to true and records nothing, which is
-        // what enable()/disable() are for. Pinned so a future change to the early returns shows up.
+        // A disabled validator short-circuits every check to true and records nothing.
         EXPECT_TRUE(validator.validate_allocation(nullptr));
         EXPECT_EQ(validator.error_count(), 0u);
         EXPECT_EQ(validator.validation_count(), 0u);

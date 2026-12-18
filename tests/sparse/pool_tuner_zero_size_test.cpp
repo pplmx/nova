@@ -1,18 +1,6 @@
 /**
  * @file pool_tuner_zero_size_test.cpp
  * @brief The adaptive pool tuner must not divide by a zero initial_pool_size
- *
- * should_grow() and should_shrink() both compute
- *
- *     float utilization = static_cast<float>(current_usage_) / config_.initial_pool_size;
- *
- * PoolTuningConfig is a public struct whose initial_pool_size defaults to 256 MB but can be set
- * to anything. At zero the division is inf: should_grow() answers true unconditionally and
- * should_shrink() can never answer true, so the tuner would grow the pool without limit and
- * never release anything.
- *
- * Both now return false when the configured size is zero — there is no utilisation to compare
- * against a pool that has no size.
  */
 
 #include <cuda/memory_opt/memory_optimizer.h>
@@ -43,8 +31,7 @@ namespace pool_tuner_zero_size_test {
         // Record enough allocation that a real pool would be considered over-utilised.
         tuner.record_allocation(1024);
 
-        // Before the guard this was inf > 0.8 == true, so the tuner would keep growing a pool whose
-        // configured size is zero: an unbounded response to an undefined ratio.
+        // With zero configured size, utilization is undefined; the tuner must not grow.
         EXPECT_FALSE(tuner.should_grow()) << "there is no utilisation to compare against a zero-sized pool";
     }
 
@@ -59,8 +46,7 @@ namespace pool_tuner_zero_size_test {
             tuner.record_allocation(16);
         }
 
-        // inf < threshold is false, so this one already answered false by accident. Asserting it
-        // makes the answer intentional rather than incidental.
+        // Assert the intended answer rather than relying on inf comparison.
         EXPECT_FALSE(tuner.should_shrink()) << "a zero-sized pool has no utilisation to shrink from";
     }
 

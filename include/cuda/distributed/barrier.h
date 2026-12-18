@@ -29,24 +29,11 @@
 namespace cuda::distributed {
 
     /**
-     * @class MeshBarrier
-     * @brief Multi-GPU barrier synchronization primitive
+     * @brief Multi-GPU barrier backed by a per-rank NcclBarrier collective.
      *
-     * Implements a barrier that synchronizes all GPUs. Converged onto the verified
-     * NCCL layer in v2.18: the multi-GPU path is a genuine per-rank
-     * `NcclBarrier` collective (see decision-v18-meshbarrier-nccl), so every rank
-     * contributing to the barrier MUST enter it from its own thread pinned with
-     * `cudaSetDevice` — the same collective contract as DistributedReduce /
-     * DistributedAllGather / DistributedBroadcast. The pre-v2.18 per-instance host
-     * event-poll never enforced cross-rank arrival (events on empty internal
-     * streams fire immediately), so ranks were released before all had reached the
-     * barrier.
-     *
-     * Thread safety: Safe for concurrent use from one thread per rank; each rank
-     * thread enters the collective on its current device.
-     *
-     * @note Single-GPU fallback: Calls cudaDeviceSynchronize
-     * @note Multi-GPU: Genuine per-rank NCCL barrier
+     * Every rank must enter from its own thread pinned with cudaSetDevice.
+     * Thread-safe for concurrent use from one thread per rank. Single-GPU falls
+     * back to cudaDeviceSynchronize.
      */
     class MeshBarrier {
     public:
@@ -87,14 +74,13 @@ namespace cuda::distributed {
         void synchronize_async(cudaStream_t stream);
 
         /**
-         * @brief Synchronize a specific subset of GPUs
+         * @brief Synchronize a specific subset of GPUs.
+         *
+         * Only the full NCCL group is supported; a proper subset throws
+         * NcclException because a partial group would deadlock and NcclContext
+         * exposes no sub-communicators.
          *
          * @param devices Vector of device indices to synchronize.
-         *
-         * Only the full NCCL group is supported: a proper subset would require a
-         * sub-communicator that NcclContext does not expose, and any rank not
-         * entering the collective deadlocks the group communicator. A request for
-         * a proper subset throws NcclException with that explanation.
          */
         void synchronize_devices(const std::vector<int>& devices);
 

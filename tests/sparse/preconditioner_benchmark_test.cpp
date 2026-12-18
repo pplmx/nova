@@ -68,11 +68,8 @@ namespace nova {
                 std::cout << "CG without preconditioner: " << iter_no_prec << " iterations\n";
                 std::cout << "CG with Jacobi: " << iter_jacobi << " iterations\n";
 
-                // Both solvers must actually converge. This case used only to print the counts, so it
-                // passed whether or not the preconditioner was wired in, whether or not either solve
-                // converged, and whether or not the answers agreed. The iteration counts alone are not
-                // asserted on: on this small Laplacian both converge inside the same ten iterations, so
-                // a "preconditioning helps" assertion would be false here rather than informative.
+                // Both solvers must converge and agree; iteration counts are not asserted since
+                // both converge in ten iterations on this small Laplacian.
                 EXPECT_EQ(result_no_prec.error_code, SolverError::SUCCESS);
                 EXPECT_EQ(result_jacobi.error_code, SolverError::SUCCESS);
                 EXPECT_GT(iter_no_prec, 0);
@@ -152,10 +149,7 @@ namespace nova {
                 std::cout << "Jacobi (omega=1.0): " << result1.iterations << " iterations\n";
                 std::cout << "Jacobi (omega=0.8): " << result2.iterations << " iterations\n";
 
-                // Two different relaxation factors must both converge, and a weighted Jacobi is not the
-                // identity: with a non-unit omega the answer is still A^-1 b, but the iterates differ, so
-                // requiring the converged solutions to match checks that omega_ actually reaches apply()
-                // rather than being stored and ignored.
+                // Different relaxation factors must both converge; matching answers show omega reaches apply().
                 EXPECT_EQ(result1.error_code, SolverError::SUCCESS);
                 EXPECT_EQ(result2.error_code, SolverError::SUCCESS);
                 EXPECT_LT(result1.relative_residual, 1e-6);

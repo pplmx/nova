@@ -105,11 +105,7 @@ namespace cuda::mesh {
             throw cuda::device::CudaException(cudaErrorPeerAccessNotEnabled, __FILE__, __LINE__);
         }
 
-        // Unified Virtual Addressing makes peer device memory addressable after
-        // DeviceMesh confirms cudaDeviceCanAccessPeer support; track the pair so
-        // repeated calls do not redo the capability check.
-
-        // Track that this pair has been enabled
+        // Track the pair so repeated calls skip the capability check.
         enabled_peer_pairs_.insert(pair);
     }
 

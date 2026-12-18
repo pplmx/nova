@@ -1,30 +1,8 @@
 """Bounded models of NCCL collective selection and group start/end pairing.
 
-Source of truth (line numbers from the tree at verification time):
-
-* ``include/cuda/topology/topology_map.h:21-39`` -- algorithm and NIC enums.
-* ``include/cuda/topology/topology_map.h:96-142`` -- ``CollectiveSelector``
-  selection entry points and ``NcclTopologyContext`` counts.
-* ``src/cuda/topology/topology_map.cpp:90-143`` -- ``select_best_nic``
-  preference order: RDMA with a known bandwidth, RDMA without a bandwidth,
-  non-RDMA with a bandwidth, then the first NIC.
-* ``src/cuda/topology/topology_map.cpp:264-311`` -- communicator colour per
-  hostname; ``intra_node_count_`` / ``inter_node_count_`` / ``num_nodes_`` are
-  computed from the node list (they used to stay at 1).
-* ``src/cuda/topology/topology_map.cpp:314-370`` -- allreduce uses
-  ``COLLNET_THRESHOLD = 64 MiB`` and ``TREE_THRESHOLD = 32 MiB``; broadcast and
-  allgather use the strict ``size > 32 MiB`` and ``ranks > 8`` test.  Commit
-  history in the file records allgather returning Ring unconditionally.
-* ``include/cuda/nccl/nccl_group.h:44-72`` -- ``NcclGroupHandle``: start/end are
-  both issued inside ``execute_internal``; the old constructor opened the group
-  and early returns left it open.
-* ``src/cuda/nccl/nccl_group.cpp:15-33,130-192`` -- queue/execute/destructor
-  behaviour; second execute returns "Already executed"; destructor executes a
-  non-empty unexecuted queue.
-
-The selection functions are exact piecewise arithmetic over small integer enums.
-The group model tracks the open-group depth, queued and executed operation
-counts, and the ``executed`` flag; it is a bounded state machine (depth 5).
+Selection uses exact preference/cutoff arithmetic; group tracks open depth, queued
+and executed counts, second-execute rejection and destructor execution. Source:
+topology_map.cpp, nccl_group.{h,cpp}.
 """
 
 from __future__ import annotations
@@ -125,7 +103,7 @@ def old_select_best_nic(
     rdma: Sequence[z3.BoolRef],
     bandwidth: Sequence[z3.ArithRef],
 ) -> z3.ArithRef:
-    """The old body: `is_rdma_capable && bandwidth > best`."""
+    """Pre-fix selection: `is_rdma_capable && bandwidth > best`."""
     best = z3.IntVal(0)
     best_bw = bandwidth[0]
     for index in range(1, len(rdma)):
@@ -169,9 +147,6 @@ def _check(
     )
 
 
-# Selection/communicator arithmetic rows were removed (AUDIT_4 T-01): they
-# restated the model formulas and did not encode the source selection branches.
-# The NcclGroup transition system below is retained.
 def build_group_system(variant: Literal["fixed", "old"] = "fixed") -> TransitionSystem:
     ctx_ready = z3.Bool("nccl_context_ready")
     init_depth = z3.IntVal(0) if variant == "fixed" else z3.IntVal(1)
@@ -211,7 +186,7 @@ def build_group_system(variant: Literal["fixed", "old"] = "fixed") -> Transition
             opens = z3.IntVal(0)
             closes = z3.IntVal(0)
         else:
-            # Old constructor opened the group; only the success path closes it.
+            # Pre-fix variant: constructor opens the group; only success closes it.
             opens = z3.IntVal(0)
             closes = z3.If(z3.And(z3.Not(already), state["ctx_ready"]), z3.IntVal(1), z3.IntVal(0))
         runs = z3.And(z3.Not(already), state["ctx_ready"])
@@ -332,7 +307,7 @@ def _group_checks() -> list[Check]:
         )
     )
 
-    # History: a second execute / no-NCCL early return left the group open.
+    # Pre-fix variant: early return left the group open.
     old_run = concrete_path(
         build_group_system("old"),
         [("add_operation", {}), ("execute", {})],

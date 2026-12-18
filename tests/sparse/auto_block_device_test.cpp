@@ -1,30 +1,6 @@
 /**
  * @file auto_block_device_test.cpp
- * @brief KernelLauncher::auto_block must use the device the caller is on
- *
- * include/cuda/algo/kernel_launcher.h documented its parameter as
- *
- *     @param device_id GPU device ID (default: current device)
- *
- * while the declaration was
- *
- *     KernelLauncher& auto_block(int device_id = 0) &;
- *
- * a literal zero. On a machine with more than one kind of GPU, a caller running on
- * device 4 received device 0's optimal block size. The value is harmless on homogeneous
- * hardware — every A100 in this machine reports 512 either way, so the misreport could
- * not be observed as a wrong answer — but the header promised something the code did not
- * do, and on mixed hardware that difference is real.
- *
- * The default is now -1, meaning "resolve the currently selected device", and an explicit
- * non-negative id still selects that device.
- *
- * Stated plainly: these cases pass against the pre-fix source as well. Every A100 in this
- * machine reports an optimal block size of 512, so "device 0's answer" and "the current
- * device's answer" are the same number and no assertion can tell them apart here. The
- * tests pin the contract so a future change has to break them deliberately, and on mixed
- * hardware the difference they describe is real — but they are not a regression test for
- * this defect, and claiming otherwise would be wrong.
+ * @brief KernelLauncher::auto_block must resolve the caller's current device by default
  */
 
 #include <cuda/algo/kernel_launcher.h>
@@ -49,7 +25,7 @@ namespace auto_block_device_test {
 
     }  // namespace
 
-    // Regression: the default was a literal device 0.
+    // The default must resolve the current device, not literal device 0.
     TEST(AutoBlockDeviceTest, TheDefaultUsesTheCurrentDevice) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

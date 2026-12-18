@@ -15,8 +15,6 @@ namespace nova::error {
                 return "CUBLAS_STATUS_INVALID_VALUE";
             case CUBLAS_STATUS_ARCH_MISMATCH:
                 return "CUBLAS_STATUS_ARCH_MISMATCH";
-            // These two were missing, so the most common runtime failures both
-            // reported "CUBLAS_STATUS_UNKNOWN" in every message.
             case CUBLAS_STATUS_MAPPING_ERROR:
                 return "CUBLAS_STATUS_MAPPING_ERROR";
             case CUBLAS_STATUS_EXECUTION_FAILED:
@@ -37,12 +35,7 @@ namespace nova::error {
     }
 
     std::string_view cublas_error_category::recovery_hint(int ev) const noexcept {
-        // Keyed on the cublasStatus_t enumerators. The literal table this replaces
-        // was wrong for three of them: 11 is MAPPING_ERROR (not INTERNAL_ERROR),
-        // 13 is EXECUTION_FAILED (not INVALID_HANDLE) and 14 is INTERNAL_ERROR
-        // (not INVALID_POINTER). CUBLAS_STATUS_INVALID_HANDLE and
-        // CUBLAS_STATUS_INVALID_POINTER do not exist in the modern cuBLAS API at
-        // all, so those hints could never have been reachable.
+        // Keyed on cublasStatus_t enumerators, not numeric values.
         switch (static_cast<cublasStatus_t>(ev)) {
             case CUBLAS_STATUS_NOT_INITIALIZED:
                 return "Call cublasInit() or create a handle with cublasCreate()";

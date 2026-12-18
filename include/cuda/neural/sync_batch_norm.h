@@ -19,18 +19,7 @@ namespace cuda::neural {
         SyncBatchNorm(const SyncBatchNorm&) = delete;
         SyncBatchNorm& operator=(const SyncBatchNorm&) = delete;
 
-        // Moves are deleted rather than defaulted. The members are raw cudaMalloc'd pointers
-        // that the destructor frees, so a defaulted move would copy the pointers and leave the
-        // source pointing at the same device memory — both destructors would then free it.
-        // Measured before this change:
-        //
-        //   a.running_mean        = 0x7fcd65200000
-        //   b.running_mean        = 0x7fcd65200000   (same)
-        //   a.running_mean after  = 0x7fcd65200000   (source not nulled)
-        //   cudaGetLastError()    = invalid argument after both destructed
-        //
-        // Deleting is the honest fix: nothing in the tree moves a SyncBatchNorm, and a real
-        // move would have to null nine pointers.
+        // Non-copyable/non-movable: owns raw device pointers that the destructor frees.
         SyncBatchNorm(SyncBatchNorm&&) = delete;
         SyncBatchNorm& operator=(SyncBatchNorm&&) = delete;
 
@@ -60,9 +49,9 @@ namespace cuda::neural {
         float momentum() const { return momentum_; }
 
     private:
-        /// Frees every device buffer this object owns and nulls it. Called by the destructor
-        /// and by the constructor when a later allocation fails -- a constructor that throws does
-        /// not run its destructor, so it has to release what it took itself.
+        /// Frees and nulls every owned device buffer. Called by the destructor and by the
+        /// constructor on partial allocation failure (a throwing constructor does not run
+        /// its destructor).
         void release_buffers() noexcept;
 
         int num_features_;

@@ -3,21 +3,6 @@
  * @brief cuBLAS error handling with structured diagnostics
  * @defgroup cublas_error cuBLAS Error Handling
  * @ingroup error
- *
- * This module provides structured cuBLAS error handling with:
- * - Descriptive error messages including operation name, file, and line
- * - Recovery hints for common cuBLAS errors
- * - std::error_code integration for idiomatic C++ error handling
- *
- * Example usage:
- * @code
- * CUBLAS_CHECK(cublasGemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N,
- *                            m, n, k, &alpha, d_A, lda, d_B, ldb,
- *                            &beta, d_C, ldc));
- * @endcode
- *
- * @see cuda_error.hpp For CUDA runtime error handling
- * @see retry.hpp For automatic retry logic
  */
 
 #pragma once
@@ -42,11 +27,6 @@ namespace nova::error {
      * @brief Information about a cuBLAS error including context
      * @struct cublas_error_info
      * @ingroup cublas_error
-     *
-     * Contains all relevant information about a cuBLAS error for debugging:
-     * - Status code (cublasStatus_t)
-     * - Operation that failed (e.g., "cublasGemm_v2")
-     * - Source file and line number
      */
     struct cublas_error_info {
         /** @brief The cuBLAS status code */
@@ -80,12 +60,6 @@ namespace nova::error {
      * @brief cuBLAS error category for std::error_code integration
      * @class cublas_error_category
      * @ingroup cublas_error
-     *
-     * Implements std::error_category to provide cuBLAS-specific error messages
-     * and integrates with standard C++ error handling mechanisms.
-     *
-     * @note Use cublas_category() to get the singleton instance
-     * @see cuda_error_category For CUDA runtime errors
      */
     class cublas_error_category : public std::error_category {
     public:
@@ -116,27 +90,14 @@ namespace nova::error {
      * @brief Get the cuBLAS error category instance
      * @return Reference to the singleton cublas_error_category
      * @ingroup cublas_error
-     *
-     * Use this to create std::error_code from cublasStatus_t:
-     * @code
-     * std::error_code ec = std::error_code(status, cublas_category());
-     * @endcode
-     *
-     * @see cuda_category() For CUDA runtime errors
      */
     const std::error_category& cublas_category() noexcept;
 
     /**
-     * @brief Create an error_code from a cuBLAS status with context
+     * @brief Create an error_code from a cuBLAS status
      * @param status cuBLAS status code
-     * @param operation Name of the operation (optional)
-     * @param file Source file name (optional)
-     * @param line Line number (optional)
      * @return std::error_code for the cuBLAS status
      * @ingroup cublas_error
-     *
-     * @note This is a convenience function; the context parameters are
-     * primarily used by cublas_error_guard for detailed error reporting
      */
     inline std::error_code make_error_code(cublasStatus_t status, const char* operation = nullptr, const char* file = nullptr, int line = 0) noexcept {
         return std::error_code(static_cast<int>(status), cublas_category());
@@ -146,21 +107,6 @@ namespace nova::error {
      * @brief Exception thrown when cuBLAS operations fail
      * @class cublas_exception
      * @ingroup cublas_error
-     *
-     * Extends std::system_error with cuBLAS-specific context including:
-     * - Status code
-     * - Operation name
-     * - Source location
-     *
-     * Example catch block:
-     * @code
-     * try {
-     *     CUBLAS_CHECK(cublasGemm_v2(handle, ...));
-     * } catch (const cublas_exception& e) {
-     *     std::cerr << e.info().message() << "\n";
-     *     std::cerr << "Hint: " << e.info().recovery_hint() << "\n";
-     * }
-     * @endcode
      */
     class cublas_exception : public std::system_error {
     public:
@@ -188,19 +134,7 @@ namespace nova::error {
      * @class cublas_error_guard
      * @ingroup cublas_error
      *
-     * Automatically captures operation context and throws cublas_exception on error.
-     * Use this in functions that call cuBLAS APIs to get detailed error reporting.
-     *
-     * Example:
-     * @code
-     * void computeGemm() {
-     *     cublas_error_guard guard("cublasGemm_v2", __FILE__, __LINE__);
-     *     guard.check(cublasGemm_v2(handle, ...));
-     * }
-     * @endcode
-     *
-     * @note The guard automatically throws on any error status
-     * @see CUBLAS_CHECK Macro wrapper for common use case
+     * Captures operation context and throws cublas_exception on error.
      */
     class cublas_error_guard {
     public:
@@ -245,24 +179,10 @@ namespace nova::error {
 /**
  * @brief Check a cuBLAS call and throw on error
  * @param call cuBLAS API call to check
- *
- * Example:
- * @code
- * CUBLAS_CHECK(cublasGemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N,
- *                            m, n, k, &alpha, d_A, lda, d_B, ldb,
- *                            &beta, d_C, ldc));
- * @endcode
- *
- * @note This is the recommended way to check cuBLAS errors in Nova
- *
  * @def CUBLAS_CHECK
  * @ingroup cublas_error
  */
-// device/error.h also defines CUBLAS_CHECK, with different semantics (it throws
-// CublasException from the call site). Both used to be unconditional, so a
-// translation unit including both headers picked whichever came second — the
-// include order silently chose the exception type and message format. This
-// definition now yields to the other one when both are present.
+// device/error.h defines CUBLAS_CHECK with different semantics; yield to it when present.
 #ifndef CUBLAS_CHECK
 #define CUBLAS_CHECK(call)                                                                 \
     do {                                                                                   \

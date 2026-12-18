@@ -1,19 +1,9 @@
 /**
  * @file checkpoint_multigpu_test.cpp
- * @brief Multi-GPU rank-local checkpoint contracts (milestone v2.33)
+ * @brief Multi-GPU rank-local checkpoint contracts
  *
- * Milestone v2.33: v2.32 shipped exact trainer checkpointing
- * (save_state/load_state + AdamW moment export/import, NSCK v1) but guarded
- * tp > 1 — with TP>1 the copy_* readbacks expose rank shards while set_* takes
- * full weights, so a rank-local checkpoint couldn't restore. These contracts
- * pin the multi-GPU path (thread-per-rank over a real NCCL context, the
- * MicroTrainerMultiGpu / DeepBlockMultiGpu style):
- *
- *  - each rank's save->load->continue roundtrips its OWN shard weights and
- *    moments byte-exactly (per-rank copy_weight* equality), and
- *  - the resumed trajectory matches the uninterrupted one on that rank.
- *
- * P1: both contracts RED — save_state still throws the tp>1 guard.
+ * Each rank must round-trip its own shard weights/moments byte-exactly and
+ * resume to match the uninterrupted trajectory.
  */
 
 #include <gtest/gtest.h>
@@ -102,11 +92,8 @@ namespace {
         }
     }
 
-    // Cross-rank checkpoint handoff: rank 0 publishes its serialized bytes and the
-    // other ranks wait for them before attempting a load (run_per_rank threads are
-    // device-pinned and run concurrently, so a rank must never read bytes rank 0
-    // has not yet published). wait_for guards against a rank-0 failure leaving the
-    // other ranks blocked forever — the caller FAILs instead of hanging.
+    // Rank 0 publishes its checkpoint bytes; other ranks wait before loading.
+    // wait_for avoids hanging if rank 0 fails.
     struct Rank0CheckpointHandoff {
         std::mutex m;
         std::condition_variable cv;
@@ -139,9 +126,8 @@ protected:
     static void SetUpTestSuite() { cudaFree(nullptr); }
 };
 
-// A sharded MicroTrainer run on 2+ GPUs must persist and resume per rank:
-// save_state on this rank, load_state into a fresh same-rank trainer, rank
-// shards byte-identical, and the resumed steps match the uninterrupted run.
+// A sharded MicroTrainer run must save/load per rank with byte-identical shards
+// and resume to match the uninterrupted trajectory.
 TEST_F(CheckpointMultiGpuTest, MultiGpu_MicroTrainer_RankLocalCheckpoint) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -217,8 +203,7 @@ TEST_F(CheckpointMultiGpuTest, MultiGpu_MicroTrainer_RankLocalCheckpoint) {
     });
 }
 
-// Same contract for the deep transformer: per-rank Trainer blocks (per-rank
-// run_per_rank trainers), rank-local save/load roundtrip + resumed trajectory.
+// Same contract for the deep transformer: per-rank block shards round-trip and resume.
 TEST_F(CheckpointMultiGpuTest, MultiGpu_TransformerTrainer_RankLocalCheckpoint) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -233,12 +218,8 @@ TEST_F(CheckpointMultiGpuTest, MultiGpu_TransformerTrainer_RankLocalCheckpoint) 
     }
     auto& ctx = cuda::nccl::NcclContext::instance();
 
-    // Scale heads (and inter) with the number of ranks so the geometry is
-    // valid on any 2..N topology: heads and heads*head_dim (qkv) must both
-    // divide by tp (head_dim 2 keeps qkv even), and intermediate must divide
-    // by tp. A fixed heads=4 would truncate local_heads to 0 beyond 4 ranks
-    // (the cpp-reviewer HIGH — the attention ctor now rejects such geometry,
-    // but the test must not trip it on the available 8-GPU hardware).
+    // Scale heads and intermediate with rank count so geometry divides by tp on
+    // any 2..N topology (head_dim 2 keeps qkv even).
     const int blocks = 2, h = 8, hd = 2, m = 12, K = 4, extra = 2;
     const int heads = 2 * device_count;
     const int qkv = heads * hd;
@@ -333,12 +314,8 @@ TEST_F(CheckpointMultiGpuTest, MultiGpu_TransformerTrainer_RankLocalCheckpoint) 
     });
 }
 
-// A checkpoint is rank-scoped at tp > 1: NSCK v3 records the writer's rank id,
-// so loading rank 0's bytes on another rank must be REJECTED — a same-topology
-// file written by a different rank matches every size check and would silently
-// restore the wrong shard — while rank 0 loading its own bytes still
-// roundtrips. P1: the v2 header stores no rank, so the cross-rank load
-// succeeds -> RED.
+// A checkpoint is rank-scoped at tp > 1: loading another rank's file must be
+// rejected, while loading own bytes on the owning rank still round-trips.
 TEST_F(CheckpointMultiGpuTest, MultiGpu_MicroTrainer_WrongRankRejected) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -353,9 +330,8 @@ TEST_F(CheckpointMultiGpuTest, MultiGpu_MicroTrainer_WrongRankRejected) {
     }
     auto& ctx = cuda::nccl::NcclContext::instance();
 
-    // inter scales with device_count so the sharded MLP geometry is valid on
-    // any 2..N topology (ColumnParallelLayer requires inter % tp == 0 — the
-    // fixed inter=16 roundtrip test only divides for tp in {2,4,8}).
+    // inter scales with device_count so ColumnParallelLayer geometry divides by tp
+    // on any 2..N topology.
     const int m = 16, h = 8, inter = 4 * device_count, K = 3;
     OptimizerConfig opt_cfg;
     opt_cfg.learning_rate = 0.01f;
@@ -382,8 +358,7 @@ TEST_F(CheckpointMultiGpuTest, MultiGpu_MicroTrainer_WrongRankRejected) {
         }
 
         std::stringstream ss(std::ios::out | std::ios::binary);
-        a.save_state(ss);  // P1: rank-less v2 header -> the cross-rank load has
-                           // no rank to reject and succeeds -> the EXPECT_THROW below is RED.
+        a.save_state(ss);  // Records the writer's rank for cross-rank rejection.
         const std::string bytes = ss.str();
 
         if (rank == 0) {
@@ -403,8 +378,8 @@ TEST_F(CheckpointMultiGpuTest, MultiGpu_MicroTrainer_WrongRankRejected) {
     });
 }
 
-// Same cross-rank contract for the deep transformer: a per-rank block-shard
-// checkpoint written by rank 0 must be rejected on every other rank.
+// Same cross-rank contract for the deep transformer: rank 0's block checkpoint
+// must be rejected on every other rank.
 TEST_F(CheckpointMultiGpuTest, MultiGpu_TransformerTrainer_WrongRankRejected) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -419,9 +394,7 @@ TEST_F(CheckpointMultiGpuTest, MultiGpu_TransformerTrainer_WrongRankRejected) {
     }
     auto& ctx = cuda::nccl::NcclContext::instance();
 
-    // Scale heads (and inter) with device_count so the geometry is valid on any
-    // 2..N topology (same rationale as the roundtrip test): heads and qkv must
-    // divide by tp, and intermediate must divide by tp.
+    // Scale heads and intermediate with device_count so geometry divides by tp.
     const int blocks = 2, h = 8, hd = 2, m = 12, K = 3;
     const int heads = 2 * device_count;
     const int inter = 4 * device_count;

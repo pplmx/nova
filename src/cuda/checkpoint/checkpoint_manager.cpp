@@ -44,11 +44,7 @@ namespace nova::checkpoint {
             if (p.is_absolute()) {
                 throw std::invalid_argument("Absolute paths are not allowed: " + path);
             }
-            // Traversal is a PATH COMPONENT, not a substring. This used to reject any path
-            // containing the two characters "..", which refused legitimate names such as
-            // "file..name.bin" and "v1..2/weights.bin" -- measured, both were rejected while a
-            // plain "sub/model.bin" resolved normally. Walk the components instead and reject
-            // only a component that is exactly "..".
+            // Reject ".." path components (not substrings like "file..name.bin").
             for (const auto& component : p) {
                 if (component == "..") {
                     throw std::invalid_argument("Path traversal is not allowed: " + path);
@@ -104,12 +100,7 @@ namespace nova::checkpoint {
             throw std::runtime_error("Failed to open file for reading: " + full_path);
         }
         ifs.read(static_cast<char*>(data), static_cast<std::streamsize>(size));
-        // A short read is a failure, not an end of file to be tolerated. `!ifs &&
-        // !ifs.eof()` let a file shorter than the caller asked for return
-        // successfully with the tail of `data` untouched, so a truncated blob
-        // reached the decoder looking like a complete one. Both failure modes now
-        // throw: reading less than was promised means the caller's buffer is not
-        // what the file says it should be.
+        // A short read is a failure: the buffer must match the promised blob size.
         if (!ifs && !ifs.eof()) {
             throw std::runtime_error("Failed to read file: " + full_path);
         }
@@ -130,12 +121,7 @@ namespace nova::checkpoint {
     }
 
     void FileStorageBackend::remove(const std::string& path) {
-        // Checkpoints are DIRECTORIES holding model.bin, optimizer.bin and
-        // manifest.txt. fs::remove() on a non-empty directory throws
-        // ("Directory not empty"), so the rotate-old-checkpoints path could never
-        // remove one: saving past max_checkpoints_to_keep threw and left every
-        // checkpoint on disk. remove() is the backend's recursive delete, which is
-        // what a checkpoint directory needs.
+        // Checkpoints are directories; remove recursively.
         auto full_path = impl_->resolve_path(path);
         std::error_code ec;
         fs::remove_all(full_path, ec);
@@ -177,13 +163,7 @@ namespace nova::checkpoint {
     };
 
     CheckpointManager& CheckpointManager::instance() {
-        // impl_ is a unique_ptr that nothing allocated — the constructor is
-        // `= default` — so the first call through any member (even
-        // set_checkpoint_interval) dereferenced a null pointer and killed the
-        // process.
         static CheckpointManager manager;
-        // A lambda cannot capture a function-local static by reference, so the
-        // object is passed in explicitly instead.
         static const bool initialized = [](auto& instance) {
             instance.impl_ = std::make_unique<CheckpointManager::Impl>();
             return true;
@@ -198,9 +178,7 @@ namespace nova::checkpoint {
     }
 
     void CheckpointManager::set_checkpoint_interval(int steps) {
-        // on_step_complete() saves whenever `step - last >= interval`, so an interval of 0 -- or
-        // any negative value -- saves a checkpoint on every single training step. Nothing checked
-        // this; the setter stored the number and the schedule honoured it literally.
+        // Non-positive interval would save a checkpoint on every step.
         if (steps <= 0) {
             throw std::invalid_argument("set_checkpoint_interval: interval must be positive, got " + std::to_string(steps));
         }
@@ -208,11 +186,7 @@ namespace nova::checkpoint {
     }
 
     void CheckpointManager::set_max_checkpoints_to_keep(int count) {
-        // cleanup_old_checkpoints() removes from the front while `size() > max_checkpoints_to_keep`,
-        // so a count of 0 deletes every checkpoint immediately after it is written -- save_checkpoint()
-        // reports success and leaves nothing on disk. A negative count is worse: `size() > -1` is
-        // always true, so it would delete the whole history. Measured with count 0: saving one
-        // checkpoint left 0 present and no error.
+        // Non-positive count would delete every checkpoint, including the new one.
         if (count <= 0) {
             throw std::invalid_argument("set_max_checkpoints_to_keep: count must be positive, got " + std::to_string(count));
         }
@@ -224,8 +198,7 @@ namespace nova::checkpoint {
     }
 
     void CheckpointManager::set_full_checkpoint_interval(int steps) {
-        // Same meaning and the same hazard as set_checkpoint_interval above: a non-positive
-        // interval makes every step a full checkpoint.
+        // Non-positive interval would save a full checkpoint on every step.
         if (steps <= 0) {
             throw std::invalid_argument("set_full_checkpoint_interval: interval must be positive, got " + std::to_string(steps));
         }
@@ -287,12 +260,7 @@ namespace nova::checkpoint {
 
         std::string manifest_json = std::to_string(manifest.version) + "\n" + std::to_string(manifest.step) + "\n" + std::to_string(manifest.timestamp) + "\n"
                                     + std::to_string(manifest.model_tensors.size()) + "\n" + std::to_string(manifest.optimizer_tensors.size());
-        // The per-tensor SHA-256 lived only in this local object: computed, stored in a map, and
-        // dropped when the function returned, so nothing on disk ever recorded what the payload was
-        // supposed to hash to and load_checkpoint() had nothing to check. Written out as a trailing
-        // section of "<key> <hex>" lines, keyed by section because a model tensor and an optimizer
-        // entry may share a name. The five leading lines are unchanged, so a reader that stops after
-        // them is unaffected.
+        // Append per-tensor checksums as trailing "<key> <hex>" lines; leading five lines unchanged.
         for (const auto& [key, hex] : manifest.checksums) {
             manifest_json += "\n" + key + " " + hex;
         }
@@ -332,9 +300,7 @@ namespace nova::checkpoint {
         std::vector<char> model_blob(sizeof(size_t) + model_file.size());
         std::memcpy(model_blob.data(), &model_total_size, sizeof(size_t));
 
-        // memcpy takes a nonnull pointer even when the count is zero, and an empty vector's data()
-        // is allowed to be null. UBSan reports it and nothing else does: no crash, no wrong bytes,
-        // just undefined behaviour on every save whose manifest has no model tensors.
+        // Skip memcpy on empty vectors; its pointer must be nonnull even for size 0.
         if (!model_file.empty()) {
             std::memcpy(model_blob.data() + sizeof(size_t), model_file.data(), model_file.size());
         }
@@ -373,7 +339,7 @@ namespace nova::checkpoint {
         std::vector<char> optimizer_blob(sizeof(size_t) + optimizer_file.size());
         std::memcpy(optimizer_blob.data(), &optimizer_total_size, sizeof(size_t));
 
-        // Same reason as the model blob above.
+        // Same empty-vector guard as the model blob above.
         if (!optimizer_file.empty()) {
             std::memcpy(optimizer_blob.data() + sizeof(size_t), optimizer_file.data(), optimizer_file.size());
         }
@@ -426,25 +392,7 @@ namespace nova::checkpoint {
             return offset <= blob.size() && count <= blob.size() - offset;
         }
 
-        /**
-         * Decode the tensor stream written by save_checkpoint() into `out`.
-         *
-         * Every field is a length or a count taken from the file, so each one is a
-         * promise the file makes about bytes that follow. This validated each read
-         * against the buffer. It did not before: a blob truncated mid-tensor — a
-         * killed process, a full disk, a partial copy — had its lengths read and
-         * then `memcpy`'d straight past the end of the buffer. AddressSanitizer on a
-         * checkpoint truncated to half its length reports
-         *
-         *     READ of size 4 ... heap-buffer-overflow
-         *     checkpoint_manager.cpp:349 in CheckpointManager::load_checkpoint
-         *
-         * and on a shorter truncation the same code silently returned true with a
-         * tensor built from whatever followed the allocation. A checkpoint that
-         * cannot be decoded must be rejected, not half-applied.
-         *
-         * @return true when the whole stream decoded, false when it is malformed.
-         */
+        /// Decode the tensor stream, validating every length/count against the blob bounds.
         bool decode_tensor_stream(const std::vector<char>& blob, std::map<std::string, std::vector<float>>& out) {
             if (blob.size() < sizeof(size_t)) {
                 return false;
@@ -452,9 +400,7 @@ namespace nova::checkpoint {
 
             size_t data_size = 0;
             std::memcpy(&data_size, blob.data(), sizeof(size_t));
-            // The prefix is what save_checkpoint() wrote as the payload length, so a
-            // stream claiming more bytes than the blob holds is inconsistent even
-            // before the first field is read.
+            // Declared payload length must fit in the blob.
             if (!in_bounds(blob, sizeof(size_t), data_size)) {
                 return false;
             }
@@ -497,9 +443,7 @@ namespace nova::checkpoint {
                 std::memcpy(&dtype, blob.data() + offset, sizeof(int));
                 offset += sizeof(int);
 
-                // The element count is a product of dimensions read from the file, so
-                // it can overflow before it is ever compared against the buffer. Detect
-                // the wrap rather than computing a small count from a huge shape.
+                // Detect overflow when multiplying dimensions read from the file.
                 size_t elements = 1;
                 for (const auto dim : shape) {
                     if (dim < 0) {
@@ -541,27 +485,12 @@ namespace nova::checkpoint {
             return false;
         }
 
-        // Read through the backend, not a raw ifstream: the whole point of the
-        // StorageBackend abstraction is that a checkpoint may live somewhere other
-        // than the local filesystem. Bypassing it here meant anything saved to a
-        // non-file backend could never be loaded.
+        // Read through the backend so non-filesystem storage works.
         std::vector<char> model_file;
         std::vector<char> optimizer_file;
         try {
-            // The backend owns the blobs; ask it how big they are by reading the
-            // 8-byte length prefix, then read the whole thing. Probing with a raw
-            // std::ifstream made every non-filesystem backend unloadable.
-            //
-            // The backend throws on a short or unreadable blob, which for a
-            // checkpoint that exists but is damaged is the same answer as a malformed
-            // stream: it cannot be loaded. Turning that into `false` here keeps the
-            // documented contract of this function (a bool) instead of letting a
-            // backend-specific exception escape into the caller's training loop.
-            // The length prefix is read FROM the file and used to size an allocation before
-            // anything has been validated, so a corrupted or hostile blob could claim 2^63 bytes
-            // and drive resize() into bad_alloc or a huge reservation. The blob's real length is
-            // now available from the backend, so the prefix is checked against it instead of being
-            // trusted.
+            // Read failures and malformed blobs return false, keeping the bool contract.
+            // Validate the length prefix against the backend's actual size before resizing.
             const auto read_blob = [&](const std::string& blob_path, std::vector<char>& out) {
                 const size_t actual = impl.backend->size(blob_path);
                 if (actual < sizeof(size_t)) {
@@ -582,25 +511,14 @@ namespace nova::checkpoint {
             return false;
         }
 
-        // Decode into temporaries and only then move them into the caller's maps. A
-        // checkpoint that fails half way through used to leave the model half
-        // replaced and the optimizer untouched, which looks like a successful load
-        // that silently lost tensors.
+        // Decode into temporaries and commit only on full success.
         std::map<std::string, std::vector<float>> decoded_model;
         std::map<std::string, std::vector<float>> decoded_optimizer;
         if (!decode_tensor_stream(model_file, decoded_model) || !decode_tensor_stream(optimizer_file, decoded_optimizer)) {
             return false;
         }
 
-        // Verify the decoded payload against the checksums save_checkpoint() records. Before they
-        // were written to disk there was nothing to verify -- the hash was computed into a local map
-        // and dropped -- so a checkpoint whose bits had rotted loaded successfully. Measured:
-        // flipping the low byte of the last float in model.bin leaves the stream frame perfectly
-        // decodable and used to return true.
-        //
-        // A manifest with no checksum lines is accepted: those were written by an older build and
-        // carry nothing to compare against, and refusing them would break restores that worked
-        // before this change. One that has them must match.
+        // Verify checksums when present; manifests without checksum lines are accepted.
         const auto expected = read_manifest_checksums(*impl.backend, path + "/manifest.txt");
         if (!expected.empty()) {
             const auto matches = [&](const std::map<std::string, std::vector<float>>& tensors, const char* section) {
@@ -635,17 +553,7 @@ namespace nova::checkpoint {
     void CheckpointManager::on_step_complete(int step) {
         auto& impl = *impl_;
 
-        // "Not due yet" only holds while the step counter increases. A caller whose counter goes
-        // backwards -- a restarted run, a re-executed stage -- makes `step - last` negative, which
-        // is less than any positive interval, so the guard returns on every call and NO checkpoint
-        // is written again until the counter climbs past the old high-water mark. Every step in
-        // between is dropped, and nothing distinguishes that from "not due yet".
-        //
-        // Measured: save at step 1000 with interval 100, then steps 100 and 200 -- zero
-        // checkpoints written.
-        //
-        // A step that is not past the last one is a new run, so the comparison resets instead of
-        // suppressing.
+        // A backwards step counter starts a new run instead of suppressing saves.
         if (step < impl.last_checkpoint_step) {
             impl.last_checkpoint_step = -1;
         }
@@ -680,16 +588,11 @@ namespace nova::checkpoint {
             return std::nullopt;
         }
 
-        // Every field is set: CheckpointInfo has no default member initialisers, so
-        // returning a partially filled struct handed the caller indeterminate
-        // timestamp and size_bytes (undefined behaviour on read).
+        // CheckpointInfo has no default member initialisers; set every field.
         CheckpointInfo info {};
         info.step = step;
         info.path = ckpt_dir;
-        // The timestamp save_checkpoint() writes into the manifest, read back. It used to be a
-        // hard-coded 0: the manifest carried the real value and nothing consumed it, so a caller
-        // showing or sorting checkpoints by age saw every one of them dated to the epoch. The
-        // existing test asserted `timestamp >= 0`, which 0 satisfies, so nothing noticed.
+        // Read the timestamp from the manifest (index 2).
         info.timestamp = 0;
         {
             const std::string manifest_path = ckpt_dir + "/manifest.txt";
@@ -717,8 +620,7 @@ namespace nova::checkpoint {
                 }
             }
         }
-        // Size comes from the length prefix the save path writes, so this works for
-        // any backend rather than only ones backed by a real filesystem.
+        // Size comes from the length prefix, independent of the backend.
         size_t model_size = 0;
         if (impl.backend->exists(ckpt_dir + "/model.bin")) {
             impl.backend->read(ckpt_dir + "/model.bin", &model_size, sizeof(size_t));
@@ -742,11 +644,7 @@ namespace nova::checkpoint {
                     int step = std::stoi(entry.substr(5));
                     checkpoints.push_back(step);
                 } catch (...) {
-                    // A directory entry that starts with "ckpt_" but is not followed by a
-                    // number is not a checkpoint. Skipping it is the point of iterating; the
-                    // alternative — failing the listing because one unrelated entry exists —
-                    // would make the whole feature unusable in a directory anyone else can
-                    // write to.
+                    // Skip entries beginning with "ckpt_" that are not checkpoint numbers.
                 }
             }
         }

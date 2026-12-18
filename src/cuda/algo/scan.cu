@@ -80,16 +80,8 @@ namespace cuda::algo {
             }
             __syncthreads();
 
-            // Hillis-Steele inclusive scan. Each step must be split into read, sync,
-            // write: without the barrier between the read and the write, thread `tid`
-            // reads temp[tid - offset] while thread `tid - offset` may be overwriting it
-            // in the same step. compute-sanitizer --tool racecheck reports exactly that
-            // on this kernel:
-            //     Race reported between Read access at
-            //     exclusiveScanOptimizedKernelImpl<int, 2>(...)+0x170
-            // The results happened to be right because the value a thread reads is from
-            // the previous step whenever the hardware schedules the read first, but that
-            // is a scheduling assumption, not a guarantee.
+            // Hillis-Steele inclusive scan: split each step into read, sync, write so a
+            // thread's read of temp[tid - offset] does not race with its overwrite.
             for (int offset = 1; offset < size; offset *= 2) {
                 const T value = (tid >= static_cast<size_t>(offset)) ? temp[tid - offset] : T {};
                 __syncthreads();

@@ -1,34 +1,8 @@
 """Bounded model of ``nova::preemption::ShutdownCoordinator::extend_timeout``.
 
-Source of truth (all line numbers are from the tree at verification time):
-
-* ``include/cuda/preemption/preemption_handler.h:104-112`` -- the contract:
-  a non-positive extension is refused (returns false, budget unchanged); the
-  shutdown budget is observed through ``get_remaining_timeout()`` and counts
-  down as the shutdown proceeds.
-* ``src/cuda/preemption/preemption_handler.cpp:518-529`` --
-  ``get_remaining_timeout()`` returns the configured budget while idle and
-  ``max(stored_budget - whole_seconds_elapsed, 0)`` while a shutdown is active.
-* ``src/cuda/preemption/preemption_handler.cpp:531-552`` -- fixed
-  ``extend_timeout()``: ``count() <= 0`` returns false without touching the
-  budget; otherwise it stores ``timeout_remaining + count()``.
-* ``src/cuda/preemption/preemption_handler.cpp:372-395`` --
-  ``request_shutdown()`` returns early while a shutdown is in progress and
-  otherwise resets ``timeout_remaining`` to ``config.shutdown_timeout``.
-* ``src/cuda/preemption/preemption_handler.cpp:346-370`` --
-  ``shutdown()`` refuses to reset while a shutdown is mid-flight.
-* git commit ``2032309`` ("extend_timeout accepted a negative argument and
-  shrank the budget") documents the pre-fix body (sum unconditionally, return
-  true) and the measured trace reproduced below: 5 s configured, +10 s
-  extension, 1 s elapsed -> 14 s remaining, then ``extend_timeout(1s - 14s)``
-  dropped the remaining time to 1 s.
-
-Abstraction: the shutdown worker runs (begin -> checkpoint -> finalize) as an
-atomic ``worker`` action that advances the phase.  Callbacks, real threads and
-mutexes are not modelled; the phase is only used to check progress/deadlock
-freedom and to mirror the ``shutdown()`` guard.  Time advances in whole seconds,
-matching the ``duration_cast<std::chrono::seconds>`` truncation in
-``get_remaining_timeout()``.
+Non-positive extension is refused with budget unchanged; active remaining time is
+max(budget - elapsed, 0) in whole seconds; request_shutdown and shutdown guard
+mid-flight resets. Source: preemption_handler.{h,cpp}.
 """
 
 from __future__ import annotations
@@ -122,9 +96,7 @@ def build_system(variant: Variant = "fixed") -> TransitionSystem:
         return system.updated(state, **{**ghosts, **updates})
 
     def initialize(state: State, params: dict[str, Any]) -> dict[str, Any]:
-        # preemption_handler.cpp:341-344: config copied, timeout_remaining = config.
-        # elapsed is deliberately left alone: initialize() does not touch
-        # shutdown_start, so a call made mid-round does not restart the clock.
+        # initialize() copies config and resets timeout_remaining, leaving elapsed untouched.
         return successor(
             state,
             cfg=params["cfg_in"],
@@ -160,7 +132,7 @@ def build_system(variant: Variant = "fixed") -> TransitionSystem:
             budget = z3.If(positive, state["budget"] + additional + 1, state["budget"])
             result = positive
         else:
-            # Pre-fix commit 2032309: unconditional sum and unconditional true.
+            # Pre-fix variant: unconditional sum and return true.
             budget = state["budget"] + additional
             result = z3.BoolVal(True)
         return successor(
@@ -463,7 +435,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Known historical defect: pre-fix implementation accepted a negative extension.
+    # Pre-fix defect: accepted a negative extension.
     pre_fix_run = concrete_path(
         build_system("pre_fix"),
         [
@@ -516,7 +488,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Direct wording of the historical defect: a stored 14 s budget cut to 1 s.
+    # Witness: a stored 14 s budget cut to 1 s.
     direct_pre_fix = concrete_path(
         build_system("pre_fix"),
         [

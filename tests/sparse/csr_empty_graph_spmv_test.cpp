@@ -1,17 +1,6 @@
 /**
  * @file csr_empty_graph_spmv_test.cpp
- * @brief csr_mv and csr_mv_transpose must not launch a zero-block grid
- *
- * Both compute their grid from a count that can be zero:
- *
- *     csr_mv            grid = (num_vertices + 255) / 256
- *     csr_mv_transpose  grid = (num_edges    + 255) / 256
- *
- * With the count at zero the grid is zero blocks, which CUDA rejects with "invalid
- * configuration argument". The maths over no rows or no edges is an empty result, so returning
- * without launching is the correct answer rather than an error.
- *
- * compute_degrees already clamps its edge grid with std::max(1, ...); these two had nothing.
+ * @brief csr_mv and csr_mv_transpose must not launch a zero-block grid on empty graphs
  */
 
 #include <cuda/graph/csr_graph.h>
@@ -51,7 +40,7 @@ namespace csr_empty_graph_spmv_test {
         cuda::graph::CSRGraph graph;  // no vertices, no edges, arrays null
         ASSERT_EQ(graph.vertices(), 0);
 
-        // Before the guard this launched 0 blocks and the driver rejected it.
+        // An empty graph must return without launching.
         EXPECT_NO_THROW(cuda::graph::csr_mv(graph, nullptr, nullptr)) << "multiplying an empty matrix by a vector is an empty result, not an error";
     }
 

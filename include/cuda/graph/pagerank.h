@@ -33,9 +33,7 @@ namespace cuda::graph {
         /**
          * @brief PageRank score of vertex v
          *
-         * @throws std::out_of_range if v is outside [0, num_vertices), or if the result holds no
-         *         ranks. This is the only accessor here that indexes an array, and it checked
-         *         nothing — the same gap CSRGraph::degree had.
+         * @throws std::out_of_range if v is outside [0, num_vertices), or if ranks is null
          */
         float rank_at(int v) const {
             if (ranks == nullptr) {
@@ -61,35 +59,16 @@ namespace cuda::graph {
     /**
      * @brief PageRank options
      *
-     * @warning This implementation uses **sink-collapsing** dangling semantics, not the
-     *          mass-conserving redistribution used by the textbook algorithm. A vertex with
-     *          out-degree 0 keeps no rank and gives it to nobody: its rank becomes
-     *          @ref min_rank and the rest is discarded, so the ranks no longer sum to 1.
-     *
-     *          Measured on the path 0 -> 1 -> 2 with the default options over 200 iterations:
-     *
-     *              r0 = 0.050000   r1 = 0.092500   r2 = 0.000000   total = 0.142500
-     *
-     *          and on a graph where every vertex is isolated, all ranks are 0. Standard
-     *          PageRank redistributes a dangling vertex's rank uniformly over the graph,
-     *          which keeps the total at 1.0 and changes the relative ordering in any graph
-     *          that has a sink.
-     *
-     *          This is deliberate and covered by tests (the path test asserts exactly the
-     *          values above), so it is documented rather than changed: switching to
-     *          redistribution would silently change every existing caller's scores. A caller
-     *          that needs mass conservation should add a self-loop to each dangling vertex
-     *          before calling, or normalise the result itself.
+     * @warning Uses sink-collapsing dangling semantics: a vertex with out-degree 0 keeps
+     *          no rank, is reset to @ref min_rank, and its rank is discarded rather than
+     *          redistributed, so ranks need not sum to 1. Add a self-loop to dangling
+     *          vertices or normalise the result if mass conservation is required.
      */
     struct PageRankOptions {
         float damping = 0.85f;
         float tolerance = 1e-6f;
         int max_iterations = 50;
-        /**
-         * Rank assigned to a vertex with out-degree 0, and the floor a dangling vertex is
-         * reset to instead of accumulating. See the note on this struct: a dangling vertex's
-         * rank is discarded rather than redistributed, so this is the value it ends at.
-         */
+        /// Value a dangling vertex's rank is reset to instead of accumulating.
         float min_rank = 0.0f;
     };
 

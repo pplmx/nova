@@ -26,12 +26,8 @@ namespace cuda::nccl {
             return NcclResult {.code = ncclInternalError, .error_message = "NCCL context not initialized"};
         }
 
-        // Launch all-reduce across all devices in the communicator
-        // Each GPU provides its local send_data, NCCL handles the ring algorithm
-        // Result is written to recv_data on each GPU
-        // Each rank must use its own communicator: the one owned by the device the
-        // caller's buffers/stream live on (set with cudaSetDevice). Resolve it up
-        // front and keep the "returns NcclResult, never throws" contract.
+        // Each rank uses the communicator of the device current on this thread
+        // (set with cudaSetDevice). Resolve it up front; never throws.
         ncclComm_t comm;
         try {
             comm = current_comm();

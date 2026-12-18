@@ -1,22 +1,6 @@
 /**
  * @file pagerank_result_test.cpp
  * @brief Contracts for the PageRank result container's lifetime states
- *
- * include/cuda/graph/pagerank.h owns raw host and device pointers and is
- * move-only. top_vertex() read ranks[0] without checking that any ranks exist, so
- * two ordinary lifetime states crashed or read out of bounds:
- *
- *   PageRankResult moved_from(4);
- *   PageRankResult owner(std::move(moved_from));
- *   moved_from.top_vertex();   // ranks is nullptr -> measured "dumped core"
- *
- *   PageRankResult empty(0);
- *   empty.top_vertex();        // ranks is a zero-length allocation, reads past it
- *
- * A moved-from object is a legal state to destroy and to assign into, and a
- * zero-vertex result is a legitimate answer for an empty graph, so neither should
- * be fatal. top_vertex() now returns -1 when there is no vertex to report, and the
- * header documents that.
  */
 
 #include <cuda/graph/pagerank.h>
@@ -43,7 +27,7 @@ namespace cuda::graph::test {
 
     }  // namespace
 
-    // Regression: this dereferenced a null ranks pointer.
+    // A moved-from result must not dereference null.
     TEST(PageRankResultTest, MovedFromObjectCanBeQueriedSafely) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -59,7 +43,7 @@ namespace cuda::graph::test {
         EXPECT_EQ(original.top_vertex(), -1) << "a moved-from result has no vertices to report";
     }
 
-    // Regression: this read past a zero-length allocation.
+    // A zero-vertex result must not read past a zero-length allocation.
     TEST(PageRankResultTest, ZeroVerticesReportNoTopVertex) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

@@ -14,15 +14,11 @@ namespace cuda::pipeline {
     StageBalanceValidator::StageBalanceValidator() = default;
 
     void StageBalanceValidator::profile_stage(int stage, float compute_time_ms) {
-        // A negative index passed the `stage >= size()` test -- no resize happened -- and the
-        // assignment then wrote before the vector's first element. Measured under ASan:
-        // heap-buffer-overflow WRITE (4 bytes before a 12-byte region) inside this function.
+        // Negative index would pass the resize check and write before the vector.
         if (stage < 0) {
             throw std::invalid_argument("StageBalanceValidator::profile_stage: stage index must not be negative, got " + std::to_string(stage));
         }
-        // A NaN or infinite time made variance_percent() return NaN, and `NaN < 10.0f` is
-        // false, so is_balanced() reported "unbalanced" as if it had measured something. A
-        // negative time is not a duration either.
+        // Non-finite or negative times would corrupt the balance statistics.
         if (!std::isfinite(compute_time_ms)) {
             throw std::invalid_argument("StageBalanceValidator::profile_stage: compute_time_ms must be finite, got " + std::to_string(compute_time_ms));
         }
@@ -43,9 +39,8 @@ namespace cuda::pipeline {
     }
 
     float StageBalanceValidator::variance_percent() const {
-        // The statistics run over PROFILED stages only. An unprofiled gap in compute_times_ is
-        // not a zero-cost stage: averaging it in made two equal 10 ms stages, profiled as 0
-        // and 5, report a mean of 3.33 ms, a variance of 141% and "unbalanced".
+        // Statistics cover profiled stages only; unprofiled gaps are not
+        // zero-cost stages.
         if (profiled_count_ == 0) {
             return 0.0f;
         }
@@ -87,8 +82,7 @@ namespace cuda::pipeline {
     }
 
     int StageBalanceValidator::slowest_stage() const {
-        // Skips unprofiled gaps for the same reason as the statistics: an unprofiled slot
-        // holds 0.0f and would otherwise be reported as the fastest stage of all.
+        // Skip unprofiled gaps; their 0.0f slots are not real times.
         int best = -1;
         float best_time = 0.0f;
         for (size_t i = 0; i < compute_times_.size(); ++i) {

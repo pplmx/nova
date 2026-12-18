@@ -1,38 +1,8 @@
 """Bounded models of ``cuda::memory::Buffer<T>`` and ``cuda::memory::unique_ptr<T>``.
 
-Source of truth (line numbers from the tree at verification time, HEAD 66424e4):
-
-* ``include/cuda/memory/buffer-inl.h:115-134`` -- ``Buffer<T>::resize``: early
-  return when the size is unchanged, allocate the replacement **before**
-  releasing the original, then publish ``data_`` and ``size_``.  Commit
-  ``1482b8a`` records the pre-fix order: free the old block, publish
-  ``size_ = new_size``, then ``cudaMalloc``.  A failed allocation therefore left
-  ``data_`` pointing at a freed block (the destructor then freed it a second
-  time) and reported a size the object did not own.  ``resize`` did not appear
-  in any call path, which is why the defect survived.
-* ``include/cuda/memory/buffer-inl.h:56-89`` -- construction allocates
-  ``count * sizeof(T)`` bytes, move construction and move assignment transfer
-  ``data_``/``size_`` and clear the source; a self move assignment is guarded by
-  ``this != &other``.
-* ``include/cuda/memory/buffer-inl.h:101-107`` -- ``release()`` returns the
-  pointer and clears the object; nothing else owns it, so an ignored return
-  value leaks.
-* ``include/cuda/memory/unique_ptr.h:24-92`` -- construction (count zero leaves
-  the pointer null), move construction/assignment, ``release()`` (ownership
-  handed to the caller), ``reset()`` (free the current pointer, take the new
-  one), ``swap`` and the destructor.  Commit ``70df2f2`` documents that the
-  header had no documentation and that a test leaked 4 MB per run by ignoring
-  ``release()``'s return value; the code itself has no recorded ownership
-  defect.
-
-Both models share a bounded block table: three device blocks identified by a
-fresh monotone id, each in one of the states *unallocated*, *owned by A*, *owned
-by B*, *released to the caller* or *freed*.  A fourth or double release is a
-``faults`` increment; the fixed systems prove it never happens.  A pointer is
-just the block id, so address reuse after a free is not modelled (a stale
-pointer cannot be told apart from a reused address).  ``copy_from``/``copy_to``
-and ``swap`` are out of scope; the modelled operations are exactly the
-ownership/lifecycle API.
+Tracks three device blocks through unallocated/A-owned/B-owned/released/freed;
+releasing twice or an unowned release increments faults. Address reuse is not
+modelled. Source: buffer-inl.h, unique_ptr.h.
 """
 
 from __future__ import annotations
@@ -743,8 +713,7 @@ def buffer_checks() -> list[Check]:
         )
     )
 
-    # Historical defect 1482b8a: free the old block and publish size_ before the
-    # replacement allocation is known to have succeeded.
+    # Pre-fix variant: frees the old block and publishes size_ before allocation.
     buggy_resize = build_buffer_system("buggy_resize")
     resize_replay = concrete_path(
         buggy_resize,

@@ -2,18 +2,9 @@
  * @file reduce.cu
  * @brief Multi-GPU all-reduce implementation
  *
- * Single-GPU fallback (MGPU-13) is a plain copy. The multi-GPU path is a
- * genuine per-rank NCCL all-reduce: each rank contributes its local data on
- * its own communicator (`current_comm()`, resolved from the calling thread's
- * current device) and every rank ends with the reduced result.
- *
- * This converges the high-level distributed ops onto the verified NCCL layer
- * (see decision-nccl-current-device-routing / decision-v17-dist-ops-real-
- * multigpu). The pre-v2.17 CPU-coordinated host-staging implementation was
- * broken on real multi-GPU (it read the caller's single send_data while
- * cudaSetDevice-swapping across all GPUs and could never gather distinct
- * per-rank contributions) and is not retained — see
- * observed failure modes.
+ * Single-GPU fallback is a plain copy. Multi-GPU is a per-rank NCCL
+ * all-reduce: each rank contributes its local data on its own communicator
+ * (resolved from the calling thread's current device).
  */
 
 #include "cuda/distributed/reduce.h"
@@ -29,9 +20,7 @@ namespace cuda::distributed {
 
     namespace {
 
-        // Byte size of one element for the given dtype (used by the single-GPU
-        // fallback copy). Full map, not float-or-4: CUDA_R_16F is 2 bytes (a 4-byte
-        // copy would overrun the buffer) and the 64-bit dtypes are 8.
+        // Byte size of one element for the dtype, used by the single-GPU copy.
         size_t element_size_bytes(cudaDataType dtype) {
             switch (dtype) {
                 case CUDA_R_8I:
@@ -59,9 +48,7 @@ namespace cuda::distributed {
             return device;
         }
 
-        // Fail fast (throw) when a multi-GPU group has no initialized NCCL context:
-        // the single-GPU fallback only applies to device_count <= 1, and there is no
-        // working non-NCCL multi-GPU implementation to fall back to.
+        // Fail fast (throw) when a multi-GPU group has no initialized NCCL context.
         void require_nccl_initialized() {
             auto& ctx = cuda::nccl::NcclContext::instance();
             if (!ctx.has_nccl()) {
@@ -96,15 +83,9 @@ namespace cuda::distributed {
             return;
         }
 
-        // Per-rank NCCL all-reduce (blocking). Every rank thread must enter; the
-        // caller must run one thread per device pinned with cudaSetDevice (see the
-        // collective contract used by the NCCL suite / distributed matmul).
-        //
-        // Ordering contract: the collective posts and blocks on the context's
-        // per-device stream (ctx.get_stream(device)) — send_data must be readable
-        // from that stream (produce on the same stream, the default stream, or a
-        // prior host-visible barrier such as a blocking cudaMemcpy). There is no
-        // implicit edge from the caller's arbitrary private stream.
+        // Per-rank blocking NCCL all-reduce; one thread per device pinned with
+        // cudaSetDevice. Runs on ctx.get_stream(device): send_data must be
+        // readable from that stream, with no implicit edge from other streams.
         int device = current_device();
         require_nccl_initialized();
         auto& ctx = cuda::nccl::NcclContext::instance();
@@ -131,8 +112,7 @@ namespace cuda::distributed {
             return;
         }
 
-        // Per-rank NCCL all-reduce on the caller's stream (the pre-v2.17 async
-        // ignored its stream and delegated to a blocking host-staged sync op).
+        // Per-rank NCCL all-reduce on the caller's stream.
         require_nccl_initialized();
         auto& ctx = cuda::nccl::NcclContext::instance();
 

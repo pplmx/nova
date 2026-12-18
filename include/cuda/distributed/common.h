@@ -28,19 +28,9 @@ namespace cuda::distributed {
     using ::cuda::nccl::ReductionOp;
 
     /**
-     * @class MeshStreams
-     * @brief Manages per-device CUDA streams and events for collective operations
+     * @brief Manages per-device CUDA streams and events for collective operations.
      *
-     * CUDA streams are device-local, so each GPU requires its own stream.
-     * This class maintains a vector of streams, one per device, along with
-     * pre-allocated events for synchronization.
-     *
-     * @note The singleton itself is Meyer's, and every accessor that reads or
-     *       writes the per-device arrays takes mutex_. Without that the note here
-     *       claimed a thread-safety the class did not have: initialize() resizes the
-     *       vectors and then fills them device by device, so a concurrent
-     *       get_stream() could observe a resized-but-unfilled vector and return a
-     *       null handle, or read initialized_ before the streams existed.
+     * Thread-safe: every accessor takes mutex_.
      */
     class MeshStreams {
     public:
@@ -113,14 +103,9 @@ namespace cuda::distributed {
         void initialize(int device_count);
 
         /**
-         * @brief Release every stream and event and return to the uninitialised state
+         * @brief Release every stream and event and return to the uninitialised state.
          *
-         * initialize() is a one-shot: a second call returns early, so a process that
-         * has once built the mesh can never exercise the cold path again. That made the
-         * class's claimed thread-safety untestable -- the window that matters is
-         * initialize() filling the arrays, and it can only be entered once. reset()
-         * exists so tests (and the singleton-reset registry) can return to that state.
-         *
+         * initialize() is one-shot; reset() lets tests exercise the cold path again.
          * Not for concurrent use with readers: it destroys the handles they may hold.
          */
         void reset();

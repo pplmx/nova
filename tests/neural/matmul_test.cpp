@@ -79,10 +79,7 @@ TEST_F(MatmulTest, MatmulBatchMatchesPerSliceMatmul) {
 }
 
 TEST_F(MatmulTest, MatmulBatchIsCapturedOnTheCallersStream) {
-    // matmul_batch ignored options.stream until this fix. Capturing on a private
-    // stream makes the bug observable: the old code launched the GEMM on the null
-    // stream during capture, so the graph held no GEMM; zeroing C after capture
-    // and launching the graph then left C at zero instead of the product.
+    // matmul_batch must launch on options.stream so graph capture records the GEMM.
     const int batch = 2, m = 2, n = 3, k = 4;
     const size_t a_count = static_cast<size_t>(batch) * m * k;
     const size_t b_count = static_cast<size_t>(batch) * k * n;

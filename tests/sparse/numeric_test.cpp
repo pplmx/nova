@@ -1,22 +1,9 @@
 /**
  * @file numeric_test.cpp
- * @brief Contracts for the numeric integration, root finding and interpolation
+ * @brief Contracts for numeric integration, root finding and interpolation
  *
- * include/cuda/numeric/numeric.h provides GPU-accelerated classical numeric
- * routines. Only one of its seven entry points had any test reference, and three
- * edge cases were broken:
- *
- * - trapezoidal_integration and simpson_integration divided by the interval
- *   count, so n == 0 computed h = inf and returned NaN in every field. Measured:
- *   "trap n=0 -> nan", "simpson n=0 -> -nan". A caller received a silently
- *   meaningless number instead of an error or a zero.
- *
- * - linear_interpolation sized its coefficient buffer as (n - 1) * 2, which
- *   underflows to SIZE_MAX when n == 0. Measured: the call threw
- *   "CUDA error: out of memory" while asking for ~32 exabytes.
- *
- * Every routine is checked against an analytic result rather than against a
- * recorded number, so a change in accuracy shows up as a failure.
+ * Every routine is checked against an analytic result rather than a recorded
+ * number, so accuracy changes show up as failures.
  */
 
 #include <cuda/numeric/numeric.h>
@@ -69,7 +56,6 @@ namespace cuda::numeric::test {
         EXPECT_LT(std::fabs(fine - 0.25f), std::fabs(coarse - 0.25f)) << "more intervals must be more accurate: coarse=" << coarse << " fine=" << fine;
     }
 
-    // Regression: this returned NaN.
     TEST(TrapezoidalIntegrationTest, ZeroIntervalsReturnsZeroNotNaN) {
         const auto result = trapezoidal_integration(square, 0.0f, 1.0f, 0);
 
@@ -96,7 +82,6 @@ namespace cuda::numeric::test {
         EXPECT_LT(std::fabs(simpson.value - 2.0f), std::fabs(trapezoid.value - 2.0f)) << "Simpson converges faster than the trapezoidal rule";
     }
 
-    // Regression: this returned -nan.
     TEST(SimpsonIntegrationTest, ZeroIntervalsReturnsZeroNotNaN) {
         const auto result = simpson_integration(square, 0.0f, 1.0f, 0);
 
@@ -161,7 +146,7 @@ namespace cuda::numeric::test {
 
     // ----------------------------------------------------------- interpolation --
 
-    // Regression: n == 0 underflowed the coefficient count and threw "out of memory".
+    // n == 0 must not underflow the coefficient count.
     TEST(LinearInterpolationTest, ZeroPointsDoesNotAllocateAnAbsurdBuffer) {
         EXPECT_NO_THROW({
             const auto result = linear_interpolation(nullptr, nullptr, 0);
@@ -170,12 +155,8 @@ namespace cuda::numeric::test {
         });
     }
 
-    // The segment slope divides by (x[i+1] - x[i]). A repeated or decreasing knot makes that zero or
-    // negative, so the slope becomes inf and the intercept y - slope*x becomes inf - inf = NaN --
-    // both written into the coefficient buffer and evaluated by every later sample, with no error
-    // reported. cubic_spline_interpolation in the same file rejects exactly this input
-    // ("a repeated or decreasing knot makes the segment width zero or negative and the system is not
-    // solvable"); the linear form had no such check.
+    // A repeated or decreasing knot makes the segment width zero or negative; the call must
+    // reject it rather than storing inf/NaN coefficients.
     TEST(LinearInterpolationTest, RejectsNonIncreasingKnots) {
         const float repeated_x[] = {0.0f, 0.0f, 1.0f};
         const float repeated_y[] = {0.0f, 1.0f, 2.0f};
@@ -198,12 +179,9 @@ namespace cuda::numeric::test {
     }
 
     TEST(LinearInterpolationTest, CoefficientsDescribeTheSegments) {
-        // Points (0,1), (1,3), (2,7): slopes 2 and 4. The intercepts are on the LOCAL variable
-        // the header documents (t = xv - x[i]), so each segment's constant term is its own left
-        // knot: 1 and 3. It used to hold the global intercept y - slope*x instead, which
-        // coincides with the local one only where x[i] == 0 -- which is exactly the first knot
-        // here, so this case could not tell the two apart for segment 0 and pinned the global
-        // value for segment 1.
+        // Points (0,1), (1,3), (2,7): slopes 2 and 4. Coeffs use the local variable
+        // t = xv - x[i] documented by the header, so each segment's constant term is its
+        // own left knot: 1 and 3.
         const float x[] = {0.0f, 1.0f, 2.0f};
         const float y[] = {1.0f, 3.0f, 7.0f};
 
@@ -220,17 +198,8 @@ namespace cuda::numeric::test {
         EXPECT_NEAR(coeffs[3], 3.0f, 1e-5f) << "value at the start of the second segment";
     }
 
-    // The layout is documented once and shared with cubic_spline_interpolation next door, whose
-    // constant term is y[i] on the same local variable. linear_interpolation wrote a global
-    // intercept instead, so a caller evaluating the documented formula got the wrong answer for
-    // every segment whose left knot is not zero. Measured with knots x = {1, 2, 3}, y = {10, 20,
-    // 30} and the documented formula evaluated at the shared knot x = 2:
-    //
-    //     documented: coeffs[0] * (2 - 1) + coeffs[1] = 10 * 1 + 0 = 10
-    //     actual y at x = 2                                       = 20
-    //
-    // The two forms differ by slope * x[i], so the error grows with the offset of the domain --
-    // an interpolant over [100, 200] was off by a full hundred times the slope.
+    // Coefficients use the local variable t = x - x[i] with constant term y[i], shared with
+    // cubic_spline_interpolation.
     TEST(LinearInterpolationTest, CoefficientsUseTheLocalVariableTheHeaderDocuments) {
         // Deliberately not starting at zero: that is the only way to tell the local form from
         // the global one.
@@ -257,9 +226,7 @@ namespace cuda::numeric::test {
         EXPECT_NEAR(evaluated, 15.0f, 1e-5f) << "linear interpolation between (1, 10) and (2, 20) at x = 1.5 is 15";
     }
 
-    // cubic_spline_interpolation documents and implements the local form. The two interpolants
-    // have to agree on the layout, because a caller switches between them without changing how it
-    // evaluates the coefficients.
+    // Linear and cubic spline interpolants must share the documented coefficient layout.
     TEST(LinearInterpolationTest, UsesTheSameLayoutAsTheCubicSpline) {
         const float x[] = {2.0f, 4.0f, 6.0f};
         const float y[] = {1.0f, 5.0f, 9.0f};
@@ -282,18 +249,8 @@ namespace cuda::numeric::test {
         }
     }
 
-    // Regression: cubic_spline_interpolation had no n < 2 guard, so n == 0 walked off
-    // the end of both input arrays and wrote the coefficients block at a wild offset.
-    //
-    //     for (size_t i = 0; i < n - 1; ++i)      // n == 0 -> n - 1 == SIZE_MAX
-    //
-    // The loop condition is not the only casualty:
-    //
-    //     h_coeffs[(n - 1) * 4 + i] = 0.0f;       // writes 4 * SIZE_MAX floats past a
-    //                                             // malloc(0) block
-    //
-    // linear_interpolation beside it already refused n < 2 (its underflow was fixed in an
-    // earlier round); the cubic path was never given the same treatment and had no test.
+    // cubic_spline_interpolation must reject n < 2 before indexing or allocating for n-1
+    // elements.
     TEST(CubicSplineTest, FewerThanTwoPointsDescribeNoSegment) {
         // Two points is the smallest input that describes a segment; below that there is
         // nothing to interpolate and the call must say so rather than index past the input.
@@ -324,20 +281,8 @@ namespace cuda::numeric::test {
         EXPECT_NEAR(coeffs[3], 1.0f, 1e-5f) << "intercept";
     }
 
-    // Regression: SolverWorkspace::resize() published size_ before resizing the containers,
-    // and accepted negative sizes.
-    //
-    //     void resize(int size) {
-    //         ...
-    //         size_ = size;          // first
-    //         r_.resize(size);       // then, and this can throw
-    //
-    // std::vector::resize takes size_t, so a negative `size` converts to a value near
-    // SIZE_MAX and the call throws length_error or attempts an exabyte allocation. Either
-    // way size_ had already been assigned: the object then reported the new size while the
-    // vectors still held the old one, and the `size == size_` early return meant no later
-    // resize() repaired it. Measured on the old ordering: a throwing resize left size_ at
-    // the requested value and every container empty.
+    // SolverWorkspace::resize() must reject negative sizes and must not publish size_ before
+    // resizing the containers, which can throw.
     TEST(SolverWorkspaceTest, ResizeIsAllOrNothing) {
         nova::sparse::SolverWorkspace<double> ws(4);
         ASSERT_EQ(ws.size(), 4);
@@ -372,12 +317,7 @@ namespace cuda::numeric::test {
         }
     }
 
-    // ---------------------------------------------------------------------------
-    // cubic_spline_interpolation was not a spline: it wrote the linear form and left
-    // the cubic and quadratic slots at zero, so every segment was a straight line.
-    // Measured on sin over [0, pi] with five knots, midpoint error 7.033e-02, against
-    // 1.064e-03 for the natural cubic spline it now computes.
-    // ---------------------------------------------------------------------------
+    // cubic_spline_interpolation must produce a true natural cubic spline, not piecewise linear.
 
     namespace {
 
@@ -401,7 +341,6 @@ namespace cuda::numeric::test {
         std::vector<float> coeffs(result.coeffs.size());
         result.coeffs.copy_to(coeffs.data(), coeffs.size());
 
-        // Before the fix every one of these was exactly 0.
         int nonzero = 0;
         for (size_t i = 0; i + 1 < x.size(); ++i) {
             if (coeffs[i * 4 + 0] != 0.0f || coeffs[i * 4 + 1] != 0.0f) {
@@ -453,12 +392,8 @@ namespace cuda::numeric::test {
         EXPECT_NEAR(second_deriv_end, 0.0f, 1e-4f) << "S'' at the last knot must be 0 for a natural spline";
     }
 
-    // A natural cubic spline does NOT reproduce an arbitrary cubic exactly, because it forces
-    // the second derivative to zero at the ends and x^3 has curvature 6x there. The error is
-    // therefore a property of the end condition, not of this implementation: measured against
-    // an independent reference solve, a natural spline on x^3 over [0, 2] with these knots
-    // reaches 1.37e-01 at the far segment. This case pins that the implementation agrees with
-    // that reference -- a much larger disagreement would mean the system is being solved wrong.
+    // A natural cubic spline cannot reproduce x^3 exactly because it forces zero curvature at
+    // the ends. This pins agreement with an independent reference solve.
     TEST(CubicSplineTest, MatchesTheNaturalSplineReferenceOnACubic) {
         std::vector<float> x = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f};
         std::vector<float> y;
@@ -499,13 +434,9 @@ namespace cuda::numeric::test {
         EXPECT_THROW(cuda::numeric::cubic_spline_interpolation(x_down.data(), y_down.data(), 3), std::invalid_argument);
     }
 
-    // ---------------------------------------------------------------------------
-    // bisection could not find a root that sits on an endpoint of the bracket.
-    // ---------------------------------------------------------------------------
+    // bisection must find a root that sits on an endpoint of the bracket.
 
-    // Regression: f(x) = x over [0, 1] has its root at a = 0. The midpoint loop only tests
-    // interior points, so the interval narrowed towards 0 from above and the routine returned
-    // 1.0 -- the wrong end of the bracket -- while reporting converged = true.
+    // f(x) = x over [0, 1] has its root at a = 0; the midpoint loop only tests interior points.
     TEST(BisectionTest, FindsARootThatSitsOnTheLowerEndpoint) {
         auto result = cuda::numeric::bisection([](float x) { return x; }, 0.0f, 1.0f);
 
@@ -532,10 +463,7 @@ namespace cuda::numeric::test {
         EXPECT_TRUE(std::isinf(result.residual)) << "no evaluation was performed, so the residual is not a number";
     }
 
-    // newton_raphson used to report |dx| (the last Newton step) in `residual`, while bisection
-    // reported |f(root)|. The two agree to first order near a simple root, so a value like
-    // 4.2e-08 looked reasonable either way; this case requires the documented meaning by
-    // comparing the field against an independent evaluation of the function at the answer.
+    // newton_raphson reports |f(root)| in residual, matching bisection's documented meaning.
     TEST(NewtonRaphsonTest, ResidualIsTheFunctionValueAtTheRoot) {
         auto result = cuda::numeric::newton_raphson(square_minus_two, square_minus_two_deriv, 1.0f);
 

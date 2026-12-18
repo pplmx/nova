@@ -38,10 +38,7 @@ namespace nova {
                 }
 
                 void reference_dequantize(const int8_t* src, float* dst, size_t n, float scale, float zero_point = 0.0f) {
-                    // This must invert reference_quantize above, which computes
-                    // q = round((v - zero_point)/scale). The old body was
-                    // (q + zero_point) * scale -- the inverse of a DIFFERENT scheme -- so the two
-                    // references together baked in a round trip that did not return its input.
+                    // Must invert reference_quantize: (q + zero_point) * scale.
                     for (size_t i = 0; i < n; ++i) {
                         dst[i] = static_cast<float>(src[i]) * scale + zero_point;
                     }
@@ -241,13 +238,7 @@ namespace nova {
                 cudaFree(d_max);
             }
 
-            // Regression: the asymmetric branch did not round-trip at all. The quantize kernel
-            // computes q = round((v - zero_point)/scale) while the dequantize kernel computed
-            // (q + zero_point) * scale, which inverts a different scheme; the calibrators
-            // supplied zero_point in yet a third convention (-min/scale - 127). Measured on data
-            // spanning [0, 1] calibrated asymmetrically: every sample quantized to code 127 and
-            // dequantized to 0.0, a relative error of 1.0. Note the reference helpers in this
-            // file repeated the same wrong pairing, which is why the suite stayed green.
+            // Asymmetric dequantize must invert quantize: (q + zero_point) * scale.
             TEST_F(INT8KernelsTest, AsymmetricRoundTripIsNearExact) {
                 struct Range {
                     const char* label;
@@ -333,15 +324,8 @@ namespace nova {
                 cudaFree(d_hist);
             }
 
-            // Regression: the kernel's bins live in DYNAMIC shared memory, sized num_bins * 4 and
-            // allocated per block, so the per-block ceiling is 48KB. Past it the launch is
-            // rejected -- and that used to be invisible: the error only reached stderr, the
-            // function returned normally, and the destination histogram was left all zero. A
-            // calibrator reading it would compute its threshold from nothing.
-            //
-            // Measured before the guard, with n = 4096 samples: num_bins = 12288 (48KB exactly)
-            // summed to 4096, while num_bins = 16384 and 32768 both summed to 0 with no error
-            // raised.
+            // Histogram bins live in num_bins * 4 bytes of dynamic shared memory; bin counts over
+            // the 48KB per-block limit must be rejected instead of failing silently.
             TEST_F(INT8KernelsTest, HistogramRejectsMoreBinsThanSharedMemoryCanHold) {
                 const size_t n = 1024;
                 std::vector<float> src(n);

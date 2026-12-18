@@ -1,16 +1,9 @@
 /**
  * @file cusparse_thread_safety_test.cpp
- * @brief The cuSPARSE context is a process-wide singleton and is not thread-safe
+ * @brief The cuSPARSE context is a process-wide singleton and set_stream() is not thread-safe
  *
- * include/cuda/sparse/cusparse_context.hpp claimed "Thread-safe handle management". It is
- * not: CusparseContext::get() returns one object for the whole process, and set_stream()
- * writes stream_ and calls cusparseSetStream on that shared handle with no lock. spmv.cu
- * calls set_stream() before every SpMV, so two threads running SpMV concurrently race — one
- * can issue its operation on the other's stream.
- *
- * The header now says so. These cases document the part of the contract that remains true —
- * one process-wide handle, one stream at a time — and do not try to provoke the race, because
- * a data race that happens to pass proves nothing.
+ * These cases document the safe contract (one process-wide handle, one stream at a time)
+ * without trying to provoke a race.
  */
 
 #include <cuda/sparse/cusparse_context.hpp>
@@ -39,8 +32,7 @@ namespace cusparse_thread_safety_test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // The single shared object is what makes set_stream racy. If get() ever returned a
-        // per-thread context, this case would fail and the warning could be removed.
+        // get() returns one shared object; per-thread contexts would make set_stream safe.
         auto& first = nova::sparse::detail::CusparseContext::get();
         auto& second = nova::sparse::detail::CusparseContext::get();
 

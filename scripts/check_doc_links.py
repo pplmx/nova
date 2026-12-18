@@ -1,15 +1,7 @@
 #!/usr/bin/env python3
-"""Check that the links between documentation pages resolve.
+"""Check that file links and anchors between documentation pages resolve.
 
-Two kinds of link live in docs/ and README.md: a path to another file, and a path with an
-anchor (#section-heading). Nothing checked either. Round 68 found include-order.md pointing
-at `build-performance.md#the-ci-preset-currently-fails-to-build`, a section that had been
-deleted; both existing doc gates stayed green, because check_readme_includes.py resolves
-`#include` directives and check_doc_examples.py compiles code blocks, and neither looks at
-links between pages.
-
-External links (http, mailto) are not fetched -- this is a structural check, not a
-reachability one, and a CI job should not depend on the network.
+External links are not fetched.
 
 Usage:
     python3 scripts/check_doc_links.py

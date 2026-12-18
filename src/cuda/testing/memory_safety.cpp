@@ -122,13 +122,7 @@ namespace cuda::testing {
             return result;
         }
 
-        // This used to be `result.valid = true; return result;` — a validation that could not
-        // fail, which is indistinguishable from no validation at all. It now summarises what the
-        // individual checks recorded: any error makes the result invalid, and the message says how
-        // many were seen of how many checks.
-        //
-        // It is a summary, not a fresh inspection: there is no list of allocations to re-examine,
-        // so the answer reflects check_*() calls made since the last reset().
+        // Summary of check_*() calls since the last reset(), not a fresh inspection.
         result.valid = (error_count_ == 0);
         result.bytes_checked = 0;
 
@@ -144,10 +138,7 @@ namespace cuda::testing {
           size_(size),
           is_poisoned_(false) {}
 
-    // The pointee is device memory, so both the fill and the scan below have to go through a
-    // staging buffer — exactly what check_uninitialized above already does and says why. These two
-    // used to dereference the device pointer directly from the host: measured, a guard constructed
-    // over a cudaMalloc'd block segfaults in the destructor and in is_poisoned(), exit code 139.
+    // The pointee is device memory; both fill and scan go through a host staging buffer.
     MemoryPoisonGuard::~MemoryPoisonGuard() {
         if (!is_poisoned_ && ptr_ != nullptr && size_ > 0) {
             std::vector<uint8_t> poison(size_, POISON_BYTE);

@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Check that every #include in README's cpp blocks names a header that exists.
-
-README's code blocks are fragments -- none has an int main -- so they cannot be compiled as written.
-What they can be checked for is the thing that actually broke: a block showed how to build a
-cuda::memory::MemoryPool while including only cuda/memory/buffer.h, which does not provide that type.
-Anyone copying the example got a compile error, and nothing compared the two.
-
-This walks every ```cpp block in README.md, collects its #include lines and checks each one resolves
-to a file under include/. It does not check that the block uses only what it includes: that needs a
-compilable translation unit, which a fragment is not.
+"""Check that every #include in README's cpp blocks names a header under include/.
 
 Usage:
     python3 scripts/check_readme_includes.py [--root DIR]
@@ -46,14 +37,11 @@ def main() -> int:
     missing: list[tuple[int, str]] = []
     for index, block in enumerate(blocks):
         for header in INCLUDE_LINE.findall(block):
-            # cuda/* and parallel/* live under include/; system headers do not.
-            candidate = root / "include" / header
-            if not candidate.is_file():
-                # Only report headers that look like project headers, so <vector> etc. do not trip it.
-                if "/" in header and not header.startswith(("cuda/", "parallel/", "image/")):
-                    continue
-                missing.append((index, header))
+            if not header.startswith("cuda/"):
+                continue
             checked += 1
+            if not (root / "include" / header).is_file():
+                missing.append((index, header))
 
     if missing:
         for index, header in missing:

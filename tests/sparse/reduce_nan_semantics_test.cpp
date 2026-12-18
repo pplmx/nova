@@ -1,21 +1,8 @@
 /**
  * @file reduce_nan_semantics_test.cpp
- * @brief The reduce family disagrees about NaN, and the header now says so
+ * @brief The reduce family disagrees about NaN, and the header documents it
  *
- * Asked what an all-NaN input reduces to, the three functions answer differently:
- *
- *   reduce_sum  nan    because 0 + NaN is NaN
- *   reduce_max  -inf   because it combines with max(), which returns the non-NaN operand, so
- *                      every NaN is dropped and the identity survives
- *   reduce_min  +inf   the same
- *
- * Each follows IEEE 754; the inconsistency is between them, not within any one. include/
- * cuda/algo/reduce.h said nothing about NaN at all, which matters because the max and min
- * answers look like measurements.
- *
- * The behaviour is pinned rather than changed: fmax/fmin ignoring NaN is the standard's
- * choice, and switching to NaN-propagating comparisons would be a different semantic, not a
- * bug fix. A caller who needs to detect NaN must check for it separately.
+ * reduce_sum propagates NaN; reduce_max/min ignore it and return the identity (-inf/+inf).
  */
 
 #include <cuda/algo/reduce.h>

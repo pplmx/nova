@@ -152,8 +152,7 @@ namespace cuda::algo {
         const int S = config_.seq_len;
         const int D = config_.head_dim;
         if (B <= 0 || H <= 0 || S <= 0 || D <= 0) {
-            // An empty geometry is a configuration error, not a request for no work; a silent
-            // return here was indistinguishable from a successful empty pass.
+            // Empty geometry is a configuration error, not a no-op.
             throw std::invalid_argument(
                 "FlashAttention::forward: batch_size, num_heads, seq_len and head_dim must all "
                 "be positive");
@@ -163,12 +162,8 @@ namespace cuda::algo {
         const size_t qe = static_cast<size_t>(B) * S * H * D;
         const size_t kve = static_cast<size_t>(B) * S * KH * D;
 
-        // A buffer too small for the configured geometry used to return silently, leaving output
-        // whatever the caller had in it. BlockManager::forward_batch passes caller-provided
-        // buffers against these dimensions, and a test that allocated half the required elements
-        // measured exactly that: forward_batch returned normally with the output untouched. The
-        // caller has no way to distinguish that from a computed result, so this throws and names
-        // the buffer, the requirement and what was supplied.
+        // Buffers must cover the configured geometry; throw naming the buffer, the
+        // requirement and what was supplied rather than leaving output untouched.
         const auto require = [](const char* what, size_t supplied, size_t needed) {
             if (supplied < needed) {
                 throw std::invalid_argument(std::string("FlashAttention::forward: ") + what + " has " + std::to_string(supplied) + " elements but the configured geometry needs "
@@ -237,16 +232,13 @@ namespace cuda::algo {
                                       const memory::Buffer<void>& key,
                                       const memory::Buffer<void>& value,
                                       const stream::Stream& stream) {
-        // Upcast bf16 inputs, run the float path, downcast the result. If the
-        // buffers are smaller than the configured geometry, there is nothing
-        // meaningful to compute; return (no-throw) rather than reading OOB.
+        // Upcast bf16 inputs, run the float path, downcast the result.
         const int B = config_.batch_size;
         const int H = config_.num_heads;
         const int S = config_.seq_len;
         const int D = config_.head_dim;
         if (B <= 0 || H <= 0 || S <= 0 || D <= 0) {
-            // An empty geometry is a configuration error, not a request for no work; a silent
-            // return here was indistinguishable from a successful empty pass.
+            // Empty geometry is a configuration error, not a no-op.
             throw std::invalid_argument(
                 "FlashAttention::forward: batch_size, num_heads, seq_len and head_dim must all "
                 "be positive");
@@ -254,10 +246,7 @@ namespace cuda::algo {
         const int KH = std::max(1, config_.num_kv_heads);
         const size_t qe = static_cast<size_t>(B) * S * H * D;
         const size_t kve = static_cast<size_t>(B) * S * KH * D;
-        // Throws rather than returning: forward() next door already does, for the reason its comment
-        // gives -- a caller cannot tell a silent return from a computed result. The buffers here are
-        // caller-provided (BlockManager::forward_batch passes them through), so a silent skip leaves
-        // the output untouched while reporting success.
+        // Throw rather than silently skipping; callers cannot tell a skip from a result.
         {
             const auto require = [](const char* what, size_t supplied, size_t needed) {
                 if (supplied < needed) {
@@ -271,10 +260,7 @@ namespace cuda::algo {
             require("output", output.size(), qe * sizeof(__nv_bfloat16));
         }
 
-        // Buffer<void>'s copy_to/copy_from take BYTES; Buffer<T>'s take element counts.
-        // These three passed element counts, so only half of each bf16 buffer was copied
-        // and the other half stayed the uninitialised memory cudaMalloc returned -- which
-        // the upcast loop below then treated as data.
+        // Buffer<void> copy_to/copy_from take BYTES; Buffer<T> takes element counts.
         std::vector<__nv_bfloat16> h_qb(qe), h_kb(kve), h_vb(kve), h_ob(qe);
         query.copy_to(h_qb.data(), qe * sizeof(__nv_bfloat16));
         key.copy_to(h_kb.data(), kve * sizeof(__nv_bfloat16));
@@ -300,10 +286,9 @@ namespace cuda::algo {
         for (size_t i = 0; i < qe; ++i) {
             h_ob[i] = __float2bfloat16(h_o[i]);
         }
-        // Same byte/element distinction on the way out: output is Buffer<void>.
+        // output is Buffer<void>, so the copy length is in bytes.
         output.copy_from(h_ob.data(), qe * sizeof(__nv_bfloat16));
-        // Both sides here are Buffer<float>, so this one is an element count. The min()
-        // mixes the lengths to avoid overrunning a caller-sized lse buffer.
+        // Buffer<float> copy takes an element count; clamp to a caller-sized lse buffer.
         lse_f.copy_to(softmax_lse.data(), std::min(softmax_lse.size(), lse_f.size()));
     }
 
@@ -326,8 +311,7 @@ namespace cuda::algo {
         const int S = config_.seq_len;
         const int D = config_.head_dim;
         if (B <= 0 || H <= 0 || S <= 0 || D <= 0) {
-            // An empty geometry is a configuration error, not a request for no work; a silent
-            // return here was indistinguishable from a successful empty pass.
+            // Empty geometry is a configuration error, not a no-op.
             throw std::invalid_argument(
                 "FlashAttention::backward: batch_size, num_heads, seq_len and head_dim must all "
                 "be positive");
@@ -335,9 +319,8 @@ namespace cuda::algo {
         const int KH = std::max(1, config_.num_kv_heads);
         const size_t qe = static_cast<size_t>(B) * S * H * D;
         const size_t kve = static_cast<size_t>(B) * S * KH * D;
-        // An undersized gradient buffer used to return silently, leaving dq/dk/dv at whatever the
-        // caller had in them. forward() refuses the same situation by throwing; a training loop
-        // reading those buffers as gradients cannot tell the two apart.
+        // Gradient buffers must cover the configured geometry; throw rather than
+        // leaving them unchanged.
         {
             const auto require = [](const char* what, size_t supplied, size_t needed) {
                 if (supplied < needed) {

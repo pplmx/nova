@@ -19,18 +19,10 @@ namespace cuda::neural::loss {
         const float* predictions, const int* targets, float* output, int batch_size, int num_classes, const CrossEntropyConfig& config = {}, cudaStream_t stream = nullptr);
 
     /**
-     * @brief Device cross-entropy-with-logits backward (milestone v2.24)
+     * @brief Device cross-entropy-with-logits backward
      *
-     * The missing seed gradient of the training stack: the host-side
-     * cross_entropy_loss() computes only the scalar (its device kernels are
-     * unused / dead code), so no grad-logits exist to feed a layer backward
-     * chain. This kernel computes the standard softmax-CE gradient
-     *
-     *   grad_logits[b * C + c] = (softmax_c(logits_b) - [c == targets[b]]) / B
-     *
-     * for reduction_mean (or without the /B when sum reduction), where softmax is
-     * computed with max-subtraction for numerical stability. It is the layer
-     * backward chain's upstream seed in an end-to-end training step.
+     * grad_logits[b*C + c] = (softmax_c(logits_b) - [c == targets[b]]) / B
+     * for mean reduction (no /B for sum), with max-subtracted softmax.
      *
      * @param logits Device logits [batch_size x num_classes]
      * @param targets Device targets [batch_size]
@@ -44,16 +36,9 @@ namespace cuda::neural::loss {
         const float* logits, const int* targets, float* grad_logits, int batch_size, int num_classes, const CrossEntropyConfig& config = {}, cudaStream_t stream = nullptr);
 
     /**
-     * @brief Device cross-entropy-with-logits scalar (milestone v2.30)
+     * @brief Device cross-entropy-with-logits scalar
      *
-     * The host cross_entropy_loss() computes the mean-loss scalar from HOST
-     * predictions, so the training drivers (MicroTrainer, TransformerTrainer)
-     * round-trip the whole m x hidden logits buffer back to the host every
-     * train_step just to read this one number — the same D2H family v2.27
-     * (optimizer) and v2.29 (SDPA/LN) removed. This entry computes the identical
-     * mean CE loss on-device (per-row max-subtracted softmax -> target
-     * log-probability -> block/warp reduction to a single scalar) and writes it
-     * into `loss_out` (one float, [1]); the caller copies just that scalar back.
+     * Computes the mean CE loss on-device and writes one float into `loss_out`.
      *
      * @param logits Device logits [batch_size x num_classes]
      * @param targets Device targets [batch_size]
@@ -67,18 +52,11 @@ namespace cuda::neural::loss {
         const float* logits, const int* targets, float* loss_out, int batch_size, int num_classes, const CrossEntropyConfig& config = {}, cudaStream_t stream = nullptr);
 
     /**
-     * @brief Device top-1 accuracy (milestone v2.30)
+     * @brief Device top-1 accuracy
      *
-     * Companion to cross_entropy_loss_device(): the training drivers' evaluate()
-     * also round-trip the whole logits buffer to compute a host argmax loop. This
-     * entry counts rows whose argmax class equals the target on-device and writes
-     * the count into `correct_out` (one float, [1]) — the caller divides by
-     * batch_size. Used with cross_entropy_loss_device so MicroTrainer /
-     * TransformerTrainer stop copying logits across the host entirely.
-     *
-     * The count is stored as a float so it shares the trainers' float scalar
-     * buffer; every increment is exactly +1.0f and the running sum is always an
-     * integer, so the result is exact for any batch < 2^24 (~16.7M rows).
+     * Counts rows whose argmax equals the target on-device and writes the count
+     * into `correct_out` (one float); the caller divides by batch_size. Exact
+     * for batch < 2^24.
      *
      * @param logits Device logits [batch_size x num_classes]
      * @param targets Device targets [batch_size]

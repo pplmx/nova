@@ -1,18 +1,7 @@
 """Bounded model checking core shared by the Nova invariant models.
 
-A model is a finite action system whose state is a fixed map of Z3
-integer/boolean/real variables.  ``symbolic_path`` unrolls the transition
-relation ``depth`` steps, keeping one fresh action selector and fresh action
-parameters per step.  A safety property is checked by asserting the unrolled
-system together with the negation of the property at every step:
-
-* ``unsat`` -> the property holds on every execution of at most ``depth`` steps
-  (a bounded proof);
-* ``sat``   -> the solver returns a concrete execution and we print it.
-
-The harness is deliberately dumb: it knows nothing about the C++ components, so
-a broken *model* cannot be hidden by component-specific logic.  ``verify.py``
-checks that known-broken variants of the same models come back SAT.
+Checks safety by unrolling transitions and asserting the negated invariant;
+``unsat`` is a bounded proof and ``sat`` yields a concrete counterexample.
 """
 
 from __future__ import annotations

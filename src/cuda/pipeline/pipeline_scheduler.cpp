@@ -19,11 +19,7 @@ namespace cuda::pipeline {
           num_microbatches_(num_microbatches),
           microbatch_size_(microbatch_size),
           schedule_type_(ScheduleType::OneForwardOneBackward) {
-        // Every derived value here depends on these being positive. Nothing checked them, and
-        // each bad combination produced a confident wrong number rather than an error:
-        // num_microbatches = 0 gave a 100% bubble estimate for a pipeline that runs nothing,
-        // and a negative num_stages slipped through bubble_overhead_percent()'s early return
-        // as 0% while run() iterated over an empty range and still reported completion.
+        // Positive counts are required for every derived value to be meaningful.
         if (num_stages <= 0) {
             throw std::invalid_argument("PipelineScheduler: num_stages must be positive, got " + std::to_string(num_stages));
         }
@@ -77,14 +73,8 @@ namespace cuda::pipeline {
         int K = num_stages_;
         int M = num_microbatches_;
 
-        // The old loop dropped almost all work: the steady-state forward called
-        // run_forward(step, ...) with stage = step >= K — silently ignored by
-        // run_forward's bounds check — and the warmup phase only ever issued stage
-        // 0, so most (stage, microbatch) pairs never ran. This scheduler has no
-        // per-rank event model, so the dependency-safe contract is coverage:
-        // every (stage, microbatch) must run forward exactly once and backward
-        // exactly once, forwards in pipeline order (a stage consumes each
-        // microbatch before the next stage does) and backwards draining in reverse.
+        // Coverage contract: every (stage, microbatch) runs forward once in
+        // pipeline order and backward once in reverse.
         for (int stage = 0; stage < K; ++stage) {
             for (int mb = 0; mb < M; ++mb) {
                 run_forward(stage, mb);

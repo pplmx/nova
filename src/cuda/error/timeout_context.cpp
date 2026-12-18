@@ -5,15 +5,7 @@ namespace nova::error {
 
     timeout_context::timeout_context(timeout_context* parent, std::chrono::milliseconds timeout, std::string_view name)
         : parent_(parent) {
-        // The header documents the effective deadline as min(parent_deadline, start + timeout), and
-        // parent_ exists to carry that. The parent used to be consulted only when timeout was zero,
-        // so a child asking for longer than its parent had left outlived the operation it belonged
-        // to -- measured: parent(50ms) with child(&parent, 5000ms) reported 4999ms remaining, and
-        // still reported 4879ms after the parent had expired.
-        //
-        // Taking the smaller of the two makes both halves of that sentence true: a zero timeout
-        // still means "all the parent has left", and an explicit timeout still wins when it is the
-        // shorter one.
+        // Effective deadline is min(parent_remaining, timeout); zero inherits all parent time left.
         auto allowed = timeout;
         if (parent) {
             const auto parent_remaining = timeout_manager::instance().get_remaining(parent->id_);

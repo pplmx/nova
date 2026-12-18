@@ -38,15 +38,8 @@ namespace cuda::production {
      * @class PriorityStreamPool
      * @brief Fixed-size pool of CUDA streams at three priorities
      *
-     * acquire() takes a stream out of the pool (creating one if the pool cannot supply it) and
-     * release() puts it back. The two are meant to be paired per handle: release() ignores a
-     * handle the pool already holds, so releasing the same stream twice is a no-op rather than a
-     * duplicate. That guard exists because the alternative was measured — before it, a second
-     * release stored the handle twice and the destructor called cudaStreamDestroy on both, which
-     * dumped core.
-     *
-     * A stream the pool never handed out should not be released to it. When the pool is already
-     * at twice its nominal size, release() destroys the stream instead of storing it.
+     * acquire() takes a stream (creating one if needed) and release() returns it. release()
+     * ignores null or already-pooled handles; when at twice nominal size it destroys the stream.
      */
     class PriorityStreamPool {
     public:
@@ -72,8 +65,7 @@ namespace cuda::production {
         [[nodiscard]] size_t available_count(StreamPriority priority) const;
         [[nodiscard]] size_t total_available() const;
 
-        /// Synchronises and destroys every pooled stream. Safe to call more than once, and
-        /// called by the destructor.
+        /// Synchronises and destroys every pooled stream; safe to call more than once.
         void cleanup();
 
     private:

@@ -2,19 +2,8 @@
  * @file declared_but_unimplemented_test.cpp
  * @brief Public API that the library declares must be linkable
  *
- * Round 121 fixed QuantizationBenchmark::benchmark_dequantization, which was declared in the
- * header and never defined. The scan that found it compared declarations against definitions
- * textually and produced 97 candidates, almost all parameter names and macros. This file
- * takes the opposite approach for the cases it can reach: it names the functions and lets the
- * linker decide. A declaration without a definition makes this translation unit fail to link,
- * which is a verdict no scan can fake.
- *
- * One declaration in the tree has no definition and is deliberately not referenced here,
- * because referencing it would be a link error that says nothing new: the sha256 helpers
- * in checkpoint code are provided by OpenSSL, not by this library.
- *
- * What this file covers is the arithmetic and memory surface that a caller reaches through
- * the public headers.
+ * Referencing functions by address lets the linker decide; a declaration without a
+ * definition fails to link.
  */
 
 #include <cuda/quantize/benchmark.hpp>
@@ -42,8 +31,7 @@ namespace declared_but_unimplemented_test {
 
     }  // namespace
 
-    // Each case below takes the address of a free function. If any of them lost its definition,
-    // the test binary would fail to link rather than fail at run time — which is the point.
+    // Taking each function's address makes a missing definition a link error.
     TEST(DeclaredButUnimplementedTest, TheInt8KernelSurfaceIsLinkable) {
         // Overload-free, so plain address-of is enough and the linker is the arbiter.
         auto quantize = &nova::quantize::cuda::quantize_f32_to_int8;
@@ -54,7 +42,7 @@ namespace declared_but_unimplemented_test {
     }
 
     TEST(DeclaredButUnimplementedTest, TheBenchmarkSurfaceIsLinkable) {
-        // The member fixed in round 121, taken by address so linking proves the definition.
+        // Taken by address so linking proves its definition.
         using Member = nova::quantize::benchmark::BenchmarkResult (nova::quantize::benchmark::QuantizationBenchmark::*)(const std::vector<int8_t>&, nova::quantize::Precision);
         const Member fn = &nova::quantize::benchmark::QuantizationBenchmark::benchmark_dequantization;
         EXPECT_TRUE(fn != nullptr);
@@ -75,8 +63,7 @@ namespace declared_but_unimplemented_test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // Linking is one thing; the definitions doing something is another. One round trip
-        // through the pair above keeps both properties covered.
+        // Also exercise a basic round trip through the pair.
         constexpr size_t kCount = 64;
         float* d_input = nullptr;
         int8_t* d_quantized = nullptr;

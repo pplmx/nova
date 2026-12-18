@@ -2,13 +2,7 @@
  * @file tensor_parallel_attention_test.cpp
  * @brief Single-GPU (tp == 1) functional tests for TensorParallelMultiHeadAttention
  *
- * Milestone v2.26: this block builds attention on the verified weight-sharded
- * layer conventions. These
- * tests pin the tp == 1 path (uninitialized NcclContext -> effective tp 1):
- * forward and backward must match a host fp64 multi-head self-attention
- * reference (QKV projections, per-head softmax(QK^T/sqrt(d))V, output
- * projection; analytic dV/dP/dscore/dQ/dK/dV gradients). The multi-GPU shard
- * parity lives in tensor_parallel_attention_multigpu_test.cpp.
+ * Forward/backward must match a host fp64 multi-head attention reference.
  */
 
 #include <gtest/gtest.h>
@@ -453,13 +447,8 @@ TEST_F(TensorParallelAttentionTest, BackwardMatchesReference) {
     EXPECT_TRUE(arrays_near(ref_dX.data(), dX.data(), dX.size(), 2e-3f)) << "attention grad-input differs from the analytic reference";
 }
 
-// ============================================================================
-// v2.26 capstone: a mini-transformer — one attention block feeding
-// a TensorParallelMLP, logits = MLP(attn(X)) — must train on the tp<=1 path:
-// loss descends over K AdamW steps and top-1 accuracy rises above chance.
-// The block/MLP forward+backward are separately host-validated, so the NEW
-// claim this pins is "the composed transformer trains on the parallel stack".
-// ============================================================================
+// Mini-transformer training on tp <= 1: loss must descend over K AdamW steps and
+// top-1 accuracy must rise above chance.
 TEST_F(TensorParallelAttentionTest, MiniTransformerTrainingConverges) {
     const int m = 16, hidden = 8, heads = 4, hd = 2, inter = 16, K = 40;
     const int qkv = heads * hd;  // == hidden

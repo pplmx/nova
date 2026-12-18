@@ -18,11 +18,7 @@ namespace cuda::observability::test {
 
         void TearDown() override {
             TimelineExporter::instance().clear();
-            // SetUp overrides the process id with 1 so events are reproducible, and only the
-            // events were being cleared afterwards. The overridden id stayed on the singleton
-            // and every later test in the binary saw pid 1 — a test in another file that
-            // asserts the exported JSON carries ::getpid() failed only when this suite ran
-            // first. Restore what the singleton would have reported on its own.
+            // SetUp overrides pid to 1; TearDown must restore the singleton's real pid.
             TimelineExporter::instance().set_process_id(nova::test::process_id());
         }
     };
@@ -112,13 +108,8 @@ namespace cuda::observability::test {
         std::filesystem::remove(test_file);
     }
 
-    // ScopedTimelineEvent closes an event in its destructor by calling end_event(), which pops the
-    // exporter's open-event stack. It declared no copy or move operations, so the compiler generated
-    // a copy: N copies each pop the stack once, closing records that belong to other scopes and
-    // leaving the trace with mismatched or negative durations and no error anywhere.
-    //
-    // Moving is refused too, for the same reason as ScopedKernelTiming: the record boundary is where
-    // the object dies, so relocating it would move that boundary.
+    // ScopedTimelineEvent pops the open-event stack on destruction; copies and moves must be
+    // deleted so each scope closes its own record.
     TEST_F(TimelineTest, ScopedEventIsExclusiveToItsScope) {
         static_assert(!std::is_copy_constructible_v<ScopedTimelineEvent>, "a copy would close another scope's event");
         static_assert(!std::is_copy_assignable_v<ScopedTimelineEvent>, "a copy would close another scope's event");
@@ -141,18 +132,7 @@ namespace cuda::observability::test {
         EXPECT_NE(json.find("exclusive-probe"), std::string::npos);
     }
 
-    // Every exported record carries ph "X", which is Chrome's COMPLETE event: by the format's
-    // definition it carries its own "dur". The writer emitted that field only when the duration was
-    // positive:
-    //
-    //     if (e.dur > 0) { file << "  \"dur\": " << e.dur << ",\n"; }
-    //
-    // so an event measured as exactly zero -- which record_event(name, cat, 0) produces on purpose,
-    // and which a begin/end pair taken in the same nanosecond produces by accident -- was written
-    // without a duration while still claiming to be complete. A trace consumer reading an "X"
-    // record with no "dur" has no length to draw.
-    //
-    // The existing duration case never reach zero: it times real work, so `dur > 0` always held.
+    // Complete "X" events must always carry a "dur" field, even when duration is zero.
     TEST_F(TimelineTest, AZeroDurationIsStillExportedAsADuration) {
         auto& timeline = TimelineExporter::instance();
         timeline.clear();
@@ -178,13 +158,7 @@ namespace cuda::observability::test {
         EXPECT_EQ(TimelineExporter::instance().event_count(), 0);
     }
 
-    // end_event() used to overwrite the record begin_event() had opened, setting ph = 'E' on it and
-    // storing the duration there. Chrome's B/E form needs a matching "B" for every "E", so a trace
-    // built from begin/end pairs contained only "E" records with nothing to pair them with. Measured
-    // before the fix: two nested pairs exported as two entries, both ph "E", no "B" anywhere.
-    //
-    // The records are 'X' now -- one complete event carrying its own duration -- which needs no
-    // pairing and cannot be left half-closed.
+    // begin/end pairs must export one complete "X" event rather than unmatched "E" records.
     TEST_F(TimelineTest, BeginEndProduceCompleteEventsNotUnpairedEnds) {
         auto& timeline = TimelineExporter::instance();
         timeline.begin_event("outer", "gpu");

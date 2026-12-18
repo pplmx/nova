@@ -1,16 +1,8 @@
 """Bounded transition model of the checkpoint payload decoder.
 
-Source: ``src/cuda/checkpoint/checkpoint_manager.cpp:405-610`` -- ``in_bounds``,
-the 8-byte payload prefix, per-tensor fields (8-byte name size/name, 8-byte
-shape size/shape, 4-byte dtype, data), checksum verification and the
-all-or-nothing load. HEAD 9335c06.
-
-The model is a byte-offset transition system. Each read either advances the
-offset within the declared payload or sets an error state; checksum mismatch
-sets an error only after a successful decode. The model does not reproduce
-SHA-256 bytes, the storage backend, or the C++ map move instruction by
-instruction; those are stated as limits in README. Historical literal examples
-from the first model were removed, not retained as replays.
+Tracks byte-offset reads, bounds checks, checksum verification and all-or-nothing
+load; SHA-256 bytes and storage backends are not modelled.
+Source: ``src/cuda/checkpoint/checkpoint_manager.cpp``.
 """
 
 from __future__ import annotations

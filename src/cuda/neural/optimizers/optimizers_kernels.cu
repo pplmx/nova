@@ -1,11 +1,6 @@
 /**
  * @file optimizers_kernels.cu
- * @brief Device kernels for the optimizer stack (milestone v2.27)
- *
- * The per-element AdamW update, the gradient L2/Inf norm reduction, and the
- * gradient clip scaling — the operations that used to round-trip the whole
- * gradient/params through the host every step. Compiled as CUDA; the host-side
- * API in optimizers.cpp calls into these via the detail:: functions.
+ * @brief Device kernels for the optimizer stack
  */
 
 #include "cuda/neural/optimizers/optimizers.h"
@@ -88,9 +83,7 @@ namespace cuda::neural::optimizers {
                                float beta1_pow,
                                float beta2_pow,
                                cudaStream_t stream) {
-            // Zero elements asks for a zero-block launch, which CUDA rejects; updating nothing is an
-            // ordinary request and should do nothing. Measured: AdamWOptimizer::step(..., 0, 1)
-            // surfaced as "invalid configuration argument" from this line.
+            // Zero elements: skip the rejected zero-block launch.
             if (n == 0) {
                 return;
             }
@@ -134,11 +127,9 @@ namespace cuda::neural::optimizers {
             CUDA_CHECK(cudaGetLastError());
         }
 
-        // Fused LAMB update (milestone v2.31): the exact per-element math of
-        // the host LAMBOptimizer::step loop, run on device — bias-corrected m/v, the
-        // AdamW-style update, then the per-element trust ratio
-        // r = clamp(|w|/|update|, 1/clamp_val, clamp_val) when layer adaptation is
-        // enabled (rtw = the host-computed phi_1/phi_2 layer ratio, a scalar arg).
+        // Fused LAMB update: bias-corrected m/v, AdamW-style update, and per-element
+        // trust ratio r = clamp(|w|/|update|, 1/clamp_val, clamp_val) when enabled
+        // (rtw is the host-computed phi_1/phi_2 scalar).
         __global__ void lamb_step_kernel(float* params,
                                          const float* grads,
                                          float* m,

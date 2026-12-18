@@ -76,10 +76,8 @@ namespace cuda::mesh {
           initialized_(false) {}
 
     void DeviceMesh::initialize() {
-        // Thread-safe check-and-set using atomic CAS to prevent race condition
-        // when multiple threads call initialize() concurrently. Without this,
-        // two threads could both see initialized_ == false and proceed to
-        // initialize, causing data races on device_count_ and peer_capabilities_.
+        // Atomic check-and-set so concurrent initialize() callers cannot race on
+        // device_count_ and peer_capabilities_.
         bool expected = false;
         if (!initialized_.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
             return;  // Another thread already initialized
@@ -92,17 +90,9 @@ namespace cuda::mesh {
             device_count_ = 0;
         }
 
-        // Handle single-GPU case gracefully
-        //
-        // This reports 1 on a machine with no usable CUDA device, which is a deliberate choice
-        // and not an oversight: callers such as DistributedMemoryPool build one pool per
-        // reported device, and returning 0 there would make every such caller special-case an
-        // empty mesh. With 1, the calls that follow fail with a real CUDA error that names the
-        // problem, instead of the code silently doing nothing.
-        //
-        // What this cannot do is distinguish "one device" from "device enumeration failed" —
-        // the two are the same number by design. A caller that needs the distinction must call
-        // cudaGetDeviceCount itself. Stated here because nothing said it before.
+        // Handle single-GPU case gracefully: report 1 even when enumeration
+        // fails, so callers get a real CUDA error downstream instead of an
+        // empty mesh.
         if (device_count_ <= 0) {
             device_count_ = 1;
         }
@@ -125,10 +115,7 @@ namespace cuda::mesh {
                 info.global_memory_bytes = prop.totalGlobalMem;
                 info.compute_capability_major = prop.major;
                 info.compute_capability_minor = prop.minor;
-                // snprintf rather than strncpy: the strncpy form is correct (it copies
-                // sizeof-1 and terminates explicitly) but GCC cannot tell that the
-                // destination is truncated on purpose and warns, masking real truncation
-                // warnings elsewhere in the tree.
+                // snprintf avoids GCC truncation warnings that strncpy would trigger.
                 std::snprintf(info.name, sizeof(info.name), "%s", prop.name);
             } else {
                 // Fallback for failed queries

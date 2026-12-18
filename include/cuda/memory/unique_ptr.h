@@ -11,15 +11,7 @@ namespace cuda::memory {
      * @class unique_ptr
      * @brief Sole owner of a cudaMalloc'd device buffer
      *
-     * Frees with cudaFree in its destructor and is move-only, matching std::unique_ptr. This
-     * header had no documenation at all, which matters most for release(): dropping the
-     * returned pointer leaks the buffer, because nothing else holds it and cudaFree is the
-     * only way back. A test in this tree did exactly that and leaked 4 MB per run until it
-     * was found.
-     *
-     * Constructing with a count of zero leaves the pointer null and does not call
-     * cudaMalloc — cudaMalloc(0) returns a null pointer anyway, so both paths behave the
-     * same way, but skipping the call keeps the allocator quiet.
+     * Move-only; frees with cudaFree in its destructor. A zero count leaves the pointer null.
      */
     template <typename T>
     class unique_ptr {
@@ -63,9 +55,7 @@ namespace cuda::memory {
         /// The owned pointer, without transferring ownership.
         T* get() const { return ptr_; }
 
-        /// Relinquishes ownership and returns the pointer. The caller must cudaFree it.
-        /// Unlike a Buffer going out of scope, nothing else will: an ignored return value
-        /// leaks the allocation outright.
+        /// Relinquishes ownership and returns the pointer; the caller must cudaFree it.
         T* release() {
             T* p = ptr_;
             ptr_ = nullptr;

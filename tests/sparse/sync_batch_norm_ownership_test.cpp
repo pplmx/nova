@@ -1,22 +1,6 @@
 /**
  * @file sync_batch_norm_ownership_test.cpp
  * @brief SyncBatchNorm must not be movable while it owns raw device pointers
- *
- * The class held nine cudaMalloc'd pointers that its destructor frees, and declared
- *
- *     SyncBatchNorm(SyncBatchNorm&&) = default;
- *     SyncBatchNorm& operator=(SyncBatchNorm&&) = default;
- *
- * A defaulted move copies the pointers and leaves the source unchanged, so both objects point
- * at the same device memory and both destructors free it. Measured before the change:
- *
- *   a.running_mean        = 0x7fcd65200000
- *   b.running_mean        = 0x7fcd65200000   (the same pointer)
- *   a.running_mean after  = 0x7fcd65200000   (source not nulled)
- *   cudaGetLastError()    = "invalid argument" once both had been destroyed
- *
- * Moves are now deleted. Nothing in the tree moved one, which is why the build accepted the
- * change without touching any caller.
  */
 
 #include <cuda/neural/sync_batch_norm.h>
@@ -29,8 +13,7 @@
 
 namespace sync_batch_norm_ownership_test {
 
-    // The regression is a compile-time property: with the defaulted moves these assertions fail
-    // to hold, and the file stops compiling.
+    // Compile-time property: defaulted moves would make these assertions fail.
     static_assert(!std::is_move_constructible_v<cuda::neural::SyncBatchNorm>, "a defaulted move would share the raw pointers and double-free them");
     static_assert(!std::is_move_assignable_v<cuda::neural::SyncBatchNorm>);
     static_assert(!std::is_copy_constructible_v<cuda::neural::SyncBatchNorm>);

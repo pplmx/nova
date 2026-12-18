@@ -1,26 +1,8 @@
 """Bounded models of comm circuit breaking, retry delay and error classification.
 
-Source of truth (line numbers from the tree at verification time, HEAD 1439b7c):
-
-* ``include/cuda/comm/comm_error_recovery.h:24-36`` -- severity/category enums
-  and ``is_recoverable``.
-* ``include/cuda/comm/comm_error_recovery.h:80-131`` -- ``RetryConfig`` and
-  ``State::record_success/record_failure/get_retry_delay_ms``; the delay is
-  grown, clamped, then jittered downward (commit history in the comment).
-* ``include/cuda/comm/comm_error_recovery.h:137-186`` -- ``execute_with_retry``:
-  circuit-open precheck, bounded attempts, success reset, failure recorded only
-  on exhaustion.
-* ``src/cuda/comm/comm_error_recovery.cpp:167-190`` -- ``reset_circuit_breaker``
-  and ``is_circuit_open`` window expiry.
-* ``src/cuda/comm/comm_error_recovery.cpp:240-405`` -- ErrorClassifier mapping
-  and ``CommErrorRecovery::should_retry``.
-
-The circuit-breaker model is a bounded state machine over consecutive failures,
-the open flag and a monotonically advancing clock.  The delay model is exact
-`Real` arithmetic: grow = base*multiplier^(attempt-1), clamp to `max_delay`, then
-subtract jitter in `[0, clamped/2]`.  The old clamp-before-jitter order is
-historical clamp-before-jitter arithmetic row was removed. Error classification is a pure category/severity
-mapping; no NCCL calls or threads are modelled.
+Circuit breaker tracks consecutive failures, open window and reset; retry delay is
+grown, clamped and jittered downward; classification is a pure category/severity
+mapping. Source: comm_error_recovery.{h,cpp}.
 """
 
 from __future__ import annotations
@@ -290,7 +272,7 @@ def _circuit_checks() -> list[Check]:
 
 
 # ---------------------------------------------------------------------------
-# Retry delay bounds and the old clamp-before-jitter order.
+# Retry delay bounds and clamp-before-jitter ordering.
 # ---------------------------------------------------------------------------
 
 

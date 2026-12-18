@@ -1,25 +1,6 @@
 /**
  * @file sssp_reported_stats_test.cpp
  * @brief Contracts for what a shortest-path run reports about itself
- *
- * include/cuda/algo/sssp.h returned a result whose converged and iterations fields
- * were hard-coded:
- *
- *   result.converged = true;
- *   result.iterations = 0;
- *
- * They therefore carried no information at all. Worse, Bellman-Ford had no
- * negative-cycle detection, so a graph whose distances are unbounded below was
- * reported as a converged run. Measured on the cycle 1 -> 2 -> 1 with weights
- * -3 and +1 (total -2):
- *
- *   converged=1 iterations=0
- *   distances: 0.00 -3.00 -4.00
- *
- * Those distances are not shortest paths — no shortest path exists — but nothing in
- * the result said so. The solver now counts its relaxation rounds and runs the
- * definitive extra pass: an edge that still relaxes after n-1 rounds proves a
- * negative cycle reachable from the source.
  */
 
 #include <cuda/algo/sssp.h>
@@ -59,7 +40,7 @@ namespace cuda::algo::sssp::test {
 
     }  // namespace
 
-    // Regression: converged was hard-coded true and iterations hard-coded 0.
+    // converged and iterations must reflect the actual run.
     TEST(SsspReportedStatsTest, AHealthyRunReportsRealProgress) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -110,7 +91,7 @@ namespace cuda::algo::sssp::test {
         EXPECT_TRUE(std::isinf(distances[3])) << "an unreachable vertex has no finite distance, got " << distances[3];
     }
 
-    // Regression: this reported converged=true and meaningless distances.
+    // A negative cycle must not report converged.
     TEST(SsspReportedStatsTest, NegativeCycleIsDetectedRatherThanReportedAsSuccess) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

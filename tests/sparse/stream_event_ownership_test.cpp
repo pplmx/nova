@@ -1,13 +1,6 @@
 /**
  * @file stream_event_ownership_test.cpp
  * @brief Stream and Event must move without leaving two owners of one handle
- *
- * include/cuda/stream/stream.h and event.h carried no documentation, though they are the
- * types every other module builds on. Their ownership behaviour is correct as written; these
- * cases make it explicit, because the two mistakes a reader could make — assuming they are
- * copyable, or assuming a moved-from object still works — are both silent when wrong.
- *
- * The header now states the rules; this file is what would notice if they changed.
  */
 
 #include <cuda/stream/event.h>

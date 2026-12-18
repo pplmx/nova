@@ -19,11 +19,7 @@ namespace cuda::performance::dashboard::test {
         EXPECT_EQ(config.output_format, "json");
     }
 
-    // add_kernel_count() wrote into the exporter's own DashboardData, and get_data() built its
-    // result from a fresh one that never incorporated it. Measured before the fix:
-    // add_kernel_count(12345) flipped is_empty() to false -- so the value was stored -- while
-    // get_data().kernels.kernel_count stayed 0 and to_json() emitted "count": 0. A caller's kernel
-    // count reached nothing, which is the kind of report that silently understates a run.
+    // add_kernel_count() must feed get_data()/to_json(), not a separate DashboardData.
     TEST_F(DashboardExporterTest, KernelCountReachesTheExportedData) {
         exporter.add_kernel_count(12345);
 
@@ -44,17 +40,7 @@ namespace cuda::performance::dashboard::test {
         EXPECT_FALSE(data.header.timestamp.empty());
     }
 
-    // from_chrome_trace() is the declared inverse of to_chrome_trace(), and the three parsers that
-    // exist alongside it accepted their argument and threw it away:
-    //
-    //     FlameGraphGenerator FlameGraphGenerator::from_chrome_trace(const std::string& trace_json) {
-    //         FlameGraphGenerator generator;
-    //         return generator;                 // trace_json never read
-    //     }
-    //
-    // Measured before the fix: two events serialised by to_chrome_trace() (277 bytes) came back
-    // through from_chrome_trace() as event_count() == 0 -- the same answer a legitimately empty
-    // trace gives, so nothing could tell the difference.
+    // from_chrome_trace() is the inverse of to_chrome_trace() and must parse the trace.
     TEST_F(FlameGraphGeneratorTest, ChromeTraceRoundTripsThroughItsInverse) {
         FlameGraphGenerator source;
         ChromeTraceEvent e;
@@ -78,14 +64,7 @@ namespace cuda::performance::dashboard::test {
         EXPECT_EQ(node.value, 567u) << "the duration must survive the round trip";
     }
 
-    // The parser unescapes: json_string() walks a value honouring backslash escapes "so an
-    // escaped quote inside a kernel name does not terminate the value early". The writer did not
-    // escape at all -- to_chrome_trace() and FlameGraphNode::to_json() both stream e.name / name
-    // straight between quotes -- so the two halves disagreed, and a name containing a quote
-    // produced a trace that cannot be parsed back.
-    //
-    // Measured: a kernel named  matmul"quoted  round-trips to an EMPTY name, because the parser
-    // stops the value at the embedded quote.
+    // Writers must escape names the way the parser unescapes them, so quoted names round-trip.
     TEST_F(FlameGraphGeneratorTest, AKernelNameWithAQuoteSurvivesTheRoundTrip) {
         FlameGraphGenerator source;
         ChromeTraceEvent e;
@@ -295,19 +274,7 @@ namespace cuda::performance::dashboard::test {
         EXPECT_NE(json.find("dashboards"), std::string::npos);
     }
 
-    // DashboardData::Header has four string fields and populate_header() assigns two of them:
-    //
-    //     version   = "2.11"
-    //     timestamp = strftime(...)
-    //     title     -- never assigned
-    //     gpu_name  -- never assigned
-    //
-    // Both are streamed into the report, so every export carries
-    //     "title": "",
-    //     "gpu": ""
-    // and a reader has no way to tell which machine produced the numbers. The existing
-    // KernelCountDoesNotHideTheComputedSections case checks that version and timestamp are
-    // non-empty and says nothing about the other two.
+    // populate_header() must fill title and gpu_name, not only version and timestamp.
     TEST_F(DashboardExporterTest, TheExportIdentifiesTheReportAndTheDevice) {
         exporter.add_kernel_count(1);
         const auto data = exporter.get_data();
@@ -315,17 +282,7 @@ namespace cuda::performance::dashboard::test {
         EXPECT_FALSE(data.header.gpu_name.empty()) << "the report names no device; to_json() writes \"gpu\": \"\"";
     }
 
-    // populate_roofline() computes both peaks:
-    //
-    //     data.roofline.peak_fp64_gflops = std::max(..., peaks.fp64_gflops);
-    //     data.roofline.peak_fp32_gflops = std::max(..., peaks.fp32_gflops);
-    //
-    // and to_json() writes only the first. The FP32 figure is accumulated over every registered
-    // model and then dropped, so a report on an FP32 workload carries the FP64 ceiling and no FP32
-    // one -- the number a reader would compare the measured throughput against is simply absent.
-    //
-    // The existing checks assert only that the string "roofline" appears, so a section whose
-    // fields were missing entirely would pass them.
+    // to_json() must emit the FP32 roofline peak it accumulates.
     TEST_F(DashboardExporterTest, TheRooflineSectionCarriesBothPeaks) {
         bandwidth::RooflineModel model;
         bandwidth::DevicePeaks peaks;
@@ -343,14 +300,8 @@ namespace cuda::performance::dashboard::test {
         EXPECT_NE(json.find("2468.0"), std::string::npos) << "the fp32 peak value must appear in the report, got: " << json;
     }
 
-    // populate_roofline() takes max() of the three peaks over every registered model and used to
-    // ASSIGN the ridge point, so the report carried whichever model was added last. Nothing covered
-    // a second model, so the difference was invisible.
-    //
-    // The high-peak model is added first and the low-peak one second, which is the order that tells
-    // assignment from max(): assignment reports the low model's ridge, max() reports the high one's.
-    // Both models carry a point, because ridge_point() returns 0 for a model with no points and a
-    // zero would make both readings agree.
+    // populate_roofline() must take max() of ridge points over all registered models, not the
+    // last model's value.
     TEST_F(DashboardExporterTest, TheRidgePointIsTheMaxOverRegisteredModels) {
         DashboardExporter exporter;
 

@@ -71,11 +71,7 @@ namespace cuda::async {
         if (!pinned.data() || !device_ptr || count == 0) {
             return;
         }
-        // The span [offset, offset + count) has to fit inside the pinned allocation. It was never
-        // checked, and neither entry point had ever been called with a non-zero offset, so an
-        // out-of-range pair read or wrote host memory outside the buffer with no error: the
-        // cudaMemcpyAsync itself succeeds, and the corruption surfaces somewhere else entirely.
-        // PinnedMemory::size() is right here, so the condition is checkable.
+        // Span [offset, offset + count) must fit inside the pinned allocation.
         if (offset > pinned.size() || count > pinned.size() - offset) {
             throw std::invalid_argument("async_copy_from_pinned: span [" + std::to_string(offset) + ", " + std::to_string(offset) + " + " + std::to_string(count)
                                         + ") does not fit in the pinned buffer of " + std::to_string(pinned.size()) + " elements");
@@ -90,7 +86,7 @@ namespace cuda::async {
         if (!pinned.data() || !device_ptr || count == 0) {
             return;
         }
-        // Same bound as async_copy_from_pinned directly above; see the note there.
+        // Same bounds check as async_copy_from_pinned().
         if (offset > pinned.size() || count > pinned.size() - offset) {
             throw std::invalid_argument("async_copy_to_pinned: span [" + std::to_string(offset) + ", " + std::to_string(offset) + " + " + std::to_string(count)
                                         + ") does not fit in the pinned buffer of " + std::to_string(pinned.size()) + " elements");

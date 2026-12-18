@@ -72,8 +72,7 @@ namespace cuda::performance {
         std::vector<KernelMetrics> kernel_metrics_;
         std::vector<CollectiveMetrics> collective_metrics_;
 
-        // The two handles start null so a partly-constructed timer is recognisable: start_timer()
-        // creates them one at a time and either create can fail.
+        // Handles start null so partial construction is recognisable during cleanup.
         struct ActiveTimer {
             cudaEvent_t start = nullptr;
             cudaEvent_t stop = nullptr;
@@ -87,11 +86,6 @@ namespace cuda::performance {
         MemoryBandwidthTracker() = default;
 
         /// Accumulates the bandwidth of one copy. A non-positive duration contributes nothing.
-        ///
-        /// The quotient is (bytes / 1e9) / (time_ms / 1e3), so a zero duration makes it infinite --
-        /// and the field is accumulated, so one such reading left get_average_bandwidth() returning
-        /// inf permanently, with no later finite value able to move it. Profiler::record_memory_op
-        /// computes the identical expression behind `if (time_ms > 0.0f)`; this path had no check.
         void record_copy(size_t bytes, float time_ms) {
             if (time_ms > 0.0f) {
                 bandwidth_gbps_ += (bytes / (1e9)) / (time_ms / 1e3);

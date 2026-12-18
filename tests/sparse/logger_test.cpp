@@ -1,23 +1,6 @@
 /**
  * @file logger_test.cpp
  * @brief Contracts for the structured logging helpers
- *
- * include/cuda/logging/logger.hpp is the structured logging entry point
- * every other module uses. It had no tests, and three defects lived in it:
- *
- * - The documented usage at the top of the file is
- *       NOVA_LOG_INFO("operation=allocate", "bytes=" << size);
- *   but log() took a `const char*`, so the macro passed the streamed expression
- *   to that parameter and the header's own example did not compile ("invalid
- *   operands of types 'const char[7]' and 'std::size_t' to binary operator<<").
- *
- * - format_timestamp() called std::localtime, which returns a pointer to a
- *   shared static buffer. Two threads logging concurrently raced on it
- *   (ThreadSanitizer reports a data race inside format_timestamp).
- *
- * - It appended the millisecond count with std::to_string, so a timestamp at
- *   +7ms read ".7" instead of ".007". The field was not fixed width, which is
- *   both wrong for ISO 8601 and breaks ordering a log by string.
  */
 
 #include <cuda/logging/logger.hpp>
@@ -42,10 +25,7 @@ namespace nova::logging::test {
 
     namespace {
 
-        // A fixed filename collided when the suite ran under `ctest -j`: every process
-        // pointed freopen() at the same path, so one test read another's output or read
-        // the file after a peer had truncated it. The name now carries the pid and a
-        // per-call counter, and the file is uniquely owned by this call.
+        // Use a unique filename (pid + counter): a fixed name collides under parallel ctest runs.
         std::string capture_log(const std::function<void()>& emit) {
             static std::atomic<unsigned> counter {0};
 
@@ -75,8 +55,7 @@ namespace nova::logging::test {
 
     }  // namespace
 
-    // Regression: this exact form is the header's documented example and did not
-    // compile before the stream overload existed.
+    // The header's documented streamed macro must compile and log.
     TEST(LoggerTest, DocumentedStreamingFormCompilesAndPrints) {
         const std::size_t size = 64;
         const std::string output = capture_log([&size] { NOVA_LOG_INFO("operation=allocate", "bytes=" << size); });
@@ -117,13 +96,9 @@ namespace nova::logging::test {
         EXPECT_STREQ(level_name(LogLevel::TRACE), "TRACE");
     }
 
-    // Regression: the fraction was printed with to_string, so it was 1-3 digits wide.
+    // Timestamp fraction must always be exactly three digits.
     TEST(LoggerTest, TimestampMillisecondsAreZeroPaddedToThreeDigits) {
-        // Polling for a wall clock that happens to land on a millisecond below 100
-        // makes this depend on scheduling. Assert the invariant directly instead:
-        // EVERY timestamp is exactly three fractional digits, and the value must
-        // equal the system clock's millisecond field, which is not padded by
-        // std::to_string.
+        // Assert the invariant directly rather than waiting for a clock value below 100 ms.
         for (int attempt = 0; attempt < 2000; ++attempt) {
             const auto now = std::chrono::system_clock::now();
             const auto expected_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
@@ -166,10 +141,7 @@ namespace nova::logging::test {
         EXPECT_LE(first, second) << "a fixed-width timestamp must sort chronologically: " << first << " > " << second;
     }
 
-    // Regression: std::localtime shares one static buffer, so concurrent logging
-    // raced on it. This cannot assert the absence of a race by itself, but it does
-    // prove concurrent formatting produces well-formed, independent results — run
-    // under ThreadSanitizer the old code reported a data race here.
+    // Concurrent timestamp formatting must produce independent, well-formed strings.
     TEST(LoggerTest, ConcurrentFormattingProducesWellFormedTimestamps) {
         constexpr int kThreads = 8;
         constexpr int kIterations = 100;
@@ -200,15 +172,7 @@ namespace nova::logging::test {
         EXPECT_NE(output.find("[]"), std::string::npos) << output;
     }
 
-    // get_log_level() was documented as "overridden at compile time via NOVA_LOG_LEVEL", and
-    // nothing in the tree defines or reads a bare NOVA_LOG_LEVEL. Measured with
-    // `-DNOVA_LOG_LEVEL=TRACE`: get_log_level() still returned INFO, should_log(TRACE) was still
-    // false, and there was no diagnostic -- a macro nothing reads is simply ignored. The spelling
-    // that works puts the level in the NAME, as a suffix with no value: NOVA_LOG_LEVEL_TRACE.
-    //
-    // This case pins the default, which is what any build without those macros sees, and the
-    // ordering should_log() relies on. The suffix spelling itself cannot be exercised here without
-    // compiling this file twice under different flags; the declaration's note carries it.
+    // Default level is INFO when no compile-time level macro is set.
     TEST(LoggerTest, TheDefaultLevelIsInfoAndLevelsAreOrdered) {
         EXPECT_EQ(get_log_level(), LogLevel::INFO) << "no level macro in this build";
 
@@ -226,9 +190,7 @@ namespace nova::logging::test {
         EXPECT_FALSE(should_log(LogLevel::TRACE));
     }
 
-    // level_name() is what actually reaches the log line, so each level has to have its own name --
-    // a switch that returned "INFO" for two cases would still compile with -Wswitch if the enum
-    // grew a member and the default swallowed it.
+    // Each log level must have its own non-empty name.
     TEST(LoggerTest, EveryLevelHasItsOwnName) {
         EXPECT_STREQ(level_name(LogLevel::ERROR), "ERROR");
         EXPECT_STREQ(level_name(LogLevel::WARN), "WARN");

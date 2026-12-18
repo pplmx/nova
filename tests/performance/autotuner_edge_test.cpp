@@ -158,18 +158,8 @@ namespace cuda::performance::test {
         EXPECT_FLOAT_EQ(loaded->speedup_vs_default, 1.5f);
     }
 
-    // Regression: the cache readers called std::stoi/std::stof directly, so one damaged field
-    // threw out of the Autotuner CONSTRUCTOR (which is what reads the cache) and made the
-    // tuner unusable. Measured on the field-by-field shapes below:
-    //
-    //     block_size=abc                    -> std::invalid_argument: stoi
-    //     block_size=99999999999999999999   -> std::out_of_range: stoi
-    //     block_size=                       -> std::invalid_argument: stoi
-    //     time_ms=nan                        -> accepted, timing = nan
-    //
-    // A cache file is written by a previous run and may be truncated by a crash or edited by
-    // hand, so parsing it must be total. A field that cannot be read keeps its default and the
-    // rest of the line still loads; a non-finite timing is not a measurement.
+    // Cache parsing must be total: damaged fields keep defaults and non-finite timings are
+    // rejected rather than throwing out of the constructor.
     TEST_F(AutotunerEdgeCaseTest, DamagedCacheFileIsToleratedNotFatal) {
         struct Case {
             const char* label;
@@ -181,9 +171,7 @@ namespace cuda::performance::test {
             {"non-numeric block size", "k_d0:block_size=abc,grid_size=1,time_ms=1.0,speedup=2.0", 256, true},
             {"block size past an int", "k_d0:block_size=99999999999999999999,grid_size=1,time_ms=1.0,speedup=2.0", 256, true},
             {"empty block size", "k_d0:block_size=,grid_size=1,time_ms=1.0,speedup=2.0", 256, true},
-            // A NaN timing is rejected, so the field keeps its default of 0.0 -- which IS
-            // finite. The assertion below checks the value is the default, not that it is
-            // non-finite; conflating the two is how the original defect went unnoticed.
+            // A rejected NaN timing keeps the default 0.0.
             {"nan timing", "k_d0:block_size=128,grid_size=1,time_ms=nan,speedup=2.0", 128, true},
             {"trailing junk", "k_d0:block_size=128x,grid_size=1,time_ms=1.0,speedup=2.0", 256, true},
         };
@@ -205,9 +193,7 @@ namespace cuda::performance::test {
                 const auto loaded = tuner.load_cached_result("k");
                 ASSERT_TRUE(loaded.has_value()) << c.label << ": the whole line was dropped instead of the bad field";
                 EXPECT_EQ(loaded->optimal_block_size, c.expected_block_size) << c.label;
-                // A rejected timing keeps its default of 0.0 and never stores a NaN: a NaN is
-                // not a measurement, and carrying it into AutotuneResult would put it into
-                // speedup comparisons where every comparison against NaN is false.
+                // A NaN timing is rejected and keeps the default 0.0.
                 EXPECT_FALSE(std::isnan(loaded->best_time_ms)) << c.label << ": the result carries a NaN timing";
                 if (!c.expect_finite_time) {
                     EXPECT_FLOAT_EQ(loaded->best_time_ms, 0.0f) << c.label << ": a rejected timing must keep its default";
@@ -219,8 +205,7 @@ namespace cuda::performance::test {
         }
     }
 
-    // The registry had a byte-for-byte copy of the same loop, so it shared the defect. Measured
-    // the same way: load_from_file() threw on a damaged field.
+    // Registry cache parsing must also tolerate damaged fields.
     TEST_F(AutotunerEdgeCaseTest, DamagedRegistryFileIsToleratedNotFatal) {
         const std::string path = "/tmp/nova_autotune_registry_damaged.json";
         {

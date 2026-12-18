@@ -1,31 +1,4 @@
-/**
- * @file retry.hpp
- * @brief Retry logic with exponential backoff and circuit breaker
- * @defgroup retry Retry and Circuit Breaker
- * @ingroup error
- *
- * This module provides robust retry mechanisms with:
- * - Configurable exponential backoff with jitter
- * - Circuit breaker pattern for preventing cascade failures
- * - Integration with error handling for transient failures
- *
- * Example usage:
- * @code
- * retry_executor executor({
- *     .base_delay = std::chrono::milliseconds(100),
- *     .multiplier = 2.0,
- *     .max_delay = std::chrono::seconds(30),
- *     .max_attempts = 5
- * });
- *
- * auto result = executor.execute([]() {
- *     return my_unreliable_operation();
- * });
- * @endcode
- *
- * @see timeout.hpp For timeout management
- * @see cuda_error.hpp For CUDA error handling
- */
+/** @file retry.hpp @brief Retry logic with exponential backoff and circuit breaker. */
 
 #pragma once
 
@@ -104,9 +77,6 @@ namespace nova::error {
     class circuit_breaker {
     public:
         /// Copies settings and state under both locks.
-        ///
-        /// circuit_breaker owns a mutex now, which deletes the implicit copy assignment;
-        /// retry_executor::set_circuit_breaker needs it to keep working.
         circuit_breaker& operator=(const circuit_breaker& other) {
             if (this != &other) {
                 std::scoped_lock lock(mutex_, other.mutex_);
@@ -143,20 +113,13 @@ namespace nova::error {
         [[nodiscard]] circuit_state state() const noexcept;
 
     private:
-        // Internal, called with mutex_ already held: the public entry points take the lock once and
-        // then call these, so a transition does not try to re-enter it.
+        // Internal helpers called with mutex_ already held.
         bool allow_request_locked() const;
         void transition_to_open_locked();
         void transition_to_half_open_locked();
         void transition_to_closed_locked();
 
-        /// Guards every member below.
-        ///
-        /// allow_request(), record_success() and record_failure() all read and write the same state,
-        /// and retry_executor calls them from whatever thread ran the operation. Without this lock
-        /// ThreadSanitizer reports a data race on state_ at retry.cpp:9 under
-        /// ErrorHandlingIntegrationTest.CircuitBreakerUnderConcurrentLoad, which is the case written
-        /// to exercise exactly that.
+        /// Guards all state below; public methods may be called from any thread.
         mutable std::mutex mutex_;
         circuit_breaker_config config_;
         circuit_state state_ {circuit_state::closed};
@@ -170,15 +133,7 @@ namespace nova::error {
      * @class retry_executor
      * @ingroup retry
      *
-     * Automatically retries failed operations with exponential backoff
-     * and optional circuit breaker integration.
-     *
-     * Example:
-     * @code
-     * retry_executor executor(retry_config{.max_attempts = 3});
-     * auto result = executor.execute([]() { return fetch_data(); });
-     * std::cout << "Attempts: " << executor.attempt_count() << "\n";
-     * @endcode
+     * Retries failed operations with exponential backoff and optional circuit breaker.
      */
     class retry_executor {
     public:
@@ -190,31 +145,13 @@ namespace nova::error {
 
         /**
          * @brief Execute function with retry logic
-         * @tparam Func Callable type
-         * @param func Function to execute
-         * @return Result of func() on success, or nothing when Func returns void
          * @throws std::runtime_error if max attempts exceeded or circuit open
-         *
-         * A void-returning callable is supported. It used to not be: the body did
-         *
-         *     auto result = func();
-         *     ...
-         *     return result;
-         *
-         * which is a hard compile error for `std::invoke_result_t<Func> = void` --
-         * "deduced type 'void' for 'result' is incomplete" followed by
-         * "return-statement with a value, in function returning 'void'". Every case in
-         * tests/retry_test.cpp returns 42, so the natural fire-and-retry shape (an operation
-         * with no value to report) could not be compiled at all.
          */
         template <typename Func>
         std::invoke_result_t<Func> execute(Func&& func);
 
         /** @brief Set circuit breaker for the executor */
-        /// Copies the settings and current state from @p cb.
-        ///
-        /// Takes a reference rather than a value: circuit_breaker holds a mutex now, so it is neither
-        /// copyable nor movable, and assigning through a by-value parameter would not compile.
+        /// Copies settings and current state; takes a reference because circuit_breaker is non-copyable.
         void set_circuit_breaker(const circuit_breaker& cb);
 
         /** @brief Get number of attempts made in last execute */
@@ -244,18 +181,11 @@ namespace nova::error {
      * @ingroup retry
      */
     inline std::chrono::milliseconds calculate_backoff(int attempt, std::chrono::milliseconds base, double multiplier, std::chrono::milliseconds max_delay) {
-        // attempt is documented as 1-indexed and the formula is base * multiplier^(attempt-1), so
-        // an attempt below one divides instead of multiplying: measured with base 100ms and
-        // multiplier 2, attempt 0 returned 50ms and attempt -1 returned 25ms. A caller whose retry
-        // loop counted from zero would wait LESS than the base delay on every failure -- the
-        // opposite of what exponential backoff is for, and exactly the thundering herd the jitter
-        // helpers exist to avoid.
+        // attempt is 1-indexed: base * multiplier^(attempt - 1).
         if (attempt < 1) {
             throw std::invalid_argument("calculate_backoff: attempt is 1-indexed, got " + std::to_string(attempt));
         }
-        // The result is narrowed to int below with a static_cast, which is undefined for a value
-        // that does not fit. The cap is the upper bound on that value, so reject it up front rather
-        // than converting something the type cannot represent.
+        // Reject values that would not fit when narrowed to int below.
         if (max_delay.count() > std::numeric_limits<int>::max()) {
             throw std::invalid_argument("calculate_backoff: max_delay " + std::to_string(max_delay.count()) + "ms does not fit the int the result is returned as");
         }
@@ -292,10 +222,7 @@ namespace nova::error {
 
             ++attempts_;
             try {
-                // The two shapes differ only in whether there is a value to return, so the branch
-                // is on the return type rather than duplicating the whole loop. `auto result =
-                // func()` is ill-formed when Func returns void, which is why the void case had to
-                // be spelled separately.
+                // Void and non-void returns need separate loops; `auto result = func()` is ill-formed for void.
                 if constexpr (std::is_void_v<std::invoke_result_t<Func>>) {
                     func();
                     circuit_breaker_.record_success();

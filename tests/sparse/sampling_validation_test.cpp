@@ -1,21 +1,6 @@
 /**
  * @file sampling_validation_test.cpp
  * @brief Contracts for sampler input validation and its probability maths
- *
- * src/cuda/inference/beam_search.cpp implements the top-k and top-p samplers.
- * Nothing validated the inputs every sampler reads unconditionally:
- *
- * - logits[0] is dereferenced before any size test, so vocab_size == 0 read out of
- *   bounds and aborted the process ("dumped core"). A negative size surfaced as
- *   "cannot create std::vector larger than max_size()", an error about a container
- *   rather than about the caller's argument.
- *
- * - temperature divides the logits; temperature == 0 produced NaN probabilities
- *   (measured: "returned 2 entries, first prob=-nan").
- *
- * The same pattern appeared in three places — TopKSampler::sample,
- * TopPSampler::sample and BeamSearch::step — so the check is a shared helper and
- * all three now report the offending argument by name.
  */
 
 #include <cuda/inference/beam_search.h>
@@ -47,7 +32,7 @@ namespace cuda::inference::test {
 
     }  // namespace
 
-    // Regression: this aborted the process with an out-of-bounds read.
+    // Zero vocab_size must be rejected, not read out of bounds.
     TEST(TopKSamplerValidationTest, EmptyVocabularyIsRejected) {
         const std::string message = message_from([] {
             TopKSampler sampler(1);
@@ -59,7 +44,7 @@ namespace cuda::inference::test {
         EXPECT_NE(message.find("0"), std::string::npos) << message;
     }
 
-    // Regression: this surfaced as a std::vector container error.
+    // Negative vocab_size must be reported as an invalid argument.
     TEST(TopKSamplerValidationTest, NegativeVocabularyIsRejected) {
         const std::string message = message_from([] {
             TopKSampler sampler(1);
@@ -70,7 +55,7 @@ namespace cuda::inference::test {
         EXPECT_NE(message.find("vocab_size"), std::string::npos) << "the error should be about the argument, not a container: " << message;
     }
 
-    // Regression: this produced NaN probabilities.
+    // Zero temperature must be rejected, not produce NaN probabilities.
     TEST(TopKSamplerValidationTest, ZeroTemperatureIsRejected) {
         const std::vector<float> logits = {1.0f, 2.0f, 3.0f};
         const std::string message = message_from([&] {

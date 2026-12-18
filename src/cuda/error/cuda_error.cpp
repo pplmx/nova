@@ -10,11 +10,7 @@ namespace nova::error {
     }
 
     std::string_view cuda_error_category::recovery_hint(int ev) const noexcept {
-        // Keyed on the cudaError_t enumerators, never on numeric literals. The
-        // literal version had drifted: cudaErrorNotReady is 600 (the hint sat on
-        // 500, so it never matched), 201 is cudaErrorDeviceUninitialized (not
-        // InvalidContext, so the wrong advice was given), 303 does not exist
-        // (shared-object symbol-not-found is 302), and 3 has no enumerator at all.
+        // Keyed on cudaError_t enumerators, not numeric literals.
         switch (static_cast<cudaError_t>(ev)) {
             case cudaErrorMemoryAllocation:
                 return "Try reducing batch size, freeing memory, or using a smaller tensor";
@@ -101,30 +97,11 @@ namespace nova::error {
     }
 
     cuda_error_guard::~cuda_error_guard() {
-        // This used to call cudaGetLastError() and throw the result away -- one read, no
-        // documentation, and a side effect nothing here wanted.
-        //
-        // cudaGetLastError() CLEARS the sticky error it returns. So if the caller had planted a
-        // failure and not yet read it, a guard that had recorded its own error consumed theirs on
-        // the way out. Measured: cudaMemcpy(nullptr, ...) planted cudaErrorInvalidValue, a guard
-        // recorded a different failure and went out of scope, and the caller's own
-        // cudaGetLastError() then returned cudaSuccess. Their error check silently passed.
-        //
-        // The guard has nothing to do here. Its own failure was already thrown by check(), and the
-        // sticky-error slot belongs to whoever called the API last.
+        // Do not call cudaGetLastError(): it clears the caller's sticky error.
     }
 
     void cuda_error_guard::check(cudaError_t err) {
-        // First failure wins, which is what the declaration documents ("If an error has already
-        // been recorded, subsequent checks are ignored") and what this did not do: it assigned
-        // info_.code on every call, so a guard that saw cudaErrorMemoryAllocation and then
-        // cudaErrorInvalidValue reported the second code while its first exception had already
-        // carried the first one. Measured: code 2 after the first check, 1 after the second.
-        //
-        // A check() after the guard has already failed does not throw again either. The caller is
-        // already unwinding from the first exception; throwing a second one from a later check()
-        // would replace the original context -- the operation, file and line of the real failure --
-        // with that of a follow-up call that never ran.
+        // First failure wins; later checks are ignored so the original exception context is kept.
         if (!ok_) {
             return;
         }

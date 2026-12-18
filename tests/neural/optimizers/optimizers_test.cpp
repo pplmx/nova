@@ -19,15 +19,8 @@ namespace cuda::neural::optimizers::test {
         int device_ = 0;
     };
 
-    // Regression: step() is the bias-correction exponent, so its value 0 makes
-    // 1 - beta1^step exactly zero. The learning-rate scale became NaN and the device kernel
-    // wrote it through every parameter -- measured, a 4-element buffer came back
-    // {nan, nan, nan, nan} and cudaDeviceSynchronize returned cudaSuccess, so nothing in the
-    // call reported a problem. A negative step feeds std::pow a value the correction cannot
-    // use and produced the same NaN.
-    //
-    // The existing device/host comparison sweeps `for (int s = 1; s <= K; ++s)`, which steps
-    // around the one value that breaks.
+    // step() is the bias-correction exponent; non-positive steps must be rejected rather
+    // than producing NaN through the learning-rate scale.
     TEST_F(OptimizersTest, AdamWRejectsADegenerateStepInsteadOfWritingNan) {
         const size_t n = 16;
         std::vector<float> w(n, 1.0f), g(n, 0.1f);
@@ -84,10 +77,8 @@ namespace cuda::neural::optimizers::test {
         }
     }
 
-    // The device update sizes its grid as ceil(n / 256), so n == 0 asks for a zero-block launch,
-    // which CUDA rejects and CUDA_CHECK turns into an exception. Updating zero parameters is an
-    // ordinary request -- a model with an empty tensor, a filtered parameter list -- and should do
-    // nothing rather than fail. The same shape is in clip_device and lamb_step_device.
+    // Zero-element updates must be no-ops, not zero-block launches (same for clip_device
+    // and lamb_step_device).
     TEST_F(OptimizersTest, AdamWOptimizerStepWithNoElementsIsANoOp) {
         OptimizerConfig config;
         AdamWOptimizer optimizer(config);
@@ -120,9 +111,7 @@ namespace cuda::neural::optimizers::test {
     }
 
     TEST_F(OptimizersTest, AdamWZeroMomentumZerosMoments) {
-        // The old test was construct-only (called zero_momentum on a fresh, never-
-        // stepped optimizer and asserted nothing). Drive one real step first so the
-        // moments are non-zero, then zero_momentum must zero both m and v.
+        // Drive one real step so moments are non-zero, then zero_momentum must zero both.
         const size_t n = 64;
         std::vector<float> w(n, 1.0f), g(n, 0.01f);
         OptimizerConfig config;
@@ -144,12 +133,8 @@ namespace cuda::neural::optimizers::test {
     }
 
     TEST_F(OptimizersTest, AdamWStepGrowsMomentCapacityZeroed) {
-        // Regression: AdamW only allocated m/v on the FIRST
-        // step, so a later LARGER num_elements ran the fused kernel over the stale
-        // smaller buffers — an out-of-bounds device read/write — and the grown
-        // region resumed from uninitialized memory. The moment pair must now grow
-        // with num_elements and the grown region must start cold (zero), so the
-        // post-grow update equals the host single-step formula from zero moments.
+        // Growing num_elements must resize moment buffers and start the new region cold
+        // (zero), matching the host single-step formula from zero moments.
         OptimizerConfig cfg;
         cfg.learning_rate = 0.01f;
         AdamWOptimizer opt(cfg);
@@ -268,12 +253,7 @@ namespace cuda::neural::optimizers::test {
 
 namespace cuda::neural::optimizers::test {
 
-    // ============================================================================
-    // v2.27 device-kernel parity tests: the fused AdamW,
-    // gradient-norm, and clip kernels must produce the exact same results as the
-    // host formulas they replaced (the 9-blocking-D2H/H2D per step that the v2.25
-    // cpp-review flagged).
-    // ============================================================================
+    // Device AdamW, gradient-norm, and clip kernels must match the host formulas.
 
     namespace {
 
@@ -282,11 +262,7 @@ namespace cuda::neural::optimizers::test {
             const float* w, const float* g, float* w_out, std::vector<float>& m, std::vector<float>& v, size_t n, int step, float lr, float b1, float b2, float eps, float wd) {
             const float b1p = std::pow(b1, step);
             const float b2p = std::pow(b2, step);
-            // The step size is the plain learning rate. AdamW folds the bias correction into
-            // m_hat and v_hat below, so scaling lr by sqrt(1-b2^t)/(1-b1^t) applies it twice --
-            // which is what this oracle USED to do, in lockstep with the implementation it was
-            // checking. A reference that repeats the bug it is meant to catch cannot fail; this
-            // one is now written from the textbook update alone.
+            // Plain lr: bias correction is applied to m_hat/v_hat below.
             const float lr_t = lr;
             for (size_t i = 0; i < n; ++i) {
                 m[i] = b1 * m[i] + (1.0f - b1) * g[i];
@@ -298,11 +274,8 @@ namespace cuda::neural::optimizers::test {
             }
         }
 
-        // Reference for the Milestone v2.31 device LAMB kernel: the exact
-        // LAMBOptimizer::step host math (the oracle the device must reproduce
-        // element-for-element). rtw is passed in (phi_1/phi_2 when layer adaptation
-        // is on, 1.0 otherwise); per-element trust ratio r = |w|/|update| clamped to
-        // [1/clamp_val, clamp_val] only when use_layer_adaptation.
+        // Reference for the device LAMB kernel: exact LAMBOptimizer::step host math.
+        // rtw is phi_1/phi_2 when layer adaptation is on, 1.0 otherwise.
         void host_lamb(const float* w,
                        const float* g,
                        float* w_out,
@@ -342,11 +315,8 @@ namespace cuda::neural::optimizers::test {
     }  // namespace
 
     TEST_F(OptimizersTest, LAMBZeroMomentumResetsMoments) {
-        // LAMB has no moment read-back (AdamW does), so prove zero_momentum works
-        // by observable behavior: prime moments with step 1, zero them, then step 2
-        // must evolve exactly like a re-start from zero moments at step index 2
-        // (the host_lamb oracle). If zero_momentum were a no-op, the step-1 history
-        // would leak into the update and the params would drift.
+        // zero_momentum must reset both moments: step 2 must match a fresh start from zero
+        // at step index 2.
         const size_t n = 64;
         std::mt19937 rng(20260825);
         std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -429,28 +399,9 @@ namespace cuda::neural::optimizers::test {
         }
     }
 
-    // The device step applied the Adam bias correction TWICE: AdamWOptimizer::step formed
-    //
-    //     lr_t = lr * sqrt(1 - beta2^t) / (1 - beta1^t)
-    //
-    // and then adamw_step_kernel divided m by (1 - beta1^t) and v by (1 - beta2^t) again when
-    // building m_hat and v_hat. The effective step came out far too small and the error grew with
-    // the step count, because 1 - beta1^t shrinks.
-    //
-    // AdamWDeviceMatchesHostFormula above could not see it: it compared the device against
-    // host_adamw() in this same file, which carried the identical double correction. A reference
-    // that encodes the bug it checks against agrees with it forever. Both were corrected together;
-    // this case pins the numbers instead, straight from the textbook update and independent of any
-    // helper here.
-    //
-    // One parameter starting at 1.0, constant gradient 1.0, lr 0.1, beta1 0.9, beta2 0.999,
-    // eps 1e-8, no weight decay, stepped three times:
-    //
-    //     step 1 -> 0.900000     step 2 -> 0.800000     step 3 -> 0.700000
-    //
-    // With a constant gradient the ratio m_hat/sqrt(v_hat) is exactly 1 at every step, so the
-    // parameter decreases by lr each time -- an answer that does not depend on this file's helper
-    // or on how the float rounding falls.
+    // AdamW must not apply bias correction twice. With constant gradient 1, lr 0.1 and
+    // no weight decay, the ratio m_hat/sqrt(v_hat) is 1, so the parameter decreases by
+    // exactly lr each step: 0.9, 0.8, 0.7.
     TEST_F(OptimizersTest, AdamWTakesAStepOfTheLearningRateNotAPartOfIt) {
         OptimizerConfig cfg;
         cfg.learning_rate = 0.1f;
@@ -478,13 +429,8 @@ namespace cuda::neural::optimizers::test {
         }
     }
 
-    // ============================================================================
-    // Milestone v2.31 — device LAMB optimizer kernel.
-    // detail::lamb_step_device must leave params element-for-element equal to the
-    // host LAMBOptimizer::step math (the oracle in host_lamb above) over K steps,
-    // for both layer-adaptation on/off and clamping on/off. Pinned against the
-    // throw-stub (RED); GREEN with the P2 fused kernel.
-    // ============================================================================
+    // Device LAMB must match host_lamb over K steps with layer adaptation and
+    // clamping on and off.
 
     // Device LAMB over K steps with layer adaptation ON must match host_lamb
     // element-for-element. Runs detail::lamb_step_device with persistent m/v

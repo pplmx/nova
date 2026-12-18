@@ -1,22 +1,6 @@
 /**
  * @file int8_calibration_edge_test.cpp
  * @brief Contracts for the INT8 quantisation and calibration entry points
- *
- * src/cuda/quantize/int8_kernels.cu has five entry points that launch kernels. Two of
- * them, compute_minmax and build_histogram, were already written to handle an empty
- * input; the other three derived a grid straight from n:
- *
- *     size_t grid_size = (n + block_size - 1) / block_size;
- *
- * With n == 0 that is a zero-sized grid. Measured before the fix:
- *
- *     quantize_f32_to_int8(n=0)    -> "CUDA error in quantize_f32_to_int8:
- *                                      invalid configuration argument"
- *     dequantize_int8_to_f32(n=0)  -> the same
- *
- * build_histogram failed differently: n == 0 reached cudaMalloc(0) and the copy that
- * followed, and num_bins == 0 reached cudaMemset with a zero byte count. Both reported a
- * bare "invalid argument" naming neither the parameter nor the cause.
  */
 
 #include <cuda/quantize/int8_kernels.hpp>
@@ -44,7 +28,7 @@ namespace nova::quantize::cuda::test {
 
     }  // namespace
 
-    // Regression: these printed "invalid configuration argument" for an empty input.
+    // Empty inputs must return without launching.
     TEST(Int8CalibrationEdgeTest, EmptyInputIsANoOp) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -62,7 +46,7 @@ namespace nova::quantize::cuda::test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "an empty conversion must not leave a launch error behind";
     }
 
-    // Regression: num_bins == 0 reached cudaMemset with a zero count.
+    // num_bins == 0 must be rejected, not reach cudaMemset with a zero byte count.
     TEST(Int8CalibrationEdgeTest, ZeroBinsIsRejectedWithAReason) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -100,8 +84,7 @@ namespace nova::quantize::cuda::test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // This sibling was already correct; the case records the behaviour so a future edit
-        // to the file keeps it consistent with the other four.
+        // Record the sibling's already-correct empty behavior.
         float min_val = 123.0f;
         float max_val = 456.0f;
 

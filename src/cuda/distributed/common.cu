@@ -13,17 +13,9 @@
 namespace cuda::distributed {
 
     MeshStreams& MeshStreams::instance() {
-        // Heap-allocated singleton that is intentionally never destroyed.
-        //
-        // A function-local static's destructor runs at process exit, and the
-        // destructor here calls cudaEventDestroy/cudaStreamDestroy. Driving libcuda
-        // during __run_exit_handlers, after the per-thread driver context is already
-        // being torn down, makes cuEventDestroy SEGV inside the driver — observed as
-        // an "end-of-run SIGSEGV" (EXIT=139) after an otherwise fully-green suite,
-        // exactly like the NcclContext singleton fixed in the same way.
-        //
-        // The CUDA driver reclaims all GPU resources when the process exits, so
-        // orderly teardown at exit is unnecessary.
+        // Intentionally leaked: a static destructor would call into the CUDA
+        // driver during process shutdown, which can fault. The driver reclaims
+        // GPU resources on exit anyway.
         static MeshStreams* instance = new MeshStreams();
         return *instance;
     }
@@ -72,10 +64,8 @@ namespace cuda::distributed {
     }
 
     void MeshStreams::initialize(int device_count) {
-        // Held for the whole call, not just the check. Releasing it between the resize
-        // and the fill would let a concurrent get_stream() observe a vector of null
-        // handles, and letting two threads past `initialized_` would create two sets of
-        // streams and leak one.
+        // Hold the lock for the whole resize-and-fill so readers never observe
+        // null handles and two threads cannot both initialize.
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (initialized_) {
@@ -92,13 +82,9 @@ namespace cuda::distributed {
         events_.resize(static_cast<size_t>(device_count));
         device_count_ = device_count;
 
-        // The two CUDA_CHECKs per iteration throw, and a failure part-way through used to leave
-        // every stream and event created before it unreferenced: the vectors held them, but
-        // nothing released them, because the destructor only runs on a fully constructed object.
-        // Release the partial set on the way out.
-        // cudaSetDevice is per-thread state, so the loop has to put the caller's device back:
-        // leaving it on the last device made every subsequent kernel and allocation of the calling
-        // thread land there.
+        // Release the partial set on failure: the destructor does not run when
+        // initialize() throws part-way through. Also restore the caller's
+        // per-thread device before returning.
         int caller_device = -1;
         const bool had_caller_device = cudaGetDevice(&caller_device) == cudaSuccess;
 
@@ -160,10 +146,8 @@ namespace cuda::distributed {
     }
 
     void MeshStreams::synchronize_all() {
-        // Copy the handles under the lock and drive CUDA outside it: cudaStreamSynchronize
-        // can block for a long time, and holding the mutex across it would block every
-        // get_stream() in the process. The copy is safe because initialize() is the only
-        // writer and it publishes under the same lock.
+        // Copy handles under the lock, then sync outside it so a long
+        // cudaStreamSynchronize does not block other get_stream() callers.
         std::vector<cudaStream_t> streams;
         {
             std::lock_guard<std::mutex> lock(mutex_);

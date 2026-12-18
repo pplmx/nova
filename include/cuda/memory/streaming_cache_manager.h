@@ -33,10 +33,7 @@ namespace cuda::memory {
         StreamingCacheManager(StreamingCacheManager&&) = default;
         StreamingCacheManager& operator=(StreamingCacheManager&&) = default;
 
-        /// Queue a prefetch request for a later sync_prefetch().
-        ///
-        /// Queuing is a locked push_back onto an in-process vector; no CUDA work is enqueued.
-        /// The name says "async" because the request is deferred to sync_prefetch().
+        /// Queue a prefetch request for a later sync_prefetch(); enqueues no CUDA work.
         void prefetch_async(int64_t sequence_id, int num_tokens_ahead);
 
         void evict_importance_weighted(int num_blocks);
@@ -50,11 +47,7 @@ namespace cuda::memory {
         /// Allocate every queued prefetch request and empty the queue.
         void sync_prefetch();
 
-        /// Number of prefetch requests queued but not yet executed.
-        ///
-        /// Zero after sync_prefetch(). Exposed so the queue can be observed: the only
-        /// test of sync_prefetch() asserted that blocks still existed afterwards, which
-        /// says nothing about whether the pending queue was drained.
+        /// Number of prefetch requests queued but not yet executed; zero after sync_prefetch().
         [[nodiscard]] size_t pending_prefetch_count() const;
 
     private:

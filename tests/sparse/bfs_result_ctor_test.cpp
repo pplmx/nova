@@ -1,21 +1,6 @@
 /**
  * @file bfs_result_ctor_test.cpp
  * @brief cuda::graph::BFSResult's constructor must not leak when its device allocation fails
- *
- * The constructor allocated two host arrays and two device arrays in sequence:
- *
- *     distances = new int[num_vertices];
- *     visited   = new bool[num_vertices];
- *     CUDA_CHECK(cudaMalloc(&d_distances, ...));   // throws on failure
- *     CUDA_CHECK(cudaMalloc(&d_visited, ...));
- *
- * A throwing constructor does not run its own destructor, so a failure at either cudaMalloc
- * left everything before it unreferenced. The body is now wrapped and calls clear() before
- * rethrowing; the member initialiser list already nulls all four pointers, so clear() is safe
- * on a partially constructed object.
- *
- * These cases cover what can be observed without provoking an allocation failure: an ordinary
- * construction and destruction leaves CUDA usable, and the buffers are distinct per result.
  */
 
 #include <cuda/graph/bfs.h>

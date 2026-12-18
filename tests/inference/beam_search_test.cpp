@@ -11,10 +11,8 @@ namespace cuda::inference {
             config.max_model_len = 2048;
             config.block_size = 16;
             config.num_gpu_blocks = 256;
-            // Lightweight KV pool: these tests exercise scheduling/beam logic, not
-            // KV capacity. The default pool is ~64GB per BlockManager, so holding
-            // more than one manager (as KVBlockForkingForBeamHypotheses does) OOMs
-            // on anything but a very quiet 80GB GPU.
+            // Lightweight KV pool: these cases test scheduling/beam logic, not KV capacity;
+            // the default ~64 GB pool would OOM when two managers exist.
             config.kv_cache_config.num_heads = 4;
             config.kv_cache_config.head_dim = 64;
             config.kv_cache_config.num_layers = 2;
@@ -64,9 +62,8 @@ namespace cuda::inference {
     }
 
     TEST_F(BeamSearchTest, SearchStagesHostLogits) {
-        // search() runs the whole decode loop with a forward callback that writes
-        // device logits. The old code read Buffer::data() (device memory) on the
-        // host for the softmax/sampling — a latent segfault no test had exercised.
+        // search() runs the decode loop with a forward callback writing device logits; logits
+        // must be staged to host before softmax/sampling.
         BeamSearchConfig config;
         config.max_beams = 4;
         config.max_length = 8;  // prompt 1 -> up to 7 steps, keeps the test fast
@@ -86,8 +83,7 @@ namespace cuda::inference {
 
         auto result = beam_manager->search(embeddings, 1, 32, stream, forward_fn);
 
-        // No segfault: search staged the device logits on the host before the
-        // softmax. Returns the surviving beams, each with at least one token.
+        // Returns surviving beams, each with at least one token; host staging avoids a segfault.
         ASSERT_GE(result.size(), 1u);
         EXPECT_LE(result.size(), static_cast<size_t>(config.max_beams));
         for (const auto& hyp : result) {
@@ -152,8 +148,7 @@ namespace cuda::inference {
         hyp2.score = 0.0f;
 
         beam_manager->get_config();
-        // -6 / 3^0.7 = -2.7808 and -4 / 2^0.7 = -2.4623 (the previous expected
-        // values -3.21 / -2.74 were arithmetically off).
+        // -6 / 3^0.7 = -2.7808, -4 / 2^0.7 = -2.4623.
         EXPECT_NEAR(hyp1.log_prob / std::pow(3, 0.7f), -2.7808f, 0.1f);
         EXPECT_NEAR(hyp2.log_prob / std::pow(2, 0.7f), -2.4623f, 0.1f);
     }
@@ -213,8 +208,7 @@ namespace cuda::inference {
         float max_log_prob = std::max(hyp1.log_prob, hyp2.log_prob);
         float rebase_factor = max_log_prob;
 
-        // Rebase shifts scores down by the max so the best hypothesis becomes 0 and
-        // the others remain <= 0; they cannot become non-negative.
+        // Rebase by max so the best hypothesis is 0 and others remain <= 0.
         float rebased_hyp1 = hyp1.log_prob - rebase_factor;
         float rebased_hyp2 = hyp2.log_prob - rebase_factor;
 
@@ -283,13 +277,8 @@ namespace cuda::inference {
         EXPECT_GT(low_temp_spread, 0.0f);
     }
 
-    // search() marks a hypothesis finished when it samples the EOS token, and a finished
-    // hypothesis stops being forwarded in later steps. Nothing tested that: the case named
-    // EOSTokenHandling above computes `is_eos = (token == config.eos_token_id)` in the TEST BODY
-    // and asserts it -- a statement about C++ comparison operators, not about search().
-    //
-    // This drives the real loop with a forward that puts all the mass on the EOS token, so the
-    // first sampled token is EOS at every beam.
+    // EOS finishes a hypothesis and stops forwarding it in later steps; drive the real loop
+    // with a forward that puts all mass on EOS.
     TEST_F(BeamSearchTest, SearchMarksAHypothesisFinishedWhenItSamplesEos) {
         BeamSearchConfig config;
         config.max_beams = 2;
@@ -371,9 +360,7 @@ namespace cuda::inference {
     TEST_F(BeamSearchTest, TraceExportIncludesPerTokenScores) {
         beam_manager->clear_trace();
 
-        // The entries this used to construct were never added: the manager exposes no way
-        // to append one, so the case can only check the shape of an EMPTY export. Saying
-        // that explicitly is more useful than two unused variables.
+        // Manager exposes no append API, so only the empty export shape can be checked.
         auto csv = beam_manager->export_trace_csv();
         EXPECT_TRUE(csv.find("step,beam,token,score,norm_score,sequence") == 0) << "header row missing from: " << csv;
 

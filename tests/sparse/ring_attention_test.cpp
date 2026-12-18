@@ -1,26 +1,6 @@
 /**
  * @file ring_attention_test.cpp
  * @brief Contracts for the ring-attention device entry points
- *
- * include/cuda/distributed/sequence_parallel.h declares three host entry points
- * implemented in src/cuda/distributed/ring_attention.cu: ring_attn_init,
- * ring_attn_block and ring_attn_finalize. They stream a block of keys into a
- * running online softmax, which is how ring attention avoids materialising the
- * full score matrix.
- *
- * Two edge cases were broken:
- *
- * - ring_attn_init launched a zero-sized grid for local_seq == 0. CUDA rejects
- *   that with "invalid configuration argument", so initialising an empty shard
- *   threw — while ring_attn_block and ring_attn_finalize both guard the same
- *   case and return quietly.
- *
- * - finalize divides by running_l, the sum of exp(score - max). With no keys
- *   visited that sum stays 0 and every output element became NaN. Measured:
- *   "after finalize: out[0]=nan". A row with no keys has no weights to apply.
- *
- * The online-softmax maths itself is correct: the rescale-on-new-max step, the
- * accumulation, and the final normalisation all reproduce a direct computation.
  */
 
 #include <cuda/distributed/sequence_parallel.h>
@@ -154,8 +134,7 @@ namespace cuda::distributed::test {
         }
     }
 
-    // Regression: a zero-sized grid was rejected with "invalid configuration
-    // argument", while the other two entry points guard the same case.
+    // Empty shard initialization must return without launching a zero-sized grid.
     TEST(RingAttentionTest, InitWithEmptySequenceIsANoOp) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -166,7 +145,7 @@ namespace cuda::distributed::test {
         (void)cudaGetLastError();
     }
 
-    // Regression: this produced NaN because the normaliser was zero.
+    // Finalize with no keys visited must not produce NaN.
     TEST(RingAttentionTest, FinalizeWithoutAnyKeysDoesNotProduceNaN) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

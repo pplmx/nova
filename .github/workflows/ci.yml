@@ -12,14 +12,9 @@ jobs:
             # Do not let one OS cancel the other; a Windows failure must not
             # hide whether the Linux build passed.
             fail-fast: false
-            # Pin ubuntu-26.04 rather than ubuntu-latest so the image only
-            # changes deliberately. ubuntu-26.04 ships CMake 4.5.1 and GCC
-            # 15.2; windows-2022 still puts 3.31.6 on PATH, so the step below
-            # installs and asserts CMake 4 on both platforms.
-            # Windows builds the library and demo only: the test/property harness
-            # uses POSIX fork/exec/waitpid, GNU ld --wrap, __attribute__((weak))
-            # and sanitizer flags that MSVC does not provide. Linux runs the
-            # full tree including tests and benchmarks.
+            # Pin ubuntu-26.04 so the image changes deliberately.
+            # Windows builds only the library and demo: tests need POSIX
+            # fork/exec/waitpid, ld --wrap, weak attributes and sanitizers.
             matrix:
                 include:
                     -   os: ubuntu-26.04
@@ -34,11 +29,8 @@ jobs:
         steps:
             -   uses: actions/checkout@v7
 
-            # v0.2.29 is the first release that disables the GitHub cache on
-            # Windows. Up to v0.2.27 the action failed at this step with
-            # "Path Validation Error: Path(s) specified in the action for
-            # caching do(es) not exist" (Jimver/cuda-toolkit#395), which
-            # aborted the run before anything was built.
+            # v0.2.29+ disables the action's GitHub cache on Windows, which
+            # otherwise fails when the cache path does not exist.
             -   uses: Jimver/cuda-toolkit@v0.2.36
                 id: cuda-toolkit
                 with:
@@ -51,17 +43,9 @@ jobs:
                     echo "Cuda install location: ${{steps.cuda-toolkit.outputs.CUDA_PATH}}"
                     nvcc -V
 
-            # CMakeLists.txt requires CMake 4.0. ubuntu-26.04 ships 4.5.1, but
-            # windows-2022 and windows-2025 still put 3.31.6 on PATH (the
-            # runner-images toolset pins it there deliberately,
-            # actions/runner-images#11926; the 4.1.2 those images also carry
-            # belongs to the Android SDK and is not on PATH). Install the pip
-            # wheel, prepend the bin directory the wheel actually installed to
-            # PATH for the remaining steps (pip's layout differs between Linux
-            # and Windows and between user and system installs), and assert
-            # what `cmake` resolves to rather than assuming PATH order works.
-            # Bash is the default shell on Linux and is available as Git Bash
-            # on Windows; pwsh rejected the POSIX `case` statement below.
+            # CMakeLists.txt requires CMake 4.0; windows-2022 still puts 3.31.6
+            # on PATH. Install the pip wheel, prepend its bin dir, and assert
+            # the resolved version.
             -   name: Ensure CMake 4
                 shell: bash
                 run: |
@@ -84,28 +68,15 @@ jobs:
                             ;;
                     esac
 
-            # The windows-2022 image puts MinGW gcc on PATH but does not load
-            # the MSVC environment, so CMake picks g++ and nvcc then fails with
-            # "Cannot find compiler 'cl.exe' in PATH". vcvars supplies cl.exe,
-            # link.exe and the Windows SDK headers for the remaining steps.
+            # Load the MSVC environment so CMake picks cl.exe instead of MinGW.
             -   name: Set up MSVC
                 if: runner.os == 'Windows'
                 uses: ilammy/msvc-dev-cmd@v1.13.0
 
-            # Ninja, not make: the Windows image has Ninja on PATH but its
-            # MSYS2 is deliberately not on PATH, so `make build` could not run
-            # there. Ninja also avoids the Make generator's slower configure.
-
-            # -DNOVA_WARNINGS_AS_ERRORS=ON: docs/ci.md has documented this build as
-            # one to run ("the whole tree builds clean with it") and nothing ran it, so
-            # the claim was only ever checked by hand. It was false until the round
-            # that fixed src/cuda/tools/tools.cpp -- a -Wmaybe-uninitialized there made
-            # this exact configure-and-build fail.
+            # Ninja works on Windows where make's MSYS2 is not on PATH.
             #
-            # Compiling is the whole check: the tree is warning-free at -Werror, so a
-            # new diagnostic fails CI instead of scrolling past in the build log. This
-            # is also the only CI step that can catch it, since the test steps below
-            # cannot run without a GPU.
+            # Build with -Werror so a new diagnostic fails CI; compiling is the
+            # only GPU-free check this workflow can run.
             -   name: Configure
                 run: >
                     cmake -G Ninja -B build
@@ -119,8 +90,4 @@ jobs:
             -   name: Build
                 run: cmake --build build --parallel
 
-            # No run/test step on purpose. Compiling needs no GPU, but the
-            # demo and the test suite allocate device memory and abort with
-            # "no CUDA-capable device is detected" on a GPU-less runner. A
-            # step that always fails tells you nothing; those checks run
-            # locally instead. See docs/ci.md.
+            # No run/test step: the demo and tests need a GPU.

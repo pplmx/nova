@@ -15,11 +15,8 @@
 namespace {
 
     void reset() {
-        // Was cudaDeviceReset(): that tears down the whole process context and leaves
-        // every singleton's cached handles stale, which libcuda dereferences rather than
-        // reporting when they are used again (measured: cuEventDestroy on a handle created
-        // before the reset segfaults). Synchronising gives these fixtures what they
-        // actually want -- no work still in flight from the previous case.
+        // Synchronize so no work from the previous case is in flight. Avoid cudaDeviceReset:
+        // it tears down the process context and leaves cached handles stale.
         (void)cudaDeviceSynchronize();
     }
 
@@ -30,10 +27,8 @@ protected:
     void SetUp() override { reset(); }
 };
 
-// The device-wide-memory cases live in ...SerialTest suites so CMake can exclude them
-// from the parallel discovery set and register them with RUN_SERIAL. cudaMemGetInfo
-// aggregates every process, so these can only mean anything when nothing else is
-// allocating on the device.
+// These cases use cudaMemGetInfo, which aggregates every process; CMake registers them
+// with RUN_SERIAL so they only run when nothing else is allocating on the device.
 class BufferSerialTest : public ::testing::Test {
 protected:
     void SetUp() override { reset(); }
@@ -45,27 +40,15 @@ TEST_F(BufferTest, DefaultConstruction) {
     EXPECT_EQ(buffer.size(), 0);
 }
 
-// The injection helper replaces operator new/delete so a case can fail a host allocation
-// (tests/cuda_alloc_injection.cpp). A replacement must cover EVERY form of the operator, because
-// the delete that eventually runs is chosen by the form used to allocate. Replacing only
-// `operator new(std::size_t)` left `operator new(std::size_t, std::nothrow_t)` -- which googletest's
-// std::get_temporary_buffer uses -- going to the system allocator while the matching delete went to
-// the replacement, which calls std::free. ASan reports that as
-//
-//     alloc-dealloc-mismatch (operator new vs free)
-//
-// from inside testing::TestSuite::Run(), with no nova frame anywhere in the stack, and it aborted
-// 2639 of 2672 cases under `make sanitize`. The sanitizer build is a documented gate, so this is
-// asserted directly rather than left to that run: both allocation styles must be usable, and each
-// must be releasable by the delete that belongs to it.
+// The injection helper replaces operator new/delete; every form (throwing, nothrow, array)
+// must be replaced with a matching delete to avoid alloc-dealloc-mismatch under ASan.
 TEST_F(BufferTest, BothTheThrowingAndTheNothrowFormsOfOperatorNewAreReplaced) {
     // Throwing form, then the plain delete.
     void* throwing = ::operator new(64);
     ASSERT_NE(throwing, nullptr);
     ::operator delete(throwing);
 
-    // Nothrow form, which returns null instead of throwing, then the plain delete. This is the pair
-    // that used to mismatch.
+    // Nothrow form, which returns null instead of throwing, then the plain delete.
     void* nothrow = ::operator new(64, std::nothrow);
     ASSERT_NE(nothrow, nullptr) << "the nothrow form must not fail on a normal request";
     ::operator delete(nothrow);
@@ -126,8 +109,7 @@ TEST_F(BufferTest, MoveAssignment) {
 
 TEST_F(BufferTest, MoveToSelf) {
     cuda::memory::Buffer<int> buffer(10);
-    // Deliberately self-moving: the case exists to prove the move-assignment operator's
-    // self-check works. GCC diagnoses this unconditionally, hence the suppression.
+    // Self-move: exercises move-assignment self-check; GCC diagnoses it, hence the suppression.
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wself-move"
@@ -153,11 +135,8 @@ TEST_F(BufferTest, CopyFromHost) {
     EXPECT_EQ(result, host);
 }
 
-// resize() freed the old buffer and published the new size before it allocated, so a failed
-// cudaMalloc left the object holding a pointer to freed device memory together with the size it
-// now claimed to own. Two things then go wrong: the destructor cudaFree()s that dangling pointer a
-// second time, and every accessor after the throw describes a buffer that cannot be read. Nothing
-// in the tree called resize(), so nothing had ever exercised it.
+// On a failed resize the object must keep its existing buffer and size; freeing the old
+// buffer early would leave a dangling pointer and a size that does not match.
 TEST_F(BufferTest, AFailedResizeKeepsTheExistingBuffer) {
     cuda::memory::Buffer<int> buffer(16);
     ASSERT_NE(buffer.data(), nullptr);
@@ -217,28 +196,9 @@ TEST_F(BufferTest, Release) {
 }
 
 TEST_F(BufferSerialTest, DestructorFrees) {
-    // Verify the destructor releases device memory via cudaMemGetInfo accounting
-    // instead of dereferencing the freed pointer. Reading through a freed device
-    // pointer is undefined behaviour; on some drivers it even leaves the CUDA
-    // context in a faulted state that breaks later thrust/cub dispatch.
-    //
-    // cudaMemGetInfo aggregates EVERY process on the device, so the case lives in a
-    // ...SerialTest suite and CMake registers it with RUN_SERIAL: another process
-    // allocating between the two reads is indistinguishable from this buffer not
-    // being freed.
-    //
-    // Serialising is necessary but not sufficient. The driver's allocator keeps a
-    // 64 KiB pool from the FIRST cudaMalloc and never returns it, so measured on a
-    // fresh context the "after" snapshot is 65536 bytes below the "before" one even
-    // though the buffer was freed correctly. Probe, repeated per allocation size:
-    //
-    //     400 bytes: net retained = 65536
-    //   65536 bytes: net retained = 65536
-    //   1 MiB      : net retained = 131072
-    //  64 MiB      : net retained = 65536
-    //
-    // One warm-up allocation therefore happens before the baseline is taken, so the
-    // only thing measured is the buffer under test.
+    // Verify destruction via cudaMemGetInfo: a freed device pointer must not be dereferenced
+    // (UB that can fault the driver). Cases use RUN_SERIAL because cudaMemGetInfo aggregates
+    // all processes; a warm-up allocation absorbs the driver's 64 KiB allocator pool.
     void* warmup = nullptr;
     ASSERT_EQ(cudaMalloc(&warmup, 4096), cudaSuccess);
     ASSERT_EQ(cudaFree(warmup), cudaSuccess);
@@ -270,9 +230,7 @@ TEST_F(BufferTest, VoidBufferCopyFrom) {
     buffer.copy_from(host.data(), 100);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    // This case used to end after the copy, so it passed whether or not the copy did
-    // anything at all: a no-op implementation, a silently failed memcpy, or a wrong
-    // direction would all satisfy it. Reading the bytes back is what makes it a test.
+    // Read the bytes back; otherwise a no-op or wrong-direction copy would pass.
     std::vector<char> readback(100, 0);
     buffer.copy_to(readback.data(), 100);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -334,9 +292,7 @@ TEST_F(MemoryPoolTest, AllocateFromPool) {
     EXPECT_NE(ptr1, ptr2);
 }
 
-// Regression: deallocate() now takes only the pointer and releases the size recorded by
-// allocate(). Accounting must return to zero and the fully released block must serve the next
-// request from its beginning.
+// Accounting returns to zero and the fully released block serves the next request from its start.
 TEST_F(MemoryPoolTest, DeallocateRestoresAccountingAndReusesTheBlock) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -377,8 +333,6 @@ TEST_F(MemoryPoolTest, DeallocateReturnsMemory) {
     pool.deallocate(ptr);
 
     EXPECT_EQ(pool.total_allocated(), 0);
-    // The case is named DeallocateReturnsMemory, so the memory coming back is the thing
-    // to assert; available_before was collected and never compared.
     EXPECT_EQ(pool.total_available(), 4096) << "deallocating the only allocation must restore the full block";
     EXPECT_EQ(pool.total_available(), available_before + 100);
 }
@@ -398,14 +352,8 @@ TEST_F(MemoryPoolTest, FirstFitAllocation) {
     EXPECT_NE(ptr2, nullptr);
 }
 
-// This case used to assert that a 2048-byte request against 1024-byte blocks returned a non-null
-// pointer. That is the defect, not the contract: the pool handed out a pointer into a 1024-byte block
-// and advanced the block's offset past its end, so the caller believed it owned 2048 bytes. Changing
-// the assertion rather than the code was not an option -- the assertion described memory the
-// allocation did not own.
-//
-// The contract now: a request larger than one block is refused, and the refusal is visible as a
-// throw (throw_on_failure defaults to true) rather than as a silent overrun.
+// A request larger than one block must be refused with a throw (throw_on_failure defaults
+// true), not silently overrun the block.
 TEST_F(MemoryPoolTest, AllocateBeyondBlockSize) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 1024;
@@ -634,13 +582,8 @@ TEST_F(UniquePtrTest, BoolOperator) {
 }
 
 TEST_F(UniquePtrSerialTest, DestructorFrees) {
-    // Verify the destructor releases device memory via cudaMemGetInfo accounting
-    // instead of dereferencing the freed pointer (UB that can fault the driver).
-    //
-    // The warm-up and the RUN_SERIAL registration are both required, for the reasons
-    // spelled out on BufferSerialTest.DestructorFrees above: the driver retains a
-    // 64 KiB pool from the first cudaMalloc, and cudaMemGetInfo aggregates every
-    // process on the device.
+    // Verify destruction via cudaMemGetInfo without dereferencing the freed pointer. Warm-up and
+    // RUN_SERIAL are required for the same reasons as BufferSerialTest.DestructorFrees.
     void* warmup = nullptr;
     ASSERT_EQ(cudaMalloc(&warmup, 4096), cudaSuccess);
     ASSERT_EQ(cudaFree(warmup), cudaSuccess);
@@ -948,18 +891,8 @@ TEST_F(UniquePtrIntegrationTest, SwapWorks) {
     EXPECT_EQ(ptr2.get(), data1);
 }
 
-// deallocate() used to rewind the block's bump offset unconditionally, so releasing anything but the
-// most recent allocation made the next allocate() hand back memory that was still live. Measured
-// with a 4096-byte block:
-//
-//   a = allocate(256) -> 0x...000
-//   b = allocate(256) -> 0x...100
-//   c = allocate(256) -> 0x...200
-//   deallocate(a)                        // offset stepped back to 0x200
-//   d = allocate(256) -> 0x...200        // exactly c
-//
-// Two live allocations sharing memory is data corruption the moment either is written. The block's
-// offset now moves only when its last allocation is released.
+// Releasing an interior allocation must not rewind the block offset and hand out memory still
+// owned by a live allocation; offset moves only when the last allocation is released.
 TEST(MemoryPoolReuseTest, ReleasingAnInteriorAllocationDoesNotHandOutLiveMemory) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -987,8 +920,7 @@ TEST(MemoryPoolReuseTest, ReleasingAnInteriorAllocationDoesNotHandOutLiveMemory)
     pool.deallocate(d);
 }
 
-// The reuse that IS safe must still happen: a block whose allocations have all been released serves
-// the next request from its beginning, which is what pooling is for.
+// An emptied block must be reused from its beginning.
 TEST(MemoryPoolReuseTest, AnEmptyBlockIsReusedFromItsBeginning) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -1006,12 +938,8 @@ TEST(MemoryPoolReuseTest, AnEmptyBlockIsReusedFromItsBeginning) {
     pool.deallocate(second);
 }
 
-// A request larger than a block cannot be served -- every block is config.block_size bytes -- and it
-// used to be served anyway. find_block_for_size() correctly reported no fit, allocate_block()
-// created a fresh block, and allocate() handed out a pointer into it while advancing offset past the
-// end: measured with block_size 4096 and a request of 8192, one block allocated, total_allocated
-// 8192, and total_available 2^64-4096 because the subtraction wrapped. The caller held a pointer to
-// twice the memory that existed.
+// A request larger than a block cannot be served; allocate() must throw rather than hand out a
+// pointer beyond the block or wrap total_available.
 TEST(MemoryPoolReuseTest, ARequestLargerThanABlockIsRefused) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -1031,10 +959,7 @@ TEST(MemoryPoolReuseTest, ARequestLargerThanABlockIsRefused) {
     pool.deallocate(ok);
 }
 
-// The shape most callers actually use: allocate, release, allocate the same size again. The
-// interior-release fix in this file stops the bump offset from rewinding while other allocations in
-// the block are still live -- it must not stop the block from being reused when it is empty, and it
-// must not force a second cudaMalloc for the second request.
+// allocate/release/allocate of the same size must reuse the block without another cudaMalloc.
 TEST(MemoryPoolReuseTest, AllocateReleaseAllocateReusesTheSameBlock) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -1059,9 +984,7 @@ TEST(MemoryPoolReuseTest, AllocateReleaseAllocateReusesTheSameBlock) {
     pool.deallocate(second);
 }
 
-// Releasing the same pointer twice must not corrupt the accounting or let one address be handed out
-// to two live callers. deallocate() finds the allocation in allocation_map_ and returns when the
-// entry is gone, so the second call is a no-op rather than a second credit.
+// A double release must be a no-op, not corrupt accounting or let one address serve two callers.
 TEST(MemoryPoolReuseTest, ReleasingTheSamePointerTwiceIsANoOp) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -1086,11 +1009,8 @@ TEST(MemoryPoolReuseTest, ReleasingTheSamePointerTwiceIsANoOp) {
     pool.deallocate(b);
 }
 
-// defragment() frees and reallocates each used block, which moves the memory that every live
-// allocation points into. Nothing in the API lets a caller learn that its pointer moved, so the
-// operation is refused while anything is live. Measured before the guard: with one block holding 1000
-// used bytes, cudaMemcpy from the caller's pointer after defragment() returned cudaErrorInvalidValue,
-// and total_available() had risen from 3096 to 4096 because Block::size still claimed the old size.
+// defragment() moves live allocations without notifying callers, so it must be refused while
+// anything is live.
 TEST(MemoryPoolReuseTest, DefragmentLeavesLiveAllocationsAlone) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -1114,10 +1034,7 @@ TEST(MemoryPoolReuseTest, DefragmentLeavesLiveAllocationsAlone) {
     pool.deallocate(a);
 }
 
-// A move transfers the blocks, so it has to transfer what describes them: the counters and the
-// failure policy. They stayed behind. A moved-to pool reported hits=0 misses=0 peak=0 for blocks it
-// had just taken ownership of, and throw_on_failure_ reverted to its default of true, so a caller who
-// had turned exceptions off got them back without being told.
+// Move must transfer counters and failure policy along with the blocks.
 TEST(MemoryPoolReuseTest, MoveTransfersCountersAndFailurePolicy) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -1165,11 +1082,8 @@ TEST(MemoryPoolReuseTest, MoveAssignmentTransfersCountersAndFailurePolicy) {
     EXPECT_FALSE(target.get_throw_on_failure());
 }
 
-// num_active_streams and get_allocations_by_stream() describe the same thing and used to disagree.
-// The metric counted Block::stream_id, which only records the stream of the most recent allocate()
-// into that block; the map walks every live allocation. Four 256-byte allocations on streams 0, 1, 2
-// and 1 all fit one 4096-byte block, so the block was tagged stream 1 and the metric reported 1 while
-// the map reported 3.
+// num_active_streams must match get_allocations_by_stream(): count distinct streams across
+// live allocations, not the last stream tagged on a shared block.
 TEST(MemoryPoolReuseTest, ActiveStreamCountMatchesThePerStreamBreakdown) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -1190,24 +1104,9 @@ TEST(MemoryPoolReuseTest, ActiveStreamCountMatchesThePerStreamBreakdown) {
     EXPECT_EQ(pool.num_blocks(), 1u) << "all four allocations fit one block, which is what hid the bug";
 }
 
-// get_metrics() used to lock metrics_mutex_ while walking blocks_, which allocate_block() grows
-// under mutex_. Two locks over one vector means a concurrent get_metrics() could iterate it
-// mid-reallocation, and metrics_mutex_ had exactly one user -- get_metrics() itself -- so it
-// protected nothing. The accessors were unsynchronised reads of counters written under mutex_.
-//
-// This case cannot prove the absence of a race, but it does exercise the paths concurrently, which
-// is what a future change would have to keep working.
-//
-// What it must not do is assert that the scheduler gave the reader a turn. The worker finishes 2000
-// allocations in a few milliseconds, and a reader thread started a few lines earlier has no
-// guarantee of being scheduled at all in that window -- on a loaded machine it can be scheduled
-// zero times. The trailing `reads > 0` therefore tested the scheduler, not the pool: measured on
-// this host, 6 of 20 runs failed on the assertion while the pool was correct throughout.
-//
-// The wait below is the same shape tests/timeout_propagation_test.cpp uses for its watchdog
-// callback: block until the reader has completed a snapshot, so the assertion is about the pool's
-// accessors being callable at all, and the worker then runs against a reader that is definitely
-// live. Concurrency is still exercised -- the reader keeps looping for the whole worker run.
+// Exercise get_metrics()/accessors concurrently with allocate/deallocate. Wait for the reader
+// to complete a snapshot before starting the worker instead of assuming the scheduler runs it;
+// the reader loops until the worker finishes.
 TEST(MemoryPoolConcurrencyTest, MetricsAndAllocationCanRunAtTheSameTime) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -1249,14 +1148,9 @@ TEST(MemoryPoolConcurrencyTest, MetricsAndAllocationCanRunAtTheSameTime) {
     EXPECT_EQ(pool.total_allocated(), 0u) << "everything was released";
 }
 
-// The constructor's preallocation loop calls allocate_block() max_blocks times. If a later
-// cudaMalloc fails, CUDA_CHECK throws out of the constructor -- and a constructor that throws does
-// not run its destructor, so every block taken before the failure leaks. BFSResult and PageRankResult
-// in this tree already guard the same shape; this constructor did not.
-//
-// The first version measured cudaMemGetInfo(), which reports the whole device and failed in a parallel
-// run for that reason alone -- the same mistake the GraphMemoryManager case made two rounds earlier.
-// Counting allocations through the wrapper is exact and independent of what else is on the device.
+// A failed preallocation must release blocks already taken, since a throwing constructor does
+// not run its destructor. Count allocations through the wrapper so the check is independent
+// of other device activity.
 TEST(MemoryPoolExceptionSafetyTest, AFailedPreallocationReleasesTheBlocksItAlreadyTook) {
     using namespace cuda::memory;
 

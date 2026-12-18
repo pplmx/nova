@@ -1,17 +1,5 @@
 // Observation point for PROP-DEVICE-MESH-NO-TSAN-INIT-RACE.
-//
-// a02ac90906 made DeviceMesh::initialize() thread-safe. Before it, initialized_ was a plain bool:
-// two threads calling initialize() concurrently both read false, both proceeded, and both wrote
-// device_count_ and peer_capabilities_ with no synchronisation. The ordinary build shows nothing --
-// every initializer computes the same topology and the last write wins with a plausible value, so
-// the mesh still looks correct -- and property_fixes is not instrumented for it. The observation
-// point is this ThreadSanitizer executable, which compiles src/cuda/mesh/device_mesh.cu's host side
-// into itself (the translation unit has no kernels; the racing accesses are host memory). Linking
-// the ordinary library would leave those accesses uninstrumented and report nothing. Eight threads
-// call DeviceMesh::instance().initialize() from the same barrier so their checks overlap; on the
-// pre-fix code ThreadSanitizer reports the races on device_count_ and peer_capabilities_ and the
-// process exits 66, while the atomic check-and-set lets one thread initialize and the rest return.
-// The property execs this probe and requires a clean exit.
+// Eight threads call initialize() at a barrier; TSan reports races on device_count_/peer_capabilities_.
 #include <cuda/mesh/device_mesh.h>
 
 #include <barrier>

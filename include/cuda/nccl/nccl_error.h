@@ -5,8 +5,7 @@
  * @brief NCCL error handling and async polling infrastructure
  *
  * Provides safe NCCL operation wrappers that poll for async errors
- * before blocking on cudaStreamSynchronize. This prevents indefinite
- * hangs from asynchronous NCCL errors (per D-02).
+ * before blocking on cudaStreamSynchronize, preventing indefinite hangs.
  *
  * @example
  * @code
@@ -41,10 +40,8 @@
 #include <nccl.h>
 #endif
 
-// Included for the complete NcclContext type: safe_nccl_call (template)
-// calls ctx->mark_comm_aborted() and a pointer-to-incomplete member call does
-// not resolve at template definition time. nccl_context.h does not include
-// nccl_error.h, so there is no include cycle.
+// NcclContext must be complete for safe_nccl_call to call mark_comm_aborted();
+// nccl_context.h does not include this header, so there is no cycle.
 #include "cuda/nccl/nccl_context.h"
 
 namespace cuda::nccl {
@@ -87,18 +84,13 @@ namespace cuda::nccl {
      * @brief Wrapper for NCCL calls that polls for async errors
      *
      * Executes the NCCL call, then polls ncclCommGetAsyncError() until
-     * completion or timeout. This prevents hangs from async NCCL errors.
-     *
-     * Unlike bare cudaStreamSynchronize(), this function detects errors
-     * that occur asynchronously on the GPU before blocking indefinitely.
+     * completion or timeout, detecting async GPU errors before blocking.
      *
      * @tparam Fn Callable type (typically lambda or function pointer)
      * @param fn NCCL call to execute (must return ncclResult_t)
      * @param comm NCCL communicator for async error polling
      * @param timeout_ms Maximum time to wait for completion (default: 30s)
      * @return NcclResult with status and error details
-     *
-     * @note Per D-02: Automatic polling via ncclCommGetAsyncError()
      *
      * @example
      * @code
@@ -127,11 +119,8 @@ namespace cuda::nccl {
         // Execute the NCCL call
         result.code = fn();
 
-        // If call failed immediately, return. The communicator is NOT aborted
-        // here — this is a synchronous caller error (e.g. ncclInvalidArgument),
-        // so the comm remains usable and the shared context must NOT be marked
-        // broken (a deliberate negative test would otherwise poison every later
-        // NCCL user in the process).
+        // Immediate failure is a synchronous caller error: do not abort or poison
+        // the comm, so the context stays usable for later collectives.
         if (result.code != ncclSuccess && result.code != ncclInProgress) {
             result.error_message = ncclGetErrorString(result.code);
             return result;
@@ -156,10 +145,7 @@ namespace cuda::nccl {
                 result.code = async_err;
                 result.error_message = ncclGetErrorString(async_err);
 
-                // Abort the communicator to prevent further hangs; a dead
-                // communicator must never be silently reused, so flag it on the
-                // owning context (has_nccl() goes false, later collectives fail
-                // fast instead of hanging).
+                // Abort the comm and flag the owning context so it is never reused.
                 ncclCommAbort(comm);
                 if (ctx != nullptr) {
                     ctx->mark_comm_aborted(comm);
@@ -182,7 +168,7 @@ namespace cuda::nccl {
         result.code = static_cast<ncclResult_t>(-2);
         result.error_message = "NCCL operation timed out after " + std::to_string(timeout_ms) + "ms";
 
-        // Abort communicator on timeout; same never-reuse-dead-comm flagging.
+        // Abort on timeout and flag the owning context.
         ncclCommAbort(comm);
         if (ctx != nullptr) {
             ctx->mark_comm_aborted(comm);
@@ -199,9 +185,8 @@ namespace cuda::nccl {
     /**
      * @brief Wait for NCCL operation on a specific stream with polling
      *
-     * Similar to safe_nccl_call but focuses on stream synchronization
-     * with async error detection. Use this when the NCCL operation
-     * has already been launched.
+     * Wait for an already-launched NCCL operation on @p stream, polling for
+     * async errors.
      *
      * @param stream CUDA stream to query
      * @param comm NCCL communicator

@@ -78,18 +78,8 @@ namespace cuda::neural::loss::test {
         EXPECT_GT(loss, 0.0f);
     }
 
-    // focal_loss is the one entry in this file that validates nothing, while its four siblings all
-    // do: cross_entropy_loss rejects batch_size < 0 and num_classes <= 0, returns 0.0f for an empty
-    // batch, and range-checks every target; cross_entropy_logits_backward, cross_entropy_loss_device
-    // and accuracy_device do the same. Three separate failures follow from the gap, all measured:
-    //
-    //   batch_size = -1  -> std::vector<float> probs(-1 * num_classes), a negative count converted
-    //                       to size_t: length_error naming the container, not the parameter.
-    //   batch_size = 0   -> `return total_loss / batch_size` divides by zero and returns NaN as
-    //                       though it were a loss. cross_entropy_loss returns 0.0f for the same
-    //                       input.
-    //   target = 99, C=3 -> probs[b * num_classes + target_class] reads past the end of the vector
-    //                       and the resulting loss is computed from whatever is there.
+    // focal_loss must validate batch_size and targets like its siblings: reject negative
+    // batch, return 0 for an empty batch, and range-check targets.
     TEST_F(LossFunctionsTest, FocalLossRejectsTheInputsItsSiblingsReject) {
         FocalLossConfig config;
         config.num_classes = 3;
@@ -120,12 +110,8 @@ namespace cuda::neural::loss::test {
             << "target 99 indexes past the end of a 12-element probability vector";
     }
 
-    // Regression for the focal_loss softmax denominator bug (the same
-    // class cross_entropy_loss was already fixed for): the old code divided by the
-    // running partial sum, so probs[class0] was always 1.0 and only the last class
-    // saw the correct denominator. Non-uniform logits + host fp64 reference of the
-    // two-pass softmax must match element-for-element — RED against the broken
-    // implementation.
+    // focal_loss must use the full two-pass softmax denominator, matching a host fp64
+    // reference.
     TEST_F(LossFunctionsTest, FocalLoss_SoftmaxReferenceParity) {
         FocalLossConfig config;
         config.num_classes = 5;
@@ -188,14 +174,8 @@ namespace cuda::neural::loss::test {
         EXPECT_GE(loss, 0.0f);
     }
 
-    // contrastive_loss guards its temperature but not the batch. With batch_size == 0 both loops are
-    // skipped, sum_exp_pos and sum_exp_neg stay 0, and the final
-    //
-    //     float loss = -logf(sum_exp_pos / (sum_exp_pos + sum_exp_neg));    // 0/0
-    //
-    // returns NaN as though it were a loss. The two siblings in this file that also take a batch --
-    // cross_entropy_loss and focal_loss -- both return 0.0f for an empty batch, which is the answer
-    // the mean of no pairs has.
+    // contrastive_loss must return 0 for an empty batch, matching cross_entropy_loss and
+    // focal_loss, rather than computing 0/0.
     TEST_F(LossFunctionsTest, ContrastiveLossReportsZeroForAnEmptyBatch) {
         ContrastiveLossConfig config;
         config.embedding_dim = 64;
@@ -255,26 +235,9 @@ namespace cuda::neural::loss::test {
         EXPECT_TRUE(config.reduction_mean);
     }
 
-    // ============================================================================
-    // Milestone v2.24 / RED: device cross-entropy-with-logits backward.
-    // The host cross_entropy_loss() computes only the scalar (its device kernels
-    // are dead code), so no grad-logits exist to seed a layer backward chain. This
-    // test pins the analytic contract grad_logits[b*C+c] = (softmax_c - onehot)/B
-    // (reduction_mean) against a host double-precision reference. RED against the
-    // provisional throw-stub; GREEN with the P2 device kernel.
-    // ============================================================================
-    // The host entry point rejects non-positive dimensions but never bounds their PRODUCT:
-    //
-    //     const int total = batch_size * num_classes;
-    //     const int grid_size = (total + block_size - 1) / block_size;
-    //
-    // The kernel indexes with the same int product, so an overflowed (or negative) value makes it
-    // return early for every thread -- the launch succeeds, the gradient buffer is left untouched,
-    // and nothing reports it. The same product is also the `total` the kernel bounds-checks
-    // against, so the two agree on the WRONG number.
-    //
-    // FusedLayerNormSoftmax::forward in kernel_fusion.cu guards exactly this shape after it was
-    // measured as "invalid configuration argument" from the launch line; this entry did not.
+    // Device cross-entropy-with-logits backward: grad_logits[b*C+c] =
+    // (softmax_c - onehot)/B (mean reduction).
+    // Reject batch_size * num_classes products that overflow int before computing a grid.
     TEST_F(LossFunctionsTest, CrossEntropyLogitsBackwardRejectsAProductThatOverflows) {
         CrossEntropyConfig config;
         config.num_classes = 100000;
@@ -336,17 +299,8 @@ namespace cuda::neural::loss::test {
         }
     }
 
-    // cross_entropy_loss_device takes scratch with cudaMallocAsync and releases it on its last
-    // line, with four throwing calls in between:
-    //
-    //     CUDA_CHECK(cudaMallocAsync(&bad_target, sizeof(int), stream));
-    //     CUDA_CHECK(cudaMemsetAsync(bad_target, 0, sizeof(int), stream));   // <- fail this
-    //     ... kernel launch, cudaGetLastError, cudaMemcpyAsync, cudaStreamSynchronize ...
-    //     CUDA_CHECK(cudaFreeAsync(bad_target, stream));    // reached only if all of the above succeed
-    //
-    // A failure in any of them unwinds without reaching the free, so the stream-ordered allocation
-    // leaks. The business check (the invalid_argument for an offending target) sits after the free
-    // and is fine; it is the CUDA error path that lacks the release.
+    // Scratch allocated with cudaMallocAsync must be freed on every error path before the
+    // business check.
     TEST_F(LossFunctionsTest, DeviceLossReleasesItsScratchWhenALaterCallFails) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -380,15 +334,8 @@ namespace cuda::neural::loss::test {
         (void)cudaGetLastError();
     }
 
-    // ============================================================================
-    // Milestone v2.30 — device cross-entropy-loss scalar.
-    // cross_entropy_loss_device computes the identical mean CE loss as the host
-    // cross_entropy_loss but from device logits/targets, writing a single scalar
-    // to [1] so the training drivers no longer round-trip the full m*C logits
-    // buffer through the host every step.
-    // Pinned against a host double-precision reference. RED against the
-    // provisional throw-stub; GREEN with the P2 device reduction kernel.
-    // ============================================================================
+    // Device cross-entropy-loss scalar: mean CE matching host cross_entropy_loss,
+    // pinned against a host fp64 reference.
     namespace {
 
         // Host double-precision reference for the mean CE loss (max-subtracted
@@ -511,19 +458,12 @@ namespace cuda::neural::loss::test {
         EXPECT_NEAR(static_cast<float>(expected), dev, 1e-4f);
     }
 
-    // accuracy_device must count rows whose argmax class == target, matching the
-    // host top-1 loop the training drivers previously ran on copied-back logits.
-    // Includes a tie (row with two equal max logits): host and device argmax both
-    // pick the earliest max, so the count must agree exactly.
+    // accuracy_device counts argmax-correct rows, matching host top-1 semantics
+    // including ties (earliest max).
     TEST_F(LossFunctionsTest, DeviceAccuracyMatchesHostArgmax) {
         const int batch = 5;
         const int C = 4;
-        // Row 0: target 1 == argmax(3.0 at class 1)  -> correct
-        // Row 1: target 2, argmax class 3            -> wrong
-        // Row 2: tie between class 0 and class 1 (both 2.0); earliest is class 0;
-        //        target 0 -> correct
-        // Row 3: all equal; earliest max is class 0; target 0 -> correct
-        // Row 4: target 3 == argmax(9.0 at class 3)  -> correct
+        // Rows: 0, 2, 3, 4 correct (row 2/3 exercise earliest-max ties); row 1 wrong.
         std::vector<float> logits {0.0f, 3.0f, 0.0f, 0.5f, 1.0f, 0.0f, 0.0f, 4.0f, 2.0f, 2.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 0.0f, 0.5f, 9.0f};
         std::vector<int> targets {1, 2, 0, 0, 3};
 
@@ -620,15 +560,8 @@ namespace cuda::neural::loss::test {
         EXPECT_LT(dev, 9.0f);
     }
 
-    // Regression: cross_entropy_loss_device() checked batch_size and num_classes but never the
-    // targets, which it uses as an index into the row (row[t]). The host cross_entropy_loss()
-    // validates exactly this ("target 99 at index 2 is outside [0, 3)"), so the same inputs
-    // that threw on the host returned a plausible-looking loss from the device entry point.
-    // Measured before the fix: batch 4, C 3, targets {0, 1, 99, 0} gave 1.223612 with
-    // cudaDeviceSynchronize returning cudaSuccess, where an in-range batch gives 1.098612.
-    //
-    // The read is out of bounds: row[99] on a 3-class row. It is not reliably a crash, which is
-    // what makes it worth pinning -- the loss looks like a measurement.
+    // cross_entropy_loss_device must range-check targets like the host entry point instead
+    // of reading out of bounds.
     TEST_F(LossFunctionsTest, DeviceCrossEntropyRejectsOutOfRangeTargets) {
         const int batch = 4;
         const int C = 3;
@@ -674,8 +607,7 @@ namespace cuda::neural::loss::test {
         EXPECT_NEAR(dev, 1.0986123f, 1e-4f) << "the validation must not disturb the valid path";
     }
 
-    // accuracy_device() shares the unchecked index: it compares targets[b] against an argmax,
-    // so an out-of-range class silently counted the row as wrong instead of being reported.
+    // accuracy_device() must also reject out-of-range targets.
     TEST_F(LossFunctionsTest, DeviceAccuracyRejectsOutOfRangeTargets) {
         const int batch = 4;
         const int C = 3;

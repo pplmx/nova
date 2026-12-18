@@ -131,13 +131,7 @@ TEST_F(GraphExecutorTest, UpdateParam) {
     EXPECT_EQ(executor.param_count(), 1u);
 }
 
-// GraphExecutor declares MAX_PARAMS = 64 and update_param() never consults it:
-//
-//     if (index >= params_.size()) { params_.resize(index + 1); }
-//
-// so an index of SIZE_MAX would be a resize to SIZE_MAX + 1 (wrapping to 0) and an index of a
-// billion would be a billion-entry vector. The constant exists precisely to bound the parameter
-// slots, and a launch reads params_ by index, so an out-of-range slot is not a parameter at all.
+// update_param() must reject indices >= MAX_PARAMS instead of resizing the vector.
 TEST_F(GraphExecutorTest, UpdateParamRejectsAnIndexPastTheDeclaredMaximum) {
     cuda::production::GraphExecutor executor;
 
@@ -154,16 +148,8 @@ TEST_F(GraphExecutorTest, UpdateParamRejectsAnIndexPastTheDeclaredMaximum) {
     EXPECT_THROW(executor.update_param(1000000, &value, sizeof(int)), std::out_of_range);
 }
 
-// Regression: end_capture() wrote cudaStreamEndCapture()'s output straight into
-// graph_, so a second capture over the same executor dropped the first graph without
-// destroying it — LeakSanitizer reported two direct leaks of 352 bytes in
-// ReuseAfterReset. The contract is that the executor owns at most one graph at a time
-// and hands the previous one back to the driver: capturing repeatedly must leave
-// exactly one live graph, which the destructor then releases.
-//
-// The observable proof is the absence of a leak report (this file runs under ASan in
-// CI-equivalent local runs) plus the handles being usable right after each capture.
-// Asserting that an EARLIER graph is still valid would be asserting the leak.
+// end_capture() must destroy any previous graph so the executor owns at most one graph
+// at a time.
 TEST_F(GraphExecutorTest, RepeatedCaptureWithoutResetKeepsOnlyOneGraph) {
     cuda::production::GraphExecutor executor;
     cuda::stream::Stream stream;
@@ -312,12 +298,8 @@ TEST_F(MemoryNodeTest, ScopedGraphBuffer) {
 
     executor.begin_capture(stream);
 
-    // ScopedGraphBuffer backs its allocation with a plain cudaMalloc until CUDA
-    // graph memory-pool support (cudaGraphAddMemAllocNode) is implemented. CUDA
-    // forbids cudaMalloc inside an active stream capture, so the constructor
-    // throws - that is the documented limitation. Assert it, then restore a
-    // clean CUDA state so this negative test cannot invalidate the capture on
-    // `stream` and poison later GPU work in the same process.
+    // ScopedGraphBuffer uses cudaMalloc, which CUDA forbids during capture; the constructor
+    // must throw and leave CUDA state clean.
     EXPECT_THROW({ cuda::production::ScopedGraphBuffer<float> buffer(manager, executor, nullptr, 100); }, cuda::device::CudaException);
 
     // The failed allocation invalidated the capture; abort whatever capture
@@ -349,12 +331,7 @@ TEST_F(MemoryNodeTest, ScopedGraphBufferMove) {
     ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
-// The three add_*_allocation entry points took a GraphExecutor& that none of them read: the handle
-// they need is the cudaGraph_t the caller already obtained from executor.end_capture(). The executor
-// argument was there from the commit that introduced CUDA Graphs and was never used.
-//
-// This case pins the contract that replaced it: a bare cudaGraph_t is sufficient, so a caller
-// holding a graph handle can anchor nodes without an executor in scope at all.
+// add_*_allocation takes the cudaGraph_t directly; no GraphExecutor reference is needed.
 TEST_F(MemoryNodeTest, AllocationNeedsOnlyTheGraphHandle) {
     cuda::production::GraphExecutor executor;
     cuda::production::GraphMemoryManager manager;
@@ -377,20 +354,8 @@ TEST_F(MemoryNodeTest, AllocationNeedsOnlyTheGraphHandle) {
     manager.cleanup();
 }
 
-// add_*_allocation cudaMalloc first and register the buffer in allocations_ afterwards. Anything that
-// threw between the two -- cudaGraphAddEmptyNode on a graph that is mid-capture or already
-// instantiated, or push_back's bad_alloc -- leaked the allocation, because nothing but that stack
-// frame knew the pointer. A null graph makes the node call fail after the malloc succeeded.
-// A buffer whose registration throws is released before the exception leaves, so it never reaches
-// total_allocated_ or allocations_ -- both read the same whether or not the release happened.
-//
-// Measuring cudaMemGetInfo() was tried twice and abandoned: the first version subtracted two size_t
-// and underflowed whenever another process released memory during the loop, and even with a signed
-// difference and retries a sibling GPU workload produced a 1.2 GB swing that reads exactly like a
-// leak. Device free memory belongs to the whole device, so it cannot arbitrate this.
-//
-// released_count() exists for this case: it is incremented on every release the manager performs,
-// including the ones on throwing paths.
+// add_*_allocation must release the cudaMalloc'd buffer if node creation or registration
+// throws. released_count() tracks releases, including on throwing paths.
 TEST(GraphMemoryManagerExceptionSafetyTest, ADeviceAllocationThatCannotBeAnchoredIsReleased) {
     cuda::production::GraphMemoryManager manager;
 

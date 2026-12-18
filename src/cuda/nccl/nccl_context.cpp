@@ -2,8 +2,8 @@
  * @file nccl_context.cpp
  * @brief NcclContext implementation
  *
- * Provides NCCL communicator management with dependency injection pattern.
- * Per-device communicators are cached and reused for efficiency (D-04).
+ * Provides NCCL communicator management with dependency injection; per-device
+ * communicators are cached and reused.
  */
 
 #include "cuda/nccl/nccl_context.h"
@@ -30,22 +30,9 @@ namespace cuda::nccl {
     // ============================================================================
 
     NcclContext& NcclContext::instance() {
-        // Heap-allocated singleton that is intentionally never destroyed.
-        //
-        // A function-local static's destructor runs at process exit, and this
-        // destructor tears down per-device CUDA streams / NCCL communicators.
-        // Calling into the CUDA driver from a static destructor after an
-        // earlier error (e.g. an OOM that left the driver context in a bad
-        // state) makes cudaStreamDestroy SEGV inside the driver — this was
-        // observed as an intermittent "end-of-run SIGSEGV" with no failing
-        // test nearby, and it discards a 1GB core per occurrence.
-        //
-        // The CUDA driver reclaims all GPU resources when the process exits, so
-        // orderly teardown at exit is unnecessary; callers that want to release
-        // resources while the process is still alive use destroy() explicitly
-        // (already idempotent). Note this deliberately deviates from the DeviceMesh
-        // singleton, whose destructor does run at exit — harmless there only because
-        // it makes no CUDA calls; here the destructor would call the driver.
+        // Intentionally leaked: a static destructor would tear down CUDA streams
+        // and NCCL communicators during process shutdown, which can fault inside
+        // the driver. Callers release resources explicitly via destroy().
         static NcclContext* ctx = new NcclContext();
         return *ctx;
     }
@@ -84,25 +71,8 @@ namespace cuda::nccl {
 
     namespace {
 
-        /// Releases the singleton's streams and communicators when the test harness resets
-        /// the CUDA context, so initialize() rebuilds them on the new one.
-        ///
-        /// The context owns CUDA streams per device and NCCL communicators built on them.
-        /// cudaDeviceReset() destroys the context those live on, but every value stays
-        /// non-null and every query keeps answering: measured after a reset on this host,
-        /// has_nccl() still returned true, device_count() still returned 2, and
-        /// get_stream(0) returned the *same* pointer. cudaStreamSynchronize and even
-        /// cudaStreamDestroy on it report cudaSuccess, so nothing reveals that the handle
-        /// is dead. Passing it to cuBLAS does: a freshly created handle with
-        /// cublasSetStream(stale stream) then cublasSgemm SIGSEGVs inside libcuda.
-        ///
-        /// On the suite that showed up as the second run of the multi-GPU matmul after
-        /// execute_isolated() failing with CUBLAS_STATUS_EXECUTION_FAILED, because the
-        /// stream it was handed came from the destroyed context.
-        ///
-        /// Registration belongs here, next to destroy(), per register_singleton_resetter().
-        /// destroy() is idempotent and clears broken_/initialized_, so the next
-        /// initialize() recreates everything on the current context.
+        /// Resets the singleton when the test harness resets the CUDA context so
+        /// initialize() rebuilds streams and communicators on the new context.
         struct NcclContextRegistration {
             NcclContextRegistration() {
                 cuda::testing::register_singleton_resetter("NcclContext", [] { NcclContext::instance().destroy(); });
@@ -162,11 +132,9 @@ namespace cuda::nccl {
             CUDA_CHECK(cudaStreamCreate(&streams_[i]));
         }
 
-        // ncclCommInitRank is itself a per-rank collective: rank 0's call blocks
-        // until every other rank posts its own init. Initializing four ranks
-        // sequentially from one thread would therefore deadlock at rank 0, so
-        // each rank's communicator is initialized from its own thread. cudaSetDevice
-        // is per-thread state, hence set again here inside each thread.
+        // ncclCommInitRank is a per-rank collective: rank 0 blocks until every
+        // other rank posts its init, so each rank is initialized from its own
+        // thread with cudaSetDevice set per thread.
         std::vector<std::thread> init_threads;
         init_threads.reserve(device_count_);
         std::mutex error_mutex;
@@ -195,9 +163,7 @@ namespace cuda::nccl {
         }
 
         if (first_error) {
-            // Best-effort cleanup of partially-created resources so initialize()
-            // can be retried on a clean slate. All init threads have joined, so a
-            // non-null communicator is fully created and safe to destroy.
+            // Clean up partially created resources so initialize() can be retried.
             for (auto& comm : communicators_) {
                 if (comm != nullptr) {
                     ncclCommDestroy(comm);
@@ -216,10 +182,7 @@ namespace cuda::nccl {
         // Without NCCL, create per-device streams so callers can use get_stream();
         // communicators_ stays nullptr and NCCL paths are guarded out.
         //
-        // The NCCL branch above releases partial state through its joined threads' first_error.
-        // This branch had no equivalent, so a cudaStreamCreate failing on device i left devices
-        // 0..i-1's streams unreferenced — the vector held the handles but nothing released them.
-        // Same shape as MeshStreams::initialize, same fix.
+        // Release partially created streams if a cudaStreamCreate fails.
         try {
             for (int i = 0; i < device_count_; ++i) {
                 int device = device_ids_[i];
@@ -333,10 +296,8 @@ namespace cuda::nccl {
             return false;
         }
 
-        // Null the aborted communicator out of the vector so destroy() never
-        // calls ncclCommDestroy on it (UB on an already-aborted comm) — the error
-        // layer already released it. Mark broken: has_nccl() goes false and
-        // subsequent collectives fail fast via NcclException.
+        // Null the aborted communicator so destroy() never calls
+        // ncclCommDestroy on it (UB) and mark the context broken.
         bool found = false;
         for (auto& c : communicators_) {
             if (c == comm) {
@@ -358,10 +319,8 @@ namespace cuda::nccl {
 #if NOVA_NCCL_ENABLED
         return static_cast<NcclContext*>(nccl_context)->has_nccl();
 #else
-        // In a no-NCCL build has_nccl() is false by construction; the only callers
-        // reach here with a wired context under NOVA_NCCL_ENABLED branches. Report
-        // healthy (false would only ever be returned by a build that cannot run
-        // NCCL anyway) — the caller's subsequent NCCL call fails fast itself.
+        // No-NCCL builds cannot run NCCL; report healthy so the caller's own
+        // NCCL call fails fast.
         return true;
 #endif
     }
@@ -371,12 +330,8 @@ namespace cuda::nccl {
             return;
         }
 #if NOVA_NCCL_ENABLED
-        // Same ordering as safe_nccl_call's async-error branch: abort the comm
-        // first (the error layer's cleanup — a still-open comm must never be
-        // state-queried or destroyed later), then flag it dead on the owning
-        // context so has_nccl() goes false and the self-healing initialize() path
-        // can re-establish NCCL. The abort must still be attempted even when the
-        // owner handle is null, so keep the fallthrough.
+        // Abort the comm first, then flag it dead on the owning context so
+        // has_nccl() goes false. The abort is attempted even with a null owner.
         ncclCommAbort(static_cast<ncclComm_t>(comm));
         if (nccl_context != nullptr) {
             static_cast<NcclContext*>(nccl_context)->mark_comm_aborted(static_cast<ncclComm_t>(comm));

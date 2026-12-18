@@ -1,64 +1,8 @@
 """Bounded models of ``cuda::memory::KVCacheAllocator`` block accounting.
 
-Source of truth (line numbers from the tree at verification time, HEAD 7aee3b5):
-
-* ``include/cuda/memory/kv_cache_allocator.h:37-53`` -- configuration, including
-  ``num_blocks`` and ``enable_prefix_caching`` (default true).
-* ``include/cuda/memory/kv_cache_allocator.h:55-85`` -- ``KVCacheStats``:
-  ``total_blocks``, ``allocated_blocks``, ``free_blocks``, plus fields with no
-  writer (documented at :61-73).
-* ``include/cuda/memory/kv_cache_allocator.h:284-298`` -- construction: every
-  block starts free, ``free_blocks = total_blocks = num_blocks``.
-* ``include/cuda/memory/kv_cache_allocator.h:303-343`` -- ``allocate``:
-  ceiling-division to blocks, ``evict`` when the free list is short, return {}
-  and count ``allocation_failures`` when still short, otherwise pop blocks and
-  update ``allocated_blocks`` / ``free_blocks`` / ``used_memory``.
-* ``include/cuda/memory/kv_cache_allocator.h:454-497`` -- current ``free()``:
-  it erases ``sequence_blocks_`` unconditionally, removes the sequence from
-  each block's ``shared_by``, decrements one reference when ``ref_count > 1``
-  and otherwise returns the block to the free list. Commit ``8704f06``
-  replaced the old merge-then-loop body; ``723c1dc`` fixed the stale
-  ``shared_by`` list.
-* ``include/cuda/memory/kv_cache_allocator.h:450-482`` -- ``evict`` frees the
-  oldest sequence's blocks and updates the counters.
-* ``include/cuda/memory/kv_cache_allocator.h:575-582`` -- ``get_stats`` computes
-  ``fragmentation_percent = 100 * free / total``.
-* ``include/cuda/memory/kv_cache_allocator.h:646-668`` -- ``fork_prefix_blocks``
-  increments ``ref_count`` for shared prefix blocks.
-* ``include/cuda/memory/kv_cache_allocator.h:670-698`` -- ``merge_prefix_blocks``
-  decrements shared ``ref_count`` and erases the sequence entry.
-* ``include/cuda/memory/kv_cache_allocator.h:770-814`` -- ``analyze_fragmentation``:
-  the number of free blocks is ``free_list_.size()``, ``largest_free_block_size``
-  is the largest consecutive run of ``!blocks_[i].in_use`` in tokens, and the
-  average is ``num_free * block_size / num_free`` (i.e. the block size when any
-  block is free).  Commit ``60b0e20`` documents the old constant-value bug.
-
-Three abstractions are modelled:
-
-1. **block-count allocator** -- two sequence ids, symbolic allocate/evict/free
-   order, counters and per-sequence held counts.  Current ``free()`` erases the
-   sequence entry unconditionally, so a second free is a miss even with prefix
-   caching off.  The pre-``8704f06`` variant that leaves the entry in place is
-   retained only as ``historical_prefix_off`` and its double-free trace is
-   labelled historical.
-2. **prefix reference counting** -- the concrete two-sequence case: the source
-   owns a shared prefix block and one private block; a fork shares the prefix.
-   Current ``free()`` erases the sequence entry, removes the holder from
-   ``shared_by``, decrements one reference and keeps the block in use until the
-   last holder releases it.  The ``correct`` variant models that body; the
-   ``code`` variant is the pre-``8704f06`` merge-before-loop ordering and its
-   trace is labelled historical.
-3. **fragmentation scan** -- ``analyze_fragmentation``'s loop over a symbolic
-   four-block layout, proving ``largest_free_block_size`` equals the longest
-   run of free blocks, plus the free-count/ratio/average fields; the pre-fix
-   constant-value implementation is reproduced as a counterexample.
-
-Not modelled: GPU allocation itself, dynamic block sizes (``allocate_with_dynamic_size``),
-prefix-cache hashing/lookup, compaction, eviction ordering, ref-counts beyond
-the two-sequence case, and concurrent access.  ``allocate(k)`` in the count
-model requires the blocks to be free; the real ``allocate`` evicts
-automatically first, so callers of this model use explicit ``evict`` steps --
-the reachable counter/sequence states are the same after the eviction loop.
+Covers block-count allocate/evict/free, prefix reference counting and fragmentation
+scan (largest free run, free count, ratio and average). Pre-fix variants are
+retained for replay. Source: kv_cache_allocator.h.
 """
 
 from __future__ import annotations
@@ -203,9 +147,7 @@ def build_count_system(
         seq = params["seq"]
         held_before = held_at(state, seq)
         new_allocated = state["allocated"] - held_before
-        # Historical pre-8704f06: the prefix-off path skipped
-        # merge_prefix_blocks() and left the sequence entry behind. Current free()
-        # erases the entry unconditionally, so clear_entry is true here too.
+        # Pre-fix variant: the prefix-off path left the sequence entry behind.
         clear_entry = variant != "historical_prefix_off"
         return successor(
             state,
@@ -493,7 +435,7 @@ def _count_checks() -> list[Check]:
         )
     )
 
-    # Historical pre-8704f06: with prefix caching disabled, free() left the entry.
+    # Pre-fix variant: free() left the sequence entry behind.
     stale_path = symbolic_path(build_count_system("historical_prefix_off"), PROOF_DEPTH)
     stale_run = concrete_path(
         build_count_system("historical_prefix_off"),
@@ -789,8 +731,7 @@ def _ref_checks() -> list[Check]:
             )
         )
 
-    # Historical pre-8704f06: the code variant frees the shared block after
-    # decrementing its refcount. Current free() is the "correct" variant.
+    # Pre-fix variant: frees the shared block after decrementing its refcount.
     ref_run = concrete_path(
         build_refcount_system("code"),
         [
@@ -914,7 +855,7 @@ def build_scan_system(variant: Literal["fixed", "old_constant"] = "fixed") -> Tr
                 state["largest_blocks"],
             )
         else:
-            # commit 60b0e20: max(largest, block_size) on every iteration.
+            # Pre-fix variant: max(largest, block_size) on every iteration.
             new_largest = int_max(state["largest_blocks"], z3.IntVal(1))
         new_num_free = state["num_free"] + z3.If(is_free, z3.IntVal(1), z3.IntVal(0))
         return successor(
@@ -1022,7 +963,7 @@ def _scan_checks() -> list[Check]:
             )
         )
 
-    # Known historical defect 60b0e20: largest_free_block_size was the block size.
+    # Pre-fix defect: largest_free_block_size was the block size.
     old_run = concrete_path(
         build_scan_system("old_constant"),
         [("scan", {}), ("scan", {}), ("scan", {}), ("scan", {})],

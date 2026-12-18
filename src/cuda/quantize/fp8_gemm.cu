@@ -10,50 +10,9 @@ namespace nova {
     namespace quantize {
 
         namespace detail {
-            /// Shared-memory tiled, prefetch-pipelined GEMM kernel.
-            ///
-            /// One block computes a BM x BN tile of C. Each k-tile of BK elements is loaded from
-            /// global memory as raw FP8 bytes, decoded once through a 256-entry per-block table,
-            /// and stored into shared memory; every output thread then accumulates its TM x TN
-            /// register tile over BK from shared memory. The old output-per-thread kernel reloaded
-            /// and decoded both operands in global-memory code for every output and every k, so
-            /// both memory traffic and the branchy FP8 decoder grew with m*n*k.
-            ///
-            /// The 8-bit format only has 256 possible values, so decode tables are built once per
-            /// block (two tables, already multiplied by scale_a and scale_b) from T::from_bits()
-            /// -- the real conversion operator in fp8_types.hpp -- rather than re-deriving bit
-            /// tricks here. That keeps every special encoding of these intentionally non-OCP
-            /// formats (infinity, NaN, signed zero, subnormals, finite 0xF8..0xFF patterns)
-            /// identical to the header's decoding. The table costs two conversions per thread
-            /// instead of two per element.
-            ///
-            /// The k-loop is pipelined one tile ahead: while the block computes the current tile,
-            /// each thread already holds the next tile's raw bytes in registers (prefetch()),
-            /// hiding the global-load latency that otherwise stalls every tile boundary. After
-            /// the compute phase, those bytes are decoded through the tables and written into the
-            /// same shared buffers, so no double-buffered shared allocation is needed. The
-            /// accumulators keep k in increasing order and use the same
-            /// `sum += (a * scale_a) * (b * scale_b)` sequence as the previous kernel, with
-            /// scale_out applied once at the end.
-            ///
-            /// Shared memory is laid out [k][m] and [k][n] (transposed relative to the output) so
-            /// each thread's TM rows / TN columns are contiguous and can be fetched with
-            /// float2/float4 loads; the row strides are padded to keep those loads aligned and
-            /// avoid bank conflicts between the two rows of a warp. A_TRANSPOSED reads A as a
-            /// (k x m) row-major operand, B_TRANSPOSED reads B as an (n x k) row-major operand;
-            /// both are needed by the backward pass, which computes grad_a = G * B^T and
-            /// grad_b = A^T * G.
-            ///
-            /// Partial tiles are handled by zero-filling out-of-range shared-memory entries and
-            /// only writing in-range outputs. There is no early return before __syncthreads():
-            /// every thread in the block reaches every barrier, so a tail tile cannot deadlock
-            /// the way the old unlaunched tiled kernel would have.
-            ///
-            /// Address arithmetic for global buffers is done in size_t. m * k (or k * n, or m * n)
-            /// can exceed INT_MAX while each dimension is still legal; multiplying in int wraps
-            /// and reads or writes outside the caller's buffers. k0 advances by tile_k and the
-            /// kernel loop never computes k0 + BK at the end of the range, so k near INT_MAX does
-            /// not overflow the k index either.
+            /// Shared-memory tiled, prefetch-pipelined FP8 GEMM kernel.
+            /// Decodes operands through per-block 256-entry tables, uses size_t address arithmetic,
+            /// and supports transposed A/B for backward gradients.
             template <int BM, int BN, int BK, int THREADS_M, int THREADS_N, typename T, bool A_TRANSPOSED = false, bool B_TRANSPOSED = false>
             __global__ void fp8_gemm_tiled_kernel(
                 const T* __restrict__ a, const T* __restrict__ b, float* __restrict__ c, int m, int k, int n, float scale_a, float scale_b, float scale_out) {
@@ -298,10 +257,7 @@ namespace nova {
 
         namespace {
 
-            /// Both launch dimensions come from m and n, so a non-positive one asks for a zero-sized
-            /// grid, which CUDA rejects with "invalid configuration argument" at the launch line.
-            /// forward() reported that with a fprintf and returned normally, so the caller saw no
-            /// error; a negative dimension reaches dim3's unsigned constructor instead.
+            /// Reject non-positive dimensions, which would give an invalid grid.
             void require_positive_dims(int m, int k, int n, const char* fn) {
                 if (m <= 0 || k <= 0 || n <= 0) {
                     throw ::std::invalid_argument(::std::string(fn) + ": m, k and n must be positive, got m=" + ::std::to_string(m) + " k=" + ::std::to_string(k)
@@ -326,23 +282,8 @@ namespace nova {
         void FP8GEMM::backward(
             const FP8E4M3* grad_output, const FP8E4M3* a, const FP8E4M3* b, float* grad_a, float* grad_b, int m, int k, int n, Config config, cudaStream_t stream) {
             require_positive_dims(m, k, n, "FP8GEMM::backward");
-            // For C = A(m x k) * B(k x n) and upstream gradient G(m x n):
-            //   grad_a = G * B^T   -> (m x k)
-            //   grad_b = A^T * G   -> (k x n)
-            //
-            // grad_a is a plain product of G with B^T, which is what the old code computed.
-            // grad_b is NOT: it needs A transposed on the left, and the previous implementation
-            // passed (grad_output, a, grad_b, n, m, k), which computes G^T * A rather than A^T * G.
-            // Measured with A = B = [[1,2],[3,4]] and G = ones: grad_b came back [[4,6],[4,6]]
-            // where [[4,4],[6,6]] is correct -- transposed. There was no test for backward().
-            //
-            // scale_out also went unset in both calls, leaving the default 1.0 and dropping the
-            // caller's output scaling.
-            // grad_a = G(m x n) * B^T(n x k). The kernel computes a(row x p) * b(p x col) with b
-            // indexed row-major as b[p * n + col]; feeding it B^T means reading b as
-            // host_b[col * k + p], i.e. b_transposed with its own leading dimension. Passing b
-            // unmodified computes G * B, not G * B^T -- which is what the original code did, and
-            // it is only indistinguishable from correct when B happens to be symmetric.
+            // grad_a = G * B^T [m x k] and grad_b = A^T * G [k x n]; the transposed flags make
+            // the kernel read the operands in transposed layout, and scale_out is applied.
             FP8GEMM::Config grad_a_config;
             grad_a_config.scale_a = config.scale_out;
             grad_a_config.scale_b = config.scale_b;
@@ -358,15 +299,9 @@ namespace nova {
         }
 
         void FP8E5M2GEMM::forward(const FP8E5M2* a, const FP8E5M2* b, float* output, int m, int k, int n, Config config, cudaStream_t stream) {
-            // Same geometry as FP8GEMM::forward above, and it was the entry left out when that one
-            // gained the check: a non-positive m or n asks for a zero-sized grid, and the error was
-            // reported only with a fprintf.
             require_positive_dims(m, k, n, "FP8E5M2GEMM::forward");
 
-            // Instantiate with the caller's own format. Reinterpreting E5M2 as E4M3, as
-            // this did, decodes every value through the wrong exponent/mantissa split: a
-            // 1x1 product of 2 and 3 returned 5.0 instead of 6.0 because 3.0's E5M2 bit
-            // pattern is not 3.0 in E4M3.
+            // Instantiate with the caller's own format.
             detail::launch_fp8_gemm<FP8E5M2, false, false>(a, b, output, m, k, n, config.scale_a, config.scale_b, config.scale_out, stream);
 
             CUDA_CHECK(cudaGetLastError());

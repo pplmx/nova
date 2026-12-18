@@ -2,14 +2,7 @@
  * @file krylov_zero_rhs_test.cpp
  * @brief Contracts for the degenerate right-hand side b = 0
  *
- * All three solvers short-circuit when ||b|| is below epsilon: they report
- * converged with zero iterations, which is correct — the system A x = 0 has the
- * exact solution x = 0. But the early return did not write that solution, so the
- * caller's x array kept whatever it held before the call.
- *
- * The contract pinned here is that a reported solution is actually written: a
- * converged result must leave x holding the answer, because callers use the
- * result flag as permission to read x.
+ * A converged result must leave x holding the solution, which is x = 0 for A x = 0.
  */
 
 #include <cuda/sparse/krylov.hpp>
@@ -96,18 +89,7 @@ namespace nova::sparse::test {
         EXPECT_DOUBLE_EQ(x[1], 0.0);
     }
 
-    // GMRESGPU divides by its restart length to bound the outer loop:
-    //
-    //     for (int outer = 0; outer < this->config_.max_iterations / restart_; ++outer)
-    //
-    // restart_ comes straight from the constructor and nothing validates it. A restart of 0 is an
-    // integer division by zero -- SIGFPE, the process dies inside solve() with no result to inspect.
-    // The plain GMRES above guards exactly this:
-    //
-    //     const int m = restart_;
-    //     if (m <= 0) { result.error_code = SolverError::INVALID_MATRIX; return result; }
-    //
-    // so the two solvers disagree about whether a nonsensical restart is a caller error or a crash.
+    // GMRESGPU must reject a non-positive restart length before dividing by it.
     TEST(KrylovZeroRhsTest, GmresGpuRefusesAZeroRestartInsteadOfDividingByIt) {
         auto A = diagonal_matrix();
         std::vector<double> b = {1.0, 1.0};
@@ -118,8 +100,7 @@ namespace nova::sparse::test {
 
         EXPECT_EQ(result.error_code, SolverError::INVALID_MATRIX) << "a zero restart must be reported, not divided by";
 
-        // A negative restart is the same class of input: it makes the outer bound negative, so the
-        // loop never runs and solve() returns MAX_ITERATIONS as if the budget had been exhausted.
+        // A negative restart must also be rejected rather than report MAX_ITERATIONS.
         GMRESGPU<double> negative(SolverConfig<double> {}, -1);
         const auto negative_result = negative.solve(A, b.data(), x.data());
         EXPECT_EQ(negative_result.error_code, SolverError::INVALID_MATRIX);

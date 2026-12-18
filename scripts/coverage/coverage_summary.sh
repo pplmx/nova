@@ -15,12 +15,8 @@ if [ ! -f "$COVERAGE_DIR/lcov/total.info" ]; then
     exit 1
 fi
 
-# Extract overall coverage.
-#
-# lcov writes "lines......: 85.0% (85 of 100 lines)", so field 2 already ends
-# in a percent sign. Strip it here and let the printf below add the one this
-# output wants, otherwise the report reads "85.0%%" and the value no longer
-# compares as a plain number.
+# Extract overall coverage. lcov's field already ends in '%'; strip it so the
+# printf adds the one percent sign.
 percent_field() {
     local value
     value=$(grep "$1" "$COVERAGE_DIR/lcov/total.info" 2>/dev/null | tail -1 | awk '{print $2}')
@@ -64,19 +60,9 @@ done
 echo ""
 echo "========================================"
 
-# Check minimum coverage threshold.
-#
-# Compares with awk rather than bc: bc is not installed on ubuntu-latest, so
-# the old `| bc -l` piped into a `|| echo 0` fallback, silently reported 0 and
-# failed the job on any non-empty report regardless of the actual number.
-#
-# The threshold is read from the build's CMake cache first. -DNOVA_COVERAGE_MIN=90
-# sets a CMake CACHE variable; it was never exported to this process, so the
-# shell fallback of 80 always applied and the documented option had no effect:
-# measured with 85% coverage and -DNOVA_COVERAGE_MIN=90, the report said
-# "Coverage (85.0%) meets minimum (80%)". Reading the cache makes the value the
-# build was configured with the value that is enforced. An explicit environment
-# variable still wins, for a one-off run.
+# Check minimum coverage threshold with awk (bc is not installed on CI).
+# The threshold comes from the environment, else the build's CMake cache,
+# else 80.
 MIN_COVERAGE="${NOVA_COVERAGE_MIN:-}"
 if [ -z "$MIN_COVERAGE" ]; then
     MIN_COVERAGE=$(sed -n 's/^NOVA_COVERAGE_MIN:[A-Z]*=\(.*\)$/\1/p' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null | head -1)

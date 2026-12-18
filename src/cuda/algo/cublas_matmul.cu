@@ -5,22 +5,9 @@
 
 namespace cuda::algo {
 
-    // Matrix multiplication C = A * B using cuBLAS.
-    // Matrix dimensions: A(mxk), B(kxn), C(mxn), all ROW-MAJOR.
-    //
-    // cuBLAS is column-major only. Reading row-major A as if it were column-major
-    // means you are really holding A^T, so C = A*B has to be expressed as
-    //
-    //     C^T = B^T * A^T
-    //
-    // which is one cuBLAS call with the two operands SWAPPED and the result
-    // dimensions swapped: (n, m, k) with lda = n, ldb = k, ldc = m.
-    //
-    // The previous version passed the operands in order with lda = k, ldb = n,
-    // ldc = n. For m=2,n=4,k=3 that produced {4,5,0,0,4,5,0,0} where the correct
-    // rowwise product is {0,6,0,6,0,15,0,15}; and whenever m > n it passed
-    // ldc = n < m, which cuBLAS rejects outright with "parameter number 10 had an
-    // illegal value".
+    // C = A * B for row-major A(mxk), B(kxn), C(mxn). cuBLAS is column-major, so
+    // row-major A reads as A^T and C^T = B^T * A^T is one call with swapped operands,
+    // dimensions (n, m, k), lda = n, ldb = k, ldc = m.
     void matrixMultiply(const memory::Buffer<float>& a, const memory::Buffer<float>& b, memory::Buffer<float>& c, int m, int n, int k) {
         if (m <= 0 || n <= 0 || k <= 0) {
             return;
@@ -47,8 +34,7 @@ namespace cuda::algo {
                                  /*ldc=*/n));
     }
 
-    // Double-precision matrix multiplication - same logic as float version above
-    // Uses cublasDgemm for double precision arithmetic
+    // Double-precision overload using cublasDgemm.
     void matrixMultiply(const memory::Buffer<double>& a, const memory::Buffer<double>& b, memory::Buffer<double>& c, int m, int n, int k) {
         if (m <= 0 || n <= 0 || k <= 0) {
             return;

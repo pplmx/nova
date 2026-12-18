@@ -18,12 +18,7 @@ TEST_F(ErrorHandlingIntegrationTest, TimeoutRetryDegradeChain) {
     auto& degrade_mgr = degradation_manager::instance();
     degrade_mgr.reset();  // process-wide singleton: do not inherit another case's scores
 
-    // The chain this case is named for is timeout -> retry -> degrade, so the degrade step has
-    // to actually happen. It never did: without a recorded quality score, should_degrade()
-    // returns false, so trigger_degradation() was never reached and the callback never fired.
-    // The old assertion was `EXPECT_TRUE(degraded || !degraded)` -- true either way -- so the
-    // missing step was invisible. Record a score below the threshold to arm it, which is what
-    // a real caller does before asking whether to degrade.
+    // Record a failing score so should_degrade() triggers degradation and the callback fires.
     degrade_mgr.record_quality("matmul", 0.1);
 
     bool degraded = false;
@@ -108,10 +103,7 @@ TEST_F(ErrorHandlingIntegrationTest, TimeoutGuardWithRetry) {
         return true;
     });
 
-    // The adapter below is the point of the case and none of it was checked: the operation
-    // is registered, the guard's clock is wired to the retry loop, and the call is
-    // unregistered on the way out. A suite where attempts stayed at zero, or where the
-    // operation was never tracked, passed just the same.
+    // Exercise the adapter: operation registration, retry clock wiring, and unregistration.
     EXPECT_TRUE(succeeded) << "the operation should complete inside its 100 ms budget";
     EXPECT_GE(attempts, 1) << "the retry executor must run the body at least once";
     EXPECT_LE(attempts, 3) << "max_attempts is 3, so a successful first try is fine but "

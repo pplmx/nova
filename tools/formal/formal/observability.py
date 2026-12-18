@@ -1,23 +1,8 @@
 """Bounded models of bandwidth and kernel-statistics accounting.
 
-Source of truth (line numbers from the tree at verification time, HEAD 70a26bb):
-
-* ``include/cuda/observability/bandwidth_tracker.h:11-61`` -- BandwidthResult,
-  cumulative byte/time counters, DeviceMemoryBandwidth hardware fields.
-* ``src/observability/bandwidth_tracker.cpp:52-146`` -- measure_transfer
-  bandwidth formula, zero-elapsed behaviour and counter accumulation.
-* ``src/observability/bandwidth_tracker.cpp:153-199`` -- peak bandwidth
-  ``clock_ghz * bus_bytes * 2`` and directional fractions.
-* ``include/cuda/observability/kernel_stats.h:11-115`` -- KernelStats fields
-  and sentinel note.
-* ``src/observability/kernel_stats.cpp:11-82`` -- record_kernel/record_launch
-  min/max/avg accounting, launch-only and unknown-name sentinel handling;
-  accounting.
-
-The kernel-statistics model is a state machine over invocations, total, min,
-max and average; the two bandwidth rows are arithmetic/formula constraints.
-Definitional sentinel/DDR rows and literal history were removed by the AUDIT_3
-remediation. No CUDA events, transfers or occupancy API calls are executed.
+Covers transfer bandwidth, peak bandwidth, directional fractions and kernel-stat
+min/max/avg accounting. No CUDA events, transfers or occupancy calls are executed.
+Source: bandwidth_tracker.cpp, kernel_stats.cpp.
 """
 
 from __future__ import annotations

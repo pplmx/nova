@@ -12,7 +12,7 @@
 #include <cstdlib>
 #include <vector>
 
-// Provided by the linker for each --wrap=cudaMalloc that a library links against.
+// Linker-provided __real symbols for wrapped CUDA entry points.
 extern "C" cudaError_t __real_cudaMalloc(void** ptr, size_t size);
 extern "C" cudaError_t __real_cudaEventCreate(cudaEvent_t* event);
 extern "C" cudaError_t __real_cudaEventDestroy(cudaEvent_t event);
@@ -31,33 +31,20 @@ extern "C" cudaError_t __real_cudaSetDevice(int device);
 extern "C" cudaError_t __real_cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* num_blocks, const void* func, int block_size, size_t dynamic_smem);
 extern "C" cudaError_t __real_cudaGetDeviceCount(int* count);
 extern "C" cudaError_t __real_cudaGetDevice(int* device);
-// Weak because only property_fixes passes --wrap=cudaGraphDestroy; nova-tests links this same
-// translation unit without that flag and must not need a __real definition it cannot get.
+// Weak: only property_fixes wraps cudaGraphDestroy, so nova-tests must link without a definition.
 extern "C" cudaError_t __real_cudaGraphDestroy(cudaGraph_t graph) __attribute__((weak));
-// cuda_runtime_api.h maps the public cudaGetDeviceProperties name onto the versioned
-// cudaGetDeviceProperties_v2 symbol, so the wrapper and the link option both name _v2. Only
-// property_fixes passes that flag, so the reference is weak like the ones around it.
+// cuda_runtime_api.h maps cudaGetDeviceProperties to cudaGetDeviceProperties_v2; only
+// property_fixes wraps it, so the reference is weak.
 extern "C" cudaError_t __real_cudaGetDeviceProperties_v2(cudaDeviceProp* prop, int device) __attribute__((weak));
-// Same reason: --wrap=memcpy is in property_fixes' link options only. The wrapper is inert unless
-// the linker routes memcpy through it, and nova-tests never calls __wrap_memcpy.
+// Only property_fixes wraps memcpy; the reference is weak for binaries that do not.
 extern "C" void* __real_memcpy(void* dst, const void* src, size_t size) __attribute__((weak));
-// cudaStreamCreateWithPriority is wrapped by property_fixes only. The plain cudaStreamCreate arm is
-// in both binaries, but PriorityStreamPool::acquire() creates through the priority variant, and
-// that seam is only needed by the property that fails it. nova-tests links this translation unit
-// without the flag, so the reference is weak for the same reason as the two above.
+// Only property_fixes wraps cudaStreamCreateWithPriority, which PriorityStreamPool uses.
 extern "C" cudaError_t __real_cudaStreamCreateWithPriority(cudaStream_t* stream, unsigned int flags, int priority) __attribute__((weak));
-// cuBLAS handles are created and destroyed through their own API rather than cudaMalloc, so a
-// cache that drops them is invisible to ASan and LSan until exit. cublas_v2.h maps the public
-// cublasCreate/cublasDestroy names onto the versioned cublasCreate_v2/cublasDestroy_v2 symbols
-// that callers actually reference, so the link options wrap those. They are in property_fixes'
-// options only, so the __real references are weak for the same reason as the two above: nova-tests
-// links this translation unit too.
+// cublas_v2.h maps cublasCreate/cublasDestroy to the _v2 symbols; only property_fixes wraps
+// them, so the references are weak.
 extern "C" cublasStatus_t __real_cublasCreate_v2(cublasHandle_t* handle) __attribute__((weak));
 extern "C" cublasStatus_t __real_cublasDestroy_v2(cublasHandle_t handle) __attribute__((weak));
-// cuSPARSE's SpMV is wrapped by property_fixes only: the property that requires a beta == 0 SpMV
-// to zero its output before cuSPARSE reads it copies y back on entry. nova-tests links this same
-// translation unit without that flag, so the reference is weak for the same reason as the three
-// above.
+// Only property_fixes wraps cusparseSpMV (to probe y before a beta == 0 call); weak reference.
 extern "C" cusparseStatus_t __real_cusparseSpMV(cusparseHandle_t handle,
                                                 cusparseOperation_t op_a,
                                                 const void* alpha,
@@ -68,11 +55,8 @@ extern "C" cusparseStatus_t __real_cusparseSpMV(cusparseHandle_t handle,
                                                 cudaDataType compute_type,
                                                 cusparseSpMVAlg_t alg,
                                                 void* external_buffer) __attribute__((weak));
-// The NCCL group seam is in property_fixes' link options only: nova-tests links this translation
-// unit without --wrap for these symbols, so the __real references are weak for the same reason as
-// the three above. The seam observes the order ncclGroupStart/ncclGroupEnd/collective calls happen
-// in; a collective after the group closed still succeeds and still yields the right values, so
-// nothing else can report that order.
+// NCCL group seam is wrapped only by property_fixes; weak references keep nova-tests linking.
+// Ordering is observable only by depth: a collective after group end still succeeds.
 #if NOVA_NCCL_ENABLED
 extern "C" ncclResult_t __real_ncclGroupStart() __attribute__((weak));
 extern "C" ncclResult_t __real_ncclGroupEnd() __attribute__((weak));
@@ -86,56 +70,40 @@ namespace {
     thread_local int g_fail_from = -1;
     thread_local int g_attempts = 0;
 
-    /// The same arm, for cudaEventCreate. Kept separate from the allocation counter so that failing
-    /// an event does not depend on -- or disturb -- the sequence of cudaMalloc calls.
+    /// Event failure arm, separate from allocations so each fails independently.
     thread_local int g_event_fail_from = -1;
     thread_local int g_event_attempts = 0;
 
-    /// Events created minus destroyed, per thread. Only counts what went through the wrapper, which
-    /// is every call in the test binary.
+    /// Events created minus destroyed, per thread.
     thread_local int g_live_events = 0;
 
-    /// The same three counters for streams. Separate from the event arm for the same reason the event
-    /// arm is separate from the allocation one: a case that wants "the second stream fails" should not
-    /// depend on how many events or allocations happen in between.
+    /// Stream counters and failure arm, separate from events and allocations.
     thread_local int g_stream_fail_from = -1;
     thread_local int g_stream_attempts = 0;
     thread_local int g_live_streams = 0;
 
-    /// cudaStreamCreateWithPriority, the entry point PriorityStreamPool::acquire() creates through.
-    /// Kept separate from the plain stream arm for the same reason that one is separate from the
-    /// event arm: a case must be able to fail exactly one entry point.
+    /// cudaStreamCreateWithPriority arm, separate from plain stream creation.
     thread_local int g_priority_stream_fail_from = -1;
     thread_local int g_priority_stream_attempts = 0;
 
-    /// Stream-ordered allocations. Counted separately from the plain allocations because they are a
-    /// different API with a different failure surface (no cudaErrorMemoryAllocation handling, the
-    /// free is asynchronous and takes the stream).
+    /// Stream-ordered allocations: different API and failure surface, counted separately.
     thread_local int g_async_fail_from = -1;
     thread_local int g_async_attempts = 0;
     thread_local int g_live_async = 0;
 
-    /// cudaFree. A destructor is implicitly noexcept, so a free that fails inside one runs into
-    /// std::terminate unless the destructor ignores the return. That behaviour used to be tested by
-    /// calling cudaDeviceReset(), which destroys the whole process context -- see
-    /// MemoryPoolMetricsTest.DestructorDoesNotThrowWhenTheContextIsGone for what that cost.
+    /// cudaFree: destructors are noexcept, so a failing free must be ignored rather than terminate.
     thread_local int g_free_fail_from = -1;
     thread_local int g_free_attempts = 0;
 
-    /// cudaMemsetAsync. This is the failure point for code that allocates scratch, fills it, and
-    /// releases it later: the fill is between the two, so failing it exercises the unwind without
-    /// needing a broken stream or a bad pointer.
+    /// cudaMemsetAsync failure point for unwinding after scratch is allocated and filled.
     thread_local int g_memset_fail_from = -1;
     thread_local int g_memset_attempts = 0;
 
-    /// cudaMemcpyAsync. The failure point for code that copies into or out of scratch it has not
-    /// released yet, where there is no memset to fail instead.
+    /// cudaMemcpyAsync failure point for unwinding copies of scratch.
     thread_local int g_memcpy_fail_from = -1;
     thread_local int g_memcpy_attempts = 0;
 
-    /// cudaMemcpyAsync attempts and expected-stream observations, per thread. A property observes
-    /// the copies the code under test issues on its own thread; a copy from a library-owned
-    /// background thread is a different call and must not decide it.
+    /// cudaMemcpyAsync attempts and expected-stream observations, per thread.
     thread_local int g_async_memcpy_attempts = 0;
     thread_local int g_async_memcpy_stream_mismatches = 0;
     thread_local cudaStream_t g_expected_async_memcpy_stream = nullptr;
@@ -144,17 +112,11 @@ namespace {
     /// Allocations from the wrapper that have not been released.
     thread_local int g_live_allocations = 0;
 
-    /// cudaGetDeviceProperties, counted per thread. The call the property forbids happens inside
-    /// the snapshot on the caller's thread; a query from a sampling thread is a different call and
-    /// must not decide that property, so this counter stays out of the process-global block below.
+    /// cudaGetDeviceProperties calls, per thread; sampling-thread queries must not decide the property.
     thread_local int g_device_properties_attempts = 0;
 
-    /// The arms below are process-global rather than thread_local: the guarded call can run on a
-    /// thread the library owns. DeviceHealthMonitor samples devices from its own thread in
-    /// memory_error_handler.cpp, and an arm set on the test thread would never be seen there. The
-    /// property suite runs one property at a time and every property disarms through RAII, so the
-    /// wider scope does not leak between cases; each counter/failure switch still covers exactly
-    /// one entry point.
+    /// Process-global arms for calls that can run on library-owned threads (e.g.
+    /// DeviceHealthMonitor); properties disarm via RAII and each arm covers one entry point.
     std::atomic<int> g_synchronize_fail_from {-1};
     std::atomic<int> g_synchronize_attempts {0};
     std::atomic<int> g_event_destroy_fail_from {-1};
@@ -178,22 +140,18 @@ namespace {
     std::atomic<int> g_cublas_create_attempts {0};
     std::atomic<int> g_cublas_destroy_attempts {0};
 
-    /// Fresh device allocations made while this is set are filled with 0xFF, so a buffer a caller
-    /// hands to a library without writing it cannot be mistaken for one that was zeroed.
+    /// Poison device allocations with 0xFF while set so unwritten memory is detectable.
     thread_local bool g_poison_allocations = false;
 
-    /// The cusparseSpMV output probe. Per thread like the allocation arms: SpMV runs on the caller's
-    /// thread, and calls from a library-owned thread are different calls.
+    /// cusparseSpMV output probe, per thread.
     thread_local bool g_spmv_output_check_armed = false;
     thread_local int g_spmv_output_checks = 0;
     thread_local int g_spmv_output_violations = 0;
     thread_local int64_t g_spmv_output_elements = 0;
 
 #if NOVA_NCCL_ENABLED
-    /// NCCL's group depth is per thread (the same state ncclGroupStart/End maintain per thread
-    /// inside NCCL), and each rank of the multi-device probe is a thread of its own, so this arm is
-    /// thread_local. The outside-group count below is process-global because the probe reads one
-    /// sum after every rank has joined.
+    /// NCCL group depth is per thread (one per rank); the outside-group count is process-global
+    /// because the probe reads one sum after ranks join.
     thread_local int g_nccl_group_depth = 0;
     std::atomic<int> g_nccl_collectives_outside_group {0};
 #endif
@@ -214,8 +172,7 @@ namespace {
         }
     }
 
-    /// True when the call's beta makes it an overwrite: cuSPARSE promises not to read the incoming
-    /// y when beta is zero, whatever its fast path does internally.
+    /// True when beta == 0 promises cuSPARSE will overwrite (not read) y.
     bool spmv_beta_is_zero(cudaDataType compute_type, const void* beta) {
         if (beta == nullptr) {
             return false;
@@ -230,9 +187,8 @@ namespace {
         }
     }
 
-    /// Reads y back before the forward and counts it as a violation when any incoming element is
-    /// nonzero. Failure to inspect also counts as a violation: the check could not establish the
-    /// invariant, so the property must fail rather than pass on an unobserved call.
+    /// Reads y before forwarding and counts nonzero elements; failure to inspect also counts
+    /// as a violation because the invariant could not be established.
     void observe_spmv_output(cudaDataType compute_type, const void* beta, cusparseDnVecDescr_t vec_y) {
         if (!spmv_beta_is_zero(compute_type, beta)) {
             return;
@@ -241,8 +197,7 @@ namespace {
         void* values = nullptr;
         cudaDataType value_type = CUDA_R_32F;
         if (cusparseDnVecGet(vec_y, &elements, &values, &value_type) != CUSPARSE_STATUS_SUCCESS) {
-            // Not counted as observed: the property requires at least one observation, so a probe
-            // that cannot reach the descriptor fails the property instead of passing it.
+            // Not counted as observed: the property requires at least one observation.
             return;
         }
         ++g_spmv_output_checks;
@@ -287,9 +242,7 @@ extern "C" cudaError_t __wrap_cudaMalloc(void** ptr, size_t size) {
     if (status == cudaSuccess) {
         ++g_live_allocations;
         if (g_poison_allocations && ptr != nullptr && *ptr != nullptr && size > 0) {
-            // The fill is an observation aid, not a new failure mode: a failed fill leaves the
-            // allocation usable and the property that relies on the poison checks the bytes it
-            // actually got before it asserts anything.
+            // The fill is an observation aid; a failed fill leaves the allocation usable.
             if (__real_cudaMemset(*ptr, 0xFF, size) != cudaSuccess) {
                 (void)cudaGetLastError();
             }
@@ -301,7 +254,7 @@ extern "C" cudaError_t __wrap_cudaMalloc(void** ptr, size_t size) {
 extern "C" cudaError_t __wrap_cudaFree(void* ptr) {
     const int attempt = g_free_attempts++;
     if (g_free_fail_from >= 0 && attempt >= g_free_fail_from) {
-        // Report the error a torn-down context produces, without touching the context.
+        // Report the error a torn-down context produces without touching the context.
         return cudaErrorInvalidValue;
     }
     const cudaError_t status = __real_cudaFree(ptr);
@@ -312,9 +265,7 @@ extern "C" cudaError_t __wrap_cudaFree(void* ptr) {
 }
 
 extern "C" cudaError_t __wrap_cudaEventCreate(cudaEvent_t* event) {
-    // Event failures have their own arm rather than sharing the allocation counter: a case that
-    // wants "the second cudaMalloc fails" must not also depend on how many events some unrelated
-    // call in between happens to create. See fail_event_after().
+    // Event failures use their own arm, independent of cudaMalloc call order.
     const int attempt = g_event_attempts++;
     if (g_event_fail_from >= 0 && attempt >= g_event_fail_from) {
         if (event != nullptr) {
@@ -333,8 +284,7 @@ extern "C" cudaError_t __wrap_cudaEventDestroy(cudaEvent_t event) {
     const int attempt = g_event_destroy_attempts.fetch_add(1, std::memory_order_relaxed);
     const int fail_from = g_event_destroy_fail_from.load(std::memory_order_relaxed);
     if (fail_from >= 0 && attempt >= fail_from) {
-        // Report the failure without touching the driver: the event is still alive, which is what
-        // lets live_event_count() show a caller that discarded a failed destroy.
+        // Leave the event alive so live_event_count() can show a discarded failed destroy.
         return cudaErrorInvalidResourceHandle;
     }
     const cudaError_t status = __real_cudaEventDestroy(event);
@@ -370,9 +320,7 @@ extern "C" cudaError_t __wrap_cudaStreamDestroy(cudaStream_t stream) {
 extern "C" cudaError_t __wrap_cudaStreamCreateWithPriority(cudaStream_t* stream, unsigned int flags, int priority) {
     const int attempt = g_priority_stream_attempts++;
     if (g_priority_stream_fail_from >= 0 && attempt >= g_priority_stream_fail_from) {
-        // Leave the handle null, as a refused creation may. The pre-fix acquire() returned that
-        // handle without looking at the status; the property distinguishes "came back empty" from
-        // "creation succeeded", not from whatever the variable held before the call.
+        // Leave the handle null on refused creation; success writes a non-null handle.
         if (stream != nullptr) {
             *stream = nullptr;
         }
@@ -437,9 +385,7 @@ extern "C" cudaError_t __wrap_cudaMemGetInfo(size_t* free_mem, size_t* total_mem
     const int attempt = g_mem_get_info_attempts.fetch_add(1, std::memory_order_relaxed);
     const int fail_from = g_mem_get_info_fail_from.load(std::memory_order_relaxed);
     if (fail_from >= 0 && attempt >= fail_from) {
-        // A failing query is not required to leave its outputs untouched. Writing a recognisable
-        // pair models that and makes the status check observable: a caller that ignores the return
-        // value reports these as a measurement.
+        // Write recognizable values so a caller ignoring the status reports them as a measurement.
         if (free_mem != nullptr) {
             *free_mem = cuda_test::injected_free_bytes;
         }
@@ -473,9 +419,8 @@ extern "C" cudaError_t __wrap_cudaSetDevice(int device) {
     const int attempt = g_set_device_attempts.fetch_add(1, std::memory_order_relaxed);
     const int fail_from = g_set_device_fail_from.load(std::memory_order_relaxed);
     if (fail_from >= 0 && attempt >= fail_from) {
-        // No device change happens; the caller must notice the status. The real call would also
-        // set the thread's error state, which is deliberately not emulated: the guarded call
-        // sites check the return value, and a sticky error would poison later properties.
+        // No device change; caller must notice status. Do not set a sticky error: guarded sites
+        // check the return value, and a sticky error would poison later properties.
         return cudaErrorInvalidDevice;
     }
     return __real_cudaSetDevice(device);
@@ -485,7 +430,7 @@ extern "C" cudaError_t __wrap_cudaOccupancyMaxActiveBlocksPerMultiprocessor(int*
     const int attempt = g_occupancy_active_blocks_attempts.fetch_add(1, std::memory_order_relaxed);
     const int fail_from = g_occupancy_active_blocks_fail_from.load(std::memory_order_relaxed);
     if (fail_from >= 0 && attempt >= fail_from) {
-        // *num_blocks is intentionally not written: the defect below reads it anyway.
+        // *num_blocks intentionally left untouched.
         return cudaErrorInvalidValue;
     }
     return __real_cudaOccupancyMaxActiveBlocksPerMultiprocessor(num_blocks, func, block_size, dynamic_smem);
@@ -495,10 +440,8 @@ extern "C" cudaError_t __wrap_cudaGetDeviceCount(int* count) {
     const int attempt = g_get_device_count_attempts.fetch_add(1, std::memory_order_relaxed);
     const int fail_from = g_get_device_count_fail_from.load(std::memory_order_relaxed);
     if (fail_from >= 0 && attempt >= fail_from) {
-        // Write 0 rather than leaving the output untouched: 0 is a device count a failing query
-        // may produce, and the pre-fix get_local_device_id() took local_rank_ % device_count, so
-        // this is what makes the SIGFPE deterministic instead of dependent on uninitialised
-        // stack contents. The wrapper does not touch the sticky error, like the arms above.
+        // Write 0: a value a failing query may leave, and it makes the old
+        // local_rank_ % device_count SIGFPE deterministic. Do not touch the sticky error.
         if (count != nullptr) {
             *count = 0;
         }
@@ -511,9 +454,7 @@ extern "C" cudaError_t __wrap_cudaGetDevice(int* device) {
     const int attempt = g_get_device_attempts.fetch_add(1, std::memory_order_relaxed);
     const int fail_from = g_get_device_fail_from.load(std::memory_order_relaxed);
     if (fail_from >= 0 && attempt >= fail_from) {
-        // A failing query is not required to leave its output untouched. Writing a valid device
-        // id is what makes the pre-fix caller -- which passed the value to cudaSetDevice without
-        // checking the query -- switch devices deterministically; see fail_get_device_after().
+        // Write a valid device id so an unchecked caller's cudaSetDevice switches deterministically.
         if (device != nullptr) {
             *device = cuda_test::injected_device_id;
         }
@@ -560,8 +501,7 @@ extern "C" cublasStatus_t __wrap_cublasDestroy_v2(cublasHandle_t handle) {
 
 extern "C" void* __wrap_memcpy(void* dst, const void* src, size_t size) {
     if (size == 0 && (dst == nullptr || src == nullptr)) {
-        // The libc call would be undefined behaviour on the null argument even though it copies
-        // nothing, so count the attempt and answer without it. memcpy returns dst.
+        // Count and answer without calling libc: null memcpy with zero count is still UB.
         g_null_memcpy_attempts.fetch_add(1, std::memory_order_relaxed);
         return dst;
     }
@@ -569,10 +509,8 @@ extern "C" void* __wrap_memcpy(void* dst, const void* src, size_t size) {
 }
 
 #if NOVA_NCCL_ENABLED
-// NCCL group-depth seam. NcclGroupHandle::execute_internal() has to issue its queued collectives
-// between ncclGroupStart() and ncclGroupEnd(); the pre-fix order called ncclGroupEnd() first, which
-// closed an empty group and issued every collective unbatched. Both orders return success and
-// compute the same values, so the depth at the collective call is the only observable difference.
+// NcclGroupHandle must issue collectives between ncclGroupStart/End; both orders return success
+// with the same values, so the depth at the collective call is the only observable difference.
 extern "C" ncclResult_t __wrap_ncclGroupStart() {
     ++g_nccl_group_depth;
     return __real_ncclGroupStart();
@@ -737,11 +675,7 @@ namespace cuda_test {
 
 }  // namespace cuda_test
 
-// ---------------------------------------------------------------------------------------------
-// Host allocation injection. Replacing operator new is standard C++ and affects every allocation in
-// the binary, so the replacement forwards to malloc unless a case has armed it; the suite allocates
-// through it constantly and passes.
-// ---------------------------------------------------------------------------------------------
+// Host allocation injection: operator new forwards to malloc unless a case has armed it.
 
 namespace {
 
@@ -753,16 +687,8 @@ namespace {
 
 namespace {
 
-    /// Every replaced form of operator new must reach the same allocator, because ASan classifies
-    /// an allocation by the function that produced it and reports
-    ///
-    ///     alloc-dealloc-mismatch (operator new vs free)
-    ///
-    /// when the matching delete belongs to a different family. Replacing only
-    /// operator new(std::size_t) left the nothrow form -- which std::get_temporary_buffer uses, and
-    /// googletest calls that per test suite -- going to the runtime's own allocator while the delete
-    /// for it resolved to the replacement below, which frees with std::free. The result aborted 2639
-    /// of 2672 cases under `make sanitize`, all of them with no nova frame in the stack.
+    /// Every replaced operator new form must reach the same allocator, matching its delete
+    /// family; otherwise ASan reports alloc-dealloc-mismatch (operator new vs free).
     void* host_allocate(std::size_t size, bool count_attempt) noexcept {
         if (count_attempt) {
             const int attempt = g_host_attempts++;
@@ -797,11 +723,8 @@ void* operator new[](std::size_t size) {
     return ::operator new(size);
 }
 
-/// The nothrow form returns null instead of throwing, and deliberately does NOT participate in
-/// fail_host_allocation_after(): the counters that drive that are per-attempt indices, and secretly
-/// counting the allocations googletest makes between two library calls would change the index a case
-/// has to pass. It still has to be replaced so that its memory comes from the same family as the
-/// delete that releases it.
+/// Nothrow form returns null instead of throwing and does not participate in
+/// fail_host_allocation_after() (keeps test-framework allocations from shifting the index).
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
     return host_allocate(size, false);
 }
@@ -860,10 +783,7 @@ namespace cuda_test {
 
 }  // namespace cuda_test
 
-// ---------------------------------------------------------------------------------------------
-// Arms for the non-allocation CUDA entry points. See the header for why these five are
-// process-global instead of thread_local.
-// ---------------------------------------------------------------------------------------------
+// Process-global arms for non-allocation CUDA entry points; see the header.
 
 namespace cuda_test {
 

@@ -88,9 +88,7 @@ namespace nova::sparse {
             diagonal_.resize(n);
             std::vector<T> h_diagonal(n);
 
-            // SparseMatrix stores its arrays in device memory; the accessors return
-            // device pointers, so reading them on the CPU segfaults. Stage host
-            // copies first (same pattern as the ILU preconditioner).
+            // SparseMatrix accessors return device pointers; stage host copies first.
             std::vector<T> h_values;
             std::vector<int> h_row_offsets;
             std::vector<int> h_col_indices;
@@ -121,9 +119,7 @@ namespace nova::sparse {
 
         void apply(const T* in, T* out) override {
             const int n = diagonal_.size();
-            // in/out are HOST buffers, but diagonal_ lives on the device; stage a
-            // host copy before the CPU math (reading diagonal_.data() directly
-            // dereferences device memory).
+            // in/out are host buffers, but diagonal_ lives on the device.
             std::vector<T> h_diag(n), h_out(n);
             diagonal_.copy_to(h_diag.data(), n);
 
@@ -156,19 +152,8 @@ namespace nova::sparse {
         T omega_;
     };
 
-    // ILU(0) is NOT implemented. The previous template recorded n_ in setup() and
-    // had both apply() overloads as (void) no-ops: constructing an
-    // ILUPreconditioner and calling apply() silently returned whatever the caller
-    // pre-initialized in its output buffer — no factorization, no triangular
-    // solve, a preconditioner that did nothing while pretending to be ILU. A
-    // half-written cusparse csrilu02 implementation also lived uncompiled in
-    // src/cuda/sparse/ilu_preconditioner.cpp (deleted: it duplicated this header's
-    // class name in the same namespace and its apply() was an identity copy).
-    //
-    // Rather than keep a silent lie in the public API, every operation fails fast
-    // with guidance. Use JacobiPreconditioner, or wire cusparse csrilu02 +
-    // csrsm2 triangular solves behind the Preconditioner interface (tracked as a
-    // feature task) before relying on ILU.
+    // ILU(0) is not implemented; every operation throws PreconditionerError.
+    // Use JacobiPreconditioner instead.
     template <SparseScalar T>
     class ILUPreconditioner : public Preconditioner<T> {
     public:
@@ -177,18 +162,15 @@ namespace nova::sparse {
         void setup(const SparseMatrix<T>& A) override {
             (void)A;
             throw PreconditionerError(
-                "ILUPreconditioner::setup: ILU(0) factorization is not implemented "
-                "(this class previously recorded the shape and silently never "
-                "factorized). Use JacobiPreconditioner, or drive the unilateral "
-                "cusparse csrsm2 path behind the Preconditioner interface.");
+                "ILUPreconditioner::setup: ILU(0) factorization is not implemented. "
+                "Use JacobiPreconditioner instead.");
         }
 
         void apply(const T* in, T* out) override {
             (void)in;
             (void)out;
             throw PreconditionerError(
-                "ILUPreconditioner::apply: ILU(0) triangular solve is not "
-                "implemented (the old API returned the output buffer unchanged). "
+                "ILUPreconditioner::apply: ILU(0) triangular solve is not implemented. "
                 "Use JacobiPreconditioner instead.");
         }
 
@@ -196,8 +178,7 @@ namespace nova::sparse {
             (void)in;
             (void)out;
             throw PreconditionerError(
-                "ILUPreconditioner::apply: ILU(0) triangular solve is not "
-                "implemented (the old API returned the output buffer unchanged). "
+                "ILUPreconditioner::apply: ILU(0) triangular solve is not implemented. "
                 "Use JacobiPreconditioner instead.");
         }
     };

@@ -1,27 +1,6 @@
 /**
  * @file histogram_bins_test.cpp
- * @brief Contracts for the histogram bucket count
- *
- * src/cuda/algo/histogram.cu accumulates a 256-entry histogram of uint8_t pixel
- * values: the pixel value IS the bucket index, and HIST_BINS is a compile-time
- * 256 that the kernel's shared array and its `tid < HIST_BINS` guard both use.
- *
- * computeHistogram nevertheless took an `int bins` parameter (defaulting to 256)
- * and honoured it only when clearing memory:
- *
- *   cudaMemset(d_histogram, 0, bins * sizeof(uint32_t));
- *
- * The kernel then wrote every one of the 256 buckets. Measured with bins = 16 and
- * a 256-entry buffer pre-filled with a sentinel:
- *
- *   - one bucket beyond the requested count was written (index 16),
- *   - bucket 100 still held the sentinel, because only 16 of the 256
- *     accumulation threads ran, so pixels with value 100 were never counted.
- *
- * A caller could therefore receive a histogram that was partly cleared, partly
- * accumulated, and silently wrong. The count is now validated: the only shape this
- * kernel can produce is 256 buckets, and asking for another is rejected rather
- * than answered incorrectly.
+ * @brief Contracts for the histogram bucket count (only 256 buckets is supported)
  */
 
 #include <cuda/algo/histogram.h>
@@ -98,7 +77,7 @@ namespace cuda::algo::test {
 
     }  // namespace
 
-    // Regression: a bin count other than 256 silently produced a wrong histogram.
+    // Bin counts other than 256 must be rejected.
     TEST(HistogramBinsTest, BinCountOtherThan256IsRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

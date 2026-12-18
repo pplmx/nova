@@ -46,8 +46,7 @@ namespace {
         printf("  --hidden <n>      Hidden dimension (positive int)\n");
     }
 
-    // Positive-int argument parse (fail fast instead of silently parsing garbage
-    // as 0 via atoi — the old example did `atoi(argv[i])` with no bounds check).
+    // Positive-int argument parse with fail-fast validation.
     bool parse_positive_int(const char* arg, int* out, const char* name) {
         char* end = nullptr;
         const long v = strtol(arg, &end, 10);
@@ -161,9 +160,7 @@ int main(int argc, char** argv) {
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    // Verify: every row is now a probability distribution over hidden classes
-    // (the original example's "should be ~batch" row check was wrong — softmax
-    // rows sum to 1, not to the batch count).
+    // Verify: every row sums to 1, a probability distribution over classes.
     std::vector<float> h_out(static_cast<size_t>(N) * M);
     output.copy_to(h_out.data(), h_out.size());
     bool valid = true;

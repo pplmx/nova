@@ -24,10 +24,7 @@ TEST_F(SoftmaxTest, SoftmaxResultConstruction) {
     EXPECT_NE(result.d_output, nullptr);
 }
 
-// Same shape as LayerNormResult: SoftmaxResult owns a host array (delete[]) and a device array
-// (cudaFree), and declared no copy or move operations, so the compiler generated a shallow copy.
-// Two objects then own the same two buffers and both destructors release them, and copy assignment
-// additionally leaked the target's previous buffers.
+// SoftmaxResult owns host and device buffers; it must be non-copyable to avoid a double free.
 TEST_F(SoftmaxTest, ResultOwnsItsBuffersExclusively) {
     static_assert(!std::is_copy_constructible_v<SoftmaxResult>, "an owning result must not be copyable: the copy would double-free its buffers");
     static_assert(!std::is_copy_assignable_v<SoftmaxResult>, "copy assignment would leak the target's buffers and then double-free");
@@ -57,18 +54,8 @@ TEST_F(SoftmaxTest, SoftmaxResultClearFreesMemory) {
     EXPECT_EQ(result.d_output, nullptr);
 }
 
-// Both cases that stood here computed a softmax from the input vector on the HOST and asserted
-// properties of their own arithmetic:
-//
-//     softmax_test.cpp, SoftmaxComputesProbabilityDistribution
-//     softmax_test.cpp, SoftmaxIsTranslationInvariant
-//
-// Neither called cuda::neural::softmax(), nor touched any cuda:: symbol at all -- the file's other
-// cases construct SoftmaxResult, so the class had coverage, but the function named by these two did
-// not. A regression in the kernel would have left both green. (The kernel is covered properly in
-// tests/sparse/softmax_kernel_test.cpp; these two are the ones that were not.)
-//
-// They are replaced by the same two properties, computed from the DEVICE result.
+// Device softmax() must be exercised: check distribution and translation invariance from
+// the device result.
 TEST_F(SoftmaxTest, SoftmaxComputesProbabilityDistribution) {
     const std::vector<float> input = {1.0f, 2.0f, 3.0f};
     const int n = static_cast<int>(input.size());
@@ -125,10 +112,7 @@ TEST_F(SoftmaxTest, SoftmaxIsTranslationInvariant) {
     }
 }
 
-// SoftmaxResult's constructor takes a host array and then a device buffer. A constructor that throws
-// does not run its destructor, so the array was left with no owner when cudaMalloc failed. The
-// initialiser list also sets both pointers now: the guard calls clear(), which delete[]s output, and
-// that on an indeterminate pointer crashed LayerNormResult's first guard last round.
+// SoftmaxResult's constructor must release its host array if the device allocation fails.
 TEST(SoftmaxResultExceptionSafetyTest, AFailedDeviceAllocationReleasesTheHostArray) {
     cuda_test::reset_live_host_allocation_count();
 

@@ -5,10 +5,7 @@
 #include <cstdint>
 #include <memory>
 
-// CUDA_CHECK lives here. This header used to include cuda/device/device_utils.h instead, which
-// happens to include error.h transitively -- but it also uses threadIdx and __syncthreads, so it
-// cannot be compiled by a host translation unit at all. Including the header that actually provides
-// the macro keeps this one usable from plain g++.
+// Include the header that defines CUDA_CHECK directly; device_utils.h is device-only.
 #include "cuda/device/error.h"
 
 namespace cuda::image {

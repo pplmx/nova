@@ -1,31 +1,8 @@
 """Bounded models of ``cuda::observability::TimelineExporter`` begin/end state.
 
-Source of truth (line numbers from the tree at verification time):
-
-* ``include/cuda/observability/timeline.h:47-70`` -- ``TimelineEvent`` /
-  ``ChromeTraceEvent`` with ``ph`` and ``dur``.
-* ``include/cuda/observability/timeline.h:80-140`` -- exporter state:
-  ``events_``, ``event_stack_``, ``pid_``, ``clear()`` resetting the process id.
-* ``src/observability/timeline.cpp:27-39`` -- ``begin_event`` appends a ``B``
-  record and pushes its index.
-* ``src/observability/timeline.cpp:41-63`` -- ``end_event`` pops the last index,
-  sets ``dur`` and converts that same record to ``X``.  Commit ``185ce21``
-  documents the old body, which wrote ``ph = 'E'`` over the begin record.
-* ``src/observability/timeline.cpp:65-77`` -- ``record_event`` appends a
-  complete ``X`` record.
-* ``src/observability/timeline.cpp:79-121`` -- export writes every record in
-  insertion order and always writes ``dur`` (commit ``4b75ac7`` fixed the old
-  ``dur > 0`` guard).
-* ``include/cuda/observability/timeline.h:93-101`` -- ``clear()`` restores the
-  process id to ``getpid()`` (commit ``4ee4dd6`` documented the leaked
-  override).
-
-Abstraction: the vector is represented by counts of the three record kinds
-(B, X, E); the stack is represented by ``open`` (its size).  Begin appends B,
-record appends X, end converts the top B to X (or to E in the historical
-variant) and pops it; an end with an empty stack is the code's early return.
-Export is a snapshot of the count and of whether every record's duration field
-would be written (the old exporter omitted it for zero durations).
+Begin appends B and pushes; end converts top B to X with duration (or E in the
+pre-fix variant); export writes every record including zero durations. Source:
+timeline.{h,cpp}.
 """
 
 from __future__ import annotations
@@ -308,7 +285,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical 185ce21: end overwrote the begin record with E.
+    # Pre-fix variant: end overwrites the begin record with E.
     old_end_run = concrete_path(
         build_system("old_end"),
         [("begin_event", {}), ("begin_event", {}), ("end_event", {}), ("end_event", {})],
@@ -337,7 +314,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical 4b75ac7: zero-duration export omitted "dur".
+    # Pre-fix variant: zero-duration export omits dur.
     zero_run = concrete_path(
         build_system("old_export"),
         [("record_event", {"duration": 0}), ("export", {})],
@@ -387,7 +364,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Clear restores the process id; the old exporter kept the override.
+    # Clear restores the process id; pre-fix variant kept the override.
     clear_run = concrete_path(
         build_system("fixed"),
         [("set_process_id", {"pid": 7}), ("begin_event", {}), ("clear", {})],
@@ -430,7 +407,7 @@ def checks() -> list[Check]:
             display=display,
         )
     )
-    # The fixed clear proof must reject the old behaviour.
+    # Sanity: fixed clear proof rejects the pre-fix behaviour.
     results.append(
         run_check(
             old_clear_path,

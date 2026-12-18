@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Keep the README from hard-coding a test count.
-
-The registered-test count changes whenever a test is added, so embedding it in
-README makes a second source of truth: it drifts, and keeping it in sync creates
-count-only documentation commits. The README now tells readers to run `ctest -N`.
-
-This script fails if a "N registered tests" figure is reintroduced, and otherwise
-prints the live count so a reader can reproduce it.
+"""Fail if README hard-codes a registered-test count, and print the live ctest count.
 
 Usage:
     python3 scripts/check_readme_facts.py [build-dir]

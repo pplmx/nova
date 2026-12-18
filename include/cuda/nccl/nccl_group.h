@@ -54,12 +54,8 @@ namespace cuda::nccl {
          * @param ctx Initialized NCCL context
          * @param stream CUDA stream for all operations
          *
-         * Construction does NOT begin a NCCL group. ncclGroupStart() and ncclGroupEnd() are both
-         * issued inside execute(), around the loop that enqueues the queued operations. They used
-         * to straddle the object's lifetime -- start in this constructor, end in execute() -- so
-         * every path that left execute() before its end call (a second execute(), or a context
-         * without NCCL) left the process one level deep into a group that nothing would close, and
-         * later collectives from any handle were issued into it.
+         * Construction does NOT begin a NCCL group; execute() issues both ncclGroupStart()
+         * and ncclGroupEnd() around the enqueued operations.
          */
         explicit NcclGroupHandle(NcclContext& ctx, cudaStream_t stream);
 
@@ -72,11 +68,7 @@ namespace cuda::nccl {
         NcclGroupHandle(const NcclGroupHandle&) = delete;
         NcclGroupHandle& operator=(const NcclGroupHandle&) = delete;
 
-        // Move construction is available and move assignment is not, and only one of these was ever
-        // true. Both were `= default` under a `// Movable` comment, but ctx_ is a reference member:
-        // a reference cannot be reseated, so the implicit move assignment is ill-formed while move
-        // construction still works. Declaring the assignment `= delete` states the asymmetry at the
-        // declaration. Nothing in the tree moves a handle either way.
+        // Move construction is available; move assignment is deleted because ctx_ is a reference.
         NcclGroupHandle(NcclGroupHandle&&) = default;
         NcclGroupHandle& operator=(NcclGroupHandle&&) = delete;
 
@@ -107,17 +99,10 @@ namespace cuda::nccl {
         NcclResult execute();
 
         /**
-         * @brief Result of the implicit execution performed by the destructor
+         * @brief Result of the destructor's implicit execution.
          *
-         * The destructor runs the queued operations when the caller never called execute(), and it
-         * cannot report a failure by throwing -- a destructor is noexcept, so an escaping exception
-         * would call std::terminate. It used to discard the NcclResult entirely, which meant a
-         * caller using the RAII form had no way to learn that the collectives failed: the object
-         * simply went away and the error with it.
-         *
-         * Read this after the handle is gone, or before if execute() was called explicitly, to find
-         * out what happened. It is ncclSuccess when nothing was queued or when execute() succeeded.
-         * Calling execute() yourself is still the way to get the error at the point it happens.
+         * The destructor cannot throw, so failures of operations it runs are recorded here.
+         * ncclSuccess when nothing was queued or execute() succeeded.
          */
         [[nodiscard]] NcclResult last_result() const noexcept;
 
@@ -136,7 +121,6 @@ namespace cuda::nccl {
         cudaStream_t stream_;
         std::vector<std::function<NcclResult()>> operations_;
         bool executed_ = false;
-        /// Kept so the destructor's implicit execution is not a silent no-op on failure.
         NcclResult last_result_ {.code = ncclSuccess, .error_message = ""};
 
         NcclResult execute_internal();

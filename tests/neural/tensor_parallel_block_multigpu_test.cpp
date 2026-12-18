@@ -1,18 +1,6 @@
 /**
  * @file tensor_parallel_block_multigpu_test.cpp
- * @brief Real thread-per-rank multi-GPU tests for the v2.28 deep transformer
- *
- * Milestone v2.28: the v2.26 mini-transformer shard==
- * single-GPU parity covered ONE unnormalized block. The deep transformer
- * (N pre-LN residual blocks + final LN) must train the same sharded as full:
- * each rank runs K identical AdamW steps over its block shards (and the
- * identical replicated LN gamma/beta); the assembled per-rank weight shards
- * after the run must match a single-GPU full-weight reference run (tp==1),
- * and the loss must descend on both.
- *
- * P1-RED: TransformerTrainer is a provisional throwing stub, so this test
- * fails here and turns GREEN with the P2 composition. Runs on
- * NCCL-enabled multi-GPU (2 & 4 GPUs, CUDA_VISIBLE_DEVICES=2,3+).
+ * @brief Real thread-per-rank multi-GPU tests for the deep transformer
  */
 
 #include <gtest/gtest.h>
@@ -109,13 +97,8 @@ namespace {
         }
     }
 
-    // ============================================================================
-    // v2.28 multi-GPU capstone: a DEEP (N-block, pre-LN, residual)
-    // mini-transformer with a final LN head trains on real multi-GPU. Each rank
-    // runs K identical AdamW steps over its block shards + the replicated LN
-    // gamma/beta; the assembled per-rank weights after the run must match a
-    // single-GPU full-weight reference run (tp==1), and the loss must descend.
-    // ============================================================================
+    // Deep multi-GPU mini-transformer: K AdamW steps over sharded blocks must
+    // match a single-GPU full-weight reference, and the loss must descend.
     TEST_F(DeepBlockMultiGpuPinnedTest, MultiGpu_DeepTransformer_MatchesSingleGpu) {
         const int device_count = DeviceMesh::instance().device_count();
         if (device_count < 2) {
@@ -127,14 +110,7 @@ namespace {
         }
         auto& ctx = cuda::nccl::NcclContext::instance();
 
-        // Two things are sharded by the TP degree: the MLP intermediate width and the attention
-        // head count. This case pins inter = 16 and heads = 4, so both must divide evenly.
-        //
-        // The heads check was missing. On an 8-device host inter divides (16 % 8 == 0) but heads
-        // does not (4 % 8 != 0), so the guard let the case through and it failed inside the layer
-        // constructor with "num_heads must divide evenly by the TP degree" -- a shape rejection
-        // this case is not about, reported as a test failure. Only visible with NCCL enabled:
-        // without it the case skips before reaching that line.
+        // inter is sharded by the TP degree; skip unless it divides.
         if (device_count > 1 && 16 % device_count != 0) {
             GTEST_SKIP() << "this case pins a 16-wide MLP, which the " << device_count << " visible devices cannot shard";
         }

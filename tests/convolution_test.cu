@@ -249,10 +249,8 @@ TEST_F(ConvolutionTest, LargerKernel) {
     }
 }
 
-// Both kernel loops walk -half..+half, which covers (2*half+1)^2 entries, while the buffer holds
-// size*size. Those agree for odd sizes. For an even one -- half = size/2 -- the walk is one row and
-// one column longer than the buffer: size 4 allocates 16 floats and indexes up to 20. Nothing checked
-// the argument and every case below passes 3 or 5, so nothing read past the end.
+// Kernel loops walk -half..+half covering (2*half+1)^2 entries while the buffer holds
+// size*size; even sizes would index past the buffer and must be rejected.
 TEST_F(ConvolutionTest, AnEvenKernelSizeIsRejected) {
     const size_t size = width_ * height_;
     Buffer<float> input(size);

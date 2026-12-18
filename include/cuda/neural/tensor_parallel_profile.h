@@ -75,8 +75,7 @@ namespace cuda::neural {
          * @return Bytes currently allocated on the device (total - free)
          *
          * @note CUDA has no API for a true high-water mark, so this reports current
-         *       usage. It previously returned the device's TOTAL capacity, because
-         *       cudaMemGetInfo's out-parameters were mixed up.
+         *       usage.
          */
         [[nodiscard]]
         static size_t peak_memory_usage();
@@ -87,20 +86,7 @@ namespace cuda::neural {
          * @param tp_degree TP degree; must be positive
          * @return Memory per GPU in bytes, or 0 when either argument is not positive
          *
-         * Both non-positive arguments return 0 rather than computing.
-         *
-         * tp_degree = 0 divided by zero: this is a constexpr inline in a public header, so any
-         * caller can reach it, and estimate_memory_per_gpu(4096, 0) died with SIGFPE (measured,
-         * exit 136) instead of returning. The one internal caller in tensor_parallel_profile.cpp
-         * loops from `tp >= 1`, so the crash was reachable only from outside -- which is exactly
-         * the caller a public header cannot make assumptions about.
-         *
-         * hidden_dim = -1 returned 44: the cast to size_t wrapped, and the product of two wrapped
-         * values happened to land on a small number. It is not a crash, but 44 bytes is not an
-         * estimate of anything, and a caller that passed a negative dimension has a bug worth
-         * surfacing as a zero rather than as a plausible-looking figure.
-         *
-         * 0 is the answer the sibling max_tp_for_budget() already uses for "does not fit".
+         * Any non-positive argument returns 0 instead of computing.
          */
         [[nodiscard]]
         static constexpr size_t estimate_memory_per_gpu(int hidden_dim, int tp_degree) {

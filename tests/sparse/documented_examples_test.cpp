@@ -2,18 +2,7 @@
  * @file documented_examples_test.cpp
  * @brief The usage examples in the headers must compile and work
  *
- * A header's @code block is what a caller copies. Nothing compiles those blocks, so they rot
- * silently when a signature changes — and unlike a test, rot there reaches users before it
- * reaches CI.
- *
- * There are 73 @code blocks in include/. This file covers the ones that name a concrete call
- * with arguments; the rest are sketches without a call. The DistributedMatmulOptions example
- * and the all_gather and DeviceMesh calls below were checked against the declarations while
- * writing this, and the single-GPU fallback the distributed headers promise was confirmed in
- * the implementations (device_count() <= 1 branches that copy the input through).
- *
- * Compiling this file is most of the check. The cases then exercise what the examples claim
- * so that a block can still be wrong in a way that builds.
+ * Compiling is most of the check; the cases then exercise the examples' claims.
  */
 
 #include <cuda/distributed/all_gather.h>
@@ -57,9 +46,7 @@ namespace documented_examples_test {
         opts.alpha = 1.0f;
         opts.beta = 0.0f;
 
-        // The example takes device pointers; the headers now say so. My first version of this
-        // case passed host vectors and got "an illegal memory access was encountered", which is
-        // exactly what the documented code would have done for a reader who copied it.
+        // The example takes device pointers.
         const std::vector<float> a {1, 2, 3, 4};
         const std::vector<float> b {5, 6, 7, 8};
         float* d_a = nullptr;
@@ -96,32 +83,13 @@ namespace documented_examples_test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // initialize() first: device_count() is 1 before the mesh has enumerated, so asking
-        // without it can send this case down the single-GPU branch on a four-device machine. That
-        // ordering was the reason it passed alone and failed under ctest.
+        // initialize() first: device_count() is 1 until the mesh has enumerated.
         auto& mesh = cuda::mesh::DeviceMesh::instance();
         mesh.initialize();
         const int device_count = mesh.device_count();
         if (device_count > 1) {
-            // With more than one device the call needs an initialised NCCL context, which this
-            // test does not set up. That path reports exactly that, naming what to do:
-            //
-            //   "multi-GPU all-gather requires an initialized NCCL context (call
-            //    NcclContext::instance().initialize() from one thread per rank); the single-GPU
-            //    fallback applies only when device_count <= 1"
-            //
-            // Asserting that message keeps the multi-device path covered without a cluster.
-            // Note on shape: the NcclException carries __FILE__ and __LINE__, and gtest reports a
-            // thrown exception from EXPECT_THROW as an uncaught failure at "unknown file" when
-            // the type does not match exactly. Catching it directly and asserting on the message
-            // keeps the failure readable and does not depend on the macro's comma handling.
-            // This branch only holds when no NCCL context exists. When the build enables
-            // NCCL and an earlier test has initialised one for the process, all_gather
-            // does not refuse -- it takes the real collective path and hands send_data
-            // straight to NCCL. The pointers below are HOST addresses, so that path
-            // dereferences them as device memory: measured, the full NCCL-enabled run
-            // segfaulted exactly here (exit 139). Checking has_nccl() first is what makes
-            // this case state its precondition instead of assuming it.
+            // Multi-device all-gather needs an initialised NCCL context; assert its message.
+            // Skip if an existing context would take the host pointers as device memory.
             if (cuda::nccl::NcclContext::instance().has_nccl()) {
                 GTEST_SKIP() << "an NCCL context exists in this process, so the refusal path this "
                                 "case checks is not reachable; the collective path needs device "

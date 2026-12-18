@@ -1,23 +1,6 @@
 // Observation point for PROP-MEMORY-POOL-NO-TSAN-ACCESSOR-RACE.
-//
-// f93a649595 made MemoryPool::num_allocations() take mutex_. allocation_map_ is inserted into and
-// erased from by allocate()/deallocate() under that mutex, and get_metrics() already locked for
-// the state it reports, so the accessor was the inconsistent one: it returned
-// allocation_map_.size() with no lock held. A count sampled that way races the map's element-count
-// updates, and the ordinary build shows nothing -- the count is a correct-looking integer either
-// way -- while property_fixes is not instrumented for it. The observation point is this
-// ThreadSanitizer executable, which compiles src/cuda/memory/memory_pool.cpp into itself: linking the
-// ordinary library would leave the racing map accesses uninstrumented and report nothing.
-//
-// Two threads allocate and release one small buffer at a time while two others sample
-// num_allocations(), so the readers' unlocked size() runs against live insert/erase traffic. On
-// the pre-fix accessor ThreadSanitizer reports the data race and the process exits 66; with the
-// lock the run is clean and exits 0. The property execs this probe and requires a clean exit.
-//
-// The pool is preallocated (16 blocks of 1 MiB) so the writers never take a cudaMalloc of their
-// own inside the loop: 2 writers x 20000 x 256 B is 10.24 MiB worst case, below the pool's total,
-// even if deallocate() never gets to rewind a block's offset. Keeping cudaMalloc out of the hot
-// path also keeps the sanitizer's report about the map rather than the allocator.
+// Writers allocate/release while readers sample num_allocations(); TSan reports unlocked map access.
+// The pool is preallocated so writers do not call cudaMalloc inside the loop.
 #include <cuda/memory/memory_pool.h>
 
 #include <atomic>
@@ -68,9 +51,7 @@ int main() {
     for (int reader = 0; reader < kReaders; ++reader) {
         threads.emplace_back([&pool, &start, &writers_running, &samples, &observed_counts] {
             while (!start.load(std::memory_order_acquire)) {}
-            // Consume what the accessor returns and publish the total: a reader that discards the
-            // value lets the compiler delete the unlocked size() call outright, and then there is
-            // no access left for ThreadSanitizer to report.
+            // Publish the sampled value so the compiler cannot eliminate the unlocked access.
             size_t observed = 0;
             // Sample at least once even if the writers finish first, so a reader that loses the
             // scheduling race reports a zero-sample probe instead of silently passing.

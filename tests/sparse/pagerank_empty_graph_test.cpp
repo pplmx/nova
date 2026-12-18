@@ -1,17 +1,6 @@
 /**
  * @file pagerank_empty_graph_test.cpp
- * @brief pagerank and pagerank_iteration must not run on a zero-vertex graph
- *
- * Two independent failures on the same input:
- *
- *   pagerank()            begins with std::fill(ranks, ranks + n, 1.0f / n), which divides by
- *                         zero when n == 0.
- *   pagerank_iteration()  computes vertex_grid = (n + 255) / 256 — 0 blocks, which the driver
- *                         rejects — and teleport = (1 - damping) / n. Only its edge grid was
- *                         clamped with std::max(1, ...).
- *
- * A graph with no vertices has no ranks and no iteration to perform; returning an empty result
- * is the meaningful answer.
+ * @brief pagerank and pagerank_iteration must return an empty result for a zero-vertex graph
  */
 
 #include <cuda/graph/pagerank.h>

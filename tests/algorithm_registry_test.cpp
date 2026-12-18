@@ -9,17 +9,8 @@ protected:
     void SetUp() override { degradation_manager::instance().reset(); }
 
     void TearDown() override {
-        // The manager is a process-wide singleton and set_callback() stores whatever it
-        // is given. DegradationEventContainsAllFields registers a lambda that captures a
-        // stack local by reference; without this reset the manager keeps it after the
-        // frame is gone and the NEXT test's trigger_degradation() writes through it.
-        // AddressSanitizer reported exactly that:
-        //
-        //   ERROR: AddressSanitizer: stack-use-after-return
-        //   WRITE of size 48
-        //   #0 ...AlgorithmRegistryTest_DegradationEventContainsAllFields_Test...
-        //   #1 nova::error::degradation_manager::trigger_degradation
-        //   #2 ...AlgorithmRegistryTest_ShouldDegradeWhenBelowMinAcceptable_Test::TestBody
+        // Process-wide singleton; callbacks may capture stack locals by reference, so reset
+        // before the frame is gone.
         degradation_manager::instance().reset();
     }
 };
@@ -47,10 +38,8 @@ TEST_F(AlgorithmRegistryTest, RecordQualityStoresScore) {
     auto& manager = degradation_manager::instance();
 
     manager.record_quality("inference_op", 0.95);
-    // The condition was `should_degrade(...) || !should_degrade(...)`, true for either
-    // answer and therefore testing nothing. record_quality() only acts on a score below
-    // the threshold, so this asserts that and, separately, that the entries it wrote are
-    // reflected in get_precision().
+    // A score below the threshold is recorded without changing the decision; verify the
+    // decision is stateful and precision remains full.
     const bool after_good_score = manager.should_degrade("inference_op");
     EXPECT_EQ(after_good_score, manager.should_degrade("inference_op")) << "should_degrade must be a function of state, not of the call";
 

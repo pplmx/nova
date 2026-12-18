@@ -9,10 +9,7 @@ namespace cuda::production {
 
     struct HealthMetrics {
         uint32_t device_id;
-        /// Assigned the literal 0.0f by get_health_snapshot(). The function makes no
-        /// cudaGetDeviceProperties call and has no SM-occupancy query, so the figure is not a
-        /// measurement that happens to be zero; a discarded property query used to sit here and
-        /// was removed.
+        /// Always 0.0f: no SM-occupancy query is performed.
         float utilization_percent;
         float memory_used_mb;
         float memory_total_mb;
@@ -26,13 +23,9 @@ namespace cuda::production {
 
     struct MemorySnapshot {
         size_t allocated_bytes;
-        /// Set to the WHOLE device total by get_memory_snapshot(), not to what this process has
-        /// reserved. See the regression note in the .cu: reporting the device size under this name
-        /// makes reserved >= allocated trivially true and says nothing about the pool.
+        /// Set to the whole device total, not the pool's reserved bytes.
         size_t reserved_bytes;
-        /// Left at this initialiser. get_memory_snapshot() fills allocated_bytes and reserved_bytes
-        /// and nothing else, so these three are always zero -- and to_json() emits them beside the
-        /// computed figures, where a reader has no way to tell them apart.
+        /// Always zero; get_memory_snapshot() does not fill these.
         size_t peak_allocated_bytes;
         size_t pool_size_bytes;
         float fragmentation_percent;

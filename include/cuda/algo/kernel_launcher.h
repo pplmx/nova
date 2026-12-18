@@ -87,12 +87,8 @@ namespace cuda::detail {
          * @param args Arguments to pass to the kernel
          * @throws CudaException if the launch itself fails
          *
-         * @note This does no configuration validation, despite what this comment used to say:
-         * grid() and block() only assign, so an unsuitable configuration is reported by the driver
-         * as "invalid configuration argument" rather than by anything here. A zero-sized grid is
-         * what that looked like before calc_grid_1d and friends were clamped to one block; a block
-         * larger than the device allows, or more than the per-dimension maximum, still reaches the
-         * driver.
+         * @note No configuration validation is performed; an unsuitable grid or block is
+         * reported by the CUDA driver.
          */
         template <typename Kernel, typename... Args>
         void launch(Kernel* kernel, Args&&... args) {
@@ -136,11 +132,7 @@ namespace cuda::detail {
         /**
          * @brief Sets block size to device-optimal value
          * @param device_id GPU device ID; -1 means the device this thread currently has
-         *        selected. The default used to be a literal 0, which contradicted this
-         *        documentation: on a machine with more than one kind of GPU, a caller running
-         *        on device 4 got device 0's block size. The value is harmless on homogeneous
-         *        hardware, which is why nothing failed, but it is not what the header
-         *        promised.
+         *        selected
          * @return Reference to this launcher for chaining
          */
         KernelLauncher& auto_block(int device_id = -1) & {
@@ -149,8 +141,7 @@ namespace cuda::detail {
                 device = 0;
                 const cudaError_t status = cudaGetDevice(&device);
                 if (status != cudaSuccess) {
-                    // Falling back to 0 keeps the old behaviour when no device is selected;
-                    // the launch itself will report the real problem.
+                    // Fall back to device 0 when the query fails; the launch reports the real error.
                     (void)cudaGetLastError();
                     device = 0;
                 }
@@ -173,10 +164,8 @@ namespace cuda::detail {
      * @return Grid configuration with sufficient blocks
      */
     [[nodiscard]] inline dim3 calc_grid_1d(size_t n, dim3 block = {256, 1, 1}) {
-        // A zero-size input yields zero blocks, which CUDA rejects as "invalid configuration
-        // argument". Callers that legitimately pass 0 — an empty batch, a graph with no vertices —
-        // want the launch to do nothing, not to fail. Clamp to one block and let the kernel's own
-        // bound check discard the threads.
+        // CUDA rejects a zero-sized grid; clamp to one block and let kernel bounds checks
+        // discard the threads.
         const size_t blocks = (n + block.x - 1) / block.x;
         return dim3 {static_cast<unsigned int>(blocks == 0 ? 1 : blocks), 1, 1};
     }
@@ -189,7 +178,7 @@ namespace cuda::detail {
      * @return Grid configuration with sufficient blocks
      */
     [[nodiscard]] inline dim3 calc_grid_2d(size_t w, size_t h, dim3 block = {16, 16, 1}) {
-        // Same zero-block problem as calc_grid_1d, on either axis.
+        // Clamp zero axes to one block; see calc_grid_1d.
         const size_t bx = (w + block.x - 1) / block.x;
         const size_t by = (h + block.y - 1) / block.y;
         return dim3 {static_cast<unsigned int>(bx == 0 ? 1 : bx), static_cast<unsigned int>(by == 0 ? 1 : by), 1};
@@ -204,7 +193,7 @@ namespace cuda::detail {
      * @return Grid configuration with sufficient blocks
      */
     [[nodiscard]] inline dim3 calc_grid_3d(size_t x, size_t y, size_t z, dim3 block = {8, 8, 8}) {
-        // Same zero-block problem on any of the three axes.
+        // Clamp zero axes to one block; see calc_grid_1d.
         const size_t bx = (x + block.x - 1) / block.x;
         const size_t by = (y + block.y - 1) / block.y;
         const size_t bz = (z + block.z - 1) / block.z;

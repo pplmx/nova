@@ -45,18 +45,8 @@ protected:
     void downloadHistogram() { CUDA_CHECK(cudaMemcpy(h_histogram_.data(), d_histogram_, NUM_BINS * sizeof(uint32_t), cudaMemcpyDeviceToHost)); }
 };
 
-// equalizeHistogram is the one entry in this file that derives a grid from the image size:
-//
-//     size_t total = width * height * 3;
-//     int grid = (total + block - 1) / block;      // 0 for an empty image
-//     float scale = 255.0f / (totalPixels * 3);    // 255/0 = inf
-//
-// A zero extent therefore asks for a zero-block launch, which CUDA rejects as "invalid
-// configuration argument" from the launch line rather than from anything the caller passed.
-// computeHistogram and computeHistogramPerChannel use a constant grid of 256 and are unaffected,
-// and the image layer next door documents zero extents as a no-op ("A zero width or height is a
-// no-op rather than a launch failure", include/cuda/image/morphology.h) with sobel_edge and brightness
-// doing exactly that.
+// equalizeHistogram derives its grid from width*height*3, so a zero extent would request a
+// zero-block launch; zero extents must be a no-op instead.
 TEST_F(HistogramTest, EqualizeHistogramTreatsAZeroExtentAsANoOp) {
     // No allocation is needed: the entry point must return before it touches any pointer.
     EXPECT_NO_THROW(equalizeHistogram(nullptr, nullptr, nullptr, 0, 8)) << "a zero width launched a zero-block grid";
@@ -220,15 +210,8 @@ TEST_F(HistogramTest, EqualizeOutputRange) {
     std::vector<uint8_t> h_output(size_);
     CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, size_ * sizeof(uint8_t), cudaMemcpyDeviceToHost));
 
-    // Both bounds used to be tautologies on a std::vector<uint8_t>: `>= 0` and `<= 255` hold for
-    // every byte the implementation could write, including an untouched buffer. The input here is
-    // i % 256, so it already covers the whole value range and its histogram is (nearly) uniform --
-    // an equalisation over a uniform histogram is close to the identity, but it is not required to
-    // be exactly the identity, and asserting that would pin an implementation detail.
-    //
-    // What the contract does require is that the output is not a constant and that every value came
-    // from the input's range: a kernel that wrote zeros, or left the buffer alone, is distinguishable
-    // from one that mapped through the CDF.
+    // Contract: output is not constant and stays within the byte range; uniform-input
+    // equalisation is close to identity, so do not pin exact values.
     size_t distinct = 0;
     {
         std::array<bool, 256> seen {};
@@ -246,12 +229,7 @@ TEST_F(HistogramTest, EqualizeOutputRange) {
 }
 
 TEST_F(HistogramTest, EqualizeChangesImage) {
-    // A deliberately non-uniform distribution. The previous data was i % 256, which
-    // is uniform across the whole byte range; equalising a uniform histogram is the
-    // identity, so the assertion "the output must differ" was unsatisfiable for a
-    // correct implementation and could only ever have passed because the histogram was
-    // being zeroed first. Squaring the ramp concentrates the values in the low end,
-    // which equalisation must stretch.
+    // A deliberately non-uniform (low-skewed) distribution so equalisation changes the image.
     for (size_t i = 0; i < size_; ++i) {
         const uint64_t span = (size_ > 1) ? static_cast<uint64_t>(size_ - 1) : 1;
         const uint64_t scaled = static_cast<uint64_t>(i) * 255 / span;  // 0..255 ramp
@@ -261,12 +239,6 @@ TEST_F(HistogramTest, EqualizeChangesImage) {
 
     computeHistogram(d_input_, d_histogram_, width_, height_);
 
-    // This line used to copy h_histogram_ (all zeros, from its resize) back over the
-    // histogram computeHistogram had just produced, so equalizeHistogram ran against
-    // an empty distribution and returned an all-zero image. The assertion below only
-    // checked that the output DIFFERED from the input, which a degenerate result
-    // satisfies, so the test passed either way. Reading the histogram back is what the
-    // other cases in this file already do.
     CUDA_CHECK(cudaMemcpy(h_histogram_.data(), d_histogram_, NUM_BINS * sizeof(uint32_t), cudaMemcpyDeviceToHost));
 
     uint32_t nonempty_bins = 0;

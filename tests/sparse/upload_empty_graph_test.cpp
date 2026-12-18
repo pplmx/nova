@@ -1,15 +1,6 @@
 /**
  * @file upload_empty_graph_test.cpp
  * @brief CSRGraph::upload must reject a graph whose host arrays were never allocated
- *
- * The default constructor leaves row_offsets, columns and weights null. upload() copies
- *
- *     cudaMemcpy(d_row_offsets, row_offsets, (num_vertices + 1) * sizeof(int), ...)
- *
- * so for a default-constructed graph it asks the driver to read one int from a null host
- * pointer. num_vertices is zero, so the length is not zero — the copy is attempted.
- *
- * The existing DefaultConstruction case checks the counts only and never uploads.
  */
 
 #include <cuda/graph/csr_graph.h>
@@ -36,9 +27,7 @@ namespace upload_empty_graph_test {
 
         cuda::graph::CSRGraph graph;  // every array is null
 
-        // The copy would read one int through a null host pointer. Before the guard this threw
-        // only because the driver rejected the source; the check below asserts the named contract
-        // instead, so the case fails if the guard is removed rather than passing on driver luck.
+        // The copy would read one int through a null host pointer; the guard must reject it.
         auto call = [&] { graph.upload(); };
 
         bool named_the_precondition = false;

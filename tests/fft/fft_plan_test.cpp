@@ -81,14 +81,8 @@ TEST_F(FFTPlanTest, MultiplePlansCanExist) {
     }
 }
 
-// create_plan_2d() and create_plan_3d() handled only the two real-input transform types; the two
-// complex ones fell through to a default that threw. create_plan_1d() handled all four, so the
-// ranks disagreed, and cuFFT itself supports C2R and C2C for cufftPlan2d/cufftPlan3d -- the
-// restriction was this file's, not the library's.
-//
-// Measured before: the matrix below was ok/ok for the real types and THROWS for ComplexToReal and
-// ComplexToComplex on 2D and 3D, while 1D accepted everything. The existing suite only ever built
-// the complex types with a 1D plan, which is why nothing noticed.
+// create_plan_2d/3d must accept all four transform types, matching create_plan_1d and cuFFT
+// (which supports C2R and C2C for 2D/3D plans).
 TEST(FFTPlanTransformCoverageTest, EveryTransformTypeWorksAtEveryRank) {
     const cuda::fft::TransformType types[] = {
         cuda::fft::TransformType::RealToComplex,
@@ -105,14 +99,7 @@ TEST(FFTPlanTransformCoverageTest, EveryTransformTypeWorksAtEveryRank) {
     }
 }
 
-// make_fft_plan<T> is the typed entry point: its only job is to hand back a plan for T. It ignored
-// T completely and always built a RealToComplex plan, so make_fft_plan<double> returned a
-// single-precision plan while type() reported RealToComplex. A caller following the header -- get a
-// double plan, then call forward(const double*, cuDoubleComplex*) -- reached the double overload on
-// a C2R plan; measured before the fix, type() was RealToComplex (0) for a double plan.
-//
-// The two existing users only ever needed a length, which is why nothing noticed: the plan's
-// length is right either way, and only the transform type differs.
+// make_fft_plan<T> must build a plan matching T, not always RealToComplex.
 TEST(FFTPlanFactoryTest, MakeFftPlanSelectsTheTypeTheCallerAskedFor) {
     const auto float_plan = cuda::fft::make_fft_plan<float>(64, cuda::fft::Direction::Forward);
     EXPECT_EQ(float_plan.type(), cuda::fft::TransformType::RealToComplex) << "float is the single-precision real transform";

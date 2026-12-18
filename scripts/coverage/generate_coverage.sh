@@ -48,11 +48,7 @@ lcov --extract "$COVERAGE_DIR/lcov/filtered.info" \
     --output-file "$COVERAGE_DIR/lcov/total.info" \
     2>/dev/null || true
 
-# Generate per-module coverage. The module list is derived from the header
-# tree rather than hardcoded: the previous hardcoded list pointed at
-# include/nova/<module>, a path that has never existed here (the headers live
-# under include/cuda), so every lcov --extract below silently produced nothing
-# and the per-module tables in the report were always empty.
+# Generate per-module coverage; module list is derived from include/cuda/*/.
 MODULES=()
 for module_dir in "$PWD"/include/cuda/*/; do
     [ -d "$module_dir" ] || continue

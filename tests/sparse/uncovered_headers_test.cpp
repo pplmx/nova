@@ -1,11 +1,6 @@
 /**
  * @file uncovered_headers_test.cpp
  * @brief Contracts for the sparse solver error codes
- *
- * cuda/sparse/solver_errors.hpp defines the SolverError codes shared by the
- * iterative solvers and the workspace helpers. The enum itself is correct; this
- * pins the values the solvers compare against so a reordering cannot silently
- * change what a caller sees.
  */
 
 #include <cuda/cpp_level.hpp>
@@ -84,15 +79,8 @@ namespace nova::test {
     }
 
     // ------------------------------------------------------- cpp_level.hpp --
-    //
-    // The header records the C++20/C++23 split: device-reachable headers stay at
-    // C++20 because nvcc stops there, and a host-only header that needs C++23 calls
-    // NOVA_REQUIRE_CPP23_HOST to fail loudly if device code ever includes it.
-    //
-    // Two defects fixed here: the marker's static_assert had no trailing semicolon,
-    // so even a correct trigger produced a follow-on "expected ';'" error; and the
-    // constant it names was defined AFTER the macro, making the marker depend on
-    // where it was expanded.
+    // The header records the C++20/C++23 split: device-reachable headers stay at C++20;
+    // host-only code uses NOVA_REQUIRE_CPP23_HOST.
 
     TEST(CppLevelTest, ReportsWhetherCpp23IsAvailable) {
         // The probe is a library feature test, not __cplusplus: nvcc reports 202002

@@ -56,13 +56,8 @@ namespace cuda::performance::fusion {
         pattern_name_ = opp.pattern().name;
         description_ = opp.pattern().description;
 
-        // A speedup at or below 1 means the fusion does not make the pair faster, and FusionPattern is
-        // a public aggregate that FusionOpportunity accepts as-is, so such a value is reachable from
-        // caller-constructed input. Dividing by it made after_latency_us_ exceed before_latency_us_,
-        // and the two are uint64_t: the subtraction wrapped to about 1.8e19 and was summed into the
-        // exported total_latency_saved_us. A speedup of exactly 0 made the division infinite, and
-        // casting that to uint64_t is undefined behaviour. kernel_fusion_analyzer.cpp guards the same
-        // comparison in potential_latency_saved_ns(); this path did not.
+        // Guard non-positive/<=1 speedups: division would yield inf or make the unsigned
+        // latency subtraction wrap.
         const double speedup = opp.pattern().estimated_speedup;
         before_latency_us_ = opp.combined_latency_ns() / 1000;
         if (speedup > 1.0) {

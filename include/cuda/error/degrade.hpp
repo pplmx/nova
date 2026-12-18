@@ -1,27 +1,4 @@
-/**
- * @file degrade.hpp
- * @brief Algorithm degradation and precision management
- * @defgroup degrade Algorithm Degradation
- * @ingroup error
- *
- * This module provides graceful degradation of numerical precision
- * when algorithms fail quality thresholds, allowing operations to
- * complete with lower precision rather than failing entirely.
- *
- * Example usage:
- * @code
- * auto manager = degradation_manager::instance();
- * manager.set_threshold({.min_quality_score = 0.85, .max_retry_before_degrade = 2});
- *
- * manager.record_quality("matrix_inverse", quality_score);
- * if (manager.should_degrade("matrix_inverse")) {
- *     auto new_level = degrade(manager.get_precision("matrix_inverse"));
- *     manager.trigger_degradation("matrix_inverse", new_level, "Quality below threshold");
- * }
- * @endcode
- *
- * @see retry.hpp For retry-based error recovery
- */
+/** @file degrade.hpp @brief Precision-level degradation management. */
 
 #pragma once
 
@@ -86,9 +63,7 @@ namespace nova::error {
             case precision_level::low:
                 return "FP16";
             default:
-                // The sentinel is not a level and reports so distinctly: "count" in a log means
-                // someone iterated one past the levels, while "unknown" means a value that is not
-                // in the enum at all. Both used to say "unknown", which hid the first case.
+                // Distinguishes the count sentinel from a value outside the enum.
                 return level == precision_level::count ? "count" : "unknown";
         }
     }
@@ -161,19 +136,7 @@ namespace nova::error {
         /** @brief Get current quality thresholds */
         [[nodiscard]] const quality_threshold& get_threshold() const;
 
-        /**
-         * @brief Record quality score for an operation
-         *
-         * The score is retained and read by should_degrade(), which reports a degradation when
-         * the most recently recorded score is below get_threshold().min_quality_score. Replace
-         * semantics: each call supersedes the previous score for that operation.
-         *
-         * Scores are per operation and independent of precision level; recording a good score
-         * after a bad one clears the degradation signal without changing the precision.
-         *
-         * @param operation Operation name
-         * @param quality_score Quality score (0.0-1.0)
-         */
+        /// Record the latest quality score; a new score replaces the previous one.
         void record_quality(std::string_view operation, double quality_score);
 
         /**
@@ -191,36 +154,9 @@ namespace nova::error {
          */
         [[nodiscard]] precision_level get_precision(std::string_view operation) const;
 
-        /**
-         * @brief Check if operation should be degraded
-         *
-         * True when either condition holds and there is still precision to give up:
-         *
-         * - the most recent score from record_quality() is below
-         *   get_threshold().min_quality_score, or
-         * - the current precision is weaker than get_threshold().min_acceptable_precision,
-         *   which is the case a caller that only calls trigger_degradation() reports.
-         *
-         * False once precision is at precision_level::low, where there is nothing left to
-         * give up regardless of what the scores say.
-         *
-         * Only the LAST recorded score counts: a passing score after a failing one clears the
-         * signal.
-         *
-         * @param operation Operation name
-         * @return true if quality scores or precision indicate degradation is needed
-         */
+        /// True when quality is below threshold or precision is above the minimum (and not Low).
         [[nodiscard]] bool should_degrade(std::string_view operation) const;
-        /**
-         * @brief Reset all tracked state back to defaults.
-         *
-         * Clears the registered callback, restores default quality thresholds,
-         * and forgets every operation's current precision and recorded score. This lets a
-         * long-running process (or a test runner) isolate one usage of the
-         * manager from another, instead of leaking a previously-installed
-         * callback (which may capture references to already-destroyed objects)
-         * and stale precision/threshold state across scopes.
-         */
+        /// Reset callback, thresholds, precision levels, and recorded scores.
         void reset();
 
     private:
@@ -229,11 +165,7 @@ namespace nova::error {
         degradation_callback callback_;
         quality_threshold threshold_;
         std::unordered_map<std::string, precision_level> precision_by_op_;
-        /// Most recent quality score per operation, as recorded by record_quality(). This is
-        /// what makes that function observable: it used to register an operation at high
-        /// precision and store nothing, so should_degrade() -- which the header's own example
-        /// calls right after record_quality() -- reported the same answer for a score of 0.0
-        /// and one of 0.99.
+        /// Most recent quality score per operation, as recorded by record_quality().
         std::unordered_map<std::string, double> quality_by_op_;
     };
 

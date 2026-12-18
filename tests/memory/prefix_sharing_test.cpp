@@ -7,10 +7,8 @@ namespace cuda::memory {
     protected:
         void SetUp() override {
             KVCacheAllocatorConfig config {
-                // Unit-test-sized geometry: 32 heads x head_dim 128 x 32 layers over 256 blocks
-                // backs 4.3 GiB, taken up front by the allocator. Where that does not fit, SetUp()
-                // throws "CUDA error: out of memory" and every case fails before reaching its
-                // subject. These cases are about block bookkeeping, not per-head arithmetic.
+                // 32 heads x 128 head_dim x 32 layers over 256 blocks takes ~4.3 GiB up front,
+                // which can OOM on saturated hosts; these cases test block bookkeeping.
                 .num_heads = 4,
                 .head_dim = 64,
                 .block_size_tokens = 16,
@@ -62,13 +60,8 @@ namespace cuda::memory {
         EXPECT_EQ(sharing[0], 2);
     }
 
-    // compute_content_hash reads num_tokens * num_heads * head_dim floats, because
-    // num_tokens counts tokens and each token carries a full head_dim vector per head.
-    // These two cases passed a flat 512 floats against a fixture configured for
-    // 32 heads x 128 head_dim, i.e. 131072 floats for 32 tokens: a 256x over-read.
-    // AddressSanitizer caught it as "READ of size 4 ... heap-buffer-overflow" inside
-    // compute_content_hash. The buffers are now sized from the same formula the
-    // function documents.
+    // compute_content_hash reads num_tokens * num_heads * head_dim floats; size feature
+    // buffers from that formula to avoid over-reading.
     TEST_F(PrefixSharingTest, ContentHashConsistency) {
         const auto& cfg = config_;
         std::vector<float> tokens(static_cast<size_t>(32) * cfg.num_heads * cfg.head_dim, 1.0f);

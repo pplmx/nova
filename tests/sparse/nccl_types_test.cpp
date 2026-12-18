@@ -1,22 +1,6 @@
 /**
  * @file nccl_types_test.cpp
- * @brief Contracts for the NCCL type mappings
- *
- * include/cuda/nccl/nccl_types.h maps CUDA data types and reduction operations
- * onto NCCL. It had no tests, and two defects lived in it:
- *
- * - Every stub constant used when NCCL is compiled out had the wrong value.
- *   ncclSystemError was 1 (real 2), ncclInProgress was 2 (real 7), the data
- *   types were numbered in an entirely different order, and ncclMax/ncclMin were
- *   SWAPPED — so a non-NCCL build computed a minimum where the caller asked for
- *   a maximum. ncclTimeout was invented; no released nccl.h defines it.
- *
- * - CUDA_R_32U had no case in to_nccl_dtype and fell through to the
- *   ncclFloat32 default, silently reinterpreting a uint32 collective as float.
- *
- * The assertions below compare against the values in the real nccl.h, so they
- * hold in both configurations: with NCCL the symbols come from the header, and
- * without it they come from the stubs that must match it.
+ * @brief Contracts for the NCCL type mappings and stub values
  */
 
 #include <cuda/nccl/nccl_types.h>
@@ -28,10 +12,7 @@
 namespace cuda::nccl::test {
 
     // ------------------------------------------------ constants match nccl.h ----
-    //
-    // These are the values every released nccl.h uses. Reading them from the stub
-    // block when NCCL is absent is exactly what makes a non-NCCL build behave like
-    // the real one.
+    // Stub values must match the real nccl.h so non-NCCL builds behave the same.
 
     TEST(NcclConstantsTest, ResultCodesMatchTheRealHeader) {
         EXPECT_EQ(ncclSuccess, 0);
@@ -78,8 +59,7 @@ namespace cuda::nccl::test {
         }
     }
 
-    // Regression: Max and Min were the other way round, so the wrong extreme was
-    // computed whenever NCCL was not compiled in.
+    // ncclMax and ncclMin must not be swapped.
     TEST(NcclConstantsTest, ReductionOpsMatchTheRealHeader) {
         EXPECT_EQ(ncclSum, 0);
         EXPECT_EQ(ncclProd, 1);
@@ -105,8 +85,7 @@ namespace cuda::nccl::test {
         EXPECT_EQ(to_nccl_dtype(CUDA_R_64U), ncclUint64);
     }
 
-    // Regression: CUDA_R_32U had no case and defaulted to ncclFloat32, so a uint32
-    // collective reinterpreted its data as float.
+    // CUDA_R_32U must map to ncclUint32, not default to float.
     TEST(ToNcclDtypeTest, UnsignedInt32IsNotSilentlyAFloat) {
         const ncclDataType_t mapped = to_nccl_dtype(CUDA_R_32U);
 
@@ -136,7 +115,7 @@ namespace cuda::nccl::test {
         EXPECT_EQ(to_nccl_op(ReductionOp::Min), ncclMin);
     }
 
-    // Regression: with the swapped stubs, Max resolved to ncclMin's value.
+    // Max must resolve to ncclMax, not ncclMin.
     TEST(ToNcclOpTest, MaxAndMinResolveToDifferentOperations) {
         using ::cuda::nccl::ReductionOp;
 

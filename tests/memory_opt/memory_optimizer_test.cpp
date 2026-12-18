@@ -37,25 +37,15 @@ namespace cuda::memory_opt::test {
         EXPECT_EQ(decompressed_size, input.size() * sizeof(float));
     }
 
-    // is_ready_to_apply() compares `current_step_ >= max_accumulation_steps_ - 1`, so a max of 0
-    // makes the bound -1 and the accumulator reports ready after the very first add_gradient().
-    // Measured at step 0 with one 2-element gradient: max = 0 and max = -3 both returned true,
-    // which silently disables gradient accumulation -- every microbatch is applied on its own.
+    // max_accumulation_steps must be positive; otherwise is_ready_to_apply() is true after the
+    // first add_gradient(), disabling accumulation.
     TEST_F(MemoryOptimizerTest, GradientAccumulatorRejectsNonPositiveAccumulationCount) {
         EXPECT_THROW(GradientAccumulator(0), std::invalid_argument);
         EXPECT_THROW(GradientAccumulator(-3), std::invalid_argument);
     }
 
-    // add_gradient() resets whenever `step` differed from current_step_, so in the ordinary
-    // pattern -- one call per microbatch with an increasing step -- every call threw away what had
-    // accumulated so far and kept only its own gradient. Measured with 4 microbatches of
-    // 1,2,3,4: get_accumulated_gradient() returned 4.0 where the sum is 10.0, while
-    // is_ready_to_apply() still said true, so a trainer would have applied a gradient that was only
-    // the LAST microbatch and never noticed.
-    //
-    // The case below uses a DIFFERENT gradient at each step, which is what makes it able to see
-    // this. GradientAccumulatorBecomesReadyOnlyOnTheLastMicrobatch passes the same {1,2} every
-    // time and sums to {3,6} either way, so it never could.
+    // add_gradient() must accumulate gradients across increasing step values, not reset to the
+    // last microbatch only; use a different gradient at each step to detect it.
     TEST_F(MemoryOptimizerTest, GradientAccumulatorSumsEveryMicrobatchNotJustTheLast) {
         GradientAccumulator accumulator(4);
         std::vector<float> out(1, -1.0f);
@@ -98,11 +88,8 @@ namespace cuda::memory_opt::test {
         EXPECT_TRUE(accumulator.is_ready_to_apply()) << "must be ready on the fourth microbatch";
     }
 
-    // Both accessors walked the blocks with prev_end seeded to 0, so the first block's own address
-    // counted as free space. Measured with two live 1000-byte allocations and nothing free between
-    // them: get_total_fragmentation() returned 93866660274872 and get_largest_free_block()
-    // 93866660274864, i.e. the process's virtual address of the first allocation reported as free
-    // bytes. Anything sizing a defragmentation step from that number would have been wildly wrong.
+    // Free-space accounting must not treat an address above prev_end as free space; prev_end
+    // starts at the first block rather than 0.
     TEST_F(MemoryOptimizerTest, FragmentationCountsOnlyTheGapsBetweenLiveBlocks) {
         MemoryDefragmenter defragmenter(0);
         // One slab, two registered sub-ranges with a deliberate hole of exactly 1000 bytes between.
@@ -175,15 +162,13 @@ namespace cuda::memory_opt::test {
         auto& tuner = AdaptiveMemoryPoolTuner::instance();
         tuner.reset_stats();
 
-        // Use the structurally default config. With a correct default max_pool_size
-        // (2 GiB), the cap must remain a finite, sane bound that actually throttles
-        // the suggested pool size regardless of sustained allocation pressure.
+        // Default max_pool_size (2 GiB) must remain a finite cap that throttles the suggested
+        // pool size under pressure.
         PoolTuningConfig config;
         EXPECT_EQ(config.max_pool_size, 2ULL * 1024 * 1024 * 1024);
         tuner.set_config(config);
 
-        // Simulate heavy sustained allocation pressure so the suggested size would
-        // grow far past the cap; it must never exceed the configured maximum.
+        // Sustained pressure would grow the suggestion past the cap; it must be clamped.
         for (int i = 0; i < 100; ++i) {
             tuner.record_allocation(256ULL * 1024 * 1024);
         }
@@ -223,16 +208,8 @@ namespace cuda::memory_opt::test {
         EXPECT_EQ(config.profile, WorkloadProfile::Inference);
     }
 
-    // detect_workload_profile() has four outcomes but three thresholds, and no case covered the
-    // middle band or the empty one. Pinning them makes the boundaries explicit:
-    //
-    //     no samples          -> Training    (the default, not an inference)
-    //     avg <  10 MiB       -> Inference
-    //     avg <= 100 MiB      -> SmallBatch  (the band between the two thresholds)
-    //     avg >  100 MiB      -> LargeBatch
-    //
-    // The exact thresholds matter because they are exclusive on the upper side: 10 MiB exactly is
-    // SmallBatch, not Inference, and 100 MiB exactly is SmallBatch, not LargeBatch.
+    // detect_workload_profile thresholds: no samples -> Training, < 10 MiB -> Inference,
+    // <= 100 MiB -> SmallBatch, > 100 MiB -> LargeBatch (upper bounds exclusive).
     TEST_F(MemoryOptimizerTest, EveryProfileBandIsReachable) {
         auto& tuner = AdaptiveMemoryPoolTuner::instance();
 
@@ -258,9 +235,7 @@ namespace cuda::memory_opt::test {
         EXPECT_EQ(profile_for(100 * 1024 * 1024), WorkloadProfile::SmallBatch) << "100 MiB exactly is not above the divide";
     }
 
-    // The classification uses the AVERAGE, not the latest sample, so a mixed workload lands by
-    // the mean. Two samples of 4 MiB and 200 MiB average to ~102 MiB, which is LargeBatch even
-    // though one sample is firmly in the Inference band.
+    // Classification uses the average of samples, not the latest; order does not matter.
     TEST_F(MemoryOptimizerTest, TheProfileFollowsTheAverageNotTheLatestSample) {
         auto& tuner = AdaptiveMemoryPoolTuner::instance();
         tuner.reset_stats();
@@ -282,9 +257,7 @@ namespace cuda::memory_opt::test {
         auto& tuner = AdaptiveMemoryPoolTuner::instance();
         tuner.reset_stats();
 
-        // The tuner reports usage through get_stats(), so this case can check that the three
-        // calls above are reflected. It previously only made the calls: the numbers could have
-        // been ignored, doubled, or recorded under the wrong field and the test passed.
+        // Verify get_stats() reflects all three recorded calls.
         const auto after_reset = tuner.get_stats();
         EXPECT_EQ(after_reset.total_allocations, 0u) << "reset_stats must zero the counters";
         EXPECT_EQ(after_reset.current_usage, 0u);
@@ -331,16 +304,8 @@ namespace cuda::memory_opt::test {
         EXPECT_EQ(static_cast<int>(WorkloadProfile::Training), 3);
     }
 
-    // Regression: get_stats() divided by compressed_bytes without checking it.
-    //
-    //     ratio = total_original_bytes_ > 0
-    //                 ? float(total_original_bytes_) / total_compressed_bytes_
-    //                 : 1.0f;
-    //
-    // The guard tests the NUMERATOR. Recording a checkpoint size where the compressed
-    // side is zero -- nothing was written, the codec failed, or the caller only tracks
-    // originals -- makes the ratio +inf, and a stats consumer that formats or compares it
-    // gets a number that is not a ratio at all. The guard now tests the denominator.
+    // get_stats() ratio must guard compressed_bytes (the denominator), not
+    // total_original_bytes; zero compressed bytes must yield a finite ratio, not +inf.
     TEST_F(MemoryOptimizerTest, ZeroCompressedBytesDoesNotProduceAnInfiniteRatio) {
         auto& manager = MemoryOptimizationManager::instance();
         manager.reset_stats();
@@ -355,9 +320,7 @@ namespace cuda::memory_opt::test {
         manager.reset_stats();
     }
 
-    // The two enable_* setters stored flags that nothing read. They are observable now, so
-    // a caller can confirm the configuration took and can tell why a compression ratio is
-    // zero.
+    // enable_* setters must be observable through configuration accessors.
     TEST_F(MemoryOptimizerTest, EnablingFlagsIsVisibleInTheStats) {
         auto& manager = MemoryOptimizationManager::instance();
         manager.reset_stats();
@@ -377,15 +340,8 @@ namespace cuda::memory_opt::test {
         manager.reset_stats();
     }
 
-    // compress() has four paths: compression off, input below min_size, and the codec path --
-    // which, when no codec is compiled in, is a plain copy. They disagreed about a buffer too
-    // small for the input: three returned 0, and the copy path memcpy'd min(input, capacity)
-    // and returned that, so a 4096-byte input into a 100-byte buffer "succeeded" with 100.
-    // That return value is indistinguishable from a genuine compression result, so a caller
-    // wrote a truncated checkpoint and reported it as compressed.
-    //
-    // The case drives every path because the build picks one at compile time and a future
-    // build may pick differently; the invariant is the same across all of them.
+    // compress() must reject a buffer smaller than its input on every path (compression off,
+    // below min_size, codec/copy), not memcpy a truncated prefix and report success.
     TEST_F(MemoryOptimizerTest, CompressRefusesAnOutputBufferItCannotFill) {
         auto& compressor = CheckpointCompressor::instance();
 
@@ -456,10 +412,8 @@ namespace cuda::memory_opt::test {
         }
     }
 
-    // The build exposes NOVA_USE_ZSTD / NOVA_USE_LZ4; has_compression_backend() reports whether one
-    // was compiled in. Anything that reasons about ratios has to branch on it, so pin the invariant
-    // that the two agree: a build that set a codec macro must report true, and a build with neither
-    // must report false. This is what catches a CMake option that never reached the compiler.
+    // has_compression_backend() must agree with NOVA_USE_ZSTD / NOVA_USE_LZ4 so CMake options
+    // are verifiable.
     TEST_F(MemoryOptimizerTest, CompressionBackendFlagAgreesWithTheSelectedCodec) {
 #if defined(NOVA_USE_ZSTD) || defined(NOVA_USE_LZ4)
         EXPECT_TRUE(CheckpointCompressor::has_compression_backend()) << "a codec macro is defined but the class reports no backend";
@@ -468,15 +422,8 @@ namespace cuda::memory_opt::test {
 #endif
     }
 
-    // MemoryDefragmenter had no mutex at all while every method walked or grew blocks_, so an
-    // accessor racing a register_allocation() read through the vector mid-reallocation. Measured under
-    // ThreadSanitizer against the old code: "data race" in vector::_M_realloc_insert against
-    // get_fragment_count(), and "heap-use-after-free" at memory_optimizer.cpp:291 -- the reader
-    // dereferencing storage the writer had already freed. The other classes in that file lock; this one
-    // did not.
-    //
-    // This case cannot prove the absence of a race, but it does drive the two paths concurrently, which
-    // is what a future change would have to keep working.
+    // MemoryDefragmenter must synchronize access to blocks_; exercise accessors concurrently
+    // with registrations that force vector reallocation.
     TEST_F(MemoryOptimizerTest, AccessorsAndRegistrationCanRunAtTheSameTime) {
         MemoryDefragmenter defragmenter(0);
         std::vector<char> slab(64 * 1024);
@@ -492,8 +439,7 @@ namespace cuda::memory_opt::test {
             }
         });
 
-        // Wait for one completed snapshot before the writer starts, so the assertion at the end is
-        // about the accessors being callable rather than about the scheduler giving the reader a turn.
+        // Wait for a snapshot so the reader is live before the writer starts.
         const auto wait_until = std::chrono::steady_clock::now() + std::chrono::seconds {5};
         while (reads.load() == 0 && std::chrono::steady_clock::now() < wait_until) {
             std::this_thread::yield();
@@ -510,11 +456,8 @@ namespace cuda::memory_opt::test {
         EXPECT_EQ(defragmenter.get_fragment_count() > 0, true) << "the registrations must be visible afterwards";
     }
 
-    // defragment() runs a user callback, so it must not hold the mutex across it: a callback that calls
-    // back into this class would deadlock on a non-recursive mutex. That is the rule timeout_manager and
-    // memory_error_handler are both documented to follow after measuring the hang. The callback below
-    // re-enters get_fragment_count(), so a lock held across the call would deadlock this case instead of
-    // passing it.
+    // defragment() runs a user callback, so it must not hold the mutex across it; the callback
+    // re-enters get_fragment_count() and would deadlock otherwise.
     TEST_F(MemoryOptimizerTest, TheReallocateCallbackRunsOutsideTheLock) {
         MemoryDefragmenter defragmenter(0);
         std::vector<char> slab(3000);

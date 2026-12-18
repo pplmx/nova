@@ -43,18 +43,13 @@ namespace cuda::observability {
         if (event_stack_.empty()) {
             return;
         }
-        // name is still unused, but the record it closes is no longer mislabelled.
+        // name/category are unused here; the stack record identifies the event.
         (void)name;
         (void)category;
 
         const size_t idx = event_stack_.back();
         event_stack_.pop_back();
-        // 'X' is a complete event with a duration, which is what this record now holds. The body
-        // used to set ph = 'E' and leave dur on the same record, so begin_event's 'B' was
-        // overwritten: a trace of two nested pairs contained two "E" entries and no "B" at all, and
-        // Chrome's B/E pairing therefore had nothing to close. 'X' carries the same information in
-        // one record and needs no pairing, which also makes the mismatch between a stack-discipline
-        // bug and the trace impossible to express.
+        // Complete 'X' event carries both start and duration, so no B/E pairing is needed.
         events_[idx].dur = get_timestamp_ns() - events_[idx].ts;
         events_[idx].ph = 'X';
     }
@@ -89,11 +84,7 @@ namespace cuda::observability {
             file << "    \"name\": \"" << cuda::utility::escape_json_string(e.name) << "\",\n";
             file << "    \"cat\": \"" << cuda::utility::escape_json_string(e.cat) << "\",\n";
             file << "    \"ts\": " << e.ts << ",\n";
-            // Always written, including when it is zero. Every record here carries ph "X" --
-            // Chrome's COMPLETE event -- which is defined as having its own duration. Writing the
-            // field only for positive values produced "X" records with no length at all for a
-            // duration of exactly zero, which record_event(name, cat, 0) asks for on purpose and a
-            // begin/end pair taken in the same nanosecond produces by accident.
+            // Always write dur, including zero, since 'X' events require a duration.
             file << "    \"dur\": " << e.dur << ",\n";
             file << "    \"pid\": " << e.pid << ",\n";
             file << "    \"tid\": " << e.tid << ",\n";

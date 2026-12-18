@@ -16,36 +16,16 @@ namespace cuda::memory {
     namespace detail {
         inline void cuda_check_impl(cudaError_t err, const char* file, int line) {
             if (err != cudaSuccess) {
-                // Clear the per-thread last-error before throwing. A CUDA call that fails
-                // stores its error, and cudaGetLastError() hands that error to whoever asks
-                // next -- so throwing without clearing leaves the failure waiting for an
-                // unrelated caller. Thrust and CUB call cudaGetLastError() inside
-                // cub::CurrentDevice() to pick a device, and then report the stale error as
-                // "parallel_for failed: cudaErrorInvalidDevice", naming neither the
-                // allocation that failed nor the test that asked for it.
-                //
-                // Measured: LongPromptIntegrationTest.LongPromptSequenceIsolation requests
-                // the 68.7 GiB the default KVCacheAllocatorConfig describes, gets
-                // cudaErrorMemoryAllocation here, and throws; the next Thrust user in the
-                // same process, ~200 test registrations later, fails with the borrowed error.
-                //
-                // Still throws the error that was passed in, not the value read back: the
-                // exception must describe this call's failure.
+                // Clear the sticky CUDA error so unrelated callers do not observe it.
                 (void)cudaGetLastError();
-                // Align with the canonical CUDA error contract: callers and tests
-                // expect cuda::device::CudaException (which derives from
-                // std::runtime_error, so existing catch(std::runtime_error) sites
-                // remain source-compatible) and can inspect .error().
+                // Throw CudaException for the error passed in, not the value read back.
                 throw ::cuda::device::CudaException(err, file, line);
             }
         }
     }  // namespace detail
 }  // namespace cuda::memory
 
-// Deliberately named NOVA_CUDA_MEM_CHECK (not CUDA_CHECK) to avoid colliding
-// with the canonical CUDA_CHECK in cuda/device/error.h (which throws
-// CudaException) on the same exception contract, while keeping the macro name
-// independent of include order and silencing redefinition warnings.
+// Named NOVA_CUDA_MEM_CHECK to avoid colliding with CUDA_CHECK in cuda/device/error.h.
 #define NOVA_CUDA_MEM_CHECK(call) cuda::memory::detail::cuda_check_impl(call, __FILE__, __LINE__)
 
 namespace cuda::memory {
@@ -117,11 +97,7 @@ namespace cuda::memory {
         if (new_size == size_) {
             return;
         }
-        // Allocate the replacement BEFORE releasing the original, and publish new_size only once it
-        // exists. The old order freed first and then set size_ = new_size, so a failed cudaMalloc
-        // destroyed a buffer the caller already held, left data_ pointing at the freed block (the
-        // destructor then cudaFree()d it a second time), and reported a size the object did not own
-        // -- with the `new_size == size_` early return above making no later resize() repair it.
+        // Allocate the replacement before releasing the original; publish new_size only on success.
         T* replacement = nullptr;
         if (new_size > 0) {
             NOVA_CUDA_MEM_CHECK(cudaMalloc(&replacement, new_size * sizeof(T)));
@@ -134,13 +110,7 @@ namespace cuda::memory {
     }
 
     template <>
-    /// Untyped byte buffer.
-    ///
-    /// Unlike `Buffer<T>`, everything here is measured in BYTES: the constructor takes a
-    /// byte count, size() returns one, and copy_from()/copy_to() transfer the number of
-    /// bytes given. `Buffer<T>` takes an element count in all the same places, so the two
-    /// look interchangeable and are not -- forward_bf16() passed element counts to these
-    /// and silently copied half of every buffer.
+    /// Untyped byte buffer. All sizes and counts are in BYTES, unlike `Buffer<T>`.
     class Buffer<void> {
     public:
         explicit Buffer(size_t size)

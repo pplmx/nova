@@ -14,10 +14,7 @@ namespace cuda::production {
             configs_[static_cast<size_t>(target)].always = false;
             configs_[static_cast<size_t>(target)].once = true;
             configs_[static_cast<size_t>(target)].fired.store(false, std::memory_order_relaxed);
-            // The one-shot decision is the flag above, not a probability of 1: setting
-            // the probability made every subsequent call inject as well, which is what
-            // "once" must not do. The bounded model in
-            // tools/formal/formal/production_async.py found the mismatch.
+            // One-shot mode uses the `once` flag, not probability 1.
             configs_[static_cast<size_t>(target)].probability = 0.0;
         }
     }
@@ -32,8 +29,7 @@ namespace cuda::production {
     }
 
     void ErrorInjector::inject_random(ErrorTarget target, cudaError_t error, double probability) {
-        // A probability outside [0,1] is not a rate: above 1 it behaved as always-inject,
-        // below 0 as never, both silently. Refuse it like the other caller-error guards.
+        // Reject probabilities outside [0,1].
         if (!(probability >= 0.0 && probability <= 1.0)) {
             throw std::invalid_argument("ErrorInjector::inject_random: probability must be in [0,1], got " + std::to_string(probability));
         }
@@ -72,8 +68,7 @@ namespace cuda::production {
             inject = std::uniform_real_distribution<double>(0.0, 1.0)(rng_) < config.probability;
         }
         if (inject) {
-            // Record the injection decision; the CountTracking test relies on
-            // should_inject() counting fired injections.
+            // Record fired injections in the per-target counter.
             configs_[static_cast<size_t>(target)].count.fetch_add(1, std::memory_order_relaxed);
         }
         return inject;
@@ -125,18 +120,14 @@ namespace cuda::production {
         // should_inject() already records the decision in the per-target counter.
         was_injected_ = injector.should_inject(target);
         if (was_injected_) {
-            // Surface the injected error eagerly: a scope that will inject an
-            // error reports it at construction (the documented/tested contract)
-            // instead of requiring the caller to check get_injected_error() later.
+            // Report the injected error at construction.
             throw ::cuda::device::CudaException(error, __FILE__, __LINE__);
         }
     }
 
     ScopedErrorInjection::~ScopedErrorInjection() {
         if (was_injected_) {
-            // Destructor cannot throw (noexcept). Store the error so the
-            // caller can check it via get_injected_error() instead of
-            // throwing during destruction.
+            // Destructor cannot throw; store the error for get_injected_error().
             injected_error_ = injector_.get_error(target_);
         }
     }
@@ -153,16 +144,10 @@ namespace cuda::production {
         : limit_bytes_(limit_bytes) {}
 
     bool MemoryPressureTest::allocate(size_t bytes) const {
-        // The check and the reservation must be one atomic step. This was a plain load followed
-        // by an unconditional fetch_add, so several threads could all read the same `current`,
-        // all pass the test, and all add their bytes: measured with 128 threads released from a
-        // barrier against a 1000-byte limit and 100 bytes each, one run granted 56 allocations
-        // where at most 10 fit. A pressure test that over-commits is worse than useless -- it
-        // reports headroom that does not exist.
+        // Check and reserve atomically so concurrent callers cannot over-commit.
         size_t current = used_bytes_.load(std::memory_order_relaxed);
         for (;;) {
-            // Overflow-safe comparison: `current + bytes` wraps for a huge request, which would
-            // make an impossible allocation look affordable.
+            // Overflow-safe: `current + bytes` could wrap.
             if (bytes > limit_bytes_ - current) {
                 return false;
             }
@@ -175,7 +160,7 @@ namespace cuda::production {
 
     size_t MemoryPressureTest::remaining() const {
         size_t current = used_bytes_.load(std::memory_order_relaxed);
-        // Same overflow hazard as allocate(): a usage above the limit must report 0, not wrap.
+        // Same overflow guard as allocate().
         return (current >= limit_bytes_) ? 0 : (limit_bytes_ - current);
     }
 
@@ -230,14 +215,8 @@ namespace cuda::production {
             streams.emplace_back();
         }
 
-        // One device buffer per stream, owned by a RAII slot each. The allocation loop and the free
-        // loop used to be separate passes over a std::vector<int*>: a cudaMalloc or cudaMemset that
-        // failed part way through, or a synchronize() below that threw, left every buffer taken
-        // before it with no owner, because the free loop was never reached. The slots release them
-        // on every way out, including the throwing ones.
-        //
-        // Counted in unsigned char so the slot's count is the byte count: unique_ptr<T> allocates
-        // count * sizeof(T) bytes, and an int count would allocate allocation_size rounded down.
+        // One RAII-owned buffer per stream releases on every exit path; unsigned char makes
+        // the slot count equal to the byte count.
         std::vector<cuda::memory::unique_ptr<unsigned char>> d_data;
         d_data.reserve(streams.size());
 

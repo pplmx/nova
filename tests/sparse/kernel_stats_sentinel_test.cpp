@@ -2,21 +2,8 @@
  * @file kernel_stats_sentinel_test.cpp
  * @brief Contracts for the kernel-statistics collector's initial state
  *
- * src/cuda/observability/kernel_stats.cpp accumulates per-kernel timings. Entries
- * can appear two ways: a timing call (record_kernel) or a bare launch notice
- * (record_launch, used when a caller knows a kernel launched but has no events to
- * measure).
- *
- * KernelStats::min_time_us defaults to std::numeric_limits<double>::max() so the
- * first measured timing replaces it via std::min. record_launch reused that default
- * when creating an entry, so a kernel that was announced but never timed reported
- *
- *     invocations = 0, min_time_us = 1.79769e+308, max_time_us = 0, avg_time_us = 0
- *
- * The sentinel leaked to callers as a reported duration — the largest finite double —
- * while the neighbouring fields in the same struct reported zero. Nothing had been
- * measured, so reporting that nothing is minimal is the consistent answer. The first
- * real measurement still seeds the minimum instead of being clamped by the zero.
+ * A kernel announced but never timed must report zeros, not the DBL_MAX minimum
+ * sentinel; the first real measurement still seeds the minimum.
  */
 
 #include <cuda/observability/kernel_stats.h>
@@ -64,7 +51,7 @@ namespace cuda::observability::test {
 
     }  // namespace
 
-    // Regression: this reported min_time_us as DBL_MAX.
+    // An unmeasured kernel must not report min_time_us as DBL_MAX.
     TEST(KernelStatsSentinelTest, LaunchedButUntimedReportsNoDuration) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -169,12 +156,8 @@ namespace cuda::observability::test {
         EXPECT_EQ(missing.invocations, 0u);
         EXPECT_EQ(missing.total_time_us, 0.0);
         EXPECT_EQ(missing.max_time_us, 0.0);
-        // The min must not be the DBL_MAX sentinel either. record_launch() was fixed for
-        // leaking it, but this path returned the default record verbatim, so an unknown
-        // name produced min_time_us = 1.797e308 beside max_time_us = 0 and
-        // invocations = 0 -- min > max, for something never measured. The previous
-        // comment here said the sentinel was "by design ... never reached a caller
-        // through record_launch", which was true of that path and not of this one.
+        // An unknown kernel must report zeros, not the DBL_MAX sentinel from the default
+        // record (min > max for something never measured).
         EXPECT_EQ(missing.min_time_us, 0.0) << "an unmeasured kernel must not report the sentinel as its minimum";
         EXPECT_LE(missing.min_time_us, missing.max_time_us);
     }

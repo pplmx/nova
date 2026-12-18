@@ -7,8 +7,7 @@ namespace nova::sparse::detail {
 
     namespace {
 
-        /// cuSPARSE exposes no name lookup; report the enumerator rather than a bare
-        /// integer so a failure says what went wrong.
+        /// cuSPARSE exposes no name lookup; report the enumerator name.
         const char* cusparse_status_name(cusparseStatus_t status) {
             switch (status) {
                 case CUSPARSE_STATUS_SUCCESS:
@@ -57,14 +56,9 @@ namespace nova::sparse::detail {
     }
 
     CusparseContext& CusparseContext::get() {
-        // Heap-allocated singleton that is intentionally never destroyed.
-        //
-        // A function-local static's destructor runs at process exit and calls
-        // cusparseDestroy, which touches the CUDA device context during runtime
-        // teardown - the same exit-crash class that SIGSEGV'd inside libcuda for
-        // NcclContext (Round 12) and MeshStreams (Round 13) singletons.
-        // The CUDA driver reclaims device state when the process exits, so orderly
-        // teardown at exit is unnecessary.
+        // Heap-allocated singleton intentionally never destroyed: a static destructor
+        // would call cusparseDestroy during CUDA runtime teardown. The driver reclaims
+        // device state at process exit.
         static CusparseContext* instance = new CusparseContext();
         return *instance;
     }

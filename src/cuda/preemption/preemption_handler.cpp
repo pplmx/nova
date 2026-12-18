@@ -14,21 +14,8 @@
 #include <sstream>
 #include <thread>
 
-// Signal handling is the one part of this file that is genuinely platform
-// specific.
-//
-// POSIX gets the implementation the header documents: sigaction() installs the
-// handler and a self-pipe carries one byte out of signal context to a
-// dispatcher thread. Windows has no sigaction, no pipe() and no SIGUSR1: it
-// has signal() and SIGTERM/SIGINT/SIGBREAK only, and no async-signal-safety
-// contract, so there is nothing to move out of the handler. The Windows branch
-// therefore installs a plain signal() handler that publishes the two atomics
-// and wakes the dispatcher through a semaphore; every operation the dispatcher
-// performs is identical on both platforms.
-//
-// SIGUSR1 does not exist on Windows. The nearest equivalents are SIGBREAK
-// (CTRL_BREAK_EVENT) and SIGINT (CTRL_C_EVENT); both are installed so that
-// kSignalUserDefined-style "user asked us to stop" arrives the same way.
+// Platform-specific signal handling: POSIX uses sigaction plus a self-pipe to a
+// dispatcher thread; Windows uses signal() plus a semaphore wake-up.
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -48,14 +35,11 @@ namespace nova::preemption {
     static std::mutex g_signal_mutex;
     static std::chrono::steady_clock::time_point g_signal_time {};
 
-    // Write end of the self-pipe. The handler's ONLY job is write(2) of one byte; everything
-    // else happens on a thread reading the other end.
+    // Write end of the self-pipe; the handler only writes one byte.
     static std::atomic<int> g_signal_pipe_write {-1};
 
 #if defined(_WIN32)
-    // Windows equivalent of the pipe's write end: the handler sets this and
-    // returns, the dispatcher waits on it. SetEvent is on Microsoft's list of
-    // functions safe to call from a console control handler.
+    // Windows wake event; SetEvent is safe in a console control handler.
     static std::atomic<HANDLE> g_wake_event {nullptr};
 #endif
 
@@ -63,10 +47,7 @@ namespace nova::preemption {
         bool installed = false;
         ShutdownCallback callback;
 
-        // Reader half of the self-pipe and the thread that services it. On
-        // Windows there is no pipe; the dispatcher waits on a manual-reset event
-        // that the handler sets, which serves the same purpose: the signal
-        // handler does one non-blocking operation and returns.
+        // Read end of the self-pipe (or Windows wake event) serviced by the dispatcher thread.
         int pipe_read_fd = -1;
 #if defined(_WIN32)
         HANDLE wake_event = nullptr;
@@ -83,24 +64,13 @@ namespace nova::preemption {
     SignalHandler::SignalHandler()
         : impl_(std::make_unique<Impl>()) {}
 
-    // Runs in signal context. POSIX permits only a short list of functions here, and write(2)
-    // is on it. The previous implementation took a std::mutex twice, called
-    // SignalHandler::instance() (function-local static initialisation), read a steady_clock and
-    // invoked a std::function - none of which are async-signal-safe, and the mutex could
-    // deadlock the process permanently if the signal interrupted a thread already holding it.
-    // Now the handler publishes the signal number through the pipe and returns.
-    //
-    // The atomics below are also stored here rather than by the dispatcher thread: they are
-    // lock-free on every supported target, and storing them keeps is_shutdown_requested()
-    // correct for a caller that polls immediately after raise().
+    // Async-signal-safe handler: publish the signal and wake the dispatcher.
     void SignalHandler::signal_handler(int signal) {
         g_shutdown_requested.store(true, std::memory_order_relaxed);
         g_received_signal.store(signal, std::memory_order_relaxed);
 
 #if defined(_WIN32)
-        // SetEvent is the Windows stand-in for write(2) here: non-blocking, and
-        // the flags above already hold the signal number, so a lost wakeup costs
-        // nothing.
+        // Non-blocking; flags already hold the signal, so lost wakeups are harmless.
         const HANDLE event = g_wake_event.load(std::memory_order_relaxed);
         if (event != nullptr) {
             ::SetEvent(event);
@@ -109,8 +79,7 @@ namespace nova::preemption {
         const int fd = g_signal_pipe_write.load(std::memory_order_relaxed);
         if (fd >= 0) {
             const unsigned char byte = static_cast<unsigned char>(signal & 0x7f);
-            // A full pipe means the dispatcher is behind; the flags above are already set, so
-            // dropping the byte loses no information. Ignore EAGAIN and EINTR deliberately.
+            // Full pipe means dispatcher is behind; flags are already set.
             (void)!::write(fd, &byte, 1);
         }
 #endif
@@ -122,8 +91,7 @@ namespace nova::preemption {
         }
 
 #if defined(_WIN32)
-        // Windows: a manual-reset event stands in for the pipe, and signal()
-        // stands in for sigaction(). The dispatcher below is shared.
+        // Windows event stands in for the pipe; signal() for sigaction().
         impl_->wake_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (impl_->wake_event == nullptr) {
             std::cerr << "[Preemption] could not create the signal wake event; "
@@ -184,8 +152,7 @@ namespace nova::preemption {
         impl_->installed = false;
     }
 #else
-        // Self-pipe: the handler writes one byte, this thread reads it and does the real work
-        // outside signal context.
+        // Dispatcher reads the self-pipe and runs the callback outside signal context.
         int fds[2] = {-1, -1};
         if (::pipe(fds) != 0) {
             std::cerr << "[Preemption] could not create the signal self-pipe; "
@@ -198,9 +165,7 @@ namespace nova::preemption {
             impl_->pipe_read_fd = fds[0];
             g_signal_pipe_write.store(fds[1], std::memory_order_release);
 
-            // Reset on every install: uninstall_handlers leaves this true, so a re-install
-            // without clearing it produced a dispatcher that exited on its first iteration and
-            // silently never ran the callback again. Caught by installing twice in a row.
+            // Reset on every install so a re-install wakes the dispatcher.
             impl_->dispatcher_stop.store(false, std::memory_order_release);
             impl_->dispatcher = std::thread([this] {
                 unsigned char byte = 0;
@@ -250,8 +215,7 @@ namespace nova::preemption {
         sigaction(SIGTERM, &sa, nullptr);
         sigaction(SIGUSR1, &sa, nullptr);
 
-        // Tear down the self-pipe after the handlers are gone: no new byte can arrive, so
-        // closing the write end lets the dispatcher's pending read return 0 and its loop end.
+        // Close write end after handlers are gone so the dispatcher read returns 0.
         const int write_fd = g_signal_pipe_write.exchange(-1, std::memory_order_acq_rel);
         if (write_fd >= 0) {
             ::close(write_fd);
@@ -296,10 +260,7 @@ namespace nova::preemption {
     struct ShutdownCoordinator::Impl {
         ShutdownConfig config;
         std::atomic<ShutdownPhase> phase {ShutdownPhase::Idle};
-        // Atomic so a status poller racing a REUSE round (reset via shutdown() then
-        // a new request_shutdown) never formally data-races on a plain time_point —
-        // the reader may pair with the previous round's store, but that is a benign
-        // one-poll-stale value, not UB (review MEDIUM).
+        // Atomic so status pollers racing a reset round do not data-race.
         std::atomic<std::chrono::steady_clock::time_point> shutdown_start {};
         std::atomic<int64_t> timeout_remaining {30};
         std::atomic<bool> shutdown_in_progress {false};
@@ -312,19 +273,7 @@ namespace nova::preemption {
         std::condition_variable shutdown_cv;
         std::mutex shutdown_mutex;
 
-        /// The begin -> checkpoint -> finalize worker started by request_shutdown().
-        ///
-        /// This used to be a detached thread, so nothing ever waited for it. That made
-        /// ~Impl() destroy shutdown_cv while the worker could still be inside
-        /// finalize_shutdown() calling notify_all() on it -- ThreadSanitizer reports exactly that
-        /// pair:
-        ///
-        ///   Write  pthread_cond_destroy   ~Impl()
-        ///   Prior  pthread_cond_broadcast finalize_shutdown()
-        ///
-        /// Holding the thread here means the destructor can wait for it. request_shutdown()
-        /// joins a previous round before starting another, because assigning over a joinable
-        /// std::thread calls std::terminate.
+        /// Worker for begin -> checkpoint -> finalize; joined before destruction.
         std::thread shutdown_thread;
 
         ~Impl() {
@@ -348,21 +297,11 @@ namespace nova::preemption {
     }
 
     void ShutdownCoordinator::shutdown() {
-        // Guard: the old reset ran unconditionally while a detached shutdown
-        // thread (begin → checkpoint → finalize) was still touching
-        // phase/shutdown_complete — a data race, and PreemptionManager::
-        // shutdown() could reset state under the thread that "Completes" it. Refuse
-        // the reset while a shutdown is MID-FLIGHT (in progress, not yet complete);
-        // a completed shutdown still resets so the singleton is reusable.
+        // Refuse to reset state while a shutdown round is still in progress.
         if (impl_->shutdown_in_progress.load() && !impl_->shutdown_complete.load()) {
             return;
         }
-        // Drop the callbacks with the rest of the state. They are supplied by the caller and
-        // usually capture something that stops existing when the caller's scope ends, so keeping
-        // them across a shutdown leaves the next round invoking a dangling std::function. ASan
-        // reports the consequence as stack-use-after-return: a test that registers a callback
-        // capturing a local, shuts down, and returns, while the next case's shutdown still calls
-        // it.
+        // Drop caller callbacks so they cannot outlive captured state.
         {
             std::lock_guard lock(impl_->callback_mutex);
             impl_->checkpoint_callback = nullptr;
@@ -378,16 +317,12 @@ namespace nova::preemption {
             return;
         }
 
-        // Publish the deadline state BEFORE in_progress, so any reader that sees
-        // in_progress == true also sees a fully initialized start time / timeout.
+        // Publish deadline state before in_progress so readers see initialized fields.
         impl_->shutdown_start.store(std::chrono::steady_clock::now());
         impl_->timeout_remaining.store(impl_->config.shutdown_timeout.count());
         impl_->shutdown_in_progress.store(true);
 
-        // Wait for a previous round to finish before replacing the handle. The guard above
-        // returns while a shutdown is in progress, and shutdown() only resets a completed one,
-        // so the previous worker has normally already finished and this join returns at once;
-        // it is here because overwriting a joinable std::thread would terminate the process.
+        // Join prior worker before replacing; overwriting a joinable thread terminates.
         if (impl_->shutdown_thread.joinable()) {
             impl_->shutdown_thread.join();
         }
@@ -401,12 +336,7 @@ namespace nova::preemption {
     void ShutdownCoordinator::begin_graceful_shutdown() {
         impl_->phase.store(ShutdownPhase::Signaling);
 
-        // Copied under callback_mutex and invoked outside it. The setter takes that mutex to assign
-        // this std::function, and the read here took nothing: assigning a std::function while another
-        // thread reads it tears the internal pointers. Measured under TSan, driving the phases while
-        // another thread re-registered the callback: SEGV writing through a null pointer inside the
-        // std::function, not merely a reported race. checkpoint_callback, a few lines below, already
-        // took its copy this way.
+        // Copy callback under callback_mutex and invoke outside it.
         ShutdownStageCallback stage_cb;
         {
             std::lock_guard lock(impl_->callback_mutex);
@@ -422,12 +352,7 @@ namespace nova::preemption {
     bool ShutdownCoordinator::checkpoint_coordinated() {
         impl_->phase.store(ShutdownPhase::Checkpointing);
 
-        // Copied under callback_mutex and invoked outside it. The setter takes that mutex to assign
-        // this std::function, and the read here took nothing: assigning a std::function while another
-        // thread reads it tears the internal pointers. Measured under TSan, driving the phases while
-        // another thread re-registered the callback: SEGV writing through a null pointer inside the
-        // std::function, not merely a reported race. checkpoint_callback, a few lines below, already
-        // took its copy this way.
+        // Copy callback under callback_mutex and invoke outside it.
         ShutdownStageCallback stage_cb;
         {
             std::lock_guard lock(impl_->callback_mutex);
@@ -448,10 +373,7 @@ namespace nova::preemption {
         }
 
         if (!cb) {
-            // The old code printed "Saving checkpoint before shutdown" and saved
-            // nothing. Never pretend — report the misconfiguration so an operator
-            // wires PreemptionManager::set_checkpoint_callback (or disables
-            // checkpoint_on_shutdown).
+            // Report the misconfiguration rather than pretending to save.
             std::cerr << "[Preemption] checkpoint_on_shutdown is enabled but no "
                          "checkpoint callback is registered — nothing was saved\n";
             return false;
@@ -472,12 +394,7 @@ namespace nova::preemption {
     void ShutdownCoordinator::finalize_shutdown() {
         impl_->phase.store(ShutdownPhase::Finalizing);
 
-        // Copied under callback_mutex and invoked outside it. The setter takes that mutex to assign
-        // this std::function, and the read here took nothing: assigning a std::function while another
-        // thread reads it tears the internal pointers. Measured under TSan, driving the phases while
-        // another thread re-registered the callback: SEGV writing through a null pointer inside the
-        // std::function, not merely a reported race. checkpoint_callback, a few lines below, already
-        // took its copy this way.
+        // Copy callback under callback_mutex and invoke outside it.
         ShutdownStageCallback stage_cb;
         {
             std::lock_guard lock(impl_->callback_mutex);
@@ -520,10 +437,7 @@ namespace nova::preemption {
     }
 
     std::chrono::seconds ShutdownCoordinator::get_remaining_timeout() const {
-        // Previously returned the static stored value and never counted down — a
-        // "timeout" that never elapsed. Compute from the
-        // deadline (start + configured budget, extended by extend_timeout) against
-        // the real clock, clamped at zero. Idle reports the full configured budget.
+        // Compute remaining budget from the active deadline, clamped at zero.
         if (!impl_->shutdown_in_progress.load()) {
             return std::chrono::seconds(impl_->config.shutdown_timeout.count());
         }
@@ -533,21 +447,7 @@ namespace nova::preemption {
     }
 
     bool ShutdownCoordinator::extend_timeout(std::chrono::seconds additional_time) {
-        // Only a positive extension is applied, and the return value says which happened.
-        //
-        // This used to add whatever it was given and return true unconditionally, which made
-        // the bool carry no information and let a negative argument SHRINK the budget. That is
-        // the wrong way round for the call this exists to serve: a stage that wants "make sure
-        // there is at least N seconds left" naturally writes
-        //
-        //     coordinator.extend_timeout(needed - coordinator.get_remaining_timeout());
-        //
-        // and that expression goes negative whenever there is already more than `needed`. The
-        // old code then cut the shutdown budget by that amount, so a caller trying to guarantee
-        // time could shorten it and get the process killed mid-checkpoint. Refusing instead of
-        // applying leaves the budget alone, and returning false tells the caller nothing changed
-        // -- the same "never a silent lie" rule checkpoint_coordinated() states below its own
-        // return type.
+        // Apply only positive extensions; false means the budget was unchanged.
         if (additional_time.count() <= 0) {
             return false;
         }
@@ -579,32 +479,14 @@ namespace nova::preemption {
         std::string line;
         int step = 0;
 
-        // Manifest layout, as CheckpointManager::save() writes it: line 1 is the format
-        // version, line 2 is the training step, then timestamp and tensor counts. Remaining
-        // fields are informational and are not part of validation.
-        //
-        // Parsing is total: every malformed manifest produces a result with is_valid == false
-        // and a message, never an exception. This used to call std::stoi on line 2 without
-        // checking that the line EXISTS, so a truncated or empty manifest reached stoi with an
-        // empty string and threw std::invalid_argument out of a function whose return type is
-        // ValidationResult, and a step too large for an int threw std::out_of_range:
-        //
-        //     empty manifest   -> std::invalid_argument: stoi
-        //     one line only    -> std::invalid_argument: stoi
-        //     non-numeric step -> std::invalid_argument: stoi
-        //     huge step        -> std::out_of_range: stoi
-        //
-        // recover_state() and attempt_recovery() both call this, so all three public entry
-        // points of the validator threw on a corrupt checkpoint instead of reporting one.
+        // Manifest: version, step, timestamp, tensor counts.
         std::getline(manifest_file, line);  // version
         if (!std::getline(manifest_file, line)) {
             result.error_message = "Checkpoint manifest has no step line (expected version, then step)";
             return result;
         }
 
-        // strtol with explicit bounds rather than stoi: no exception to catch, and an
-        // out-of-range value is reported as the malformed manifest it is. Trailing spaces are
-        // tolerated; trailing garbage is not.
+        // strtol with explicit bounds avoids exceptions; trailing spaces tolerated.
         const char* begin = line.c_str();
         char* end = nullptr;
         errno = 0;
@@ -618,9 +500,7 @@ namespace nova::preemption {
         }
         step = static_cast<int>(parsed);
 
-        // A negative step is not a position in training. It cannot come from
-        // CheckpointManager, which writes its own step, so it means the frame or the file was
-        // corrupted -- report it rather than handing a negative resume point to a caller.
+        // Negative step means a corrupted manifest.
         if (step < 0) {
             result.error_message = "Checkpoint manifest records a negative step: " + std::to_string(step);
             return result;
@@ -631,10 +511,7 @@ namespace nova::preemption {
         std::ifstream model_file(checkpoint_path + "/model.bin", std::ios::binary | std::ios::ate);
         std::ifstream optimizer_file(checkpoint_path + "/optimizer.bin", std::ios::binary | std::ios::ate);
 
-        // Presence is not enough: a zero-length file is what a truncated or failed write
-        // leaves behind, and `good()` is true for it. Measured before this check -- two
-        // 0-byte state files were reported as a valid checkpoint with both flags set, which
-        // is precisely the case a resume path must refuse.
+        // Zero-length file counts as absent (truncated or failed write).
         result.has_model_state = model_file.good() && model_file.tellg() > 0;
         result.has_optimizer_state = optimizer_file.good() && optimizer_file.tellg() > 0;
         result.has_rng_state = false;
@@ -709,11 +586,7 @@ namespace nova::preemption {
 
         impl_->shutdown_coordinator->initialize(config);
 
-        // Re-forward any checkpoint callback registered before initialize() so the
-        // coordinator's checkpoint_on_shutdown path sees it. Forwarded BY VALUE: the
-        // coordinator's callback_mutex-protected slot is then the single shared
-        // state, and the detached shutdown worker never reads manager state
-        // unsynchronized (review MEDIUM).
+        // Forward a callback registered before initialize(); coordinator owns the shared slot.
         if (impl_->checkpoint_callback) {
             impl_->shutdown_coordinator->set_checkpoint_callback(impl_->checkpoint_callback);
         }
@@ -767,11 +640,7 @@ namespace nova::preemption {
 
     void PreemptionManager::set_checkpoint_callback(CheckpointCallback callback) {
         impl_->checkpoint_callback = std::move(callback);
-        // Forward by value (see initialize): the coordinator's mutex-protected slot
-        // becomes the single shared state, so a re-registration mid-shutdown can't
-        // race the detached worker's read (review MEDIUM). Forwarding nullptr lets
-        // checkpoint_coordinated() report the misconfiguration instead of
-        // pretending to save.
+        // Forward by value; forwarding nullptr reports the misconfiguration.
         if (impl_->shutdown_coordinator) {
             impl_->shutdown_coordinator->set_checkpoint_callback(impl_->checkpoint_callback);
         }
@@ -780,11 +649,7 @@ namespace nova::preemption {
     PreemptionManager::Status PreemptionManager::get_status() const {
         Status status;
 
-        // Every member below is only assigned by initialize(); before it, the three pointers
-        // are null and this dereferenced signal_handler immediately. Measured: calling
-        // get_status() on a freshly constructed manager (the ordinary "what is my state?"
-        // probe, which is exactly when a caller has not initialized anything) crashed with
-        // SIGSEGV. Reporting the uninitialized state is the useful answer.
+        // Handle uninitialized state without dereferencing null members.
         if (!impl_->initialized.load()) {
             status.preemption_handlers_installed = false;
             status.shutdown_in_progress = false;

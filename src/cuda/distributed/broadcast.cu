@@ -2,15 +2,9 @@
  * @file broadcast.cu
  * @brief Multi-GPU broadcast implementation
  *
- * Single-GPU broadcast (MGPU-13) is a no-op (n <= 1 has nothing to receive).
- * The multi-GPU path is a genuine per-rank NCCL broadcast: the root rank's
- * `data` is copied to every rank's `data` in-place (each rank passes its own
- * buffer; `root` names the group rank broadcasting).
- *
- * Converged onto the verified NCCL layer in v2.17 (decision-v17-dist-ops-real-
- * multigpu). The pre-v2.17 P2P/event implementation dereferenced the root's
- * data address on destination devices, so non-root ranks never received the
- * root's value — broken on real multi-GPU.
+ * Single-GPU broadcast is a no-op. Multi-GPU is a per-rank NCCL broadcast:
+ * the root rank's data is copied in-place to every rank's own buffer; `root`
+ * names the group rank broadcasting.
  */
 
 #include "cuda/distributed/broadcast.h"
@@ -59,11 +53,9 @@ namespace cuda::distributed {
             return;
         }
 
-        // Per-rank NCCL broadcast (blocking), in-place (data is both the root's
-        // source and every rank's destination). @p root is the broadcasting RANK
-        // within the NCCL group; for the default {0..n-1} group rank == device, but
-        // callers of a custom NcclContextConfig must pass
-        // NcclContext::rank_of_device(root_device), not the raw device index.
+        // Per-rank in-place NCCL broadcast (blocking). `root` is the group rank,
+        // not the device index; custom NcclContextConfig callers must pass
+        // NcclContext::rank_of_device().
         int device = current_device();
         require_nccl_initialized("DistributedBroadcast::broadcast");
         auto& ctx = cuda::nccl::NcclContext::instance();
@@ -86,8 +78,7 @@ namespace cuda::distributed {
             return;
         }
 
-        // Per-rank NCCL broadcast on the caller's stream (the pre-v2.17 async
-        // ignored its stream).
+        // Per-rank NCCL broadcast on the caller's stream.
         require_nccl_initialized("DistributedBroadcast::broadcast_async");
         auto& ctx = cuda::nccl::NcclContext::instance();
 

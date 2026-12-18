@@ -2,8 +2,8 @@
  * @file test_multi_node_context.cpp
  * @brief Unit tests for multi-node context and hierarchical collectives
  *
- * Tests MultiNodeContext, HierarchicalAllReduce, and HierarchicalBarrier.
- * Tests are skipped if NCCL is not enabled or multi-node not available.
+ * Covers MultiNodeContext, HierarchicalAllReduce, and HierarchicalBarrier.
+ * Skipped if NCCL is not enabled or multi-node is unavailable.
  */
 
 #include <gtest/gtest.h>
@@ -34,17 +34,8 @@ namespace cuda::multinode {
         }
     };
 
-    // initialize() creates two streams and only then sets initialized_ = true:
-    //
-    //     CUDA_CHECK(cudaStreamCreate(&global_stream_));
-    //     CUDA_CHECK(cudaStreamCreate(&local_stream_));   // a throw here
-    //     ...
-    //     initialized_ = true;                            // never reached
-    //
-    // shutdown() is the only place that destroys them, and it starts with
-    // `if (!initialized_) return;`. A failure between the two creations therefore left
-    // global_stream_ alive with no way to release it, and a later initialize() overwrote the
-    // handle rather than reusing it.
+    // initialize() creates both streams before setting initialized_, while shutdown() only
+    // destroys them when initialized_. A failed second stream creation must still release the first.
     TEST_F(MultiNodeContextTest, AFailedInitializeReleasesTheStreamItAlreadyCreated) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -228,26 +219,14 @@ namespace cuda::multinode {
 #endif
     }
 
-    // The null-comms fallback copies count * nccl_type_size(dtype) bytes, so the table has to
-    // agree with the dtype values the rest of the tree uses. It did not:
-    //
-    //     case 1: // ncclInt32     <- 1 is ncclUint8
-    //     case 2: // ncclHalf      <- 2 is ncclInt32
-    //     case 6: // ncclUint64    <- 6 is ncclFloat16
-    //     case 8: // ncclInt8      <- 8 is ncclFloat64
-    //
-    // Measured against include/cuda/nccl/nccl_types.h, five of the nine entries were wrong.
-    // dtype 6 (float16) was copied as 8 bytes, a four-fold overrun of the destination; dtype 8
-    // (float64) as 1 byte, a silent truncation. The existing case passed because it used dtype 0,
-    // which is one of the four entries that happened to be right.
+    // The null-comms fallback copies count * nccl_type_size(dtype) bytes; the table must match
+    // the dtype values in nccl_types.h.
     TEST_F(HierarchicalAllReduceTest, NullCommsCopiesTheSizeOfTheGivenType) {
-        // Deliberately NOT guarded on NOVA_NCCL_ENABLED: the null-comms fallback this exercises
-        // exists in both branches of the implementation (the #else branch is *only* that fallback),
-        // so the defect is present in a build without NCCL too.
+        // Not guarded on NOVA_NCCL_ENABLED: the null-comms fallback exists in both build branches.
         HierarchicalAllReduce reducer(nullptr, nullptr, nullptr, nullptr);
 
-        // Each case uses a destination filled with a recognisable byte and checks that exactly
-        // count * sizeof(type) bytes were overwritten -- a pattern that survives a wrong size.
+        // Destination is filled with a recognisable byte; check exactly count * sizeof(type)
+        // bytes were overwritten.
         struct Case {
             int dtype;
             size_t element_size;
@@ -285,14 +264,8 @@ namespace cuda::multinode {
         }
     }
 
-    // The null-comms fallback copies send into recv with std::memcpy, which is a host function. The
-    // fallback exists for single-rank and stub use, where both buffers are allowed to be DEVICE
-    // pointers -- the two comms being null says nothing about where the data lives. Handing a
-    // cudaMalloc'd buffer to std::memcpy is an immediate illegal access, not a wrong result.
-    //
-    // The case drives the fallback with device buffers; the existing
-    // AllReduceWithNullComms case uses host vectors and stays valid, so the fix has to keep both
-    // working rather than simply switching to cudaMemcpy.
+    // Null comms allow both host and device buffers. The fallback cannot use std::memcpy on
+    // device memory, and the host-buffer case must keep working.
     TEST_F(HierarchicalAllReduceTest, AllReduceWithNullCommsAcceptsDeviceBuffers) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -355,12 +328,8 @@ namespace cuda::multinode {
 #endif
     }
 
-    // Regression: num_nodes_ is world_size / local_size, so local_size 0 was an integer
-    // division by zero. That is not a catchable error: measured, initialize() with world_size 4
-    // and local_size 0 aborted the process with SIGFPE (core dumped, exit 136) before the caller
-    // could react. The other inconsistent rank/size combinations are rejected for the same
-    // reason -- they produce a context that is initialized and claims a world size while its
-    // derived node count is meaningless.
+    // num_nodes_ is world_size / local_size, so local_size 0 would divide by zero. Inconsistent
+    // rank/size combinations must be rejected with an exception.
     TEST_F(MultiNodeContextTest, InconsistentSizeConfigurationIsRejectedNotAFatalSignal) {
         auto& ctx = MultiNodeContext::instance();
         ASSERT_FALSE(ctx.is_initialized());
@@ -410,9 +379,8 @@ namespace cuda::multinode {
         ASSERT_NO_THROW(ctx.initialize(config));
         EXPECT_TRUE(ctx.is_initialized());
 
-        // Without NCCL the context deliberately degrades a multi-node request to single-node
-        // (it warns on stderr); the rejection tests above must not have broken that path.
-        // With NCCL the requested sizes are what the context reports.
+        // Without NCCL a multi-node request degrades to single-node; with NCCL the requested
+        // sizes are reported.
 #if NOVA_NCCL_ENABLED
         EXPECT_EQ(ctx.global_size(), 4);
         EXPECT_EQ(ctx.local_size(), 2);

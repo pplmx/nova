@@ -19,26 +19,14 @@ namespace cuda::nccl {
 #ifndef NOVA_NCCL_ENABLED
         return;
 #else
-        // ncclGroupStart() deliberately does NOT happen here.
-        //
-        // It used to, which paired it with the ncclGroupEnd() in execute_internal() across the
-        // whole lifetime of the object. Every path out of execute_internal() that returns before
-        // that line then left the group open for the rest of the process: `executed_` already
-        // true, or `!ctx_.has_nccl()`. NCCL tracks the group nesting depth globally, so the
-        // process stayed one level deep into a group that nothing would ever close, and every
-        // later collective from any other handle was silently absorbed into it.
-        //
-        // Opening the group at the point the operations are issued -- execute_internal(), which
-        // now calls ncclGroupStart() and ncclGroupEnd() around the same loop -- is what NCCL
-        // documents: start, enqueue everything, end, with no path that can skip the end.
+        // No ncclGroupStart() here: execute_internal() opens and closes the
+        // group around enqueueing, so no early return can leave it open.
 #endif
     }
 
     NcclGroupHandle::~NcclGroupHandle() {
         if (!executed_ && has_operations()) {
-            // Not throwing: a destructor is noexcept and an escaping exception would terminate the
-            // process. The result is kept instead of discarded so a caller using the RAII form can
-            // still find out whether the collectives worked -- see last_result().
+            // A destructor is noexcept; record the result instead of throwing.
             last_result_ = execute();
         }
     }
@@ -145,15 +133,7 @@ namespace cuda::nccl {
             return NcclResult {.code = ncclInternalError, .error_message = "NCCL not initialized"};
         }
 
-        // The operations must be issued BETWEEN ncclGroupStart() and ncclGroupEnd(). Each queued
-        // lambda is what calls ncclAllReduce/ncclBroadcast/ncclAllGather/ncclReduceScatter, so
-        // calling ncclGroupEnd() first ended an empty group and then launched the collectives
-        // one at a time -- batching, the whole point of this class, did nothing. The order below
-        // is the one NCCL documents: start, enqueue everything, end.
-        //
-        // Both calls live here rather than in the constructor, so no path can open a group and
-        // fail to close it. The two early returns above are the paths that used to do exactly
-        // that.
+        // Enqueue all operations between ncclGroupStart() and ncclGroupEnd().
         ncclGroupStart();
 
         NcclResult result {.code = ncclSuccess, .error_message = ""};
@@ -167,8 +147,8 @@ namespace cuda::nccl {
         const ncclResult_t group_result = ncclGroupEnd();
         executed_ = true;
 
-        // ncclGroupEnd() is where a group-level failure surfaces -- a rank that issued a
-        // different number of collectives, or a broken communicator. It was discarded.
+        // Group-level failures (mismatched collectives, broken comm) surface at
+        // ncclGroupEnd().
         if (group_result != ncclSuccess && result.ok()) {
             result.code = group_result;
             result.error_message = "ncclGroupEnd failed";

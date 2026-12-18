@@ -1,13 +1,8 @@
 """Bounded models of importance-ordered eviction and NcclContext lifecycle.
 
-Sources (HEAD 7bfe017):
-- src/cuda/memory/streaming_cache_manager.cpp evict_importance_weighted:
-  candidates sorted by (importance asc, sequence_id asc), lowest first,
-  free until target, allocator fallback.
-- include/cuda/nccl/nccl_context.h / src/cuda/nccl/nccl_context.cpp:
-  initialize idempotent, shutdown clears initialized, failed init stays
-  uninitialized, broken contexts rebuilt.
-Arithmetic/flags only; no allocator/CUDA calls.
+Eviction sorts by (importance asc, sequence_id asc) and frees until target with
+allocator fallback; NcclContext initialize/shutdown are idempotent and rebuild
+broken contexts. Source: streaming_cache_manager.cpp, nccl_context.{h,cpp}.
 """
 
 from __future__ import annotations

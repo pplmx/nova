@@ -70,14 +70,7 @@ namespace cuda::performance::test {
         EXPECT_DOUBLE_EQ(samples[1].value, 2.5);
     }
 
-    // add_sample() takes two events through a short-circuiting condition:
-    //
-    //     if (cudaEventCreate(&start) == cudaSuccess && cudaEventCreate(&stop) == cudaSuccess) { ... }
-    //
-    // When the second create fails the body is skipped, including the cudaEventDestroy(start) inside
-    // it -- so the first event is never destroyed. The awkward condition is what makes this easy to
-    // miss: the code reads as if it tolerates a failed create, and it does tolerate the failure, but
-    // it leaks the success that preceded it.
+    // add_sample() must release the start event if the stop event creation fails.
     TEST_F(NVBloxMetricsTest, AFailedSecondEventCreateDoesNotLeakTheFirst) {
         auto& collector = NVBloxMetricsCollector::instance();
         collector.register_metric("probe", MetricType::Latency);
@@ -130,27 +123,12 @@ namespace cuda::performance::test {
         }
 
         EXPECT_EQ(collector.total_kernel_count(), 0u);
-        // There is no useful assertion on registered_metric_count() here. The previous line said
-        // `EXPECT_GE(..., 0u)`, which is always true for a size_t, and the obvious tightening --
-        // requiring it to be non-zero -- is also wrong: add_sample() records samples, not metrics,
-        // so the count is legitimately 0 after this case. Asserting either would be noise, so the
-        // line is removed rather than made to look meaningful. What this case actually checks is
-        // that four threads hammering add_sample() concurrently leave total_kernel_count() at zero,
-        // which the line above does.
+        // Four threads hammering add_sample leave total_kernel_count at zero;
+        // registered_metric_count stays 0 because samples are not metrics.
     }
 
-    // The move assignment took its two mutexes with two separate lock_guards, in the order written.
-    // Two threads moving into each other therefore lock in opposite orders and deadlock:
-    //
-    //     a = std::move(b);   // holds a.mutex_, waits for b.mutex_
-    //     b = std::move(a);   // holds b.mutex_, waits for a.mutex_
-    //
-    // Measured with a two-thread, 200-round loop and a barrier per round: the run hung until a
-    // watchdog fired. Now a std::scoped_lock, which orders the two acquisitions internally.
-    //
-    // A deadlock would hang the suite rather than fail it, so the body runs on a worker thread the
-    // case can wait on with a deadline. That way a regression is a failed assertion with a message,
-    // not a stuck test binary.
+    // Move assignment must lock both mutexes consistently (std::scoped_lock) to avoid deadlock.
+    // The work runs on a worker thread with a deadline so a deadlock fails instead of hanging.
     TEST_F(NVBloxMetricsTest, TwoCollectorsCanMoveAssignIntoEachOther) {
         std::atomic<bool> finished {false};
 
@@ -226,22 +204,7 @@ namespace cuda::performance::test {
         EXPECT_NE(csv.find("kernel1"), std::string::npos);
     }
 
-    // Same defect as the roofline exporter next door: the CSV writer wraps the caller-supplied
-    // kernel name in double quotes -- correct, since the field may hold a comma -- but passes the
-    // name through unchanged, so a name holding a quote closes the field early and shifts every
-    // later column by one. RFC 4180 escapes such a quote by doubling it.
-    //
-    // The case above uses "kernel1", which holds neither hazard.
-    // The metric name becomes a JSON KEY in to_json(), not a value:
-    //
-    //     oss << "    \"" << name << "\": [";
-    //
-    // and it arrives from add_sample(name, value), where the caller decides it. A quote in the
-    // name breaks the key, and with it the whole document -- the surrounding object can no longer
-    // be parsed even though every value inside it is well formed.
-    //
-    // The earlier sweeps for this defect looked at strings written between quotes as VALUES, which
-    // is why a key escaped nothing and nothing noticed.
+    // Caller-supplied kernel names must be escaped as CSV fields, and metric names as JSON keys.
     TEST_F(NVBloxMetricsTest, AMetricNameWithAQuoteIsEscapedInJson) {
         auto& collector = NVBloxMetricsCollector::instance();
         collector.add_sample("metric\"quoted", 1.5);
@@ -266,14 +229,7 @@ namespace cuda::performance::test {
         EXPECT_NE(csv.find("\"matmul\"\"quoted\""), std::string::npos) << "the CSV field is not escaped by doubling:\n" << csv;
     }
 
-    // The sweep above covered the metric name as a JSON KEY and the kernel name in CSV, and missed
-    // the kernel name as a JSON VALUE -- the third of the three places a caller-supplied string
-    // reaches an exporter. Measured before the fix, with km.name = "gemm\"quoted":
-    //
-    //     {"name": "gemm"quoted", "latency_ns": 1000, ...}
-    //
-    // which ends the value at the embedded quote and leaves the document unparseable. The name
-    // arrives from record_kernel(), whose KernelMetrics::name is whatever a profiler label says.
+    // Kernel names must also be escaped as JSON values.
     TEST_F(NVBloxMetricsTest, AKernelNameWithAQuoteIsEscapedInJson) {
         auto& collector = NVBloxMetricsCollector::instance();
 
@@ -289,16 +245,7 @@ namespace cuda::performance::test {
         EXPECT_EQ(json.find("\"gemm\"quoted\""), std::string::npos) << "an unescaped quote survives in the value:\n" << json;
     }
 
-    // KernelMetrics carries six launch-geometry fields and neither exporter wrote them out:
-    // measured with block 256x1x1 and grid 1024x1x1, to_json() and to_csv() both contained no
-    // field beginning with "block" or "grid". The values survive record_kernel() -- it stores the
-    // whole struct -- so the omission was in the writers, and a caller who recorded a launch
-    // configuration got a report that silently dropped it. That geometry is what sm_occupancy
-    // beside it is interpreted against.
-    //
-    // The two exporters also disagreed in the other direction: CSV emitted timestamp_ns and JSON
-    // did not. Both now emit every field of KernelMetrics, so this pins the set rather than one
-    // format.
+    // Both exporters must emit all KernelMetrics fields, including launch geometry.
     TEST_F(NVBloxMetricsTest, BothExportersCarryEveryKernelField) {
         auto& collector = NVBloxMetricsCollector::instance();
 
@@ -393,16 +340,8 @@ namespace cuda::performance::test {
         BandwidthAggregator bw_agg_;
     };
 
-    // Both accessors guard the empty case, and nothing exercises it. The guard in get_peak() is the
-    // load-bearing one: without it the body is
-    //
-    //     return *std::max_element(samples_.begin(), samples_.end());
-    //
-    // which dereferences end() on an empty vector -- undefined behaviour, not merely a wrong number.
-    // get_average() would divide by zero through compute_mean() and return NaN.
-    //
-    // Measured by mutation: removing either guard left every aggregator and metric case green, because
-    // the existing cases only ever hold samples.
+    // get_peak()/get_average() must handle empty samples without dereferencing end() or
+    // dividing by zero.
     TEST_F(MetricAggregatorTest, AnEmptyAggregatorReportsZeroRatherThanReadingPastTheEnd) {
         EXPECT_EQ(ai_agg_.get_average(), 0.0) << "an aggregator with no samples must report 0, not NaN";
         EXPECT_EQ(ai_agg_.get_peak(), 0.0) << "get_peak() dereferences max_element()'s result; on an empty vector that is end()";
@@ -475,12 +414,7 @@ namespace cuda::performance::test {
         EXPECT_DOUBLE_EQ(bw_agg_.get_h2d_utilization_percent(), 50.0);
     }
 
-    // The d2d peak default was written as `90.0 * 1024^3 / 1e9`, which applies a bytes-to-GiB
-    // conversion to a plain GB/s literal and evaluates to 96.64 rather than 90. A transfer at
-    // exactly 90 GB/s -- the rate the default names -- then reported 93.13% instead of 100.
-    //
-    // Every existing case calls set_peak_bandwidths() first, so none of them touched the
-    // default. This one does not, which is the point.
+    // Default d2d peak must be exactly 90 GB/s, not GiB-converted.
     TEST_F(MetricAggregatorTest, TheDefaultD2dPeakIsTheNumberItSays) {
         BandwidthAggregator aggregator;
 

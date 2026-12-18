@@ -2,8 +2,7 @@
  * @file sparse_header_compile_test.cpp
  * @brief Compile contracts for sparse, GNN, and quantization headers
  *
- * These headers are included first and on their own so a missing include inside any
- * of them breaks this translation unit instead of only appearing at an eventual use.
+ * Each header is included first and on its own so missing includes break compilation.
  */
 
 #include <cuda/sparse/matrix.hpp>
@@ -15,11 +14,7 @@
 
 #include <gtest/gtest.h>
 
-// Same contract for the GNN and quantization headers. Both used to include
-// <cuda/memory/buffer.hpp>, a path that does not exist (the real header is
-// buffer.h) and whose Buffer type neither of them uses; each also relied on
-// math functions without including <cmath>. Neither directory is part of the
-// compiled build, so nothing caught it.
+// GNN and quantization headers must be self-contained (correct buffer include and <cmath>).
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #include <cuda/gnn/attention.hpp>
@@ -31,11 +26,7 @@
 
 namespace nova::sparse::test {
 
-    // The sparse templates used to accept any T and then fail deep inside the
-    // implementation: SparseMatrix<std::string> produced six unrelated errors about
-    // narrowing and missing operators. The concepts make the requirement part of
-    // the interface. These pin which types are accepted, since a concept that is
-    // too narrow would silently reject a legitimate instantiation.
+    // Sparse templates must constrain accepted element types via concepts.
     TEST(SparseHeaderCompileTest, SparseScalarAdmitsTheSupportedScalars) {
         static_assert(SparseScalar<float>);
         static_assert(SparseScalar<double>);

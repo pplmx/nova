@@ -42,9 +42,8 @@ target_compile_options(property_numerical PRIVATE -std=c++23)
 
 add_test(NAME property.numerical COMMAND property_numerical)
 
-# The multi-device properties need at least two visible devices. The main property entry
-# re-execs with one device for the single-GPU paths; these entries run one property each with
-# multiple devices visible and skip themselves when the machine has fewer than two.
+# Multi-device properties need at least two visible devices; these entries run one
+# property each with multiple devices visible and skip when fewer than two exist.
 add_test(NAME property.multigpu
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -88,38 +87,22 @@ add_test(NAME property.multigpu.best
         $<TARGET_FILE:property_fixes>
 )
 
-# The cudaGetDeviceCount check in PipelineCommunicators' constructor sits in the
-# NOVA_NCCL_ENABLED branch, so the default build compiles it out and the property returns true
-# without exercising anything there. The entry is registered unconditionally so the NCCL build
-# runs it; no multi-GPU allowance is needed because the injected failure happens before any
-# communicator is created.
+# Properties in NOVA_NCCL_ENABLED branches are registered unconditionally; they are
+# no-ops in builds without NCCL.
 add_test(NAME property.nccl.pipeline
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-PIPELINE-COMM-REPORTS-GET-DEVICE-COUNT
         $<TARGET_FILE:property_fixes>
 )
 
-# The sequence-parallel fail-fast guard also lives in a NOVA_NCCL_ENABLED branch, so the default
-# build returns true without exercising it and the entry is registered unconditionally for the
-# NCCL build. The property forges a broken (never-initialised) NcclContext and a fake non-null
-# comm, then requires the guard's runtime_error before any NCCL call; no multi-GPU allowance is
-# needed because the guard fires before a collective is issued. The property's default path runs
-# the probe in a forked child so a regression cannot take the suite down; this filtered entry runs
-# it in-process and fails on a wrong exception or a crash.
+# In-process run of the NCCL-gated sequence-parallel fail-fast guard.
 add_test(NAME property.nccl.comm
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-SEQUENCE-PARALLEL-REJECTS-BROKEN-COMM
         $<TARGET_FILE:property_fixes>
 )
 
-# The mesh path of NcclContext::initialize() also lives in a NOVA_NCCL_ENABLED branch, so the
-# default build returns true without exercising it and the entry is registered unconditionally for
-# the NCCL build. The property initializes DeviceMesh and a default NcclContext, then requires one
-# non-null communicator per visible device; it needs the multi-GPU allowance because the default
-# property entry re-execs with a single visible device, and it skips itself when fewer than two
-# devices are visible. Its default path runs the probe in a forked child so a hanging or faulting
-# NCCL initialization cannot take the suite down; this filtered entry runs it in-process and fails
-# on a missing communicator or a wrong count.
+# In-process run of the NCCL mesh initialisation property.
 add_test(NAME property.nccl.mesh
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -127,17 +110,7 @@ add_test(NAME property.nccl.mesh
         $<TARGET_FILE:property_fixes>
 )
 
-# DistributedMatmul caches one cuBLAS handle per device. The cache registers its release() with the
-# reset registry, so reset_all_singletons() destroys the handles while their CUDA contexts are still
-# alive; the pre-fix cache registered nothing and the handles only leaked, which LeakSanitizer
-# reported at process exit and nothing else observed. The property counts cublasCreate/cublasDestroy
-# through the injection seam, populates the cache by driving the real multi-GPU matmul once (8x8x8),
-# resets the counters, runs reset_all_singletons() and requires at least one destroy. The multi-GPU
-# allowance is needed because the default property entry re-execs with a single visible device, and
-# it skips itself when fewer than two devices are visible (or when the 8-row split cannot give every
-# rank a row). Its default path runs the probe in a forked child because the reset tears down the
-# mesh NcclContext and every other singleton; this filtered entry runs it in-process and fails on a
-# missing create or destroy.
+# In-process run of the multi-GPU cuBLAS handle cache release property.
 add_test(NAME property.nccl.cublas
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -145,18 +118,7 @@ add_test(NAME property.nccl.cublas
         $<TARGET_FILE:property_fixes>
 )
 
-# NcclContext's reset registration lives outside the NOVA_NCCL_ENABLED branches, but a build
-# without NCCL has no communicator whose reset reporting could be observed (has_nccl() is false by
-# construction), so the property returns true there and the entry is registered unconditionally for
-# the NCCL build. The property initialises the singleton NcclContext, requires it to report usable,
-# calls reset_all_singletons(), and then requires initialized() and has_nccl() to be false; the
-# pre-fix context registered nothing, so reset_all_singletons() did not reach it and both stayed
-# true while execute_isolated() went on to destroy the context those handles lived on. The
-# multi-GPU allowance is needed because the default property entry re-execs with a single visible
-# device, and it skips itself when fewer than two devices are visible. Its default path runs the
-# probe in a forked child because the reset tears down the mesh NcclContext and every other
-# singleton; this filtered entry runs it in-process and fails when the reset leaves the context
-# reporting itself initialised or usable.
+# In-process run of the NcclContext reset registration property.
 add_test(NAME property.nccl.reset
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -164,15 +126,7 @@ add_test(NAME property.nccl.reset
         $<TARGET_FILE:property_fixes>
 )
 
-# 9ad34dd65f's end-of-run crash lived in NcclContext's static destructor after a CUDA context had
-# already been destroyed. The singleton is now heap-allocated and never destroyed, so teardown after
-# cudaDeviceReset() has no CUDA calls left to make. A build without NCCL has no communicator to
-# leave behind, so the property returns true there and the entry is registered unconditionally for
-# the NCCL build. The property forks and execs the binary's hidden --nccl-static-exit-probe mode,
-# which initialises the singleton, calls cudaDeviceReset() without reset_all_singletons(), returns 0
-# and lets static teardown run; the parent requires a normal exit with status 0 and no terminating
-# signal. The multi-GPU allowance is needed because the default property entry re-execs with a
-# single visible device, and the probe skips itself when fewer than two devices are visible.
+# In-process run of the NcclContext static teardown probe after cudaDeviceReset().
 add_test(NAME property.nccl.exit
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -180,14 +134,7 @@ add_test(NAME property.nccl.exit
         $<TARGET_FILE:property_fixes>
 )
 
-# NcclGroupHandle's start/end pairing also lives in a NOVA_NCCL_ENABLED branch, so the default
-# build returns true without exercising it and the entry is registered unconditionally for the
-# NCCL build. The property keeps two group handles alive, queues one all-reduce in each and reads
-# each buffer as soon as that handle's execute() returns; the multi-GPU allowance is needed because
-# the default property entry re-execs with one visible device, and it skips itself when fewer than
-# two devices are visible. Its default path runs the probe in a forked child because the pre-fix
-# interleaving can hang NCCL; this filtered entry runs it in-process and fails on a stale value or a
-# non-ok result.
+# In-process run of the NcclGroupHandle start/end pairing property.
 add_test(NAME property.nccl.group
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -195,17 +142,7 @@ add_test(NAME property.nccl.group
         $<TARGET_FILE:property_fixes>
 )
 
-# 9af463774a's ordering defect is invisible in the results: an all-reduce issued after
-# ncclGroupEnd() still succeeds and still produces the reduced values, so execute()'s status and
-# the buffers cannot tell it from a collective issued inside the group. The property uses the
-# wrapped NCCL group depth: it resets the seam's counters, runs one rank per visible device with a
-# GroupHandle all-reduce, requires execute() to succeed and the stream to synchronize, and then
-# requires that no all-reduce was observed at depth <= 0. The multi-GPU allowance is needed because
-# the default property entry re-execs with one visible device, and it skips itself when fewer than
-# two devices are visible. Its default path runs the probe in a forked child because NCCL
-# communicator initialization is itself a collective that can block; this filtered entry runs it
-# in-process and fails when an operation is issued outside the group, execute() reports an error or
-# the synchronize fails.
+# In-process run of the NcclGroupHandle group-depth property.
 add_test(NAME property.nccl.group.inside
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -213,16 +150,7 @@ add_test(NAME property.nccl.group.inside
         $<TARGET_FILE:property_fixes>
 )
 
-# The checked synchronize in HierarchicalAllReduce::all_reduce also lives in a
-# NOVA_NCCL_ENABLED branch, so the default build returns true without exercising it and
-# the entry is registered unconditionally for the NCCL build. The property initializes a
-# default mesh NcclContext, runs one rank per visible device in its own thread, and arms
-# the wrapped cudaStreamSynchronize failure for each rank's all-reduce, which then has to
-# surface as a CudaException. The multi-GPU allowance is needed because the default
-# property entry re-execs with one visible device, and it skips itself when fewer than two
-# devices are visible. Its default path runs the probe in a forked child because NCCL
-# communicator initialization is itself a collective that can block; this filtered entry
-# runs it in-process and fails when the failed synchronize is not reported.
+# In-process run of the HierarchicalAllReduce synchronize-failure property.
 add_test(NAME property.nccl.hierarchical
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -230,15 +158,7 @@ add_test(NAME property.nccl.hierarchical
         $<TARGET_FILE:property_fixes>
 )
 
-# SyncBatchNorm's multi-GPU normalization also lives in a NOVA_NCCL_ENABLED branch, so the
-# default build returns true without exercising it and the entry is registered unconditionally
-# for the NCCL build. The property initializes the default mesh NcclContext, runs one rank thread
-# per visible device with its own batch shard, and compares every forward output element against
-# a host reference computed over the global batch. The multi-GPU allowance is needed because the
-# default property entry re-execs with one visible device, and it skips itself when fewer than two
-# devices are visible. Its default path runs the probe in a forked child because NCCL
-# communicator initialization is itself a collective that can block; this filtered entry runs it
-# in-process and fails on a deviation or a wrong statistic.
+# In-process run of the SyncBatchNorm multi-GPU normalization property.
 add_test(NAME property.nccl.syncbn
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -246,15 +166,7 @@ add_test(NAME property.nccl.syncbn
         $<TARGET_FILE:property_fixes>
 )
 
-# TensorParallelMatmul's column-parallel partition math also lives in a NOVA_NCCL_ENABLED branch,
-# so the default build returns true without exercising it and the entry is registered
-# unconditionally for the NCCL build. The property initializes the default mesh NcclContext,
-# computes a single-GPU reference on device 0, then runs one rank per visible device and compares
-# every rank's full-width output against that reference. The multi-GPU allowance is needed because
-# the default property entry re-execs with a single visible device, and it skips itself when fewer
-# than two devices are visible. Its default path runs the probe in a forked child because NCCL
-# communicator initialization is itself a collective that can block; this filtered entry runs it
-# in-process and fails on a deviation from the reference.
+# In-process run of the TensorParallelMatmul column-parallel partition property.
 add_test(NAME property.nccl.tp
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -262,16 +174,7 @@ add_test(NAME property.nccl.tp
         $<TARGET_FILE:property_fixes>
 )
 
-# TensorParallelMatmul's rank resolution also lives in a NOVA_NCCL_ENABLED branch, so the
-# default build returns true without exercising it and the entry is registered unconditionally
-# for the NCCL build. The property initializes an NcclContext over the explicit non-contiguous
-# group {0,2}, computes a single-GPU reference on device 0, then runs rank 0 on device 0 and
-# rank 1 on device 2 and compares every rank's full-width output against that reference. The
-# multi-GPU allowance is needed because the default property entry re-execs with a single
-# visible device, and it skips itself when fewer than three devices are visible. Its default
-# path runs the probe in a forked child because NCCL communicator initialization is itself a
-# collective that can block; this filtered entry runs it in-process and fails when the raw
-# device index is used as the rank (wrong block / out-of-bounds) or a rank deviates.
+# In-process run of the TensorParallelMatmul non-contiguous group rank property.
 add_test(NAME property.nccl.tp.rank
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -279,15 +182,7 @@ add_test(NAME property.nccl.tp.rank
         $<TARGET_FILE:property_fixes>
 )
 
-# NcclAllReduce's and NcclAllGather's no-throw NcclResult contract also lives in the
-# NOVA_NCCL_ENABLED branch, so the default build returns true without exercising it and the
-# entry is registered unconditionally for the NCCL build. The property initializes an explicit
-# NcclContext over the two-device group {0,1}, selects device 2 (visible but outside that
-# group), and requires all_reduce_async and all_gather_async to return an error NcclResult
-# naming the device/group condition instead of throwing. The multi-GPU allowance is needed
-# because the default property entry re-execs with a single visible device, and it skips itself
-# when fewer than three devices are visible; the null buffers and stream are never touched
-# because current_comm() fails first. A regression fails the entry with the escaped exception.
+# In-process run of the NCCL no-throw error-result property.
 add_test(NAME property.nccl.nothrow
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -295,17 +190,7 @@ add_test(NAME property.nccl.nothrow
         $<TARGET_FILE:property_fixes>
 )
 
-# TensorParallelMultiHeadAttention's num_heads divisibility check is observed against a
-# multi-device NcclContext, so the default build returns true without exercising it and the
-# entry is registered unconditionally for the NCCL build. The property initializes an explicit
-# NcclContext over the two-device group {0,1}, requires (ctx, 3, 2, 16) to throw
-# std::invalid_argument naming the num_heads/TP-degree divisibility (its QKV width 6 divides
-# by two, which is exactly the pre-fix gap), and requires the divisible (ctx, 4, 2, 16) to
-# construct. The multi-GPU allowance is needed because the default property entry re-execs with
-# a single visible device, and it skips itself when fewer than two devices are visible. The
-# default path runs the probe in a forked child because NCCL communicator initialization is
-# itself a collective that can block; this filtered entry runs it in-process and fails when the
-# odd head count constructs.
+# In-process run of the TensorParallelMultiHeadAttention num_heads divisibility property.
 add_test(NAME property.nccl.attention
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -313,17 +198,7 @@ add_test(NAME property.nccl.attention
         $<TARGET_FILE:property_fixes>
 )
 
-# RingSequenceParallelism's ring KV exchange lives in a NOVA_NCCL_ENABLED branch, so the default
-# build returns true without exercising it and the entry is registered unconditionally for the
-# NCCL build. The property initializes a fresh NcclContext over all visible devices, aborts every
-# rank's communicator through the comm-recovery seam, and then runs ring_attention on one host
-# thread per device: NCCL's rejection must surface as an exception on every rank instead of the
-# ring silently succeeding on a dead communicator. The multi-GPU allowance is needed because the
-# default property entry re-execs with a single visible device, and it skips itself when fewer
-# than two devices are visible. The default path runs the probe in a forked child because NCCL
-# communicator initialization is itself a collective that can block and the poisoned context must
-# die with it; this filtered entry runs it in-process and fails when any rank returns without
-# reporting the dead comm.
+# In-process run of the RingSequenceParallelism dead-communicator property.
 add_test(NAME property.nccl.ring
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_ALLOW_MULTI_GPU=1
@@ -331,108 +206,63 @@ add_test(NAME property.nccl.ring
         $<TARGET_FILE:property_fixes>
 )
 
-# GraphExecutor::end_capture() replaces graph_ with the newly captured graph. The property counts
-# cudaGraphDestroy through the injection seam and requires the second capture on one executor to
-# destroy the graph the first one handed out; the pre-fix code overwrote the handle without
-# destroying it, so the count stayed zero and only LeakSanitizer noticed the leak. No multi-GPU
-# allowance is needed, and the entry skips itself (returns true) when no device is present.
+# Requires a recapture to destroy the previously captured graph.
 add_test(NAME property.graph.replaced
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-GRAPH-END-CAPTURE-RELEASES-REPLACED-GRAPH
         $<TARGET_FILE:property_fixes>
 )
 
-# save_checkpoint() serialises each section as [size_t length][tensor stream]. With an empty
-# model or optimizer map the stream is empty, and the pre-fix code passed that empty vector's
-# data() -- allowed to be null -- to std::memcpy with a zero count. The pointer parameters of
-# memcpy are declared nonnull even for a zero count, so it copies nothing and is still undefined
-# behaviour: no crash, no wrong byte, and only UBSan reported it. The property counts null/zero
-# memcpy calls through the injection seam and requires the counter to stay at zero. No GPU is
-# involved: the manager saves through an in-memory backend.
+# Empty checkpoints must not call memcpy with a null pointer and zero count.
 add_test(NAME property.checkpoint.empty
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-CHECKPOINT-EMPTY-MANIFEST-NO-NULL-MEMCPY
         $<TARGET_FILE:property_fixes>
 )
 
-# f269814996: src/main.cpp's main() had no exception handler, and every device call reports failure
-# by throwing. Without the handler the process ended in std::terminate -- the measured no-device run
-# was SIGABRT/exit 134 with a core dump instead of a diagnostic and a status a script can check. The
-# property forks/execs the binary built from src/main.cpp (target `nova`; `nova_benchmarks` is the
-# separate Google Benchmark binary) with CUDA_VISIBLE_DEVICES empty and requires a normal exit with
-# status 1. No GPU is needed: the binary fails before any device is used.
+# The `nova` binary must exit normally with status 1 when no device is visible.
 add_test(NAME property.benchmark.no_device
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-BENCHMARK-NO-DEVICE-EXITS-WITH-STATUS
         $<TARGET_FILE:property_fixes>
 )
 
-# 30ee9f368b: Benchmark::run() destroyed its two CUDA events only after the measurement loop, so an
-# exception from the measured kernel unwound past both destroys and left them alive. CUDA has no
-# handle-count query, so the property counts events created and destroyed through the injection
-# wrapper: the old structure left live_event_count() at 2 after the throw; the fixed structure
-# cleans up in a catch and reports 0. A GPU is required; without one the property returns true.
+# Benchmark::run() must destroy its CUDA events when the kernel throws.
 add_test(NAME property.benchmark.events
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-BENCHMARK-RUN-RELEASES-EVENTS-ON-THROW
         $<TARGET_FILE:property_fixes>
 )
 
-# PriorityStreamPool::release() must leave the handle it pools valid and the priority's count
-# consistent. The property releases one High-priority stream into a pool of size one and requires
-# the count to stay at one, cudaStreamQuery to accept the handle, and a second acquire/release plus
-# cleanup to succeed. It is an audit invariant, not a row mapping: the real pre-fix source of
-# 74cab1746c (git show 74cab1746c^:src/cuda/production/priority_stream.cu) passes it, so it
-# discriminates only a synthetic destroy-after-push_back mutation and claims no manifest row.
-# A GPU is required; without one the property returns true.
+# PriorityStreamPool::release() must leave the pooled stream valid and counts consistent.
 add_test(NAME property.priority.stream
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-PRIORITY-STREAM-RELEASE-KEEPS-VALID
         $<TARGET_FILE:property_fixes>
 )
 
-# 74cab1746c: acquire() created a stream through cudaStreamCreateWithPriority without checking the
-# status, so a refused creation returned a PriorityStream with a null handle instead of reporting
-# the failure. The property arms exactly that entry point and builds a size-1 pool: the
-# constructor's own creates are refused and skipped (create_streams checks its status), so
-# acquire(High) reaches the create branch and must throw CudaException. It then disarms and requires
-# a normal acquire/release/cleanup to succeed. A GPU is required; without one the property returns
-# true.
+# acquire() must throw when cudaStreamCreateWithPriority fails.
 add_test(NAME property.priority.stream.create_failure
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-PRIORITY-STREAM-ACQUIRE-REPORTS-CREATE-FAILURE
         $<TARGET_FILE:property_fixes>
 )
 
-# 8498d33c6f: compact() indexed its bookkeeping vector one past the end while remapping the
-# sequences. The property forks kv_allocator_guard_probe, built with the libstdc++ debug
-# containers, which abort exactly on that subscript; it requires a normal exit with status 0.
+# compact() must not index past the end of its bookkeeping vector.
 add_test(NAME property.kv.guard
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-KV-COMPACT-NO-OUT-OF-BOUNDS
         $<TARGET_FILE:property_fixes>
 )
 
-# 5d72c8a796: get_health_snapshot() queried cudaGetDeviceProperties into a local cudaDeviceProp it
-# never read, behind an `if` that assigned utilization_percent = 0.0f either way -- the query cost
-# a driver round-trip and the field is the same literal zero whether it succeeds or fails. The
-# property counts the queries through the injection seam and requires the snapshot to issue none;
-# the pre-fix tail issued one. cuda_runtime_api.h maps the public name onto
-# cudaGetDeviceProperties_v2, which is the symbol the link option above wraps. A GPU is required;
-# without one the property returns true.
+# get_health_snapshot() must not issue a cudaGetDeviceProperties query.
 add_test(NAME property.health.noquery
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-HEALTH-SNAPSHOT-SKIPS-DISCARDED-PROPERTY-QUERY
         $<TARGET_FILE:property_fixes>
 )
 
-# b43aeef64e: StreamManager is a cache of CUDA streams that registered no resetter, so
-# reset_all_singletons() left it holding handles from the context the tree had already reset. The
-# property caches one stream and requires num_streams() to be non-zero, calls the reset, and
-# requires the cache to be empty; the pre-fix registration made the second check fail. The reset
-# also tears down the mesh and every other registered singleton, so the default property runs the
-# probe in a forked child; this filtered entry runs it in-process and the process exits right
-# after. No multi-GPU allowance: one visible device is enough.
+# StreamManager must release cached streams on reset_all_singletons().
 add_test(NAME property.stream.reset
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-STREAM-MANAGER-RESET-CLEARS-CACHE
@@ -457,11 +287,8 @@ add_custom_target(run_property_tests
     COMMENT "Running property tests with seed ${SEED}"
 )
 
-# 8498d33c6f's compact() out-of-bounds read is ASan-only in a normal build, so property_fixes
-# cannot observe it in-process. This separate executable runs the sequence against libstdc++'s
-# debug containers, whose operator[] asserts the subscript. It is a target of its own because
-# _GLIBCXX_DEBUG changes the container ABI and must not leak into property_fixes; the property
-# execs it and requires a clean exit.
+# libstdc++ debug-containers probe for compact(); kept separate because
+# _GLIBCXX_DEBUG changes the container ABI.
 add_executable(kv_allocator_guard_probe
     ${PROPERTY_TESTS_DIR}/kv_allocator_guard_probe.cpp
 )
@@ -476,14 +303,7 @@ target_compile_definitions(kv_allocator_guard_probe PRIVATE
     _GLIBCXX_DEBUG_PEDANTIC
 )
 
-# 980bde46f8: circuit_breaker's state_, failure_count_, success_count_ and last_failure_time_ were
-# read and written from every thread without a lock. A normal run cannot see that -- the fields are
-# word-sized, so the race only loses updates -- and property_fixes is not instrumented for it
-# either. The observation point is a ThreadSanitizer executable that compiles
-# src/cuda/error/retry.cpp into itself: linking the ordinary library would leave the racing accesses
-# uninstrumented and report nothing. The property execs this probe and requires a clean exit. The
-# target needs the TSan runtime, which is Linux with GCC (or Clang) here; elsewhere the property is
-# not registered and the source is not built.
+# ThreadSanitizer probe for the circuit breaker race; compiles retry.cpp into itself.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(circuit_breaker_tsan_probe
         ${PROPERTY_TESTS_DIR}/circuit_breaker_tsan_probe.cpp
@@ -500,14 +320,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_CIRCUIT_TSAN_PROBE_BIN "$<TARGET_FILE:circuit_breaker_tsan_probe>")
 endif()
 
-# 3aad3411e1: MemoryDefragmenter pushed into, erased from, sorted and iterated blocks_ from every
-# method with no lock at all. Like the circuit-breaker race above it is invisible to a normal run:
-# a torn block list only reports a wrong fragmentation number, and property_fixes is not
-# instrumented for it. The observation point is a ThreadSanitizer executable that compiles
-# src/cuda/memory_opt/memory_optimizer.cpp into itself; linking the ordinary library would report
-# nothing because the racing accesses would be uninstrumented. The property execs this probe and
-# requires a clean exit. The target needs the TSan runtime, which is Linux with GCC (or Clang)
-# here; elsewhere the property is not registered and the source is not built.
+# ThreadSanitizer probe for the MemoryDefragmenter race.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(defragmenter_tsan_probe
         ${PROPERTY_TESTS_DIR}/defragmenter_tsan_probe.cpp
@@ -524,16 +337,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_DEFRAG_TSAN_PROBE_BIN "$<TARGET_FILE:defragmenter_tsan_probe>")
 endif()
 
-# 0269538dfd: DeviceHealthMonitor's monitor loop read check_interval, both memory thresholds and
-# health_callback on every pass while the three setters assigned those fields with no
-# synchronisation, so every set_* call raced the running loop. Like the two races above it is
-# invisible to a normal run: a stale interval or threshold only changes the health value the
-# monitor reports, and property_fixes is not instrumented for it. The observation point is a
-# ThreadSanitizer executable that compiles src/cuda/memory_error/memory_error_handler.cpp into
-# itself; linking the ordinary library would leave the racing accesses uninstrumented and report
-# nothing. The property execs this probe and requires a clean exit. The target needs the TSan
-# runtime, which is Linux with GCC (or Clang) here; elsewhere the property is not registered and
-# the source is not built.
+# ThreadSanitizer probe for the DeviceHealthMonitor setter/monitor race.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(device_health_tsan_probe
         ${PROPERTY_TESTS_DIR}/device_health_tsan_probe.cpp
@@ -550,15 +354,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_HEALTH_TSAN_PROBE_BIN "$<TARGET_FILE:device_health_tsan_probe>")
 endif()
 
-# 59d724ec65: watchdog_loop() spun on `while (watchdog_running_)`, the only read of that flag, and
-# took no lock; start/stop/reset wrote it under mutex_, and the field was a plain bool -- one thread
-# writing, another reading, no synchronisation. Like the three races above it is invisible to a
-# normal run (the loop still exits) and property_fixes is not instrumented for it. The observation
-# point is a ThreadSanitizer executable that compiles src/cuda/error/timeout.cpp into itself;
-# linking the ordinary library would leave the racing accesses uninstrumented and report nothing.
-# The property execs this probe and requires a clean exit. The target needs the TSan runtime, which
-# is Linux with GCC (or Clang) here; elsewhere the property is not registered and the source is not
-# built.
+# ThreadSanitizer probe for the watchdog exit-flag race.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(timeout_watchdog_tsan_probe
         ${PROPERTY_TESTS_DIR}/timeout_watchdog_tsan_probe.cpp
@@ -575,15 +371,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_TIMEOUT_TSAN_PROBE_BIN "$<TARGET_FILE:timeout_watchdog_tsan_probe>")
 endif()
 
-# d302987ef5: begin_graceful_shutdown(), checkpoint_coordinated() and finalize_shutdown() read
-# impl_->stage_callback with no lock, while set_stage_callback() assigned that same std::function
-# under callback_mutex. Like the four races above it is invisible to a normal run (the phases
-# complete either way) and property_fixes is not instrumented for it. The observation point is a
-# ThreadSanitizer executable that compiles src/cuda/preemption/preemption_handler.cpp into itself;
-# linking the ordinary library would leave the racing accesses uninstrumented and report nothing.
-# The property execs this probe and requires a clean exit. The target needs the TSan runtime, which
-# is Linux with GCC (or Clang) here; elsewhere the property is not registered and the source is not
-# built.
+# ThreadSanitizer probe for the shutdown stage-callback race.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(shutdown_stage_tsan_probe
         ${PROPERTY_TESTS_DIR}/shutdown_stage_tsan_probe.cpp
@@ -601,15 +389,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_SHUTDOWN_TSAN_PROBE_BIN "$<TARGET_FILE:shutdown_stage_tsan_probe>")
 endif()
 
-# 5f22e19bd5: request_shutdown() ran the begin -> checkpoint -> finalize sequence on a detached
-# std::thread, and no member held the handle. The destructor therefore destroyed shutdown_cv with
-# no way to wait for the worker, which could still be inside finalize_shutdown() calling
-# notify_all() on it. Like the races above it is invisible to a normal run and property_fixes is
-# not instrumented for it. The observation point is a ThreadSanitizer executable that compiles
-# src/cuda/preemption/preemption_handler.cpp into itself; linking the ordinary library would leave
-# the racing accesses uninstrumented and report nothing. The property execs this probe and
-# requires a clean exit. The target needs the TSan runtime, which is Linux with GCC (or Clang)
-# here; elsewhere the property is not registered and the source is not built.
+# ThreadSanitizer probe for the detached shutdown worker.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(shutdown_detached_tsan_probe
         ${PROPERTY_TESTS_DIR}/shutdown_detached_tsan_probe.cpp
@@ -627,17 +407,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN "$<TARGET_FILE:shutdown_detached_tsan_probe>")
 endif()
 
-# fae24cae27: evict_importance_weighted() collected the sequence ids under prefetch_mutex_,
-# released the lock, and then read importance_weights_ inside the std::sort comparator while
-# update_importance() wrote the same map. A normal run cannot see that -- the keys already exist, so
-# the map keeps its structure and the eviction only ranks a stale float -- and property_fixes is not
-# instrumented for it either. The observation point is a ThreadSanitizer executable that compiles
-# src/cuda/memory/streaming_cache_manager.cpp into itself; linking the ordinary library would leave
-# the racing accesses uninstrumented and report nothing. The probe drives a real KVCacheAllocator
-# (the class header is inline) so the new candidate snapshot has sequences to rank and free. The
-# property execs this probe and requires a clean exit. The target needs the TSan runtime, which is
-# Linux with GCC (or Clang) here; elsewhere the property is not registered and the source is not
-# built.
+# ThreadSanitizer probe for the streaming cache importance-weight map race.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(streaming_cache_tsan_probe
         ${PROPERTY_TESTS_DIR}/streaming_cache_tsan_probe.cpp
@@ -656,18 +426,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_STREAMING_TSAN_PROBE_BIN "$<TARGET_FILE:streaming_cache_tsan_probe>")
 endif()
 
-# a02ac90906: initialize() read the plain bool initialized_ with no synchronisation and then wrote
-# device_count_ and peer_capabilities_, so two threads calling it concurrently both proceeded and
-# raced. A normal run cannot see that -- every initializer computes the same topology and the last
-# write wins with a plausible value -- and property_fixes is not instrumented for it either. The
-# observation point is a ThreadSanitizer executable that compiles src/cuda/mesh/device_mesh.cu into
-# itself; linking the ordinary library would leave the racing accesses uninstrumented and report
-# nothing. That translation unit has no kernels, so the host side is the part that races, and the
-# sanitizer flag reaches it through -Xcompiler because nvcc does not accept -fsanitize=thread
-# itself. The probe lines eight threads up at a barrier and has them all call
-# DeviceMesh::instance().initialize(); the property execs it and requires a clean exit. The target
-# needs the TSan runtime, which is Linux with GCC (or Clang) here; elsewhere the property is not
-# registered and the source is not built.
+# ThreadSanitizer probe for the DeviceMesh concurrent-initialization race.
+# nvcc needs -Xcompiler to pass -fsanitize=thread to the host compiler.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_CUDA_COMPILER)
     add_executable(device_mesh_tsan_probe
         ${PROPERTY_TESTS_DIR}/device_mesh_tsan_probe.cpp
@@ -691,16 +451,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_MESH_TSAN_PROBE_BIN "$<TARGET_FILE:device_mesh_tsan_probe>")
 endif()
 
-# f93a649595: MemoryPool::num_allocations() returned allocation_map_.size() with no lock, while
-# allocate() and deallocate() inserted into and erased from that same map under mutex_, and
-# get_metrics() already took that lock for the state it reports. Like the races above it is
-# invisible to a normal run -- a count sampled during a resize is still a plausible number -- and
-# property_fixes is not instrumented for it. The observation point is a ThreadSanitizer executable
-# that compiles src/cuda/memory/memory_pool.cpp into itself; linking the ordinary library would leave the
-# racing map accesses uninstrumented and report nothing. The probe allocates and releases from two
-# threads while two others sample num_allocations(); the property execs it and requires a clean
-# exit. The target needs the TSan runtime, which is Linux with GCC (or Clang) here; elsewhere the
-# property is not registered and the source is not built.
+# ThreadSanitizer probe for the MemoryPool num_allocations() race.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(memory_pool_tsan_probe
         ${PROPERTY_TESTS_DIR}/memory_pool_tsan_probe.cpp
@@ -719,14 +470,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     set(NOVA_MEMORY_POOL_TSAN_PROBE_BIN "$<TARGET_FILE:memory_pool_tsan_probe>")
 endif()
 
-# 2547029895: KVCacheAllocator::append() read sequence_blocks_ through an iterator that evict()
-# can invalidate -- evict() erases the sequence whose last block it pops, and append() may be
-# appending to exactly that sequence. A normal build reads the adjacent heap word and continues,
-# which is why the fix commit calls the defect ASan-only, and property_fixes is not instrumented
-# for it. The observation point is an AddressSanitizer executable; the allocator is header-only and
-# takes its blocks from cudaMalloc, so the target needs the CUDA runtime and the sanitizer runtime,
-# which is Linux with GCC or Clang here. Elsewhere the property is not registered and the source is
-# not built.
+# AddressSanitizer probe for the KVCacheAllocator append() use-after-free.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(kv_append_asan_probe
         ${PROPERTY_TESTS_DIR}/kv_append_asan_probe.cpp
@@ -756,17 +500,9 @@ target_include_directories(property_fixes PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/distributed
 )
 target_compile_options(property_fixes PRIVATE -std=c++23)
-# NOVA_BENCHMARK_BIN points at the executable built from src/main.cpp (target `nova`), not at
-# `nova_benchmarks`: the latter is the separate Google Benchmark executable with its own main, so
-# the property that checks main()'s exception handler must exec the binary that contains it.
-# Rows 063/a01686973c and 049/6a466db1e4 are racecheck-only: the optimised scan read shared memory
-# another thread was writing, and the SDPA/layer-norm block reductions wrote their shared buffer at
-# entry while the previous call's readers were still returning red[0]; the ordinary results were
-# correct anyway. Their properties exec compute-sanitizer --tool racecheck on the gtest cases named
-# by NOVA_RACE_FILTER, so those properties make the test binary and the sanitizer path build inputs.
-# The sanitizer is optional because a machine without the toolkit must still build and run the suite
-# (the properties return true without the probe and the ctest entries below are only registered
-# when it is found).
+# NOVA_BENCHMARK_BIN is the `nova` target (src/main.cpp), not `nova_benchmarks`.
+# Racecheck properties exec compute-sanitizer on the gtest cases named by
+# NOVA_RACE_FILTER; the sanitizer is optional.
 find_program(COMPUTE_SANITIZER NAMES compute-sanitizer)
 target_compile_definitions(property_fixes PRIVATE
     NOVA_FIX_MANIFEST_PATH="${PROPERTY_TESTS_DIR}/fix_manifest.tsv"
@@ -825,9 +561,7 @@ if(NOVA_KV_APPEND_ASAN_PROBE_BIN)
         NOVA_KV_APPEND_ASAN_PROBE="${NOVA_KV_APPEND_ASAN_PROBE_BIN}"
     )
 endif()
-# Those properties only run the binaries, so building property_fixes must build them too. The
-# sanitizer probes need nova-tests itself, because racecheck instruments that executable and the
-# gtest cases the probes filter, not this one.
+# Building property_fixes must also build the binaries it execs.
 add_dependencies(property_fixes nova nova-tests kv_allocator_guard_probe)
 if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
     add_dependencies(property_fixes circuit_breaker_tsan_probe)
@@ -860,36 +594,8 @@ if(NOVA_KV_APPEND_ASAN_PROBE_BIN)
     add_dependencies(property_fixes kv_append_asan_probe)
 endif()
 
-# The ownership and error-propagation properties need to make a specific CUDA allocation, event,
-# copy, synchronize or device-memory query fail; tests/cuda_alloc_injection.h provides that through
-# --wrap, same as nova-tests. The wrapper is inert until a property calls one of its fail_*
-# functions, and the shipped libraries are built without these flags. Unlike the nova-tests list
-# this one also wraps the synchronous memset/memcpy and the query/synchronize calls, because the
-# guarded sites reached here include those (calibrator, TimelineVisualizer, sssp, bfs,
-# DeviceHealthMonitor, HealthMonitor), plus the device switch and the inner occupancy query of
-# OccupancyAnalyzer. The device-count and current-device queries are wrapped in both binaries
-# because cuda_alloc_injection.cpp defines their wrappers for both and __real_cudaGetDeviceCount /
-# __real_cudaGetDevice only exist where the linker is told to wrap the call. cudaGraphDestroy is
-# wrapped here only: it is the one observable release of a captured graph, so the property that a
-# recapture frees the graph it replaces counts its calls. memcpy is wrapped here only as well: the
-# empty-manifest property counts the null-and-zero argument pair that UBSan reports but nothing in
-# the program observes. cublasCreate_v2 and cublasDestroy_v2 are wrapped here only (cublas_v2.h maps
-# the public names onto the versioned symbols): the multi-GPU matmul caches one handle per device,
-# and counting the destroy calls is what lets a normal property observe that reset_all_singletons()
-# released the cache instead of leaking it to process exit. cudaStreamCreateWithPriority is wrapped
-# here only too: PriorityStreamPool::acquire() creates through the priority variant, which the plain
-# cudaStreamCreate arm never sees, and the property that fails it needs exactly that entry point to
-# reach the unchecked return. ncclGroupStart, ncclGroupEnd and ncclAllReduce are wrapped here only
-# as well: a collective issued after ncclGroupEnd() still succeeds and still returns the reduced
-# values, so the depth at the collective call is the only way a property can observe that
-# NcclGroupHandle::execute_internal() issued its operations inside the group.
-# cudaGetDeviceProperties_v2 is wrapped here only as well: cuda_runtime_api.h maps the public
-# cudaGetDeviceProperties name onto that versioned symbol, and the property that the health
-# snapshot must not query properties it discards can observe nothing else -- the guarded field is
-# the same zero either way. cusparseSpMV is wrapped here only as well: a beta == 0 SpMV promises to
-# overwrite its output, yet cuSPARSE's small-matrix fast path reads it first. The memset that keeps
-# that read initialised changes no result, so compute-sanitizer --tool initcheck is the only old
-# observation; the wrapper's readback of y is what makes the defect visible in a normal build.
+# Test-only failure injection via --wrap, same as nova-tests (see
+# tests/cuda_alloc_injection.h). Shipped libraries are built without these flags.
 target_link_options(property_fixes PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -922,9 +628,7 @@ target_link_options(property_fixes PRIVATE
 )
 add_test(NAME property_fixes COMMAND property_fixes)
 
-# 980bde46f8: the circuit-breaker data races are visible only to ThreadSanitizer, which is why the
-# property execs the dedicated probe above instead of driving the breaker in this process. The
-# pre-fix code trips TSan and exits 66; the property requires a clean exit.
+# Runs the circuit-breaker TSan probe property.
 if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
     add_test(NAME property.circuit.tsan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -933,9 +637,7 @@ if(NOVA_CIRCUIT_TSAN_PROBE_BIN)
     )
 endif()
 
-# 3aad3411e1: the MemoryDefragmenter data race is visible only to ThreadSanitizer, which is why
-# the property execs the dedicated probe above instead of driving the class in this process. The
-# pre-fix code trips TSan and exits 66; the property requires a clean exit.
+# Runs the MemoryDefragmenter TSan probe property.
 if(NOVA_DEFRAG_TSAN_PROBE_BIN)
     add_test(NAME property.defrag.tsan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -944,9 +646,7 @@ if(NOVA_DEFRAG_TSAN_PROBE_BIN)
     )
 endif()
 
-# 0269538dfd: the DeviceHealthMonitor setter/monitor race is visible only to ThreadSanitizer, which
-# is why the property execs the dedicated probe above instead of driving the monitor in this
-# process. The pre-fix code trips TSan and exits 66; the property requires a clean exit.
+# Runs the DeviceHealthMonitor TSan probe property.
 if(NOVA_HEALTH_TSAN_PROBE_BIN)
     add_test(NAME property.health.tsan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -955,9 +655,7 @@ if(NOVA_HEALTH_TSAN_PROBE_BIN)
     )
 endif()
 
-# 59d724ec65: the watchdog exit-flag race is visible only to ThreadSanitizer, which is why the
-# property execs the dedicated probe above instead of driving the manager in this process. The
-# pre-fix code trips TSan and exits 66; the property requires a clean exit.
+# Runs the watchdog TSan probe property.
 if(NOVA_TIMEOUT_TSAN_PROBE_BIN)
     add_test(NAME property.timeout.tsan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -966,9 +664,7 @@ if(NOVA_TIMEOUT_TSAN_PROBE_BIN)
     )
 endif()
 
-# d302987ef5: the stage-callback race is visible only to ThreadSanitizer, which is why the property
-# execs the dedicated probe above instead of driving the coordinator in this process. The pre-fix
-# code trips TSan (or dies with the torn std::function's SEGV); the property requires a clean exit.
+# Runs the shutdown stage-callback TSan probe property.
 if(NOVA_SHUTDOWN_TSAN_PROBE_BIN)
     add_test(NAME property.shutdown.tsan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -977,10 +673,7 @@ if(NOVA_SHUTDOWN_TSAN_PROBE_BIN)
     )
 endif()
 
-# 5f22e19bd5: the detached shutdown worker's use-after-free is visible only to ThreadSanitizer,
-# which is why the property execs the dedicated probe above instead of driving the coordinator in
-# this process. The pre-fix code trips TSan (or dies with the condvar destroyed under the worker);
-# the property requires a clean exit.
+# Runs the detached shutdown worker TSan probe property.
 if(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN)
     add_test(NAME property.shutdown.detached.tsan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -989,9 +682,7 @@ if(NOVA_SHUTDOWN_DETACHED_TSAN_PROBE_BIN)
     )
 endif()
 
-# fae24cae27: the importance-weight map race is visible only to ThreadSanitizer, which is why the
-# property execs the dedicated probe above instead of driving the manager in this process. The
-# pre-fix code trips TSan in the sort comparator and exits 66; the property requires a clean exit.
+# Runs the streaming cache TSan probe property.
 if(NOVA_STREAMING_TSAN_PROBE_BIN)
     add_test(NAME property.streaming.tsan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -1000,9 +691,7 @@ if(NOVA_STREAMING_TSAN_PROBE_BIN)
     )
 endif()
 
-# a02ac90906: the concurrent-initialization race is visible only to ThreadSanitizer, which is why
-# the property execs the dedicated probe above instead of driving the mesh in this process. The
-# pre-fix code trips TSan and exits 66; the property requires a clean exit.
+# Runs the DeviceMesh TSan probe property.
 if(NOVA_MESH_TSAN_PROBE_BIN)
     add_test(NAME property.mesh.tsan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -1011,9 +700,7 @@ if(NOVA_MESH_TSAN_PROBE_BIN)
     )
 endif()
 
-# f93a649595: the unlocked num_allocations() read is visible only to ThreadSanitizer, which is why
-# the property execs the dedicated probe above instead of driving the pool in this process. The
-# pre-fix accessor trips TSan and exits 66; the property requires a clean exit.
+# Runs the MemoryPool TSan probe property.
 if(NOVA_MEMORY_POOL_TSAN_PROBE_BIN)
     add_test(NAME property.memory_pool.tsan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -1022,10 +709,7 @@ if(NOVA_MEMORY_POOL_TSAN_PROBE_BIN)
     )
 endif()
 
-# 2547029895: the append() use-after-free is visible only to AddressSanitizer, which is why the
-# property execs the dedicated probe above instead of driving the allocator in this process. The
-# pre-fix append() reads the freed hash node and exits 1 with the ASan report; the property
-# requires a clean exit.
+# Runs the KVCacheAllocator ASan probe property.
 if(NOVA_KV_APPEND_ASAN_PROBE_BIN)
     add_test(NAME property.kv_append.asan
         COMMAND ${CMAKE_COMMAND} -E env
@@ -1035,29 +719,22 @@ if(NOVA_KV_APPEND_ASAN_PROBE_BIN)
     )
 endif()
 
-# found-2026-12-14-audit: a watchdog worker can be blocked in check_timeouts() waiting for
-# mutex_ while set_config(false) joins it. The filtered property toggles enabled/disabled under
-# alarm(); the pre-fix code deadlocks and the alarm fails the process.
+# set_config(false) must not deadlock against a worker in check_timeouts().
 add_test(NAME property.timeout.config
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-TIMEOUT-CONFIG-DISABLE-NO-DEADLOCK
         $<TARGET_FILE:property_fixes>
 )
 
-# The SpMV output-initialisation property needs nothing but one device, but a filtered entry keeps
-# the seam exercised even when the coverage gate above reports the remaining rows as reporting-only.
+# Keeps the SpMV output-initialisation seam exercised on a single device.
 add_test(NAME property.spmv.init
     COMMAND ${CMAKE_COMMAND} -E env
         NOVA_PROPERTY_FILTER=PROP-SPMV-ZEROES-OUTPUT-BEFORE-CUSPARSE
         $<TARGET_FILE:property_fixes>
 )
 
-# Rows 063/a01686973c and 049/6a466db1e4 cannot be seen without a race detector: the pre-fix
-# kernels produced correct results, so these entries are the only observation that separates them
-# from the fix. NOVA_RUN_RACE_PROBE gates the probes so the whole property binary (and ctest -R
-# property) does not pay for a sanitizer pass; these entries are the places that opt in, and each
-# runs nothing but the one property. NOVA_RACE_FILTER names the gtest cases whose kernels exercise
-# that property's fixed code.
+# Racecheck-only properties, gated by NOVA_RUN_RACE_PROBE so the rest of the
+# property binary does not pay for a sanitizer pass.
 if(COMPUTE_SANITIZER)
     add_test(NAME property.sanitizer.race
         COMMAND ${CMAKE_COMMAND} -E env

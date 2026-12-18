@@ -23,21 +23,10 @@ namespace cuda::performance {
         }
     };
 
-    // ScopedTimer creates two events and only marks itself valid once both exist and the first is
-    // recorded:
-    //
-    //     CUDA_CHECK(cudaEventCreate(&start_));
-    //     CUDA_CHECK(cudaEventCreate(&stop_));      // <- a throw here leaves start_ owned by nobody
-    //     CUDA_CHECK(cudaEventRecord(start_, 0));
-    //     valid_ = true;
-    //
-    // Its destructor returns early when !valid_, so the failure path releases nothing. The members
-    // have no default initialiser either, so even without the early return there would be no way to
-    // tell which handle had been created.
+    // ScopedTimer creates two events before marking valid_; a failure on the second create
+    // must release the first because the destructor returns early when !valid_.
     TEST_F(ProfilerTest, ScopedTimerReleasesTheEventItCreatedWhenConstructionFails) {
-        // The injection only bites when there is a device to create the event on; under the
-        // sanitizer build no device is visible, every creation fails for its own reason, and the
-        // case would report a leak that is not there.
+        // In sanitizer builds no device is visible; skip leak injection.
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
             (void)cudaGetLastError();
@@ -45,11 +34,7 @@ namespace cuda::performance {
         }
         (void)cudaGetLastError();
 
-        // Verify the injection actually reaches this code before asserting on it. --wrap redirects
-        // unresolved symbols at link time, and in some build configurations the call here resolves
-        // directly; when it does, fail_event_after() has no effect and this case would assert on a
-        // path it never entered. The probe below is a plain cudaEventCreate from the test's own
-        // translation unit and tells the two situations apart.
+        // Verify --wrap injection reaches this code before asserting on it.
         cuda_test::reset_event_count();
         cuda_test::fail_event_after(0);
         cudaEvent_t probe = nullptr;
@@ -62,12 +47,8 @@ namespace cuda::performance {
             GTEST_SKIP() << "cudaEventCreate injection does not reach this translation unit";
         }
 
-        // The probe above only shows the wrapper is reachable from THIS file; ScopedTimer lives in
-        // profiler.cpp and --wrap only rewrites symbols left unresolved at link time. Under -O3 the
-        // library's own call can be inlined or otherwise resolved without going through the wrapper,
-        // and then fail_event_after() has no effect on it even though the test's own call is
-        // intercepted. That is a property of the build, not of the code under test, so the case is
-        // restricted to unoptimised builds rather than made to guess.
+        // Under -O3 or sanitizer builds the library call may bypass --wrap, so restrict this
+        // check to unoptimised builds.
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || defined(__OPTIMIZE__)
         GTEST_SKIP() << "cudaEventCreate injection does not reach library-internal calls in this build "
                         "(sanitizer instrumentation or optimisation resolves the symbol past --wrap)";
@@ -83,15 +64,7 @@ namespace cuda::performance {
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "the first event must be destroyed when the second cannot be created";
     }
 
-    // MemoryBandwidthTracker::record_copy accumulates
-    //
-    //     bandwidth_gbps_ += (bytes / (1e9)) / (time_ms / 1e3);
-    //
-    // with no check on time_ms. A zero -- an ordinary reading from a coarse timer, or from a stubbed
-    // backend -- makes the quotient infinite, and because the field is accumulated rather than
-    // assigned, get_average_bandwidth() then returns inf permanently: every later copy adds to an
-    // infinity that no finite value can move. Profiler::record_memory_op computes the identical
-    // expression and guards it with `if (time_ms > 0.0f)`; this class had no test at all.
+    // record_copy must ignore zero-duration samples instead of accumulating infinity.
     TEST_F(ProfilerTest, BandwidthTrackerIgnoresAZeroDuration) {
         cuda::performance::MemoryBandwidthTracker tracker;
 
@@ -176,18 +149,7 @@ namespace cuda::performance {
         EXPECT_NO_THROW(Profiler::instance().export_json("/tmp/profiler_test.json"));
     }
 
-    // The exporter streams both metric names -- and the collective op_type -- straight between
-    // JSON quotes:
-    //
-    //     out << "      \"name\": \"" << m.name << "\",\n";
-    //     out << "      \"op_type\": \"" << m.op_type << "\",\n";
-    //
-    // Both arrive through record_kernel(name, ...) and record_collective(name, op_type, ...), which
-    // take them from the caller. A quote in either one ends the JSON value early and the document
-    // stops being parseable, and the export reports nothing because it returns void.
-    //
-    // The case above only asserts that export_json does not throw, which it cannot do for a
-    // malformed name -- the writer never validates.
+    // export_json must escape caller-supplied metric names and op_type.
     TEST_F(ProfilerTest, ExportJsonEscapesAMetricNameWithAQuote) {
         auto& profiler = Profiler::instance();
         profiler.reset();

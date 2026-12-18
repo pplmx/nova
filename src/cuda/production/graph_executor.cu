@@ -64,10 +64,7 @@ namespace cuda::production {
     }
 
     void GraphExecutor::begin_capture() {
-        // Own the capture stream inside the executor. A stack-local Stream here
-        // would be destroyed when begin_capture() returns, leaving capture_stream_
-        // dangling; end_capture() then passes a destroyed stream handle to
-        // cuStreamEndCapture (use-after-free -> SIGSEGV inside libcuda).
+        // Own the capture stream so capture_stream_ does not dangle after begin_capture() returns.
         capture_owner_.emplace();
         begin_capture(*capture_owner_);
     }
@@ -77,13 +74,7 @@ namespace cuda::production {
             throw device::CudaException(cudaErrorInvalidValue, __FILE__, __LINE__);
         }
 
-        // Release the graph this executor was holding before overwriting graph_.
-        // cudaStreamEndCapture() writes a NEW graph into graph_, so on a second
-        // capture over the same executor (reset() creates one, and capturing twice
-        // without reset() does too) the previous graph was simply dropped: the
-        // destructor then destroyed only the newest one. LeakSanitizer on
-        // GraphExecutorTest.ReuseAfterReset reports it as two direct leaks of 352
-        // bytes, one from the constructor and one from reset().
+        // Release any previous graph before cudaStreamEndCapture() overwrites graph_.
         cudaGraph_t captured = nullptr;
         CUDA_CHECK(cudaStreamEndCapture(capture_stream_, &captured));
         capturing_ = false;
@@ -126,11 +117,7 @@ namespace cuda::production {
     }
 
     void GraphExecutor::update_param(size_t index, const void* param, size_t size) {
-        // MAX_PARAMS bounds the parameter slots this class advertises, and nothing consulted it:
-        // `params_.resize(index + 1)` grew the vector to whatever the caller asked for, so an index
-        // of a million allocated a million entries and an index of SIZE_MAX wrapped to a resize of
-        // 0. A slot past the declared maximum is not a parameter, so it is reported rather than
-        // created.
+        // Reject indices past MAX_PARAMS before resizing params_.
         if (index >= MAX_PARAMS) {
             throw std::out_of_range("GraphExecutor::update_param: index " + std::to_string(index) + " is outside the " + std::to_string(MAX_PARAMS)
                                     + " parameter slots this executor holds");
@@ -179,11 +166,7 @@ namespace cuda::production {
             cudaGraphExecDestroy(exec_);
             exec_ = nullptr;
         }
-        // end_capture() releases the old executable before storing the new graph, but the flag
-        // stayed true: is_instantiated() then reported a live executable that did not exist, and
-        // launch() skipped its explicit not-instantiated guard and called cudaGraphLaunch with
-        // nullptr. Keep the flag equal to the pointer's liveness here, where the pointer is
-        // released, so every caller gets the same invariant.
+        // Keep instantiated_ equal to exec_'s liveness.
         instantiated_ = false;
     }
 
@@ -199,16 +182,11 @@ namespace cuda::production {
 
     ScopedCapture::~ScopedCapture() {
         try {
-            // end_capture() hands back the captured graph for the caller to use; here it is
-            // released into the executor's own state and the handle has no consumer, which
-            // is why it is discarded explicitly rather than left to -Wunused-result.
+            // The executor stores the captured graph; the returned handle is unused here.
             [[maybe_unused]] cudaGraph_t captured = executor_.end_capture();
             executor_.instantiate();
         } catch (...) {
-            // Destructors are implicitly noexcept; letting end_capture's failure escape would
-            // call std::terminate. A capture that ends badly leaves the executor in a state its
-            // own status accessors report, which is where the caller can see it — not through
-            // an exception thrown from a scope exit.
+            // Destructors are noexcept; status accessors report capture failure instead.
         }
     }
 

@@ -55,11 +55,8 @@ namespace cuda::performance::test {
         cudaFree(d_data);
     }
 
-    // The four setters return void and Autotuner has no getters, so calling them and stopping
-    // verified nothing: a no-op setter would have passed this case just as easily. They can only
-    // be checked through the search they drive -- tune() walks every (block, grid) pair
-    // warmup+measure times and reports one of the configured block sizes as the optimum -- so
-    // this case pins all three of those facts.
+    // Setters have no getters; verify them through tune() visiting the configured block sizes
+    // and reporting one of them as the optimum.
     TEST_F(AutotunerTest, ConfigSetters) {
         AutotuneConfig config;
         config.config_path = "/tmp/autotuner_configsetters.json";

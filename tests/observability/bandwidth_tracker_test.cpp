@@ -69,13 +69,7 @@ namespace cuda::observability::test {
         EXPECT_GT(tracker.total_time_ns(), 0);
     }
 
-    // measure_transfer() takes its two buffers, creates two CUDA events, records and runs the copy,
-    // and only then destroys the events and frees the buffers. Every step in between is a CUDA_CHECK,
-    // so a failure there exits without reaching the frees: the buffers leak, and a failure on the
-    // second event leaks the first event too.
-    //
-    // Reachable through fail_event_after(), which the wrapper could not do before -- it counted
-    // event creations but ignored fail_allocation_after(), so no case could make one fail.
+    // measure_transfer() must release buffers and events if a later CUDA call throws.
     TEST_F(BandwidthTrackerTest, AFailedEventCreateReleasesTheBuffersAndTheFirstEvent) {
         BandwidthTracker tracker;
 

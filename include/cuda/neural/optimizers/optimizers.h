@@ -45,17 +45,13 @@ namespace cuda::neural::optimizers {
         void zero_momentum();
 
         /**
-         * @brief Moment-state export/import for checkpointing (v2.32)
+         * @brief Moment-state export/import for checkpointing
          *
-         * momentum_capacity() is the m/v buffer size in elements — 0 for a fresh
-         * optimizer that has never stepped. copy_moments_to D2Hs the buffers into
-         * host m/v with n == momentum_capacity() (anything else throws);
-         * copy_moments_from H2Ds n elements in, growing (allocating) when n
-         * exceeds the capacity but rejecting n < capacity — a partial overwrite
-         * would leave a stale tail that the next step() reads over — and
-         * resetting the moments to zero for n == 0. A restored optimizer steps
-         * exactly like the one it came from (the AdamW update reads m/v, so
-         * resume needs them byte-identical).
+         * momentum_capacity() is the m/v buffer size in elements (0 if never
+         * stepped). copy_moments_to requires n == momentum_capacity();
+         * copy_moments_from grows the buffers when n exceeds capacity, rejects
+         * n < capacity (a partial overwrite would leave a stale tail), and resets
+         * moments to zero when n == 0.
          */
         [[nodiscard]] size_t momentum_capacity() const;
         void copy_moments_to(float* m, float* v, size_t n, cudaStream_t stream = nullptr) const;
@@ -63,8 +59,7 @@ namespace cuda::neural::optimizers {
 
     private:
         OptimizerConfig config_;
-        // Device moment buffers (v2.27): the update runs in a fused kernel instead
-        // of the former D2H -> host vector loop -> H2D.
+        // Device moment buffers; the update runs in a fused device kernel.
         std::unique_ptr<cuda::memory::Buffer<float>> m_data_;
         std::unique_ptr<cuda::memory::Buffer<float>> v_data_;
         bool initialized_ = false;
@@ -107,9 +102,7 @@ namespace cuda::neural::optimizers {
 
     private:
         LAMBConfig config_;
-        // Device moment buffers (v2.31): the update runs in a fused
-        // kernel instead of the former D2H -> host vector loop -> H2D (the same
-        // change v2.27 made to AdamW).
+        // Device moment buffers; the update runs in a fused device kernel.
         std::unique_ptr<cuda::memory::Buffer<float>> m_data_;
         std::unique_ptr<cuda::memory::Buffer<float>> v_data_;
         bool initialized_ = false;
@@ -141,8 +134,7 @@ namespace cuda::neural::optimizers {
 
     namespace detail {
 
-        // Fused AdamW update kernel (v2.27): the per-element bias-corrected update the
-        // host loop previously did, now run entirely on device.
+        // Fused AdamW update kernel: per-element bias-corrected update on device.
         void adamw_step_device(float* params,
                                const float* grads,
                                float* m,
@@ -157,14 +149,13 @@ namespace cuda::neural::optimizers {
                                float beta2_pow,
                                cudaStream_t stream);
 
-        // Device gradient norm (L2 or Inf) and clipping (v2.27).
+        // Device gradient norm (L2 or Inf) and clipping.
         float gradient_norm_device(const float* grads, size_t n, GradientClipConfig::NormType norm_type, cudaStream_t stream);
         void clip_device(float* grads, size_t n, float scale, cudaStream_t stream);
 
-        // Fused LAMB update kernel (milestone v2.31): per-element
-        // bias-corrected moments + trust-ratio update. `rtw` is the host-computed
-        // layer-adaptation ratio (phi_1/phi_2, 1.0 when disabled) — a scalar kernel
-        // arg, per-element `r = clamp(param/update, 1/clamp_val, clamp_val)`.
+        // Fused LAMB update kernel: per-element bias-corrected moments and
+        // trust-ratio update. `rtw` is the host-computed layer-adaptation ratio
+        // (phi_1/phi_2, 1.0 when disabled).
         void lamb_step_device(float* params,
                               const float* grads,
                               float* m,

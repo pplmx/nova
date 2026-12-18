@@ -9,21 +9,14 @@ namespace cuda::inference {
 
     BlockManager::BlockManager(const BlockManagerConfig& config)
         : config_(config) {
-        // block_size is the divisor that sizes each sequence's block budget, and nothing validated it.
-        // A zero divided inside a constructor: measured, the process dumps core before an object
-        // exists to inspect. The neighbouring KVCacheAllocator rejects a bad block_size_tokens in its
-        // own constructor, so this layer already treats a malformed block geometry as something the
-        // library reports rather than something the caller is trusted with.
+        // Validate block geometry before use.
         if (config_.block_size <= 0) {
             throw ::std::invalid_argument("BlockManager: block_size must be positive, got " + ::std::to_string(config_.block_size));
         }
         if (config_.max_model_len < 0) {
             throw ::std::invalid_argument("BlockManager: max_model_len must not be negative, got " + ::std::to_string(config_.max_model_len));
         }
-        // num_cpu_blocks sizes block_table_gpu_ through a size_t multiplication a few lines below,
-        // so a negative value asks for an enormous allocation and the caller reads an out-of-memory
-        // error from buffer-inl.h. num_gpu_blocks is the hand-out pool; a non-positive one cannot
-        // serve an allocation at all. Both are checked here so the message can name the field.
+        // Both pools must be positive; these also size GPU allocations.
         if (config_.num_cpu_blocks <= 0) {
             throw ::std::invalid_argument("BlockManager: num_cpu_blocks must be positive, got " + ::std::to_string(config_.num_cpu_blocks));
         }
@@ -33,14 +26,8 @@ namespace cuda::inference {
 
         max_blocks_per_sequence_ = (config_.max_model_len + config_.block_size - 1) / config_.block_size;
 
-        // num_gpu_blocks (the manager's hand-out pool) and kv_cache_config.num_blocks
-        // (the allocator's pool) are intentionally distinct knobs: the allocator's
-        // block pool backs the KV cache and is configured independently. Coupling
-        // them made the allocator pool equal the (often small) scheduling count,
-        // breaking long-prompt tests that pre-allocate more blocks than
-        // num_gpu_blocks advertises. An earlier pass misjudged this as "two knobs
-        // that silently disagree"; the tests are the contract. (commit 75913f5
-        // reintroduced mismatches; reverted here.)
+        // num_gpu_blocks (scheduling pool) and kv_cache_config.num_blocks (allocator
+        // pool) are intentionally independent knobs.
         kv_cache_ = std::make_unique<memory::KVCacheAllocator>(config_.kv_cache_config);
 
         attention_ = algo::create_flash_attention(config_.attention_config);
@@ -70,9 +57,7 @@ namespace cuda::inference {
         const int num_blocks = (max_tokens + config_.block_size - 1) / config_.block_size;
         seq->block_table.resize(num_blocks, -1);
 
-        // Allocate the KV blocks BEFORE committing the sequence to the maps: on a
-        // throw, roll back the partial KV registration so no index slot is burned
-        // and no sequence id is left half-created in sequences_ (review note).
+        // Allocate KV blocks before committing to the maps; roll back on throw.
         try {
             allocate_blocks_for_sequence(seq.get(), num_blocks);
         } catch (...) {
@@ -82,10 +67,7 @@ namespace cuda::inference {
 
         Sequence* seq_ptr = seq.get();
         sequences_[sequence_id] = std::move(seq);
-        // Reuse freed block-table slots before handing out a fresh index: the old
-        // ever-increasing counter exhausted the num_cpu_blocks-sized GPU table after
-        // that many cumulative create_sequence calls, after which every
-        // forward_batch threw out_of_range.
+        // Reuse freed block-table slots before taking a fresh index.
         if (!free_indices_.empty()) {
             sequence_to_index_[sequence_id] = free_indices_.back();
             free_indices_.pop_back();
@@ -149,10 +131,8 @@ namespace cuda::inference {
             return;
         }
 
-        // Return the slot to the reuse pool. NOTE: num_allocated_sequences_ is the
-        // monotonic "next fresh index" cursor and must NOT be decremented here —
-        // decrementing it would re-hand out an index that is still in the free
-        // pool, double-booking the same block-table row.
+        // Return the slot to the reuse pool. Do not decrement num_allocated_sequences_:
+        // it is the monotonic next-fresh-index cursor and would double-book free slots.
         auto idx_it = sequence_to_index_.find(sequence_id);
         if (idx_it != sequence_to_index_.end()) {
             free_indices_.push_back(idx_it->second);
@@ -165,10 +145,7 @@ namespace cuda::inference {
     void BlockManager::forward_batch(const std::vector<int64_t>& sequence_ids, const memory::Buffer<float>& query, memory::Buffer<float>& output, const stream::Stream& stream) {
         std::shared_lock lock(sequence_mutex_);
 
-        // An empty batch is a legal no-op. Without this the call still reached
-        // attention_->forward(), which sizes softmax_lse from sequence_ids.size() — zero — and
-        // (now that forward rejects undersized buffers instead of returning silently) threw.
-        // Skipping the launch is what "no sequences to run" means.
+        // Empty batch is a legal no-op.
         if (sequence_ids.empty()) {
             return;
         }
@@ -258,21 +235,8 @@ namespace cuda::inference {
         const int* h_table = seq->block_table.data();
         const int num_blocks = static_cast<int>(seq->block_table.size());
 
-        // The check above bounds where this copy STARTS, not how far it RUNS. Each sequence owns
-        // max_blocks_per_sequence_ ints at seq_index*max_blocks_per_sequence_, and a sequence's
-        // table is sized from max_tokens, which nothing compares against max_model_len. So a table
-        // longer than its slot ran off the end of it.
-        //
-        // Measured against a 4-slot buffer of 512-int slots: a 1024-int table copied at index 0
-        // lands between int 0 and int 1023, inside the allocation, and cudaMemcpyAsync reports
-        // success while the NEXT sequence's row is overwritten. Only at index 3 does the same copy
-        // leave the allocation and return cudaErrorInvalidValue. The silent case is the common one,
-        // which is why this went unnoticed.
-        //
-        // Rejected here rather than in create_sequence(): a table longer than max_model_len is a
-        // legitimate intermediate state. tests/inference/block_manager_edge_test.cpp builds
-        // 16384-token tables under max_model_len 8192 and only appends to them. What must not
-        // happen is publishing such a table to the GPU.
+        // Bound the copy length too: a table may grow past max_model_len while appending,
+        // but publishing a table longer than its slot would overwrite the next sequence's row.
         if (num_blocks > max_blocks_per_sequence_) {
             throw std::out_of_range("Sequence " + std::to_string(seq->id) + " has " + std::to_string(num_blocks) + " blocks but its block-table slot holds only "
                                     + std::to_string(max_blocks_per_sequence_) + " (max_model_len " + std::to_string(config_.max_model_len) + ", block_size "

@@ -1,21 +1,6 @@
 /**
  * @file fft_plan_validation_test.cpp
  * @brief Contracts for FFTPlan construction and cuFFT error reporting
- *
- * src/cuda/fft/fft.cu builds cuFFT plans. Five of its sixteen functions had any
- * test reference, and two defects made failures hard to act on:
- *
- * - Nothing validated the transform dimensions. A size above INT_MAX narrowed to
- *   an implementation-defined int before reaching cuFFT, so the plan described a
- *   different length than the caller asked for; a zero size reached cuFFT and
- *   came back as a generic failure. Both now throw std::invalid_argument naming
- *   the offending value.
- *
- * - CUFFT_CHECK reported only the numeric code: "cuFFT error: 8". That code is
- *   CUFFT_INVALID_SIZE, which is exactly the piece of information the caller
- *   needs, and the project already had a Result enum listing every code. A
- *   result_name() helper now maps each code, and the message carries both the
- *   name and the number.
  */
 
 #include <cuda/fft/fft.h>
@@ -58,7 +43,7 @@ namespace cuda::fft::test {
 
     }  // namespace
 
-    // Regression: a zero size reached cuFFT and came back as an unlabelled failure.
+    // Zero size must be rejected before reaching cuFFT.
     TEST(FftPlanValidationTest, ZeroSizeIsRejectedWithAClearMessage) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -70,7 +55,7 @@ namespace cuda::fft::test {
         EXPECT_NE(message.find("positive"), std::string::npos) << "the message should say the size must be positive: " << message;
     }
 
-    // Regression: the size narrowed to int without a check.
+    // A size beyond INT_MAX must be rejected, not narrowed to int.
     TEST(FftPlanValidationTest, SizeAboveIntMaxIsRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -103,7 +88,7 @@ namespace cuda::fft::test {
         EXPECT_NE(message.find("3D"), std::string::npos) << message;
     }
 
-    // Regression: the macro printed the bare code.
+    // cuFFT errors must include the result name as well as the number.
     TEST(FftPlanValidationTest, ResultCodesHaveReadableNames) {
         EXPECT_STREQ(result_name(CUFFT_SUCCESS), "CUFFT_SUCCESS");
         EXPECT_STREQ(result_name(CUFFT_INVALID_SIZE), "CUFFT_INVALID_SIZE");

@@ -1,19 +1,7 @@
 #!/usr/bin/env python3
-"""Check that every CMake option this project declares is read by something.
+"""Check that every declared CMake option is referenced outside comments.
 
-An option nothing reads is a promise the build does not keep: NOVA_ENABLE_NVBLOX
-defaulted ON and described itself as enabling profiling integration, while no CMakeLists
-read the variable and nvblox_metrics.cpp compiled unconditionally. A reader who set it
-saw the build succeed and got nothing.
-
-Static analysis cannot tell whether an option's *effect* is meaningful, but it can tell
-whether the variable is referenced at all, which is the cheaper half and the half that
-was wrong. A name counts as read when it appears outside its own option() line and
-outside a comment.
-
-KNOWN_UNREAD lists the options that are currently unread on purpose, with the reason.
-Anything else that stops being read fails this check, so a new no-op option is reported
-when it is added rather than after someone relies on it.
+KNOWN_UNREAD lists options accepted as unread on purpose.
 
 Usage:
     python3 scripts/check_cmake_options.py
@@ -29,12 +17,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
-# Options that nothing reads, with why that is currently accepted. Keep this list short:
-# an addition here is a decision, not a formality.
-KNOWN_UNREAD = {
-    "NOVA_ENABLE_NVBLOX": "declared for a planned Nsight Compute integration; no reader yet "
-    "(nvblox_metrics.cpp compiles unconditionally). Documented as such in CMakeLists.txt.",
-}
+KNOWN_UNREAD: dict[str, str] = {}
 
 
 def option_declarations() -> dict[str, Path]:

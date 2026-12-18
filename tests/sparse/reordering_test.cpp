@@ -133,11 +133,8 @@ namespace nova {
                 EXPECT_EQ(bandwidth, 0);
             }
 
-            // Regression: reorder()/compute_bandwidth() staged a host copy of the CSR
-            // before looking at the shape. For a default-constructed (0x0) matrix that
-            // copy ran with a count past zero-length device buffers and CUDA rejected it,
-            // so even asking for the bandwidth of an empty matrix threw. The empty case
-            // must be a well-defined no-op.
+            // An empty matrix must be a well-defined no-op, not copy zero-length device
+            // buffers.
             TEST_F(RCMReordererTest, EmptyMatrixIsHandled) {
                 SparseMatrix<double> empty;
                 RCMReorderer<double> reorderer;
@@ -160,11 +157,8 @@ namespace nova {
                 EXPECT_EQ(reordered.nnz(), 0);
             }
 
-            // Regression: the reorderer is documented for symmetric matrices but accepted
-            // rectangular ones silently. perm is sized by rows() while the column indices
-            // span cols(), so apply_permutation indexed perm[] out of bounds and then
-            // rewrote every column index through that garbage mapping — the "reordered"
-            // matrix came back with corrupted column indices (and claimed cols() == rows()).
+            // The reorderer is documented for symmetric matrices; rectangular input must be
+            // rejected rather than indexing perm[] out of bounds.
             TEST_F(RCMReordererTest, RectangularMatrixIsRejected) {
                 std::vector<double> values = {1.0, 2.0, 3.0, 4.0};
                 std::vector<int> row_offsets = {0, 2, 4};
@@ -184,11 +178,8 @@ namespace nova {
                 EXPECT_THROW(reorderer.apply_reordering(matrix, result), ReorderingError);
             }
 
-            // The permutation must actually relabel the matrix: row `perm[i]` of the
-            // result holds old row i's entries with columns remapped by the same perm.
-            // Pinning this catches a mapping written in the wrong direction, which leaves
-            // the structure plausible (same nnz, valid indices) while destroying the
-            // bandwidth reduction the reorderer exists for.
+            // Row perm[i] of the result holds old row i's entries with columns remapped by
+            // the same perm.
             TEST_F(RCMReordererTest, ApplyReorderingRelabelsBothAxes) {
                 auto matrix = create_tridiagonal_matrix(4);
                 RCMReorderer<double> reorderer;
@@ -268,10 +259,7 @@ namespace nova {
             }
 
             TEST_F(RCMReordererTest, ReorderReducesBandwidth) {
-                // A tridiagonal (band-1) path: the strongest case RCM is designed for, and
-                // a genuine invariant (the reordering must not destroy band structure).
-                // (The original band-5 matrix used here is a dense, nearly-complete graph
-                // where RCM, a heuristic, does not guarantee a lower bandwidth.)
+                // A tridiagonal (band-1) path: reordering must not destroy band structure.
                 auto matrix = create_tridiagonal_matrix(10);
                 RCMReorderer<double> reorderer;
 
@@ -301,17 +289,13 @@ namespace nova {
 
                 auto result = reorderer.reorder(matrix);
 
-                // The ratio is bounded whatever the original bandwidth was, so the guard was not needed;
-                // it only meant that a result reporting zero bandwidth ran no assertion at all. The matrix
-                // is a fixed tridiagonal, so its bandwidth is known and worth pinning directly.
+                // The matrix is a fixed tridiagonal, so its bandwidth is known; pin it directly.
                 EXPECT_GT(result.original_bandwidth, 0) << "a tridiagonal 10x10 matrix has a non-zero bandwidth";
                 EXPECT_GE(result.bandwidth_reduction_ratio, 0.0);
                 EXPECT_LE(result.bandwidth_reduction_ratio, 1.0);
 
-                // A tridiagonal matrix already has bandwidth 1, and RCM cannot do better than
-                // that, so the ratio here is exactly "nothing was removed". Pinned directly:
-                // the two bounds above accept anything in [0, 1], and a reorderer that reported
-                // 0 for every input would pass them. Measured: original 1, reordered 1, ratio 0.
+                // Reordered tridiagonal stays bandwidth 1; check the value directly rather
+                // than only a ratio in [0, 1].
                 EXPECT_EQ(result.reordered_bandwidth, 1) << "a tridiagonal 10x10 already has bandwidth 1";
                 EXPECT_DOUBLE_EQ(result.bandwidth_reduction_ratio, 0.0) << "bandwidth is already minimal, so the fraction removed is zero";
             }
@@ -347,16 +331,8 @@ namespace nova {
                 RCMReorderer<double> reorderer;
                 auto result = reorderer.reorder(matrix);
 
-                // Both used to be `>= 0`, which is true by construction for a quantity defined as
-                // max(|i - j|) over the stored entries: returning 0 (an empty loop) or the full
-                // dimension (a wrong index) would both have passed.
-                //
-                // create_band_matrix(10, 5) has exactly bandwidth 5, so the original value is known.
-                // The reordered value is NOT asserted to be no larger: measured, RCM on this band
-                // matrix returns 8, wider than it started. Whether that is the right behaviour for
-                // RCM on an already-banded input is a question about the algorithm, not something
-                // this case should pin -- so the reordered value is only bounded by the matrix
-                // dimension, which is what the definition allows.
+                // create_band_matrix(10, 5) has bandwidth 5. The reordered bandwidth is only
+                // bounded by the matrix dimension, since RCM may widen an already-banded input.
                 EXPECT_EQ(result.original_bandwidth, 5);
                 EXPECT_GT(result.reordered_bandwidth, 0) << "a reordered sparse matrix has some bandwidth";
                 EXPECT_LT(result.reordered_bandwidth, 10) << "bandwidth is max|i - j| over a 10x10 matrix";

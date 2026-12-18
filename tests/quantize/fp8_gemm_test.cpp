@@ -120,14 +120,7 @@ namespace nova {
                     return values;
                 }
             };
-            // forward() derives both grid dimensions from m and n:
-            //
-            //     dim3 grid_dim((n + BLOCK_SIZE - 1) / BLOCK_SIZE, (m + BLOCK_SIZE - 1) / BLOCK_SIZE);
-            //
-            // With m or n at zero that is a zero-sized grid, which CUDA rejects -- and the only reaction
-            // here is a fprintf to stderr followed by a normal return, so the caller gets no error at all.
-            // A negative dimension produces a negative grid, which the dim3 constructor takes as unsigned.
-            // backward() has the same two launches and no check either.
+            // forward() and backward() must reject non-positive m/n before launching a grid.
             TEST_F(FP8GEMMTest, RejectsNonPositiveDimensions) {
                 int device_count = 0;
                 if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -150,9 +143,7 @@ namespace nova {
                 (void)cudaGetLastError();
             }
 
-            // FP8E5M2GEMM::forward shares FP8GEMM::forward's geometry -- both grid dimensions come from m
-            // and n -- and was the entry left out when its sibling gained a dimension check. Same symptom: a
-            // zero-sized grid is rejected by CUDA and the error was printed to stderr rather than raised.
+            // FP8E5M2GEMM::forward must apply the same dimension checks.
             TEST_F(FP8GEMMTest, E5M2RejectsNonPositiveDimensions) {
                 int device_count = 0;
                 if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -266,21 +257,8 @@ namespace nova {
                 cudaFree(d_c);
             }
 
-            // Random inputs exercise the whole quantize-then-multiply path. The
-            // reference is built from the QUANTIZED inputs, not the originals.
-            //
-            // The two differ, and by a lot: E4M3 keeps 3 mantissa bits, so each
-            // operand is rounded by up to ~3% and the relative error of a
-            // k=16 dot product is heavy-tailed near cancellation -- measured
-            // worst case over 20000 random pairs, 553. It is bounded only by
-            // |sum| >= 1e-4, the guard below. Comparing against the unquantized
-            // product therefore cannot be made to pass with any tolerance that
-            // still means something, which is why this case sat DISABLED_ and
-            // reported a "2.12 > 2" failure when run.
-            //
-            // Against the quantized reference the kernel is exact: measured max
-            // relative error 0.000000, i.e. the GEMM computes sum(q(a)*q(b)) in
-            // fp32 with no drift of its own.
+            // Reference uses the quantized inputs; E4M3 rounding makes comparison with the
+            // unquantized product meaningless. Against it the GEMM is exact.
             TEST_F(FP8GEMMTest, RandomMatrices) {
                 int m = 16, k = 16, n = 16;
 
@@ -405,16 +383,8 @@ namespace nova {
                 EXPECT_GE(workspace, static_cast<size_t>(m * n * sizeof(float)));
             }
 
-            // Regression: backward() had no test, and both gradients were wrong. For C = A(m x k) * B(k x n)
-            // with upstream gradient G(m x n):
-            //   grad_a = G * B^T   (m x k)
-            //   grad_b = A^T * G   (k x n)
-            // The implementation computed grad_a as G * B (correct only when B happens to be symmetric)
-            // and grad_b as G^T * A (transposed). Measured with A = B = [[1,2],[3,4]], G = ones:
-            // grad_b came back [[4,6],[4,6]] where [[4,4],[6,6]] is correct.
-            //
-            // The shapes here are deliberately non-square and B is deliberately asymmetric, because a
-            // square symmetric B makes every one of those mistakes look correct.
+            // backward must use grad_a = G B^T and grad_b = A^T G. Shapes are deliberately
+            // non-square and B asymmetric so transposition mistakes are visible.
             TEST_F(FP8GEMMTest, BackwardProducesBothGradientsForAnAsymmetricB) {
                 constexpr int m = 2, k = 3, n = 2;
                 const float a_values[m * k] = {1, 2, 3, 4, 5, 6};
@@ -474,10 +444,8 @@ namespace nova {
                 }
             }
 
-            // Forward scales each operand and the output: C = scale_out * (A * scale_a)(B * scale_b).
-            // Gradients therefore carry the other operand's scale: grad_a = scale_out * scale_b *
-            // (G B^T) and grad_b = scale_out * scale_a * (A^T G). The old backward passed scale_b
-            // as grad_b's A scale and only looked correct when scale_a == scale_b.
+            // Gradients carry the other operand's scale:
+            // grad_a = scale_out * scale_b * (G B^T), grad_b = scale_out * scale_a * (A^T G).
             TEST_F(FP8GEMMTest, BackwardAppliesInputScalesToTheirOwnOperands) {
                 constexpr int m = 2, k = 3, n = 2;
                 constexpr float scale_a = 2.0f;

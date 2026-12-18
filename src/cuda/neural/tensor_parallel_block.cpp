@@ -7,21 +7,12 @@
 
 namespace cuda::neural {
 
-    // ============================================================================
-    // v2.28 pre-LN residual transformer block. Composition of
-    // the verified pieces — LayerNorm (v2.28), TensorParallelMultiHeadAttention
-    // (v2.26) and TensorParallelMLP (v2.21) — with residual adds (elementwise_add):
-    //
+    // Pre-LN residual transformer block:
     //     forward: h1 = LN1(x); a = MHA(h1); h2 = x + a; h3 = LN2(h2);
     //              out = h2 + MLP(h3)
-    //     backward: out = h2 + m_out -> dH2_res = dout; MLP gives dL/dLN2-out;
-    //               dL/dh2 = dout + LN2-path; attention consumes dL/da = dL/dh2;
-    //               dL/dx = dL/dh2 (residual) + LN1-path.
-    //
-    // All activations are replicated [m x hidden]; the only communicator in the
-    // block is the MHA output projection's AllReduce (v2.26). One AdamW per weight
-    // tensor (11 per block), stepped by the caller.
-    // ============================================================================
+    //     backward: dL/dh2 = dout + LN2-path; dL/dx = dL/dh2 + LN1-path.
+    // Activations are replicated [m x hidden]; the only collective is the MHA
+    // output projection's AllReduce.
 
     TransformerBlock::TransformerBlock(::cuda::nccl::NcclContext& ctx, int hidden, int heads, int head_dim, int intermediate_size, float ln_eps)
         : hidden_(hidden),
@@ -93,14 +84,7 @@ namespace cuda::neural {
 
     namespace {
 
-        /// Row count for a [batch x seq] activation, refusing anything that does not fit an int.
-        ///
-        /// forward() and backward() both open with `const int m = batch * seq;` and then use m as the
-        /// row count for every buffer. Nothing rejected a negative argument or a wrapping product: with
-        /// batch = seq = 65536 the product is 0, and 46341 * 46341 wraps to a negative. A negative m
-        /// then passes ensure_scratch()'s `scratch_m_ >= m` early return, so no scratch is allocated at
-        /// all and the kernels below are handed that negative number. Measured before this guard: the
-        /// call dumped core instead of reporting the shape.
+        /// Row count batch * seq, rejecting non-positive or int-overflowing shapes.
         int checked_row_count(int batch, int seq) {
             if (batch <= 0 || seq <= 0) {
                 throw ::std::invalid_argument("TransformerBlock: batch and seq must be positive, got batch=" + ::std::to_string(batch) + " seq=" + ::std::to_string(seq));
@@ -113,20 +97,7 @@ namespace cuda::neural {
             return static_cast<int>(product);
         }
 
-        /// Element count for a [m x hidden] activation, refusing anything that does not fit an int.
-        ///
-        /// checked_row_count() above bounds `batch * seq`, but both callers then compute
-        ///
-        ///     const int total = m * hidden_;
-        ///
-        /// and pass it to elementwise_add() as the element count. That second product was unguarded,
-        /// and it wraps for ordinary shapes: m = 1000000 with hidden = 4096 is 4.1e9, which comes back
-        /// as -198967296. elementwise_add() sizes its grid from it and only skips a ZERO grid, so a
-        /// negative one reaches the launch and the whole add is skipped while the call reports
-        /// success -- the block then returns `output` untouched.
-        ///
-        /// The scratch buffers are sized in size_t by ensure_scratch(), so they are not the problem
-        /// here; this bounds the count the kernels are actually handed.
+        /// Element count m * hidden, rejecting products that overflow int.
         int checked_element_count(int m, int hidden) {
             const auto product = static_cast<long long>(m) * static_cast<long long>(hidden);
             if (product > static_cast<long long>(std::numeric_limits<int>::max())) {
@@ -139,13 +110,8 @@ namespace cuda::neural {
     }  // namespace
 
     void TransformerBlock::forward(const float* input, float* output, int batch, int seq) {
-        // All activations are [batch*seq x hidden]; LayerNorm normalizes per row
-        // (sequence positions are independent rows), so the row count is m.
+        // Validate both products before ensure_scratch() allocates scratch.
         const int m = checked_row_count(batch, seq);
-        // Before ensure_scratch(): that allocates m * hidden_ floats, so a shape whose element count
-        // overflows int would first be asked to allocate its way past the problem -- 2.1e9 elements
-        // is 8.4 GB of scratch -- and fail there with an unrelated out-of-memory instead of naming
-        // the shape. Ordering the guard first is what makes it reachable at all.
         const int total = checked_element_count(m, hidden_);
         ensure_scratch(m);
         ln1_->forward(input, h1_->data(), m);
@@ -172,12 +138,8 @@ namespace cuda::neural {
                                     float* dwd,
                                     int batch,
                                     int seq) {
-        // Same m = batch*seq row semantics as forward (LayerNorm is per-row).
+        // Validate both products before ensure_scratch() allocates scratch.
         const int m = checked_row_count(batch, seq);
-        // Before ensure_scratch(): that allocates m * hidden_ floats, so a shape whose element count
-        // overflows int would first be asked to allocate its way past the problem -- 2.1e9 elements
-        // is 8.4 GB of scratch -- and fail there with an unrelated out-of-memory instead of naming
-        // the shape. Ordering the guard first is what makes it reachable at all.
         const int total = checked_element_count(m, hidden_);
         ensure_scratch(m);
         // out = h2 + m_out with m_out = MLP(h3), h3 = LN2(h2):

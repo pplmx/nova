@@ -88,19 +88,14 @@ namespace cuda::algo {
             return result;
         }
 
-        // Sort the full (keys, indices) pair array using CUB, then take the first K entries.
-        // Working buffers:
-        //   sorted_keys   : count Key elements (overwritten in-place by CUB)
-        //   sorted_indices: count size_t elements (overwritten in-place by CUB)
+        // Sort (keys, indices) pairs with CUB, then take the first K entries.
         memory::Buffer<Key> sorted_keys(count);
         memory::Buffer<size_t> sorted_indices(count);
 
         // Copy input keys into the working buffer (in-place CUB sort needs the buffer to hold the input).
         CUDA_CHECK(cudaMemcpyAsync(sorted_keys.data(), keys, count * sizeof(Key), cudaMemcpyDeviceToDevice, stream));
 
-        // Initialize indices to [0, 1, ..., count-1]. CUB's SortPairs needs the indices buffer
-        // filled with 0..count-1 so that after sorting, sorted_indices[i] tells us the original
-        // position of the i-th sorted key. Use raw malloc to avoid <vector> dependency in this TU.
+        // Initialize indices to 0..count-1 so sorted_indices tracks original positions.
         size_t* h_identity = static_cast<size_t*>(malloc(count * sizeof(size_t)));
         for (size_t i = 0; i < count; ++i) {
             h_identity[i] = i;
@@ -119,9 +114,7 @@ namespace cuda::algo {
                 d_temp_storage, temp_storage_bytes, sorted_keys.data(), sorted_keys.data(), sorted_indices.data(), sorted_indices.data(), count, 0, sizeof(Key) * 8, stream);
         }
 
-        // Held by an owner for the same reason sort_keys above changed: the copies and the sync that
-        // follow all throw, and the raw cudaFree at the end of the function was unreachable from any
-        // of them. Measured: failing the copy of the top-k keys left the temp storage behind.
+        // Owned so the scratch buffer is freed if a copy or sync below throws.
         cuda::memory::unique_ptr<unsigned char> temp_storage(temp_storage_bytes > 0 ? temp_storage_bytes : 1);
         if (temp_storage_bytes > 0) {
             d_temp_storage = reinterpret_cast<void*>(temp_storage.get());
@@ -139,15 +132,12 @@ namespace cuda::algo {
         // Take the first K sorted keys.
         CUDA_CHECK(cudaMemcpyAsync(result.keys.data(), sorted_keys.data(), actual_k * sizeof(Key), cudaMemcpyDeviceToDevice, stream));
 
-        // Gather the corresponding values back to host, then copy to result buffer.
-        // For very large K this becomes a host-device roundtrip; for correctness over a
-        // small K (the common case) this is simple and reliable. A device-side gather
-        // kernel could replace it later if perf matters.
+        // Gather the corresponding values back to host; a device-side gather could
+        // replace this roundtrip if performance matters.
         std::unique_ptr<size_t[]> h_indices(new size_t[actual_k]);
         sorted_indices.copy_to(h_indices.get(), actual_k);
 
-        // Copy the full values array once, then gather the K needed entries into h_values.
-        // A device-side gather kernel could replace this host roundtrip later.
+        // Copy the full values array once, then gather the K needed entries.
         std::unique_ptr<Value[]> h_all_values(new Value[count]);
         CUDA_CHECK(cudaMemcpyAsync(h_all_values.get(), values, count * sizeof(Value), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -166,9 +156,7 @@ namespace cuda::algo {
     BinarySearchResult<T> binary_search(const T* sorted_data, size_t count, const T& target, cudaStream_t stream) {
         BinarySearchResult<T> result;
 
-        // RAII wrappers guarantee the scratch buffers are freed even if any cuda
-        // call below throws (CUDA_CHECK) — the previous raw cudaMalloc/cudaFree
-        // pair leaked on the exception path between them.
+        // RAII wrappers free scratch buffers even if a CUDA_CHECK below throws.
         cuda::memory::unique_ptr<size_t> d_result_index(1);
         cuda::memory::unique_ptr<int> d_found(1);
 

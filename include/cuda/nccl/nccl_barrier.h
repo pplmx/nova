@@ -28,11 +28,8 @@ namespace cuda::nccl {
      * @class NcclBarrier
      * @brief NCCL barrier for multi-device synchronization
      *
-     * Synchronizes all devices in the NCCL communicator.
-     * Each device must call barrier() for the synchronization to complete.
-     *
-     * @note Unlike cudaStreamSynchronize which only syncs one device,
-     *       NcclBarrier syncs ALL devices in the mesh.
+     * Synchronizes all devices in the NCCL communicator; each device must call
+     * barrier(). Unlike cudaStreamSynchronize, syncs the whole mesh.
      */
     class NcclBarrier : public NcclCollective {
     public:
@@ -46,11 +43,7 @@ namespace cuda::nccl {
         NcclBarrier(const NcclBarrier&) = delete;
         NcclBarrier& operator=(const NcclBarrier&) = delete;
 
-        // Not movable. These read `= default` under a `// Movable` comment, which claimed a
-        // capability the type does not have: NcclCollective declares a destructor and deleted
-        // copies but no moves, so it has no move operation and any derived `= default` move is
-        // defined as deleted. Nothing in the tree moves one; declaring `= delete` puts the fact
-        // and its reason at the declaration instead of leaving it to a call site's error.
+        // Not movable: NcclCollective declares a destructor and no move operations.
         NcclBarrier(NcclBarrier&&) = delete;
         NcclBarrier& operator=(NcclBarrier&&) = delete;
 

@@ -1,15 +1,6 @@
 /**
  * @file csr_requires_upload_test.cpp
- * @brief The device-side CSR operations require upload() and never said so
- *
- * compute_degrees(), csr_mv() and friends read graph.d_row_offsets / graph.d_columns, which
- * CSRGraph leaves null until upload() is called. None of the declarations in csr_graph.h
- * documents that requirement, and none of the implementations checks it: a caller that forgets
- * gets a kernel launch reading through null device pointers.
- *
- * Both facts are exercised here. The point is not that a missing upload must throw — the
- * current design lets the driver report it asynchronously — but that the requirement is
- * invisible from the header, so the test records what actually happens.
+ * @brief The device-side CSR operations require upload() for device pointers
  */
 
 #include <cuda/graph/csr_graph.h>
@@ -53,9 +44,7 @@ namespace csr_requires_upload_test {
         EXPECT_EQ(graph.d_row_offsets, nullptr) << "the device arrays stay null until upload() is called";
         EXPECT_EQ(graph.d_columns, nullptr);
 
-        // Not calling those functions here: a launch reading through a null device pointer does not
-        // fail an assertion, it corrupts the CUDA context. An earlier version of this file did
-        // exactly that, and every later case in the process then failed.
+        // Do not call device ops here: launching with null device pointers corrupts the CUDA context.
         graph.upload();
         EXPECT_NE(graph.d_row_offsets, nullptr) << "upload() is what allocates and fills them";
     }

@@ -1,20 +1,6 @@
 /**
  * @file mesh_streams_partial_init_test.cpp
- * @brief MeshStreams::initialize must not leak the streams it already created
- *
- * initialize() creates a stream and an event per device, each behind a CUDA_CHECK that throws:
- *
- *     CUDA_CHECK(cudaStreamCreateWithFlags(&streams_[i], cudaStreamNonBlocking));
- *     CUDA_CHECK(cudaEventCreate(&events_[i]));
- *
- * A failure on device i used to leave devices 0..i-1's streams and events unreferenced — the
- * vectors still held the handles, but the destructor only runs on a fully constructed object,
- * so nothing released them. The partial set is now destroyed on the way out.
- *
- * The failing path is hard to provoke on demand (it needs a driver-level failure at a
- * particular iteration), so these cases cover the contract that is observable: a successful
- * initialisation still produces one stream and one event per device, and re-initialising an
- * already-initialised context is refused rather than leaking a second set.
+ * @brief MeshStreams::initialize must not leak already-created streams on partial failure
  */
 
 #include <cuda/distributed/common.h>
@@ -42,15 +28,8 @@ namespace mesh_streams_partial_init_test {
 
     }  // namespace
 
-    // cudaSetDevice is per-thread state. synchronize_all() and wait_event() both loop over the
-    // per-device handles, and neither put the caller's device back -- so after either the calling
-    // thread kept running on whichever device happened to be last. Every kernel and allocation
-    // issued afterwards went to the wrong GPU, with no error, because each one is individually
-    // legal.
-    //
-    // The singleton has already been initialized as a single device by the cases above, and a
-    // second initialize() is ignored, so the loop bodies here run once. That still pins the
-    // contract: a function that changes the current device must put it back.
+    // cudaSetDevice is per-thread; synchronize_all() and wait_event() must restore the
+    // caller's device.
     TEST(MeshStreamsPartialInitTest, SynchronizeAllAndWaitEventRestoreTheCallersDevice) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -61,11 +40,7 @@ namespace mesh_streams_partial_init_test {
         CUDA_CHECK(cudaGetDevice(&expected));
         ASSERT_EQ(expected, 0);
 
-        // The singleton is initialized as a single device by the cases above, and a second
-        // initialize() is ignored -- so with one device the loop runs once, lands on device 0, and
-        // a missing restore is indistinguishable from a working one. This case therefore needs
-        // several devices to have any power at all; when the singleton was already pinned to one,
-        // it skips rather than pretending.
+        // A missing restore is only observable with multiple devices, so skip when pinned to one.
         auto& streams = cuda::distributed::MeshStreams::instance();
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
@@ -114,18 +89,13 @@ namespace mesh_streams_partial_init_test {
 
         const cudaStream_t first = streams.get_stream(0);
 
-        // initialize() returns early when already initialised, before it looks at its argument at
-        // all — so a second call neither throws nor replaces the streams it already made. My first
-        // version of this case asserted a throw and passed alone while failing after its sibling
-        // had initialised the singleton. The early return is the real contract, and it is what
-        // keeps a repeat call from leaking a second set.
+        // initialize() returns early when already initialised: a second call neither throws nor
+        // replaces the streams it already made.
         EXPECT_NO_THROW(streams.initialize(1));
         EXPECT_EQ(streams.get_stream(0), first) << "the existing stream must be reused";
     }
 
-    // reset() returns the one-shot singleton to its uninitialised state. Without it the
-    // cost of initialize() being one-shot is that nothing can observe a second build --
-    // which is why the class's threading claim could not be tested at all.
+    // reset() returns the one-shot singleton to uninitialised so a second build can be observed.
     TEST(MeshStreamsPartialInitTest, ResetReturnsToTheUninitialisedState) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

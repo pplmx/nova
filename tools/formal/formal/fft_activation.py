@@ -1,15 +1,8 @@
 """Bounded transition models of FFT plan creation and FP8 activation launches.
 
-Source: ``src/cuda/fft/fft.cu`` and ``include/cuda/fft/fft_types.h``;
-``src/cuda/quantize/fp8_activation.cu``. HEAD 9335c06.
-
-The FFT model has a plan transition with rank/dim/type inputs and a non-identity
-mapping table for the four ``cufftType`` constants. The activation model has a
-launch transition that increments the launch count only when ``n > 0`` and stores
-the alpha argument. The model is an abstraction of the branch structure, not an
-execution of cuFFT or a CUDA kernel. The old literal mapping/alpha rows and the
-unbounded-Int 3D overflow row were removed; overflow remains a documented
-limitation (the source multiplies ``size_t``).
+FFT maps four cufftType constants non-identity; activation increments launch count
+only for n > 0. Overflow in the 3D size multiplication is not modelled.
+Source: fft.cu, fft_types.h, fp8_activation.cu.
 """
 
 from __future__ import annotations
@@ -33,9 +26,8 @@ DESC_ACT = "quantize/fp8-activation"
 DEPTH = 5
 INT_MAX = 2**31 - 1
 
-# Non-identity witnesses for CUFFT_R2C/D2Z/C2R/C2C. The source's numeric enum
-# values are library constants; these tags only make an accidental identity map
-# detectable.
+# Non-identity tags for the four cufftType constants so an identity map is
+# detectable; the source's numeric values are library constants.
 CUFFT_R2C = 0x100
 CUFFT_D2Z = 0x200
 CUFFT_C2R = 0x300

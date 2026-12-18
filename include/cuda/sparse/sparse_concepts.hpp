@@ -4,15 +4,8 @@
  * @defgroup sparse_concepts Sparse Concepts
  * @ingroup sparse
  *
- * Every sparse template was written as `template<typename T>` with no
- * constraint, while the implementation assumes T supports arithmetic
- * (std::abs, operator*, comparison against 0) and conversion to double. Passing
- * anything else produced a cascade of errors from inside the template body —
- * SparseMatrix<std::string> gave six unrelated complaints about narrowing and
- * missing operators instead of one statement that the scalar type is wrong.
- *
- * These concepts make the requirement part of the interface, so the diagnostic
- * names the constraint that failed and the offending instantiation.
+ * Constrains scalar types to the arithmetic operations the sparse templates
+ * require, so unsupported instantiations fail with a clear constraint error.
  *
  * @note Host-only (C++23). The device-reachable sparse headers (matrix.hpp,
  *       cusparse_context.hpp) stay unconstrained because nvcc cannot compile
@@ -34,10 +27,8 @@ namespace nova::sparse {
     /**
      * @brief Scalar type an iterative solver or preconditioner can work with
      *
-     * Floating point covers every instantiation in the tree (float and double) and
-     * is what the algorithms need: a triangular solve and a residual norm are
-     * floating-point operations. Complex is not supported by the kernels, so it is
-     * deliberately excluded rather than silently accepted.
+     * Floating-point arithmetic is required by the triangular solves and residual
+     * norms; complex types are not supported by the kernels.
      */
     template <typename T>
     concept SparseScalar = std::floating_point<T>;

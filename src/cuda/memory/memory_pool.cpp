@@ -13,18 +13,7 @@ namespace cuda::memory {
     MemoryPool::MemoryPool(const Config& config)
         : config_(config) {
         if (config_.preallocate) {
-            // Filling the pool at construction is setup, not a miss. misses_ counts requests that
-            // found no block with room, and no request has been made yet -- counting these made the
-            // counters start at max_blocks before the first allocate(). Measured with
-            // max_blocks=4, preallocate=true: get_metrics() reported hits=0 misses=4 straight after
-            // construction, and the first allocate() left misses at 4 even though it was served from
-            // a block that was already there.
-            //
-            // A cudaMalloc failure part-way through throws out of the constructor, and a constructor
-            // that throws never runs its destructor -- so the blocks taken before that point had no
-            // owner. BFSResult and PageRankResult in this tree already guard that shape; this one did
-            // not. Measured with 4 blocks of 1 MiB and the second allocation failed: 2 MiB stayed
-            // allocated with no object left to free it.
+            // Preallocation is setup, not request misses; free partial blocks if an allocation fails.
             try {
                 for (size_t i = 0; i < config_.max_blocks; ++i) {
                     (void)allocate_block();
@@ -52,10 +41,7 @@ namespace cuda::memory {
           allocation_map_(std::move(other.allocation_map_)),
           total_allocated_(other.total_allocated_),
           total_available_(other.total_available_),
-          // The counters and the failure policy describe the pool that the blocks belong to, so they
-          // move with it. They did not: a moved-from pool kept its hits, misses and peak while the
-          // moved-to one started at zero, and throw_on_failure_ reverted to its default of true, so a
-          // caller who had turned exceptions off got them back on the far side of the move.
+          // Counters and failure policy move with the blocks.
           peak_allocated_bytes_(other.peak_allocated_bytes_),
           hits_(other.hits_),
           misses_(other.misses_),
@@ -106,9 +92,7 @@ namespace cuda::memory {
         block.offset = 0;
         block.high_water = 0;
 
-        // push_back throws bad_alloc when the vector grows. Block is plain data, so that is
-        // the only way it fails, but if it does the block just allocated has no owner yet and
-        // would never be freed — the same shape as the constructor leaks fixed earlier.
+        // Free the new block if push_back throws.
         try {
             blocks_.push_back(block);
         } catch (...) {
@@ -147,8 +131,7 @@ namespace cuda::memory {
             return nullptr;
         }
 
-        // Check the size before touching the block list. allocate_block() adds to total_available_,
-        // so refusing after it ran would leave a block allocated for a request that is never served.
+        // Check size before allocate_block() updates total_available_.
         if (bytes > config_.block_size) {
             if (!throw_on_failure_) {
                 return nullptr;
@@ -215,26 +198,7 @@ namespace cuda::memory {
 
             allocation_map_.erase(it);
 
-            // offset is rewound only when this release empties the block.
-            //
-            // It used to be rewound unconditionally (block.offset -= released), which made the bump
-            // pointer the block's only notion of free space. That is wrong for any release that is
-            // not the most recent allocation. Measured with a 4096-byte block:
-            //
-            //   a = allocate(256) -> 0x...000
-            //   b = allocate(256) -> 0x...100
-            //   c = allocate(256) -> 0x...200
-            //   deallocate(a)                        // offset stepped back to 0x200
-            //   d = allocate(256) -> 0x...200        // the address c is still using
-            //
-            // Two live allocations then shared memory, and the next write through one corrupted the
-            // other. Counting the block's surviving allocations fixes that without giving up reuse:
-            // while any allocation inside the block lives, the offset stays put and later requests
-            // go to another block; once none survive the block is empty and its offset returns to
-            // zero, which is the pooling behaviour callers already rely on.
-            //
-            // The block keeps its cudaMalloc. The pointer must NOT be cleared here: clear() and the
-            // destructor release blocks by checking block.ptr, so nulling it leaked the whole block.
+            // Rewind the bump offset only when no live allocations remain in this block.
             size_t live_in_block = 0;
             for (const auto& entry : allocation_map_) {
                 if (entry.second.block_idx == block_idx) {
@@ -253,9 +217,7 @@ namespace cuda::memory {
     void MemoryPool::clear() {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        // The first failing cudaFree used to abort the loop, so every block after it was leaked
-        // while the pool went on reporting itself as holding them. The error is recorded and
-        // rethrown once the list has been walked, so a single bad pointer cannot strand the rest.
+        // Walk every block before throwing the first free failure.
         cudaError_t first_error = cudaSuccess;
         for (auto& block : blocks_) {
             if (block.ptr) {
@@ -283,9 +245,7 @@ namespace cuda::memory {
 
         for (auto& block : blocks_) {
             if (block.ptr) {
-                // Deliberately not CUDA_CHECK: see the header. A context that has already been
-                // destroyed makes this return cudaErrorInvalidValue, and throwing here runs into
-                // std::terminate.
+                // Not CUDA_CHECK: a destroyed context returns invalid argument and throwing would terminate.
                 (void)cudaFree(block.ptr);
             }
         }
@@ -299,10 +259,7 @@ namespace cuda::memory {
     }
 
     MemoryPool::PoolMetrics MemoryPool::get_metrics() const {
-        // mutex_, not metrics_mutex_. This walks blocks_, and allocate_block() grows that vector
-        // under mutex_; taking a different lock here meant the two could run at the same time, so a
-        // concurrent get_metrics() could iterate a vector mid-reallocation. metrics_mutex_ had
-        // exactly one user -- this function -- so it protected nothing; it is gone.
+        // Uses mutex_ because this walks blocks_, which allocate_block() grows under mutex_.
         std::lock_guard<std::mutex> lock(mutex_);
 
         PoolMetrics metrics;
@@ -320,12 +277,6 @@ namespace cuda::memory {
             }
         }
 
-        // Count the streams that hold live allocations, from allocation_map_, not the streams the
-        // blocks happen to be tagged with. Block::stream_id only records the stream of the most
-        // recent allocate() into that block, so a block holding allocations from three streams
-        // reports one of them. Measured: four 256-byte allocations on streams 0, 1, 2 and 1 all fit
-        // one 4096-byte block; get_allocations_by_stream() returned 3 entries while
-        // num_active_streams reported 1. The two accessors describe the same state and have to agree.
         for (const auto& [ptr, info] : allocation_map_) {
             (void)ptr;
             if (info.stream_id >= 0) {
@@ -345,28 +296,12 @@ namespace cuda::memory {
     void MemoryPool::defragment() {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        // Refuse while any allocation is live.
-        //
-        // The body frees each used block and mallocs a replacement, which moves the memory. Every
-        // pointer this pool handed out becomes dangling, and allocation_map_ still records the old
-        // addresses, so deallocate() would no longer find them. Measured before this guard, with one
-        // block holding 1000 used bytes: defragment() moved it, and cudaMemcpy from the caller's
-        // pointer returned cudaErrorInvalidValue. It also left Block::size at the old block_size while
-        // the allocation was shrunk to used bytes, so total_available() rose from 3096 to 4096 and a
-        // later allocate(3000) was served out of memory that no longer existed.
-        //
-        // Making the move safe needs a way to tell callers their pointers changed, which the API has
-        // no room for: allocate() returns a raw void*. So the operation is defined for the case where
-        // it can be correct -- no live allocations, nothing to invalidate -- and rejected otherwise.
+        // Defragmentation moves blocks, so it is only allowed when no allocations are live.
         if (!allocation_map_.empty()) {
             return;
         }
 
-        // offset is zero here for every block: deallocate() rewinds it once the block empties,
-        // and the guard above requires every allocation to be gone. The old loop tested
-        // `block.offset > 0`, so it never ran -- defragment() was a no-op on every reachable
-        // state. The model in tools/formal/formal/pool_lifecycle.py found that. high_water
-        // records how much of the block was ever used, which is what the operation needs.
+        // Shrink each used block to its high-water mark.
         for (auto& block : blocks_) {
             if (!block.ptr || block.high_water == 0) {
                 continue;
@@ -378,9 +313,6 @@ namespace cuda::memory {
                 CUDA_CHECK(cudaMemcpy(new_ptr, block.ptr, used_size, cudaMemcpyDeviceToDevice));
                 CUDA_CHECK(cudaFree(block.ptr));
                 block.ptr = new_ptr;
-                // The old body shrank the allocation but kept Block::size at the old capacity,
-                // so total_available() advertised bytes that no longer existed. The recorded
-                // size must follow the allocation.
                 block.size = used_size;
             }
             block.offset = 0;

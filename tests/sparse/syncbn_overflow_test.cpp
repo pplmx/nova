@@ -1,23 +1,9 @@
 /**
  * @file syncbn_overflow_test.cpp
- * @brief SyncBatchNorm::backward rejects an element count that would overflow int
+ * @brief SyncBatchNorm must reject element counts that overflow int
  *
- * backward() computes
- *
- *     int n = batch_size * num_features_ * spatial_size;
- *
- * and each kernel then does `if (idx >= n) return;`. If the product overflows, n turns
- * negative, every thread returns immediately, and the launch reports success while computing
- * nothing — the failure mode that does not announce itself. batch_size and spatial_size were
- * already required to be positive in backward(), and num_features_ is checked in initialize(),
- * so the factors are individually sane; the product needed the guard.
- *
- * The guard sits at the top of backward(), ahead of every launch, so it is reachable without
- * valid buffers — and that is the only part of this behaviour that can be tested safely.
- * Calling backward() with null pointers instead faults the CUDA context asynchronously, and
- * that fault is sticky: an earlier version of this file did so and every case after it in the
- * same process failed with "an illegal memory access was encountered" from the constructor.
- * The cases below therefore stop at the guard and never reach a launch.
+ * The guard runs before any launch; cases pass real small buffers because a null-buffer
+ * call faults the CUDA context asynchronously and stickily.
  */
 
 #include <cuda/neural/sync_batch_norm.h>
@@ -42,17 +28,8 @@ namespace syncbn_overflow_test {
 
     class SyncBnOverflowTest : public ::testing::Test {
     protected:
-        // backward() takes the distributed path whenever the process-wide mesh reports
-        // more than one device, and that path is a COLLECTIVE: every rank has to be in it
-        // at the same time. A single-threaded call blocks forever once an earlier NCCL
-        // test has left communicators initialised for the whole process -- measured: with
-        // NCCL_TESTS_AVAILABLE=1 and a preceding TensorParallelMultiGpuTest case, this
-        // suite hangs at ACountInsideIntIsNotReportedAsAnOverflow (exit 124); without the
-        // variable, or on one device, it passes.
-        //
-        // The cases here exercise single-rank behaviour, so they run only when the mesh
-        // reports one device. The collective path has its own coverage in
-        // sync_batch_norm_test.cu, which drives it with run_per_rank.
+        // Run single-rank only: the distributed path is a collective and blocks forever on
+        // multi-device hosts. Collective coverage is in sync_batch_norm_test.cu.
         void SetUp() override {
             auto& mesh = cuda::mesh::DeviceMesh::instance();
             mesh.initialize();
@@ -72,11 +49,8 @@ namespace syncbn_overflow_test {
         // the size comes from the call arguments: 2 * 2 * 2^30 = 2^32, past INT_MAX.
         cuda::neural::SyncBatchNorm norm(/*num_features=*/2);
 
-        // Real one-element buffers rather than null pointers. The guard this case exercises
-        // runs before any launch, but backward() now rejects null buffers outright, and a
-        // null-pointer call is exactly what used to poison the context for every later case
-        // in the same process (see the file comment). Small buffers keep the case honest
-        // without depending on the fault path at all.
+        // Use real small buffers: the guard runs before any launch, and null buffers would
+        // poison the CUDA context.
         float placeholder = 0.0f;
         auto call = [&] {
             norm.backward(&placeholder,
@@ -98,10 +72,7 @@ namespace syncbn_overflow_test {
     }
 
     TEST_F(SyncBnOverflowTest, ACountInsideIntIsNotReportedAsAnOverflow) {
-        // 2 * 2 * 4 = 16 elements, which does not overflow. This case only checks that the
-        // overflow message is not raised; it says nothing about the launch that follows,
-        // and must not reach one -- see the file comment on why a null-buffer call here
-        // was the thing that broke every later case in the process.
+        // 2 * 2 * 4 = 16 elements: only check that the overflow error is not raised.
         cuda::neural::SyncBatchNorm norm(/*num_features=*/2);
 
         // A 16-element scratch buffer on the device, so a launch that does happen reads and
@@ -135,17 +106,8 @@ namespace syncbn_overflow_test {
         EXPECT_EQ(cudaFree(d_scratch), cudaSuccess);
     }
 
-    // backward() was the only one of this file's element-count call sites with an overflow guard.
-    // forward_training(), forward_inference() and the free sync_batch_norm_forward_inference()
-    // computed the same `int n = batch_size * num_features * spatial_size` and sized their launches
-    // from it with no bound at all.
-    //
-    // The failure mode is the one this file already describes for backward(): every kernel opens
-    // with `if (idx >= n) return;`, so a wrapped-negative n makes every thread return and the launch
-    // reports success while computing nothing. A wrapped value that stays POSITIVE is worse -- the
-    // pass covers part of the range and the tail of the caller's buffer is silently left untouched.
-    //
-    // As with the cases above, these stop at the guard and never reach a launch.
+    // forward_training(), forward_inference() and sync_batch_norm_forward_inference() must
+    // apply the same overflow guard as backward().
     TEST_F(SyncBnOverflowTest, ForwardTrainingRejectsACountPastInt) {
         cuda::neural::SyncBatchNorm norm(/*num_features=*/2);
 

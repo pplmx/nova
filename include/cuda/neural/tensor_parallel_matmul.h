@@ -66,9 +66,8 @@ namespace cuda::neural {
 
         ~TensorParallelMatmul();
 
-        // Non-copyable, non-movable: the NcclContext reference member and the
-        // non-movable NcclAllReduce (deleted base copy-ctor) forbid moves. Objects
-        // are constructed in place / under unique_ptr, so neither is ever needed.
+        // Non-copyable, non-movable: references NcclContext and owns a
+        // non-movable NcclAllReduce.
         TensorParallelMatmul(const TensorParallelMatmul&) = delete;
         TensorParallelMatmul& operator=(const TensorParallelMatmul&) = delete;
         TensorParallelMatmul(TensorParallelMatmul&&) = delete;
@@ -125,11 +124,9 @@ namespace cuda::neural {
         }
 
     private:
-        // Lazily-created per-instance cuBLAS handle bound to the op's stream. A
-        // shared handle (get_cublas_handle) is not thread-safe and cannot be stream
-        // bound per rank; distinct instances (one per rank in the thread-per-rank
-        // harness) each own one, so the block GEMM orders correctly with the NCCL
-        // collective on the caller's stream.
+        // Lazily created per-instance cuBLAS handle bound to the op's stream.
+        // A shared handle is not thread-safe or stream-bound per rank, so each
+        // instance owns one.
         cublasHandle_t handle_ = nullptr;
 
         cublasHandle_t ensure_handle();

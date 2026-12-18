@@ -29,11 +29,8 @@ namespace cuda::algo::test {
 
         std::unique_ptr<stream::Stream> stream_;
 
-        /// Attention output is the weighted average of V over the visible keys, and those weights
-        /// sum to one, so a CONSTANT V must come back unchanged whatever Q and K hold. A missing
-        /// 1/sqrt(head_dim) scale, a softmax that is not normalised, or a mis-applied causal mask
-        /// all move the result away from it -- and EXPECT_NO_THROW, which used to be the only
-        /// check in these cases, detects none of those.
+        /// A CONSTANT V must come back unchanged because attention weights over visible keys sum
+        /// to one; this catches a missing scale, unnormalised softmax, or wrong causal mask.
         static void expect_constant_v_is_reproduced(const memory::Buffer<float>& output, size_t elements, float expected, const char* what) {
             std::vector<float> got(elements);
             output.copy_to(got.data(), elements);
@@ -44,8 +41,7 @@ namespace cuda::algo::test {
             EXPECT_LE(worst, 1e-4f) << what << ": constant V=" << expected << " must be reproduced; worst deviation " << worst;
         }
 
-        /// When no single expected value exists -- dropout rescales randomly, an iota input spans
-        /// the whole range -- the result must still be a real number rather than NaN or infinity.
+        /// When no single expected value exists, the result must still be finite.
         static void expect_all_finite(const memory::Buffer<float>& buffer, size_t elements, const char* what) {
             std::vector<float> got(elements);
             buffer.copy_to(got.data(), elements);
@@ -73,9 +69,8 @@ namespace cuda::algo::test {
         EXPECT_NO_THROW(flash_attn->forward(output, softmax_lse, query, key, value, *stream_));
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
 
-        // The two helpers above exist for exactly this reason, and this case was not using either:
-        // EXPECT_NO_THROW alone passes even when forward writes nothing at all. With dropout at zero
-        // and a constant V, the output is determined -- every visible key contributes equally.
+        // With dropout zero and constant V the output is determined (every visible key
+        // contributes equally), unlike EXPECT_NO_THROW alone.
         expect_constant_v_is_reproduced(output, elements, 1.0f, "ZeroDropoutRate");
     }
 
@@ -180,8 +175,7 @@ namespace cuda::algo::test {
         std::vector<float> h_output(elements);
         output.copy_to(h_output.data(), elements);
 
-        // Checking that the first 100 values are finite cannot tell a correct result from a zeroed
-        // or mis-scaled one; with a constant V the answer is known, so check all of it.
+        // With constant V the answer is known, so check all values rather than only finiteness.
         expect_constant_v_is_reproduced(output, elements, 0.01f, "LargeSequenceLength");
     }
 

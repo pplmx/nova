@@ -1,27 +1,4 @@
-/**
- * @file timeout.hpp
- * @brief Operation timeout management with watchdog monitoring
- * @defgroup timeout Timeout Management
- * @ingroup error
- *
- * This module provides structured timeout management for GPU operations with:
- * - Per-operation timeout tracking and cancellation
- * - Watchdog monitoring for stalled operations
- * - Callback-based timeout notification
- * - RAII guards for automatic cleanup
- *
- * Example usage:
- * @code
- * {
- *     timeout_guard guard("matrix_multiply", std::chrono::seconds(30));
- *     // Perform operation
- *     guard.extend(std::chrono::seconds(10));  // If needed
- * } // Auto-cleans up on scope exit
- * @endcode
- *
- * @note Include this header to enable timeout monitoring
- * @see cuda_error.hpp For error handling
- */
+/** @file timeout.hpp @brief Operation timeout tracking, watchdog, and callbacks. */
 
 #pragma once
 
@@ -192,12 +169,7 @@ namespace nova::error {
         /**
          * @brief Whether the timeout callback has already reported this operation
          *
-         * The watchdog re-examines every tracked operation on each tick, so an
-         * expired operation that is never ended stayed expired and was reported
-         * again on the next pass: one 30 ms operation over a 20 ms watchdog produced
-         * 13 callbacks in 300 ms. A "timeout notification" that arrives
-         * repeatedly is not a notification, so this marks the report and the
-         * watchdog skips it afterwards.
+         * Prevents repeated callbacks on each watchdog tick while the operation stays expired.
          */
         bool notified {false};
 
@@ -242,15 +214,8 @@ namespace nova::error {
          *
          * @param name Operation name for logging
          * @param timeout Timeout duration
-         * @return A unique non-zero operation ID, or 0 when the manager is already tracking
-         *         max_concurrent_operations operations and refused this one.
-         *
-         * A refused operation is NOT tracked: is_expired() reports false forever and
-         * get_remaining() reports zero, so the two queries that look like a timeout signal
-         * give contradictory answers about an operation that does not exist. Callers must
-         * check the returned ID against 0 before treating either answer as a fact. (Use
-         * timeout_guard or timeout_context for RAII tracking, which preserve the distinction
-         * through is_tracked().)
+         * @return Unique non-zero operation ID, or 0 when max_concurrent_operations is reached.
+         *         A refused ID is untracked and its queries are meaningless; check for 0 first.
          */
         [[nodiscard]] operation_id start_operation(std::string_view name, std::chrono::milliseconds timeout);
 
@@ -290,32 +255,18 @@ namespace nova::error {
         /**
          * @brief Whether this ID names an operation the manager is currently tracking.
          *
-         * The distinction the other three queries cannot express: they answer about a MISSING
-         * operation with ordinary-looking values (is_expired false, remaining zero), which a
-         * caller cannot separate from a live operation that still has time or has run out.
-         * False for the 0 returned when start_operation() refuses.
+         * Distinguishes an untracked ID from a live operation; false for the 0 returned on refusal.
          */
         [[nodiscard]] bool is_tracked(operation_id id) const;
 
-        /** @brief Set callback for timeout notifications */
-        /// Replaces whatever callback was previously installed -- there is exactly one slot for the
-        /// whole process, not one per operation.
-        ///
-        /// timeout_context::set_deadline_callback() forwards here, so its name reads as a
-        /// per-context registration while the storage is manager-wide: a second registration
-        /// silently disables the first. Measured with two contexts holding 30 ms deadlines, each
-        /// registering its own counter, the first counter stayed at 0 while the second reached 1.
+        /** @brief Set the single process-wide timeout callback */
+        /// Replaces any existing callback; there is one slot for the whole process, not per operation.
         void set_callback(timeout_callback cb);
 
         /** @brief Update manager configuration */
         void set_config(const timeout_config& config);
 
-        /** @brief Get current configuration */
-        /// A snapshot of the current configuration.
-        ///
-        /// Returned BY VALUE. It used to return a reference to a function-local static that each
-        /// call overwrote, so two callers held references to the same object and the second call
-        /// changed what the first was still reading.
+        /** @brief Get current configuration as a snapshot returned by value */
         [[nodiscard]] timeout_config get_config() const;
 
         /** @brief Get count of currently active tracked operations */
@@ -324,10 +275,7 @@ namespace nova::error {
         /**
          * @brief Reset all tracked state back to defaults.
          *
-         * Removes every active operation, clears the timeout callback, and stops
-         * any running watchdog thread. Intended for test isolation and graceful
-         * teardown between logical units, so state from one usage (including
-         * callbacks capturing now-destroyed objects) never leaks into another.
+         * Removes active operations, clears the callback, and stops the watchdog thread.
          */
         void reset();
 
@@ -343,11 +291,7 @@ namespace nova::error {
         operation_id next_id_ {1};
         std::chrono::milliseconds default_timeout_ {30000};
         timeout_callback callback_;
-        /// Written under mutex_ by start/stop/reset and read WITHOUT the lock by watchdog_loop(),
-        /// which is the loop's exit condition. As a plain bool that was a data race -- one thread
-        /// writing, another reading, no synchronisation -- confirmed by ThreadSanitizer:
-        /// "data race ... in nova::error::timeout_manager::watchdog_loop()". The neighbouring
-        /// watchdog_interval_ms_ is already atomic for the same reason.
+        /// Read without mutex_ by watchdog_loop() as its exit condition.
         std::atomic<bool> watchdog_running_ {false};
         std::vector<std::jthread> watchdog_threads_;
         std::atomic<int64_t> watchdog_interval_ms_ {100};
@@ -359,20 +303,7 @@ namespace nova::error {
      * @class timeout_guard
      * @ingroup timeout
      *
-     * Automatically registers operation with timeout_manager and cleans up on destruction.
-     *
-     * Example:
-     * @code
-     * void longRunningTask() {
-     *     timeout_guard guard("task", std::chrono::minutes(5));
-     *     // Do work...
-     *     if (guard.is_expired()) {
-     *         // Handle timeout
-     *     }
-     * }
-     * @endcode
-     *
-     * @note Automatically cancels operation if destroyed without calling cancel()
+     * Registers with timeout_manager and cleans up on destruction.
      */
     class [[nodiscard]] timeout_guard {
     public:

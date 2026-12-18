@@ -1,19 +1,9 @@
 /**
  * @file attention_kernels_test.cpp
- * @brief Single-GPU kernel-level contracts for the v2.29 device SDPA
+ * @brief Single-GPU kernel-level contracts for the device SDPA
  *
- * Milestone v2.29: the public sdpa_forward/sdpa_backward in
- * tensor_parallel_attention.cpp compute multi-head scaled-dot-product
- * attention ON THE HOST (D2H -> host loops -> H2D), once per block per
- * train_step — the binding deep-transformer training-latency constraint
- * (Round-28 LEARN M3; the v2.26 header deferred the device move). This file
- * pins the P1 RED contract surface: detail::sdpa_forward_device /
- * detail::sdpa_backward_device (attention_kernels.cu) must equal an
- * independent host-fp64 SDPA reference (forward out; backward dq/dk/dv) at
- * seq>1, heads>1, head_dim>1.
- *
- * P1-RED: the detail:: entries are provisional throw-stubs, so these tests
- * fail (throw) here and turn GREEN with the P2 device kernels.
+ * detail::sdpa_forward_device/backward_device must equal an independent host
+ * fp64 SDPA reference at seq > 1, heads > 1, head_dim > 1.
  */
 
 #include <gtest/gtest.h>
@@ -93,7 +83,7 @@ namespace {
         }
     }
 
-    // Host-fp64 analytic SDPA backward (mirrors the v2.26 CPU chain, in double):
+    // Host-fp64 analytic SDPA backward:
     // dQ[b,:] = sum_j dscore[b,j] k[j,:]; dK[j,:] = dscore[b,j] q[b,:];
     // dV[j,:] = P[b,j] dout[b,:], with dscore[b,j] = P[b,j]*(dP[b,j] -
     // sum_k P[b,k] dP[b,k])/sqrt(d), dP[b,j] = dout[b,:] . v[j,:].

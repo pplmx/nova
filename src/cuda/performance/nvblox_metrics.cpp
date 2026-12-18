@@ -27,11 +27,7 @@ namespace cuda::performance {
 
     NVBloxMetricsCollector& NVBloxMetricsCollector::operator=(NVBloxMetricsCollector&& other) noexcept {
         if (this != &other) {
-            // scoped_lock, not two lock_guards: two lock_guards take the mutexes in the order written,
-            // so one thread doing a = std::move(b) and another doing b = std::move(a) each hold the
-            // one the other needs and neither can proceed. std::scoped_lock uses std::lock, which
-            // orders the acquisitions internally. Measured before the change: a two-thread,
-            // 200-round stress with a barrier per round hung until a watchdog fired.
+            // scoped_lock avoids deadlock when two threads move-assign in opposite directions.
             std::scoped_lock lock(mutex_, other.mutex_);
             registered_metrics_ = std::move(other.registered_metrics_);
             metric_samples_ = std::move(other.metric_samples_);
@@ -49,12 +45,7 @@ namespace cuda::performance {
 
     void NVBloxMetricsCollector::add_sample(const std::string& name, double value) {
         uint64_t timestamp = 0;
-        // The two creates used to share a short-circuiting condition. When the second failed the body
-        // was skipped, including the cudaEventDestroy(start) inside it, so the first event was never
-        // released -- the code tolerated the failure but leaked the success that preceded it. The
-        // same shape leaked both events when one of the CUDA_CHECKs in the body threw.
-        //
-        // A local guard releases whatever was created on every exit, including a throw.
+        // Local guard releases any created events on every exit, including throws.
         struct EventPair {
             cudaEvent_t start = nullptr;
             cudaEvent_t stop = nullptr;
@@ -130,20 +121,7 @@ namespace cuda::performance {
                 oss << ",\n";
             }
             first_kernel = false;
-            // Escaped like the CSV writer below already did: km.name comes from record_kernel(),
-            // whose KernelMetrics::name is any string a profiler label carries. A quote in it ended
-            // the JSON value early, so `gemm"quoted` produced
-            //
-            //     {"name": "gemm"quoted", "latency_ns": ...}
-            //
-            // and the document stopped parsing. This is the same omission that kernel_stats.cpp
-            // fixed.
-            // The launch geometry is emitted too. KernelMetrics carries block_x/y/z and grid_x/y/z,
-            // record_kernel() stores them, and neither exporter wrote them out: measured with
-            // block 256x1x1 and grid 1024x1x1, both to_json() and to_csv() contained no field
-            // beginning with "block" or "grid". That geometry is the input an occupancy analysis
-            // needs -- sm_occupancy is reported next to it and cannot be checked without it -- so a
-            // caller who recorded the launch configuration got a report that silently dropped it.
+            // Escape names and include launch geometry so occupancy fields are interpretable.
             oss << "    {\"name\": \"" << cuda::utility::escape_json_string(km.name) << "\", " << "\"latency_ns\": " << km.latency_ns << ", "
                 << "\"throughput_gflops\": " << std::fixed << std::setprecision(2) << km.throughput_gflops << ", \"sm_occupancy\": " << km.sm_occupancy << ", "
                 << "\"arithmetic_intensity\": " << km.arithmetic_intensity << ", " << "\"memory_bandwidth_gbs\": " << km.memory_bandwidth_gbs << ", "
@@ -158,9 +136,7 @@ namespace cuda::performance {
     std::string NVBloxMetricsCollector::to_csv() const {
         std::lock_guard<std::mutex> lock(mutex_);
         std::ostringstream oss;
-        // The same fields to_json() emits for a kernel, in the same order, plus nothing extra: the
-        // two exporters used to disagree (JSON dropped the launch geometry and timestamp_ns, CSV
-        // dropped the geometry), so a reader had to know which format answered which question.
+        // Same fields as to_json(), in the same order.
         oss << "kernel_name,latency_ns,throughput_gflops,sm_occupancy,arithmetic_intensity,memory_bandwidth_gbs,timestamp_ns,block_x,block_y,block_z,grid_x,grid_y,grid_z\n";
         for (const auto& km : kernel_metrics_) {
             oss << cuda::utility::csv_quote_field(km.name) << "," << km.latency_ns << "," << std::fixed << std::setprecision(2) << km.throughput_gflops << "," << km.sm_occupancy
@@ -172,10 +148,7 @@ namespace cuda::performance {
 
     void NVBloxMetricsCollector::reset() {
         std::lock_guard<std::mutex> lock(mutex_);
-        // reset() restores the collector to a fresh state: clear the registered
-        // metric registry as well, otherwise registered_metric_count() keeps
-        // accumulating across reset() calls (the collector is a process-wide
-        // singleton, so stale registrations leak across test suites and sessions).
+        // Also clear registrations so a process-wide singleton does not retain stale state.
         registered_metrics_.clear();
         metric_samples_.clear();
         kernel_metrics_.clear();

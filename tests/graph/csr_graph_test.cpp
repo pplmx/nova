@@ -14,10 +14,8 @@ using namespace cuda::graph;
 
 namespace {
 
-    // Directed graph that distinguishes forward SpMV from its transpose:
-    //   0 -> {1},  1 -> {2},  2 -> {},  3 -> {0, 1}
-    // Forward  A*x:  y0=x1, y1=x2, y2=0, y3=x0+x1
-    // Transpose:     y0=x3, y1=x0+x3, y2=x1, y3=0
+    // Directed graph distinguishing forward SpMV from transpose:
+    // 0->1, 1->2, 2->{}, 3->{0,1}; forward: y=[x1,x2,0,x0+x1], transpose: y=[x3,x0+x3,x1,0].
     std::vector<std::vector<int>> directed_graph() {
         return {{1}, {2}, {}, {0, 1}};
     }
@@ -71,8 +69,7 @@ TEST_F(CSRGraphTest, CreateFromEdges) {
 }
 
 TEST_F(CSRGraphTest, CreateFromWeightedAdjacency) {
-    // Same shape as the adjacency: per-edge weights honored in row-major CSR
-    // position. This is the path the old `bool weighted` flag silently no-op'd.
+    // Per-edge weights honored in row-major CSR position.
     std::vector<std::vector<int>> adj = {{1, 2}, {0}, {}};
     std::vector<std::vector<float>> w = {{7.0f, 3.5f}, {1.25f}, {}};
 
@@ -133,17 +130,8 @@ TEST_F(CSRGraphTest, ParameterizedConstruction) {
     EXPECT_EQ(graph.edges(), 20);
 }
 
-// Both dimensions are ints that the constructor cast straight to size_t for its three arrays:
-//
-//     row_offsets = new int[static_cast<size_t>(num_vertices) + 1];
-//     columns     = new int[static_cast<size_t>(num_edges)];
-//     weights     = new float[static_cast<size_t>(num_edges)];
-//
-// A negative argument therefore became an enormous request rather than a refusal. Measured:
-// CSRGraph(-1, -1) allocates zero ints for the vertex table (static_cast<size_t>(-1) + 1 wraps to
-// 0) and then throws std::bad_alloc on the edge table, so the caller is told the host ran out of
-// memory when the real problem was the argument. The neighbouring KVCacheAllocator rejects a
-// negative block count in its constructor for the same reason.
+// Negative vertex/edge counts must be rejected; casting to size_t would become an enormous
+// allocation request and report std::bad_alloc instead of invalid_argument.
 TEST_F(CSRGraphTest, NegativeDimensionsAreRefusedRatherThanAllocated) {
     EXPECT_THROW(CSRGraph(-1, -1), std::invalid_argument) << "a negative dimension is a caller error, not an out-of-memory condition";
     EXPECT_THROW(CSRGraph(-1, 10), std::invalid_argument);
@@ -276,10 +264,8 @@ TEST_F(CSRGraphTest, ComputeInDegreesPopulatesBuffer) {
     }
 }
 
-// CSRGraph owns six raw pointers and cudaFree()s the device trio in its destructor. It used to
-// declare none of the special members, so the compiler generated copy and move: either one shared
-// the pointers, and the second destructor freed memory the first had already released.
-// std::is_copy_constructible_v<CSRGraph> was true for a type with a cudaFree in its destructor.
+// CSRGraph owns raw pointers and cudaFree()s device memory, so it must not be implicitly
+// copyable/movable.
 TEST(CsrGraphOwnershipTest, CopyIsDeleted) {
     EXPECT_FALSE(std::is_copy_constructible_v<cuda::graph::CSRGraph>);
     EXPECT_FALSE(std::is_copy_assignable_v<cuda::graph::CSRGraph>);
@@ -301,16 +287,13 @@ TEST(CsrGraphOwnershipTest, MoveTransfersTheBuffersAndEmptiesTheSource) {
     EXPECT_EQ(source.vertices(), 0);
 }
 
-// The constructor takes three host arrays in a row: row_offsets, columns, weights. A later new[]
-// throwing bad_alloc leaves the earlier ones with no owner, because a constructor that throws does
-// not run its destructor. Without a hook the only way to reach it was to ask for a graph larger than
-// the host's memory, which skipped on any machine with enough RAM -- this fails the allocation
-// directly instead, so the case runs everywhere.
+// A throwing new[] in the constructor must not leak earlier arrays; the failure is injected
+// directly so the case runs regardless of host RAM.
 TEST(CsrGraphOwnershipTest, AConstructorThatCannotAllocateItsArraysReleasesTheEarlierOnes) {
     cuda_test::reset_live_host_allocation_count();
 
-    // The constructor allocates row_offsets, then columns, then weights, and nothing else. Failing the
-    // second means row_offsets was taken and the constructor threw before anything could own it.
+    // Constructor allocates row_offsets, then columns, then weights; failing the second leaks
+    // nothing.
     cuda_test::fail_host_allocation_after(1);
     EXPECT_THROW(cuda::graph::CSRGraph graph(16, 32), std::bad_alloc);
     cuda_test::stop_failing_host_allocations();
@@ -318,16 +301,8 @@ TEST(CsrGraphOwnershipTest, AConstructorThatCannotAllocateItsArraysReleasesTheEa
     EXPECT_EQ(cuda_test::live_host_allocation_count(), 0) << "the array allocated before the failure must be released, not left with no owner";
 }
 
-// create_csr_from_edges takes two host scratch arrays with a bare new[] each: counts, then
-// current_offset. counts is released by an explicit delete[] on the two range-check throws, but not
-// when the SECOND allocation throws bad_alloc -- that unwinds straight past the delete[] at the end
-// of the function, so counts is left with no owner.
-//
-// The allocation index was measured rather than assumed. Sweeping fail_host_allocation_after over
-// 0..8 on this call: 0..4 throw from inside the CSRGraph constructor (whose own guard covers them)
-// and leave nothing live, 5 throws at current_offset and leaves 1 live, and 6 does not throw at all.
-// So 5 is the one index that reaches this path; failing an earlier one would only re-test the
-// constructor's guard.
+// create_csr_from_edges allocates counts then current_offset; a bad_alloc on the second must
+// not leak counts. Failure index 5 is the one that reaches that path.
 TEST(CsrGraphOwnershipTest, CreateFromEdgesReleasesItsCountsArrayWhenTheSecondAllocationFails) {
     const std::vector<int> src = {0, 1, 2, 3};
     const std::vector<int> dst = {1, 2, 3, 0};

@@ -22,8 +22,7 @@ namespace cuda::graph {
         : num_vertices(num_vertices),
           iterations(0),
           final_delta(0.0f) {
-        // A throwing constructor does not run its destructor, so a cudaMalloc failure here would
-        // leave the host array with no owner. Same shape as BFSResult, fixed the same way.
+        // Free host array if cudaMalloc throws; the destructor will not run.
         ranks = new float[num_vertices];
         try {
             CUDA_CHECK(cudaMalloc(&d_ranks, num_vertices * sizeof(float)));
@@ -83,18 +82,12 @@ namespace cuda::graph {
             d_ranks = nullptr;
         }
         ranks = nullptr;
-        // num_vertices describes the buffers. Leaving it at the old size after the
-        // buffers are released made the object claim memory it no longer owns: a
-        // subsequent upload()/download() would copy num_vertices elements through a
-        // null pointer.
+        // num_vertices describes the buffers; reset it after releasing them.
         num_vertices = 0;
     }
 
     int PageRankResult::top_vertex() const {
-        // A default-constructed, cleared or moved-from result has no ranks at all:
-        // ranks is nullptr after a move and reads out of bounds for num_vertices == 0.
-        // Calling top_vertex() on such an object dereferenced null and aborted the
-        // process. There is no vertex to report, so say so rather than crash.
+        // Empty, cleared or moved-from results have no ranks to report.
         if (num_vertices <= 0 || ranks == nullptr) {
             return -1;
         }
@@ -116,9 +109,7 @@ namespace cuda::graph {
             scored[v] = {ranks[v], v};
         }
 
-        // The result loop below already clamped with std::min(k, num_vertices); the partial_sort
-        // above it did not, so any k past the vertex count pushed the middle iterator past end().
-        // A negative k would do the same from the other side.
+        // Clamp k to [0, num_vertices] so the partial_sort range is valid.
         const int take = ::std::max(0, ::std::min(k, num_vertices));
         ::std::partial_sort(scored.begin(), scored.begin() + take, scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 
@@ -141,11 +132,9 @@ namespace cuda::graph {
         constexpr int kPageRankWarpSize = 32;
         constexpr int kPageRankWarpsPerBlock = kPageRankBlockSize / kPageRankWarpSize;
 
-        // Push-based PageRank update, one warp per CSR row: for each edge (u -> v) the
-        // source u distributes prev_ranks[u] / out_deg(u) into next_ranks[v]. Deriving
-        // the source from the row (instead of binary-searching row_offsets for every
-        // edge) removes that search entirely; lanes of a warp cover one row's edges so
-        // the column reads stay coalesced and high-degree rows still use all lanes.
+        // Push-based PageRank update, one warp per CSR row: edge (u -> v) adds
+        // prev_ranks[u] / out_deg(u) to next_ranks[v]. Lanes cover one row's edges
+        // coalesced, and high-degree rows still use all lanes.
         __global__ void pagerank_scatter_kernel(const int* row_offsets, const int* columns, const float* prev_ranks, float* next_ranks, int num_vertices) {
             const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / kPageRankWarpSize;
             const int lane = threadIdx.x % kPageRankWarpSize;
@@ -166,9 +155,7 @@ namespace cuda::graph {
             }
         }
 
-        // After the scatter accumulation, fold in the teleport term and apply the
-        // damping factor. Dangling vertices (out-degree 0) end at min_rank, matching
-        // the documented option semantics.
+        // Fold in teleport, apply damping, and set dangling vertices to min_rank.
         __global__ void pagerank_finalize_kernel(const int* row_offsets,
                                                  float* ranks,  // in: accumulated scatter sums; out: final ranks
                                                  float damping,
@@ -194,10 +181,8 @@ namespace cuda::graph {
             return value;
         }
 
-        // Finalize and compute the L1 delta in one pass, so the convergence loop only
-        // needs to read one scalar per iteration instead of copying every rank to host.
-        // Every block folds its |next - prev| partial sum into *delta with one atomic;
-        // the rank update itself is identical to pagerank_finalize_kernel.
+        // Finalize and compute the L1 delta in one pass; each block folds its partial
+        // sum into *delta with one atomic.
         __global__ void pagerank_finalize_delta_kernel(const int* row_offsets,
                                                        const float* prev_ranks,
                                                        float* ranks,  // in: accumulated scatter sums; out: final ranks
@@ -253,19 +238,11 @@ namespace cuda::graph {
             return pagerank_warp_sum(block_sum);
         }
 
-        // Runs the whole convergence loop in one cooperative launch: the ping-pong rank
-        // updates, the per-iteration L1 delta and the stopping test stay on the device, so
-        // the host wakes up once instead of once per iteration. Every block is resident
-        // (the launcher caps the grid at the occupancy limit), which is what makes the
-        // grid.sync barriers between phases legal. The arithmetic per vertex and edge is
-        // identical to the multi-kernel path above.
-        //
-        // The delta uses four slots rotated by iteration: slot iter-2 is cleared two
-        // iterations ahead, so clearing never races with a thread still reading the slot.
-        // During finalize each vertex clears its old prev rank, which turns the old prev
-        // buffer into the already-zeroed accumulation target for the next iteration. That
-        // leaves just two grid barriers per iteration: scatter -> finalize, and finalize ->
-        // stop test.
+        // Runs the convergence loop in one cooperative launch, so the host wakes once.
+        // Every block is resident (grid capped at occupancy) for grid.sync barriers, which
+        // keeps the arithmetic identical to the multi-kernel path. Four delta slots rotate
+        // ahead of use; finalize clears the old prev buffer for the next accumulation,
+        // leaving two grid barriers per iteration.
         __global__ void pagerank_cooperative_kernel(const int* row_offsets,
                                                     const int* columns,
                                                     float* prev_ranks,
@@ -354,15 +331,12 @@ namespace cuda::graph {
     void pagerank_iteration(const CSRGraph& graph, const float* prev_ranks, float* next_ranks, float damping, float min_rank, cudaStream_t stream) {
         const int n = graph.num_vertices;
 
-        // A zero-vertex graph has no ranks to iterate. Every step below assumes at least one
-        // vertex: a zero-sized grid is rejected by the driver and teleport divides by n, so
-        // the guard has to come first.
+        // Zero vertices: avoid a zero-sized grid and teleport division by n.
         if (n <= 0) {
             return;
         }
 
-        // The row offsets already encode out-degrees, so no degree array is allocated or
-        // computed here; graph.d_row_offsets and graph.d_columns must be uploaded.
+        // Row offsets encode out-degrees; graph device arrays must be uploaded.
         const int vertex_grid = (n + kPageRankBlockSize - 1) / kPageRankBlockSize;
         const int warp_grid = (n + kPageRankWarpsPerBlock - 1) / kPageRankWarpsPerBlock;
 
@@ -388,16 +362,13 @@ namespace cuda::graph {
     PageRankResult pagerank(const CSRGraph& graph, const PageRankOptions& options, cudaStream_t stream) {
         const int n = graph.num_vertices;
 
-        // A graph with no vertices has no ranks to compute, and the initial fill below divides by
-        // n. Returning an empty result is the meaningful answer; dividing by zero is not.
+        // Zero vertices: the initial 1/n fill would divide by zero.
         if (n <= 0) {
             return PageRankResult(0);
         }
 
-        // PageRank's recursion only has a fixed point for damping in [0, 1). Outside it
-        // teleport = (1 - damping) / n goes to zero or negative: at exactly 1 the walk never jumps
-        // and the iteration can cycle forever, above 1 the weights it accumulates are negative.
-        // None of the three options was checked.
+        // Fixed point requires damping in [0, 1): at 1 the walk never jumps, above 1
+        // accumulated weights are negative; tolerance and max_iterations must be positive.
         if (!(options.damping >= 0.0f && options.damping < 1.0f)) {
             throw ::std::invalid_argument("pagerank: damping must be in [0, 1), got " + ::std::to_string(options.damping));
         }
@@ -410,9 +381,8 @@ namespace cuda::graph {
 
         PageRankResult result(n);
 
-        // Ping-pong rank buffers, one device scalar for the L1 delta and the iterations counter.
-        // The loop below swaps d_prev_temp/d_next_temp, not these owners; unique_ptr releases
-        // everything if any CUDA_CHECK throws, and cudaFree waits for queued work before releasing.
+        // Rank buffers, delta slots and iteration metadata, owned so a CUDA_CHECK throw
+        // releases them.
         ::cuda::memory::unique_ptr<float> d_prev_owned(n);
         ::cuda::memory::unique_ptr<float> d_next_owned(n);
         ::cuda::memory::unique_ptr<float> d_delta_owned(4);
@@ -424,8 +394,7 @@ namespace cuda::graph {
 
         ::std::fill(result.ranks, result.ranks + n, 1.0f / n);
 
-        // Preserve the previous ordering for a caller-provided stream: prior work on it
-        // finishes before the synchronous graph upload overwrites the device CSR.
+        // Order prior stream work before the synchronous upload overwrites the device CSR.
         if (stream != nullptr) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
@@ -440,10 +409,8 @@ namespace cuda::graph {
 
         bool solved_on_device = false;
 
-        // A cooperative launch keeps the convergence loop on the device when the device
-        // supports it. The grid is capped at the occupancy limit so every block is resident
-        // for grid.sync(); if the launch is refused for any configuration reason, the
-        // multi-kernel fallback below runs the same arithmetic.
+        // Use a cooperative launch when supported, with the grid capped at occupancy so all
+        // blocks are resident for grid.sync(); otherwise fall back to the multi-kernel path.
         int device = 0;
         CUDA_CHECK(cudaGetDevice(&device));
         int cooperative_launch = 0;
@@ -484,8 +451,8 @@ namespace cuda::graph {
                                        &delta_arg,
                                        &meta_arg};
 
-                // The kernel clears the next accumulation buffer itself during finalize;
-                // only the first iteration's buffer and the delta slots need a host fill.
+                // The kernel clears subsequent accumulation buffers in finalize; clear the
+                // initial buffer and delta slots here.
                 CUDA_CHECK(cudaMemsetAsync(d_next, 0, static_cast<size_t>(n) * sizeof(float), stream));
                 CUDA_CHECK(cudaMemsetAsync(d_delta, 0, 4 * sizeof(float), stream));
                 const cudaError_t status =
@@ -550,8 +517,6 @@ namespace cuda::graph {
             CUDA_CHECK(cudaMemcpyAsync(result.ranks, result.d_ranks, static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
-
-        // Released by the unique_ptr destructors.
 
         return result;
     }

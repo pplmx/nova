@@ -36,11 +36,8 @@ namespace cuda::neural {
             throw std::invalid_argument(what);
         }
 
-        // Row-major m x k A and k x n B (same convention as cuda::neural::matmul /
-        // matmul.cu's matmul_kernel: C[row][col] = sum_i A[row][k+i] * B[i][n+col]).
-        // cuBLAS is column-major, so the established matmul.cu trick computes C^T =
-        // B^T A^T by swapping m/n and passing the row-major matrices with their full
-        // leading dimensions.
+        // Row-major A [m x k] and B [k x n] multiplied via column-major cuBLAS by
+        // swapping m/n (computes C^T = B^T A^T).
         void column_block_sgemm(cublasHandle_t handle, const float* A, const float* B, float* C, int m, int n, int k, int rank, int local_n, cudaStream_t stream) {
             const float alpha = 1.0f;
             const float beta = 0.0f;
@@ -89,12 +86,8 @@ namespace cuda::neural {
             return;
         }
 
-        // Rank is the thread's currently-active device resolved through the NCCL
-        // group (thread-per-rank harness). rank_of_device() validates membership
-        // and throws NcclException when the active device is not in the group —
-        // unlike a raw device index, it stays correct for non-default NCCL groups
-        // (e.g. {0,2,5} or reordered device ids) and fails fast on OOB devices
-        // instead of reading/writing the wrong B/C block.
+        // Resolve rank through the NCCL group so non-default device orderings are
+        // handled and out-of-group devices fail fast.
         int device = 0;
         CUDA_CHECK(cudaGetDevice(&device));
         const int rank = ctx_.rank_of_device(device);

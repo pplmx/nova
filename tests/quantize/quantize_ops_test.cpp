@@ -74,10 +74,7 @@ namespace nova {
                 auto b_quant = quantize_int8_from_float(b_fp);
                 ASSERT_TRUE(b_quant.has_value());
 
-                // mixed_precision reads one scale per inner dimension step (p < k), so the
-                // array must have k entries. This used to be
-                // `b_quant->size() / b_fp.size()`, which is 1 for any matrix, so the
-                // function indexed past the end of a one-element vector.
+                // mixed_precision needs k scales (one per inner dimension step).
                 std::vector<float> scale_b(3, b_quant->metadata().scale);
 
                 auto result = mixed_precision_matmul(a_fp.data(), b_quant->data(), scale_b.data(), 2, 3, 2, Precision::FP32);
@@ -86,11 +83,7 @@ namespace nova {
 
                 auto expected = expected_fp32_result();
                 for (size_t i = 0; i < expected.size(); ++i) {
-                    // An absolute 0.1 tolerance is below int8 resolution for results of
-                    // this magnitude: b's entries (7..12) span roughly 2/255 of the int8
-                    // range per step, and a 3-term dot product magnifies that. Compare
-                    // relatively so the assertion still catches a wrong formula without
-                    // demanding sub-quantization accuracy.
+                    // Compare relatively: int8 resolution for these magnitudes exceeds 0.1 absolute.
                     float relative_error = std::abs(result[i] - expected[i]) / std::abs(expected[i]);
                     EXPECT_LE(relative_error, 0.01f) << "index " << i;
                 }
@@ -103,10 +96,7 @@ namespace nova {
                 auto b_quant = quantize_int8_from_float(b_fp);
                 ASSERT_TRUE(b_quant.has_value());
 
-                // mixed_precision reads one scale per inner dimension step (p < k), so the
-                // array must have k entries. This used to be
-                // `b_quant->size() / b_fp.size()`, which is 1 for any matrix, so the
-                // function indexed past the end of a one-element vector.
+                // mixed_precision needs k scales (one per inner dimension step).
                 std::vector<float> scale_b(3, b_quant->metadata().scale);
 
                 auto result = mixed_precision_matmul(a_fp.data(), b_quant->data(), scale_b.data(), 2, 3, 2, Precision::FP16);
@@ -125,10 +115,7 @@ namespace nova {
                 auto b_quant = quantize_int8_from_float(b_fp);
                 ASSERT_TRUE(b_quant.has_value());
 
-                // mixed_precision reads one scale per inner dimension step (p < k), so the
-                // array must have k entries. This used to be
-                // `b_quant->size() / b_fp.size()`, which is 1 for any matrix, so the
-                // function indexed past the end of a one-element vector.
+                // mixed_precision needs k scales (one per inner dimension step).
                 std::vector<float> scale_b(3, b_quant->metadata().scale);
 
                 auto fp32_result = mixed_precision_matmul(a_fp.data(), b_quant->data(), scale_b.data(), 2, 3, 2, Precision::FP32);

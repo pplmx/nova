@@ -99,8 +99,7 @@ namespace cuda::neural {
     void relu(const float* input, float* output, int size, cudaStream_t stream) {
         int block_size = 256;
         int grid_size = (size + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }
@@ -112,8 +111,7 @@ namespace cuda::neural {
     void relu_inplace(float* data, int size, cudaStream_t stream) {
         int block_size = 256;
         int grid_size = (size + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }
@@ -125,8 +123,7 @@ namespace cuda::neural {
     void leaky_relu(const float* input, float* output, int size, float alpha, cudaStream_t stream) {
         int block_size = 256;
         int grid_size = (size + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }
@@ -138,8 +135,7 @@ namespace cuda::neural {
     void leaky_relu_inplace(float* data, int size, float alpha, cudaStream_t stream) {
         int block_size = 256;
         int grid_size = (size + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }
@@ -151,8 +147,7 @@ namespace cuda::neural {
     void sigmoid(const float* input, float* output, int size, cudaStream_t stream) {
         int block_size = 256;
         int grid_size = (size + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }
@@ -164,8 +159,7 @@ namespace cuda::neural {
     void tanh_activation(const float* input, float* output, int size, cudaStream_t stream) {
         int block_size = 256;
         int grid_size = (size + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }
@@ -177,8 +171,7 @@ namespace cuda::neural {
     void silu_and_mul(const float* gate, const float* up, float* output, int size, cudaStream_t stream) {
         int block_size = 256;
         int grid_size = (size + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }
@@ -190,8 +183,7 @@ namespace cuda::neural {
     void silu_and_mul_backward(const float* gate, const float* up, const float* grad_output, float* grad_gate, float* grad_up, int size, cudaStream_t stream) {
         int block_size = 256;
         int grid_size = (size + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }
@@ -203,8 +195,7 @@ namespace cuda::neural {
     void elementwise_add(const float* a, const float* b, float* output, int size, cudaStream_t stream) {
         int block_size = 256;
         int grid_size = (size + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }
@@ -214,9 +205,7 @@ namespace cuda::neural {
     }
 
     void transpose(const float* input, float* output, int rows, int cols, cudaStream_t stream) {
-        // rows * cols overflows int for a large matrix (e.g. 50000 x 50000), which
-        // wraps the element count negative and yields a nonsense grid. Multiply in
-        // the wider type and reject what cannot be launched.
+        // Multiply in 64-bit and reject counts that overflow int.
         const long long total_elements = static_cast<long long>(rows) * cols;
         if (total_elements > static_cast<long long>(0x7fffffff)) {
             throw std::invalid_argument("transpose: rows * cols exceeds the launchable element count");
@@ -224,8 +213,7 @@ namespace cuda::neural {
         const int total = static_cast<int>(total_elements);
         int block_size = 256;
         int grid_size = (total + block_size - 1) / block_size;
-        // An empty tensor is a legal input: a zero-sized grid is rejected with
-        // "invalid configuration argument", so there is nothing to launch.
+        // Empty tensor: skip the rejected zero-sized launch.
         if (grid_size == 0) {
             return;
         }

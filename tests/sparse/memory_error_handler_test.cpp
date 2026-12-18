@@ -2,21 +2,8 @@
  * @file memory_error_handler_test.cpp
  * @brief Contracts for the memory error detection and degradation layer
  *
- * include/cuda/memory_error/memory_error_handler.h declares three singletons
- * (DeviceHealthMonitor, MemoryErrorHandler, DegradationManager), an error
- * classifier and a degradation state machine, with no test coverage. Three
- * defects lived here:
- *
- * - All three singletons have `= default` private constructors and hold their
- *   state behind `std::unique_ptr<Impl> impl_`, which nothing ever allocated.
- *   The first call through any member dereferenced a null pointer and crashed,
- *   so the whole layer was unusable.
- *
- * - CudaErrorDetector::create_error was declared but never defined: calling it
- *   failed to link.
- *
- * These tests exercise every member that would have crashed, and pin the
- * classification rules that the rest of the layer depends on.
+ * Covers CudaErrorDetector, DegradationManager, MemoryErrorHandler, and
+ * DeviceHealthMonitor.
  */
 
 #include <cuda/memory_error/memory_error_handler.h>
@@ -77,8 +64,7 @@ namespace nova::memory::test {
         EXPECT_FALSE(detector.get_error_description(cudaErrorInvalidValue).empty());
     }
 
-    // create_error had no definition at all, so this test would not even link
-    // against the old code.
+    // create_error() must be defined and return a classified error.
     TEST(CudaErrorDetectorTest, CreateErrorFillsCategorySeverityAndMessage) {
         auto& detector = CudaErrorDetector::instance();
 
@@ -211,14 +197,8 @@ namespace nova::memory::test {
         EXPECT_EQ(handler.get_recommended_tp_degree(), 1) << "tp degree cannot go below 1";
     }
 
-    // The clamp is only load-bearing once reductions_triggered reaches current_tp_degree. The
-    // existing case sets degree 1 with zero reductions, so 1 - 0 is already 1 and the std::max()
-    // never fires -- measured, removing it left that case green.
-    //
-    // The function's own sibling says why a non-positive answer is not a valid one:
-    // set_current_tp_degree() rejects them with "a degree of 0 or below is not a tensor-parallel
-    // group size". get_recommended_tp_degree() has to honour the same rule for the value it hands
-    // back, or it recommends a group size its own setter would refuse.
+    // get_recommended_tp_degree() must clamp to at least 1, matching set_current_tp_degree()'s
+    // rejection of non-positive degrees.
     TEST(MemoryErrorHandlerTest, TensorParallelismRecommendationClampsWhenReductionsOutrunTheDegree) {
         auto& handler = MemoryErrorHandler::instance();
         handler.reset_telemetry();
@@ -280,31 +260,9 @@ namespace nova::memory::test {
         handler.reset_telemetry();
     }
 
-    // MemoryError's fields had no default initialisers, and handle_error() reads all of them.
-    //
-    // The macros in this test file fill in only the fields a case cares about, which is the
-    // natural way to use a plain struct -- and the library's own handle_error() then branches on
-    // severity, calls should_reduce_parallelism(), runs every callback, and finishes with
-    // get_cuda_error_string(), which hands cuda_error to cudaGetErrorString(). Reading an
-    // indeterminate cudaError_t is undefined behaviour, not merely "some value". UBSan reported it
-    // during a full sanitizer run as
-    //
-    //     memory_error_handler.h:26:54: runtime error: load of value 1084227584, which is not a
-    //     valid value for type 'cudaError'
-    //
-    // 1084227584 is the bit pattern of 5.0f, left on the stack by an earlier frame.
-    //
-    // The values below are the contract now: a partially filled MemoryError reads as "no CUDA
-    // error, warning severity, unknown device, zero bytes" rather than as whatever the stack held.
-    // handle_error() ran the registered callback while holding callback_mutex, and
-    // register_error_callback() takes the same mutex. A callback that unregistered itself -- or
-    // that reported another error -- therefore deadlocked the calling thread on a non-recursive
-    // mutex. That is a plausible thing for the callback to do: it has just learned the device is
-    // failing, and its next move may be to stop being called.
-    //
-    // The callback now runs outside the lock, so this case completes. A regression hangs instead
-    // of failing, so the work runs on a thread this case can abandon after a deadline; otherwise
-    // the whole suite would hang behind it.
+    // MemoryError fields need default initialisers because handle_error() reads them all.
+    // Callbacks must run outside callback_mutex since they may re-enter the manager; the work
+    // runs in an abandonable thread so deadlock fails rather than hangs.
     TEST(MemoryErrorHandlerTest, ACallbackMayUnregisterItselfFromInsideTheCallback) {
         auto& handler = MemoryErrorHandler::instance();
 
@@ -313,7 +271,7 @@ namespace nova::memory::test {
 
         handler.register_error_callback([&](const MemoryError&) {
             callback_ran = true;
-            // The re-entrant call that used to deadlock: same mutex, same thread.
+            // Re-entrant call: deadlocks if callbacks run under callback_mutex.
             handler.register_error_callback(nullptr);
             finished = true;
         });
@@ -355,8 +313,7 @@ namespace nova::memory::test {
         EXPECT_TRUE(error.message.empty());
         EXPECT_STREQ(error.get_cuda_error_string().c_str(), cudaGetErrorString(cudaSuccess)) << "the string must follow the initialised value";
 
-        // And handle_error() can be called with it without reading anything indeterminate. This is
-        // the call that used to consume the uninitialised cuda_error.
+        // handle_error() must not read an indeterminate cuda_error.
         MemoryErrorHandler::instance().handle_error(error);
         MemoryErrorHandler::instance().reset_telemetry();
     }
@@ -388,7 +345,7 @@ namespace nova::memory::test {
     TEST(DeviceHealthMonitorTest, ThresholdsAreSettableAndQueriesDoNotCrash) {
         auto& monitor = DeviceHealthMonitor::instance();
 
-        // Both of these used to dereference a null impl_.
+        // Both members must not dereference a null impl_.
         monitor.set_check_interval(std::chrono::milliseconds(250));
         monitor.set_memory_threshold(0.8f, 0.95f);
 
@@ -401,17 +358,8 @@ namespace nova::memory::test {
         (void)monitor.is_device_healthy(0);
     }
 
-    // is_device_healthy() answered `true` for every device id that had never been measured,
-    // including ones that do not exist. That contradicts its sibling query on the same id:
-    // get_health() reports such a device as "Unknown". Measured with monitoring running:
-    //
-    //     get_health(-1)         -> status_message "Unknown"
-    //     is_device_healthy(-1)  -> true
-    //     (likewise for 8 and 99 on an 8-device host)
-    //
-    // A caller gating work on device health was told to proceed on a device the monitor had
-    // never seen. The previous version of the case above described this as "the conservative
-    // state", which it was not: `true` is the optimistic answer.
+    // is_device_healthy() must report false for unmeasured/unknown ids, matching get_health()'s
+    // "Unknown" status.
     TEST(DeviceHealthMonitorTest, UnknownDeviceIsNotReportedHealthy) {
         auto& monitor = DeviceHealthMonitor::instance();
 
@@ -439,33 +387,16 @@ namespace nova::memory::test {
         EXPECT_NO_THROW(monitor.stop_monitoring()) << "stopping twice must be safe";
     }
 
-    // The monitor thread reads check_interval, both thresholds and health_callback on every pass,
-    // and the setters used to assign all four with no synchronisation at all. TSan found the race on
-    // the callback: reading and assigning a std::function touch the same internal pointers, so a
-    // set_health_callback() during a monitoring pass is a genuine data race, not a benign one.
-    //
-    // The fields are now atomic (interval as a millisecond count, since std::chrono::milliseconds is
-    // not atomic-friendly) and the callback is copied under callback_mutex and invoked outside it.
-    //
-    // What this case does and does not establish, stated plainly because I tried to make it the
-    // proof and could not. It pins that a setter running against a live monitor loop neither crashes
-    // nor wedges -- the callback copy is what a lock mistake would turn into a deadlock. It does NOT
-    // reliably reproduce the race: run against the previous implementation under TSan it reports
-    // nothing, because whether the writer lands inside the few-instruction window where the loop
-    // reads the std::function depends on scheduling, and inside this test binary the preceding cases
-    // have already started and stopped the monitor. The race was measured instead on a standalone
-    // TSan build of the same library, with a callback that sleeps 2ms so the monitor thread stays
-    // inside that branch: one data race against the old source, none against the fixed source, same
-    // program both times.
+    // The monitor thread reads interval, thresholds and callback concurrently with the setters,
+    // which must be synchronized (atomic fields for scalars; callback copied under mutex and
+    // invoked outside it). This pins that a setter running against a live monitor neither crashes
+    // nor deadlocks; it is not a reliable race reproducer under TSan.
     TEST(DeviceHealthMonitorTest, SettersAreSafeWhileTheMonitorLoopIsRunning) {
         auto& monitor = DeviceHealthMonitor::instance();
 
         monitor.set_check_interval(std::chrono::milliseconds {1});
-        // The callback sleeps so the monitor thread stays inside the branch that read the
-        // std::function, widening the window the writer assigns within. Without it the window is a
-        // few instructions wide and the race goes unreported even on the unfixed code -- which is
-        // how the first version of this case passed against the old implementation and proved
-        // nothing. With it, TSan reports one data race before the fix and none after.
+        // Callback sleeps to widen the window where the monitor thread reads the callback,
+        // making the race observable under TSan.
         monitor.set_health_callback([](const DeviceHealthMonitor::DeviceHealth&) { std::this_thread::sleep_for(std::chrono::milliseconds {2}); });
         monitor.start_monitoring();
 
@@ -502,17 +433,8 @@ namespace nova::memory::test {
         EXPECT_NE(note.find("NVML"), std::string::npos);
     }
 
-    // set_memory_threshold() stored both numbers without checking their relationship. The monitor
-    // reads them in this order:
-    //
-    //     health.is_healthy = utilization < critical;
-    //     if (utilization >= critical)        "Critical: ..."
-    //     else if (utilization >= warning)    "Warning: ..."
-    //
-    // With warning above critical, the Warning branch is unreachable: every utilization that would
-    // have warned is already past critical, so a device crossing the warning line jumps straight to
-    // "Critical" and is reported unhealthy. The reverse pair is valid, so the setter has to reject
-    // the ambiguous one rather than storing it.
+    // set_memory_threshold() must reject warning >= critical, which makes the monitor's Warning
+    // branch unreachable; the reverse pair is valid.
     TEST(DeviceHealthMonitorTest, AnInvertedThresholdPairIsRefused) {
         auto& monitor = DeviceHealthMonitor::instance();
 
@@ -529,9 +451,8 @@ namespace nova::memory::test {
         EXPECT_NO_THROW(monitor.set_memory_threshold(0.8f, 0.95f));
     }
 
-    // set_current_tp_degree() feeds get_recommended_tp_degree(), which does
-    // `std::max(1, current - reductions)`. A degree of 0 or below cannot describe a tensor-parallel
-    // group, and storing one makes the recommendation arithmetic start from a nonsense value.
+    // set_current_tp_degree() must reject non-positive degrees; the recommendation arithmetic
+    // would otherwise start from a nonsense value.
     TEST(MemoryErrorHandlerTest, ANonPositiveTpDegreeIsRefused) {
         auto& handler = MemoryErrorHandler::instance();
 
@@ -543,8 +464,7 @@ namespace nova::memory::test {
         EXPECT_GE(handler.get_recommended_tp_degree(), 1) << "the recommendation is never below one device";
     }
 
-    // set_check_interval() drives the monitor thread's sleep. A zero or negative interval makes
-    // the loop spin without sleeping, so the thread busy-polls every device as fast as it can.
+    // set_check_interval() must reject non-positive intervals, which would busy-spin the monitor.
     TEST(DeviceHealthMonitorTest, ANonPositiveCheckIntervalIsRefused) {
         auto& monitor = DeviceHealthMonitor::instance();
 

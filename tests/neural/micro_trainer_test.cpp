@@ -2,14 +2,7 @@
  * @file micro_trainer_test.cpp
  * @brief Single-GPU (tp == 1) tests for the MicroTrainer training driver
  *
- * Milestone v2.25: v2.24 proved the layers take a single
- * exact training step (weight parity vs host fp64), but the stack had never
- * been shown to actually learn. These tests pin the MicroTrainer contracts on
- * the tp <= 1 path with an uninitialized NcclContext (0 devices -> effective
- * tp degree 1, no NCCL): train_step returns a mean CE loss that descends over
- * steps, and accuracy (top-1 argmax vs labels) rises toward the learnable-task
- * ceiling. The multi-GPU full-run trajectory parity lives in
- * micro_trainer_multigpu_test.cpp.
+ * train_step loss must descend and accuracy must rise on a learnable task.
  */
 
 #include <gtest/gtest.h>

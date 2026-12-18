@@ -1,35 +1,12 @@
 /**
  * @file comm_error_recovery_test.cpp
  * @brief Contracts for the communication error recovery layer
- *
- * include/cuda/comm/comm_error_recovery.h declares four singletons — a health
- * monitor, a retry handler with a circuit breaker, an NCCL error classifier and
- * a recovery coordinator — with no test coverage. Three defects lived here:
- *
- * - HealthMonitor, RetryHandler and CommErrorRecovery each hold their state
- *   behind `std::unique_ptr<Impl> impl_` and have a `= default` private
- *   constructor. Nothing allocated the Impl, so the first call through any
- *   member dereferenced a null pointer and killed the process. (ErrorClassifier
- *   is genuinely stateless and has no Impl.)
- *
- * - cuda_comm links only cudart and Threads, while comm_error_recovery.cpp
- *   gates its whole NCCL classification on NOVA_NCCL_ENABLED — a definition
- *   exported by cuda_nccl, which it did not link. The macro was therefore
- *   undefined in that translation unit, #if treated it as 0, and
- *   classify_from_nccl returned Unknown for every NCCL status.
- *
- * - Once the macro was visible, the NCCL branch did not compile: it named
- *   ncclTransportFailure and ncclTimeoutError, neither of which exists in any
- *   released nccl.h. The block had never been compiled before.
  */
 
 #include <cuda/comm/comm_error_recovery.h>
 
-// The NCCL status names below are constants, not preprocessor symbols, so they
-// have to exist at compile time even in a build without NCCL. comm_error_recovery.h
-// only pulls in <nccl.h> when NCCL is on; nccl_types.h is the header that carries
-// the stub values for the other configuration, which is what this test needs in
-// order to reach its runtime GTEST_SKIP().
+// NCCL status names must exist at compile time even without NCCL; nccl_types.h provides
+// the stubs so this test can reach its runtime GTEST_SKIP().
 #include <cuda/nccl/nccl_types.h>
 
 #include <gtest/gtest.h>
@@ -60,9 +37,7 @@ namespace nova::comm::test {
         EXPECT_EQ(classifier.classify_from_nccl(ncclInProgress), ErrorCategory::Unknown);
     }
 
-    // Regression: every one of these returned Unknown because the macro never
-    // reached the translation unit. This asserts on a status that must map, so the
-    // missing link cannot silently come back.
+    // NCCL statuses must map to classified categories, not Unknown.
     TEST(ErrorClassifierTest, InvalidArgumentIsNotReportedAsUnknown) {
         if (!NOVA_NCCL_ENABLED) {
             GTEST_SKIP() << "built without NCCL";
@@ -139,8 +114,7 @@ namespace nova::comm::test {
         EXPECT_EQ(readback.initial_delay.count(), 1);
         EXPECT_FALSE(readback.use_jitter);
 
-        // Anything the file itself reads before this point would have crashed on a
-        // null impl_; reading it back proves the Impl exists.
+        // Reading config/breaker state back proves the singleton's Impl exists.
         EXPECT_FALSE(handler.is_circuit_open());
     }
 
@@ -184,20 +158,7 @@ namespace nova::comm::test {
         EXPECT_EQ(attempts, 3);
     }
 
-    // execute_with_retry() advertises `std::invoke_result_t<Func>`, but its body did
-    //
-    //     auto result = func();
-    //     impl_->record_success();
-    //     return result;
-    //
-    // which is ill-formed when Func returns void. An operation retried for its side effect -- the
-    // shape this helper exists for -- therefore did not compile:
-    //
-    //     error: deduced type 'void' for 'result' is incomplete
-    //
-    // The three cases above all return a value (42, 7, and an explicit -> int), so the void path
-    // was never instantiated. retry_executor::execute() in cuda/error/retry.hpp had the identical
-    // defect and the identical fix.
+    // execute_with_retry() must support void-returning callables as well as value-returning ones.
     TEST(RetryHandlerTest, AVoidCallableIsRetriedToo) {
         auto& handler = RetryHandler::instance();
         RetryHandler::RetryConfig config;
@@ -267,19 +228,9 @@ namespace nova::comm::test {
         EXPECT_FALSE(monitor.get_status(&comm_marker).has_value());
     }
 
-    // The monitor thread reads timeout_threshold, check_interval,
-    // stall_confirmations_required and error_callback on every pass, and the setters wrote
-    // those same fields without taking state_mutex -- so reconfigure-during-run was a plain
-    // data race. The monitor also mutated every CommState field under a SHARED lock, which
-    // excludes register_comm()/unregister_comm() (unique) but NOT get_status() (also shared),
-    // so its writes raced a reader's reads.
-    //
-    // NOTE ON DETECTION: this case drives the exact overlap, but it cannot FAIL on the unfixed
-    // code -- ThreadSanitizer does not report the shared/shared pair either, and a torn read of
-    // a bool or a time_point has no stable observable result to assert on. What it pins is that
-    // the concurrent shape is exercised without deadlock or lost configuration: the invariant
-    // that the locks now provide cannot be proven black-box here, so the reasoning lives in the
-    // comments at the two lock sites.
+    // The monitor thread reads config and writes CommState concurrently with setters and
+    // readers; all accesses must be synchronized. This exercises that overlap without
+    // deadlock or lost configuration.
     TEST(CommHealthMonitorTest, ReconfiguringWhileTheMonitorRunsDoesNotLoseTheCallback) {
         auto& monitor = HealthMonitor::instance();
         monitor.set_check_interval(std::chrono::milliseconds(1));
@@ -366,16 +317,8 @@ namespace nova::comm::test {
         EXPECT_NO_THROW(recovery.set_timeout_threshold(std::chrono::seconds(30)));
     }
 
-    // RetryHandler::State::get_retry_delay_ms() clamps and THEN adds jitter:
-    //
-    //     delay = std::min(delay, max_delay);
-    //     if (use_jitter) { delay += dist(0, delay / 2); }
-    //
-    // so the returned delay can reach 1.5x max_delay. A maximum the function routinely exceeds is
-    // not a maximum, and a caller sizing a watchdog from it under-provisions by half.
-    //
-    // State is a public nested type with a public method, so the arithmetic is reachable without
-    // going through the singleton's retry loop.
+    // get_retry_delay_ms() clamps then adds jitter, so the result may reach 1.5x max_delay.
+    // The ceiling must hold for both jittered and unjittered calls.
     TEST(RetryHandlerTest, JitterDoesNotPushTheDelayPastItsMaximum) {
         RetryHandler::State state;
         state.config.initial_delay = std::chrono::milliseconds(100);

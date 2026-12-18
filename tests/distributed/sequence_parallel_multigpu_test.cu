@@ -1,23 +1,9 @@
 /**
  * @file sequence_parallel_multigpu_test.cu
- * @brief Real thread-per-rank multi-GPU tests for SequenceParallelAttention
+ * @brief Real thread-per-rank multi-GPU tests for SequenceParallelAttention.
  *
- * Milestone v2.19 P3: SequenceParallelAttention's multi-GPU paths
- * (gather_kv AllGather, scatter_output ReduceScatter, all_reduce_sequence
- * AllReduce) have never been driven with a real NCCL communicator — every test
- * in tests/distributed/sequence_parallel_test.cpp passes comm = nullptr, so
- * the #if NOVA_NCCL_ENABLED + real-collective branches are never-run.
- *
- * Per the R15-R19 pattern (never-run multi-GPU surfaces hide real bugs), these
- * tests construct a real NcclContext communicator group (one thread per rank
- * via distributed_test_common.h), hand each rank its own communicator to
- * SequenceParallelAttention, and assert the collective contracts against host
- * references:
- *   - all_reduce_sequence: every rank ends with the sum of all ranks' data.
- *   - gather_kv: gathered[t*L + i] == rank t's local[i] for all t.
- *   - scatter_output (ReduceScatter): identical full_output on every rank gives
- *     local = sp * full_output[rank's block] (reduce-scatter sums the
- *     replicated input across ranks).
+ * Constructs a real NcclContext communicator group and checks all_reduce_sequence,
+ * gather_kv, and scatter_output (ReduceScatter) against host references.
  */
 
 #include <gtest/gtest.h>
@@ -82,8 +68,7 @@ protected:
     static void SetUpTestSuite() { cudaFree(nullptr); }
 };
 
-// all_reduce_sequence: per-rank distinct data must become the global sum on
-// every rank.
+// all_reduce_sequence: per-rank distinct data becomes the global sum on every rank.
 TEST_F(SequenceParallelMultiGpuTest, MultiGpu_AllReduceSequence) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -123,8 +108,8 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_AllReduceSequence) {
             .rank = d,
             .world_size = sp,
             .comm = static_cast<void*>(ctx.current_comm()),
-            // Wire the owning context so a broken comm poisons has_nccl() and
-            // the self-healing initialize path can recover.
+            // Wire the owning context so a broken comm poisons has_nccl() and self-healing
+            // initialize() can recover.
             .nccl_context = static_cast<void*>(&ctx),
         };
         SequenceParallelAttention sp_attn(cfg);
@@ -140,8 +125,7 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_AllReduceSequence) {
     }
 }
 
-// gather_kv: each rank's local_k/local_v must land in its own rank slot of the
-// gathered buffers on every rank.
+// gather_kv: each rank's local_k/local_v lands in its own rank slot on every rank.
 TEST_F(SequenceParallelMultiGpuTest, MultiGpu_GatherKV) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -159,7 +143,7 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_GatherKV) {
     const int L = 32;
     const int sp = device_count;
 
-    // Expected gathered buffer after all-gather: slot r holds rank r's local data.
+    // Slot r holds rank r's local data.
     std::vector<float> ref_k(sp * L, 0.0f), ref_v(sp * L, 0.0f);
     std::vector<std::vector<float>> rank_k(sp, std::vector<float>(L));
     std::vector<std::vector<float>> rank_v(sp, std::vector<float>(L));
@@ -187,8 +171,8 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_GatherKV) {
             .rank = d,
             .world_size = sp,
             .comm = static_cast<void*>(ctx.current_comm()),
-            // Wire the owning context so a broken comm poisons has_nccl() and
-            // the self-healing initialize path can recover.
+            // Wire the owning context so a broken comm poisons has_nccl() and self-healing
+            // initialize() can recover.
             .nccl_context = static_cast<void*>(&ctx),
         };
         SequenceParallelAttention sp_attn(cfg);
@@ -207,8 +191,7 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_GatherKV) {
     }
 }
 
-// scatter_output with ReduceScatter: on identical full_output across ranks,
-// each rank's local slice is sp * full_output[rank's block].
+// scatter_output (ReduceScatter): identical full_output gives local = sp * block.
 TEST_F(SequenceParallelMultiGpuTest, MultiGpu_ScatterReduceScatter) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -229,7 +212,7 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_ScatterReduceScatter) {
     std::vector<float> full(sp * L);
     fill_random(full.data(), sp * L);
 
-    // Reference: reduce-scatter of an identical replicated input sums sp copies.
+    // Reduce-scatter of an identical replicated input sums sp copies.
     std::vector<std::vector<float>> h_results(sp, std::vector<float>(L));
     run_per_rank(device_count, [&](int d) {
         cuda::memory::Buffer<float> full_out(sp * L), local_out(L);
@@ -242,8 +225,8 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_ScatterReduceScatter) {
             .rank = d,
             .world_size = sp,
             .comm = static_cast<void*>(ctx.current_comm()),
-            // Wire the owning context so a broken comm poisons has_nccl() and
-            // the self-healing initialize path can recover.
+            // Wire the owning context so a broken comm poisons has_nccl() and self-healing
+            // initialize() can recover.
             .nccl_context = static_cast<void*>(&ctx),
         };
         SequenceParallelAttention sp_attn(cfg);
@@ -264,10 +247,8 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_ScatterReduceScatter) {
     }
 }
 
-// RingSequenceParallelism's multi-GPU ring attention requires the feature dim
-// (config.hidden_dim) to interpret the Q/K/V buffers; without it the call must
-// fail fast (the pre-v2.22 path was a silent garbage no-op). This pins the
-// input-validation contract of the new path.
+// Ring attention requires hidden_dim to interpret Q/K/V buffers; omitting it must fail fast
+// rather than compute garbage.
 TEST_F(SequenceParallelMultiGpuTest, MultiGpu_RingAttention_RejectsMissingHiddenDim) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -304,18 +285,8 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_RingAttention_RejectsMissingHidden
            "misinterpret the buffers";
 }
 
-// ============================================================================
-// v2.22 ring-attention acceptance — RingSequenceParallelism on real multi-GPU.
-// The P1 RED was against the fail-fast throw; P2 implemented the ring and it
-// is now the GREEN acceptance gate.
-// ============================================================================
-
-// Contract for the real ring attention: each rank owns a local sequence shard
-// of Q/K/V; ring_attention must return, for the rank's local query tokens, the
-// attention over the FULL KV sequence across every rank (the ring walks P-1
-// remote blocks via send/recv, accumulating with online softmax). The
-// reference is standard scaled dot-product attention over the concat of all
-// ranks' K/V, computed in double precision on host.
+// Ring attention returns, for each rank's local query tokens, attention over the full KV
+// sequence across ranks; reference is double-precision attention over concatenated K/V.
 TEST_F(SequenceParallelMultiGpuTest, MultiGpu_RingAttention_MatchesFullSequenceReference) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -346,8 +317,7 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_RingAttention_MatchesFullSequenceR
         fill_random(h_v[r].data(), h_v[r].size());
     }
 
-    // Assemble the full sequence K/V (concat along seq) and compute, per rank,
-    // the double-precision reference out_r = softmax(Q_r K^T / sqrt(h)) V.
+    // Assemble full K/V and compute double-precision reference attention per rank.
     std::vector<float> k_full(static_cast<size_t>(full_seq) * hidden);
     std::vector<float> v_full(static_cast<size_t>(full_seq) * hidden);
     for (int r = 0; r < sp; ++r) {
@@ -452,8 +422,8 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_ScatterSliceCopy) {
             .rank = d,
             .world_size = sp,
             .comm = static_cast<void*>(ctx.current_comm()),
-            // Wire the owning context so a broken comm poisons has_nccl() and
-            // the self-healing initialize path can recover.
+            // Wire the owning context so a broken comm poisons has_nccl() and self-healing
+            // initialize() can recover.
             .nccl_context = static_cast<void*>(&ctx),
         };
         SequenceParallelAttention sp_attn(cfg);
@@ -470,21 +440,8 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_ScatterSliceCopy) {
     }
 }
 
-// ============================================================================
-// v2.23 comm-error routing for the sequence-parallel layer. The
-// raw NCCL collectives (gather_kv AllGather, scatter_output ReduceScatter,
-// all_reduce_sequence AllReduce, ring send_recv_kv P2P group) used to discard
-// the ncclResult_t and never inform the owning NcclContext, so a broken comm
-// was silently reused (hang / garbage risk). They now route failures through
-// the comm-error seam (nccl_recovery.h / poison_failed_comm): a dead comm is
-// aborted and flips has_nccl() false so the self-healing initialize() path
-// recovers, mirroring safe_nccl_call's caller-error vs broken-comm policy.
-// ============================================================================
-
-// The deterministic core of the comm-error routing, independent of NCCL's
-// failure-mode behavior: the seam the collectives call on a broken comm must
-// abort the comm and poison the owning context (has_nccl() -> false), and
-// heal_and_ready must restore a clean context afterward.
+// Comm-error seam: a broken collective must abort its comm, poison the owning context
+// (has_nccl() -> false), and let heal_and_ready restore a clean context.
 TEST_F(SequenceParallelMultiGpuTest, MultiGpu_CommPoisonSeam_FlipsHasNccl_AndHeals) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -499,15 +456,13 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_CommPoisonSeam_FlipsHasNccl_AndHea
     }
     auto& ctx = cuda::nccl::NcclContext::instance();
 
-    // What a broken collective does to its comm, per rank: abort + flag dead on
-    // the owning context via the seam (nccl_recovery.h).
+    // Broken collective path: abort + flag dead via the seam (nccl_recovery.h).
     run_per_rank(device_count, [&](int d) {
         (void)d;
         cuda::nccl::poison_failed_comm(ctx.current_comm(), &ctx);
     });
 
-    // The context is broken: has_nccl() false so later collectives fail fast
-    // instead of silently reusing the dead comms and hanging.
+    // Context is broken: has_nccl() is false so later collectives fail fast.
     EXPECT_FALSE(ctx.has_nccl());
     EXPECT_TRUE(ctx.broken());
 
@@ -517,22 +472,14 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_CommPoisonSeam_FlipsHasNccl_AndHea
     EXPECT_FALSE(ctx.broken());
 }
 
-// The comm-error routing shared by the SequenceParallelAttention raw
-// collectives (gather_kv / scatter_output / all_reduce_sequence all run through
-// detail::checked_collective) must surface an NCCL error as an exception — the
-// pre-fix code discarded the ncclResult_t and only scanned
-// cudaGetLastError, so a reported failure silently looked like success. This is
-// host-only (no communicator is touched on the immediate-error path): a launch
-// that returns an error must throw, never return.
+// Collectives through detail::checked_collective must throw on an NCCL error instead of
+// discarding ncclResult_t.
 TEST_F(SequenceParallelMultiGpuTest, CollectiveError_IsSurfacedNotDiscarded) {
-// NOVA_NCCL_ENABLED is always defined (to 0 or 1), so `!defined(...)` was never
-// true: the #else branch compiled in a no-NCCL build, where detail:: does not
-// exist at all. Test the value, not the definedness.
+// NOVA_NCCL_ENABLED is always defined (0 or 1), so test its value, not its definedness.
 #if !NOVA_NCCL_ENABLED
     GTEST_SKIP() << "checked_collective is compiled only in an NCCL build";
 #else
-    // An immediate non-success is a caller error: thrown (never silently
-    // swallowed), and deliberately NOT poisoning a null context handle.
+    // Immediate non-success is a caller error: throw, and do not poison a null context handle.
     EXPECT_THROW(detail::checked_collective(
                      "test", "TestLaunch", []() -> ncclResult_t { return ncclUnhandledCudaError; }, nullptr, nullptr),
                  std::runtime_error)
@@ -541,14 +488,8 @@ TEST_F(SequenceParallelMultiGpuTest, CollectiveError_IsSurfacedNotDiscarded) {
 #endif
 }
 
-// The ring P2P KV exchange (send_recv_kv) must surface a dead communicator as
-// an exception on every rank — the pre-fix path only threw, leaving the
-// broken comm silently live for every later user; now the failure also routes
-// through the seam (nccl_recovery.h). The context is broken the way the error
-// layer leaves it — comms aborted + marked via the seam (a single ncclCommAbort
-// per comm: ncclCommAbort on an already-aborted comm is UB, so the test never
-// aborts a comm it does not also route through the seam) — and ring_attention
-// must fail fast rather than hang or emit garbage on the dead comm.
+// send_recv_kv must throw on a dead communicator and route the failure through the seam.
+// Break comms via the seam (a single abort per comm: repeating ncclCommAbort is UB).
 TEST_F(SequenceParallelMultiGpuTest, MultiGpu_AbortedComm_RingThrows_AndRecovers) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -570,10 +511,8 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_AbortedComm_RingThrows_AndRecovers
     std::vector<float> h(elems, 0.5f);
     std::vector<bool> threw(sp, false);
 
-    // Break every rank's comm via the seam: one ncclCommAbort per comm (raw
-    // ncclCommAbort must not be repeated — aborting an already-aborted comm is
-    // UB, and the seam's mark_comm_aborted nulls the slot so destroy() skips it
-    // and heal_and_ready can re-establish a clean context).
+    // Break each rank's comm via the seam: one abort per comm, slot nulled so destroy()
+    // skips it and heal_and_ready can re-establish a clean context.
     run_per_rank(device_count, [&](int d) {
         (void)d;
         cuda::nccl::poison_failed_comm(ctx.current_comm(), &ctx);
@@ -617,11 +556,8 @@ TEST_F(SequenceParallelMultiGpuTest, MultiGpu_AbortedComm_RingThrows_AndRecovers
     EXPECT_FALSE(ctx.broken());
 }
 
-// Once a broken comm has poisoned the owning NcclContext
-// (has_nccl() false), a caller retrying a collective with the SAME config must
-// fail fast WITHOUT touching the dead communicator — touching it is undefined
-// (observed to SEGV). The gate must be the thing that throws, never the dead
-// comm.
+// After a broken comm poisons the context, retrying a collective with the same config must
+// fail fast at the health gate without touching the dead comm (touching it can SEGV).
 TEST_F(SequenceParallelMultiGpuTest, BrokenContext_FailsFastBeforeTouchingDeadComm) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -640,14 +576,12 @@ TEST_F(SequenceParallelMultiGpuTest, BrokenContext_FailsFastBeforeTouchingDeadCo
     std::vector<ncclComm_t> stale_comm(sp);
     run_per_rank(device_count, [&](int d) { stale_comm[d] = ctx.current_comm(); });
 
-    // Poison WITHOUT keeping any comm live: abort + mark via the seam (the
-    // real comms are now aborted and their slots nulled out of the context).
+    // Poison without keeping comms live: abort + mark via the seam.
     run_per_rank(device_count, [&](int d) { cuda::nccl::poison_failed_comm(stale_comm[d], &ctx); });
     ASSERT_FALSE(ctx.has_nccl()) << "precondition: a poisoned context reports has_nccl() false";
 
-    // A retrying caller still holds the stale, non-null comm pointer. The
-    // collective must throw from the health gate before that pointer is ever
-    // handed to NCCL.
+    // Caller still holds a stale non-null comm; the collective must throw before handing it
+    // to NCCL.
     std::vector<bool> threw(sp, false);
     run_per_rank(device_count, [&](int d) {
         cuda::memory::Buffer<float> data(32);

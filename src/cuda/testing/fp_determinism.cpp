@@ -6,10 +6,7 @@
 
 namespace cuda::testing {
 
-    /// Number of DeterminismLevel values. The tables below are indexed by the enum, and that
-    /// indexing had no bound: determinism_level_name(static_cast<DeterminismLevel>(4)) read past the
-    /// 3-entry table and returned a string from the neighbouring LEVEL_DESCRIPTIONS array, while
-    /// index 3 returned a null pointer. Measured before the guard below.
+    /// Number of DeterminismLevel values; tables below are indexed by the enum and guarded.
     static constexpr size_t kLevelCount = static_cast<size_t>(DeterminismLevel::GpuToGpu) + 1;
     static_assert(kLevelCount == 3, "DeterminismLevel gained a value: extend LEVEL_NAMES and LEVEL_DESCRIPTIONS to match");
 
@@ -44,18 +41,8 @@ namespace cuda::testing {
         return idx < kLevelCount ? LEVEL_DESCRIPTIONS[idx] : "unknown determinism level";
     }
 
-    // FTZ and DAZ are floating-point modes. They are selected per compilation unit with
-    // -ftz=true / -prec-div=false, or per instruction in device code; there is no runtime
-    // API that turns them on for a device. The previous implementation called
-    // cudaDeviceSetCacheConfig and cudaDeviceSetSharedMemConfig — cache preference and
-    // shared-memory bank width — neither of which affects denormal handling, and then set a
-    // flag that only is_flush_to_zero_enabled() ever read. The result was a function that
-    // reported success and changed nothing about floating-point behaviour: a test that calls
-    // enable_flush_to_zero() and asks is_flush_to_zero_enabled() passes on an implementation
-    // that does not exist.
-    //
-    // The state is still tracked so a caller can express intent and a future implementation
-    // can honour it, but the documentation now says plainly what this does and does not do.
+    // FTZ/DAZ are compilation or instruction-level modes with no CUDA runtime switch.
+    // This only records caller intent; see the header.
     void FPDeterminismControl::enable_flush_to_zero() {
         ftz_enabled_ = true;
     }
@@ -84,10 +71,7 @@ namespace cuda::testing {
         result.max_difference = 0.0;
         result.mean_difference = 0.0;
 
-        // Nothing to compare: no buffer, or fewer than two samples. Reporting
-        // deterministic = true here claimed a verdict the function never reached —
-        // measured on null data and on iterations == 1. Both flags stay false so a
-        // caller can see that no comparison happened.
+        // Nothing to compare: report both flags false so no unverified verdict is given.
         if (iterations < 2 || data == nullptr || size == 0) {
             result.deterministic = false;
             result.verified = false;

@@ -2,16 +2,7 @@
  * @file singleton_isolation_order_test.cpp
  * @brief The isolated state must not depend on the order tests run in
  *
- * Rounds 112-116 uncovered a chain of order dependencies: an overridden process id leaking
- * from one test file into another, a checkpoint callback surviving in a singleton, and a
- * reset registry that was empty while execute_isolated() claimed to reset singletons. Each
- * was fixed individually. This file states the property those fixes were for, in the one
- * form a unit test can check: whatever a test does to a registered singleton, resetting puts
- * it back.
- *
- * The whole-binary order dependence itself is checked by running the suite with
- * --gtest_shuffle, which no ctest case does. What is covered here is the mechanism that
- * makes shuffling safe.
+ * Whatever a test does to a registered singleton, resetting puts it back.
  */
 
 #include <cuda/testing/test_isolation.h>
@@ -40,13 +31,8 @@ namespace singleton_isolation_order_test {
     }  // namespace
 
     TEST(SingletonIsolationOrderTest, ResettingRestoresTheProcessIdAnOverrideChanged) {
-        // Reproduces the exact sequence that broke a test in another file: override the pid,
-        // reset through the registry, and require the real one back on the next event.
-        //
-        // My first version of this case issued three redundant set/clear pairs of its own on
-        // top of the reset — leftovers from an earlier edit — and the pair of cases then
-        // crashed with SIGBUS when run together. The redundant calls are gone; what remains is
-        // the sequence the property is actually about.
+        // Override the pid, reset through the registry, and require the real one back on the
+        // next event.
         cuda::observability::TimelineExporter& exporter = cuda::observability::TimelineExporter::instance();
 
         exporter.clear();
@@ -67,10 +53,7 @@ namespace singleton_isolation_order_test {
     }
 
     TEST(SingletonIsolationOrderTest, EveryRegisteredSingletonIsDistinctlyNamed) {
-        // Duplicate names would silently collapse two resetters into one, since the registry is
-        // keyed by name — a reset would then leave one singleton untouched with nothing to show
-        // for it. Registering a known name and seeing the count stay put is what detects a
-        // collapse; a distinct one must grow the registry.
+        // Duplicate names replace rather than grow the registry; a distinct name must grow it.
         const size_t before = cuda::testing::registered_singleton_count();
         cuda::testing::register_singleton_resetter("order-probe-unique", [] {});
         EXPECT_EQ(cuda::testing::registered_singleton_count(), before + 1);
@@ -78,9 +61,7 @@ namespace singleton_isolation_order_test {
         cuda::testing::register_singleton_resetter("order-probe-unique", [] {});
         EXPECT_EQ(cuda::testing::registered_singleton_count(), before + 1) << "the same name twice must not add a second entry";
 
-        // The registry outlives this test, so the entry has to go with it. These particular
-        // callbacks capture nothing, but leaving the registration behind would still change what
-        // every later reset_all_singletons() runs.
+        // Unregister because the registry outlives this test.
         cuda::testing::unregister_singleton_resetter("order-probe-unique");
         EXPECT_EQ(cuda::testing::registered_singleton_count(), before);
     }
@@ -101,10 +82,7 @@ namespace singleton_isolation_order_test {
         EXPECT_TRUE(profiler.get_kernel_metrics().empty());
     }
 
-    // ScopedTestIsolation was declared in include/cuda/testing/test_isolation.h with a constructor,
-    // a destructor and a current() accessor, and none of the three had a definition. Instantiating
-    // one produced "undefined reference to ScopedTestIsolation::ScopedTestIsolation()" at link time,
-    // which no test noticed because nothing in the tree used the type.
+    // ScopedTestIsolation must be defined and linkable.
     TEST(ScopedTestIsolationTest, ConstructsAndReportsTheActiveGuard) {
         EXPECT_THROW(cuda::testing::ScopedTestIsolation::current(), std::logic_error) << "with no guard in scope, current() must report rather than construct one as a side effect";
 

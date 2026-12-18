@@ -1,13 +1,9 @@
 /**
  * @file optimizers.cpp
- * @brief Optimizer implementations (milestone v2.27)
+ * @brief Optimizer implementations
  *
- * The per-element compute now runs on device (see optimizers_kernels.cu): AdamW
- * and LAMB m/v are device buffers updated by fused kernels, the gradient norm
- * uses a device reduction, and clipping scales on device — removing the D2H/H2D
- * full round-trips the host loops previously did. LAMB's layer-adaptation ratio
- * (phi_1/phi_2) is a host-computed scalar passed to the fused kernel
- * (v2.31), so the per-element update runs on device like AdamW's.
+ * Per-element updates run on device; LAMB's phi_1/phi_2 ratio is a
+ * host-computed scalar passed to the fused kernel.
  */
 
 #include "cuda/neural/optimizers/optimizers.h"
@@ -30,12 +26,8 @@ namespace cuda::neural::optimizers {
     AdamWOptimizer::~AdamWOptimizer() = default;
 
     void AdamWOptimizer::step(float* params, const float* grads, size_t num_elements, int step, cudaStream_t stream) {
-        // The bias correction is lr * sqrt(1 - beta2^step) / (1 - beta1^step), so step 0 makes
-        // the denominator exactly 0 and step < 0 makes std::pow return a value the correction
-        // cannot use. Both produced a NaN scale that the device kernel applied to every
-        // parameter: measured, all four elements of a buffer became NaN and
-        // cudaDeviceSynchronize still returned cudaSuccess, so the caller's only signal was a
-        // training run that silently diverged. Reject the argument where it is still visible.
+        // 1 - beta1^step is zero at step 0 and invalid for negative steps; reject
+        // instead of producing a NaN scale.
         if (step < 1) {
             throw std::invalid_argument("AdamWOptimizer::step: step must be >= 1 (it is the bias-correction exponent)");
         }
@@ -46,11 +38,7 @@ namespace cuda::neural::optimizers {
             v_data_->fill(0.0f);
             initialized_ = true;
         }
-        // Grow guard: previous rounds only allocated on the first step, so a later
-        // LARGER num_elements fed adamw_step_device a smaller m/v pair — an
-        // out-of-bounds device read/write (silent corruption or SEGV)
-        // plus uninitialized moment state for the grown region. Mirror LAMB's
-        // reallocate-and-zero-fill so a grown parameter buffer resumes cold.
+        // Grow moments if the parameter buffer grew; new region starts at zero.
         if (m_data_->size() < num_elements) {
             m_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
             v_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
@@ -67,26 +55,9 @@ namespace cuda::neural::optimizers {
         float beta1_pow = std::pow(beta1, step);
         float beta2_pow = std::pow(beta2, step);
 
-        // lr_t must be the plain learning rate. It used to be
-        //
-        //     lr * std::sqrt(1 - beta2_pow) / (1 - beta1_pow)
-        //
-        // while adamw_step_kernel ALSO divides by (1 - beta1_pow) and sqrt(1 - beta2_pow) when it
-        // forms m_hat and v_hat -- so the bias correction was applied twice and the effective step
-        // came out far too small.
-        //
-        // Measured with lr 0.1, beta1 0.9, beta2 0.999, constant gradient 1.0 on a single
-        // parameter starting at 1.0: the first step moved the parameter to 0.968377 where the
-        // textbook update moves it to 0.9, and the third landed on 0.924645 instead of 0.697303.
-        // The error grows with the step count because 1 - beta1^t shrinks.
-        //
-        // The test did not catch it: AdamWDeviceMatchesHostFormula compares the device against
-        // host_adamw() in the test file, which carried the identical double correction, so the two
-        // agreed on the wrong answer. Both are corrected together.
+        // lr_t is the plain learning rate: the kernel applies bias correction to m/v.
         (void)beta2_pow;
         float lr_t = lr;
-
-        // The update runs entirely on device (v2.27): no D2H/H2D round-trip.
         detail::adamw_step_device(params, grads, m_data_->data(), v_data_->data(), num_elements, lr_t, beta1, beta2, eps, wd, beta1_pow, beta2_pow, stream);
     }
 
@@ -124,9 +95,7 @@ namespace cuda::neural::optimizers {
     void AdamWOptimizer::copy_moments_from(const float* m, const float* v, size_t n, cudaStream_t stream) {
         (void)stream;
         if (n == 0) {
-            // A zero-size restore means "the saved optimizer was fresh": reset
-            // whatever moments this optimizer already holds so a restored fresh
-            // checkpoint leaves it cold, matching the original.
+            // Zero-size restore means a fresh optimizer: reset moments.
             zero_momentum();
             return;
         }
@@ -139,8 +108,7 @@ namespace cuda::neural::optimizers {
             m_data_ = std::make_unique<cuda::memory::Buffer<float>>(n);
             v_data_ = std::make_unique<cuda::memory::Buffer<float>>(n);
             initialized_ = true;
-            // copy_from below overwrites every element — no zero-fill needed here
-            // (step()'s own fresh-allocation path still zero-fills).
+            // copy_from overwrites every element; no zero-fill needed.
         }
         m_data_->copy_from(m, n);
         v_data_->copy_from(v, n);
@@ -155,8 +123,7 @@ namespace cuda::neural::optimizers {
     LAMBOptimizer::~LAMBOptimizer() {}
 
     void LAMBOptimizer::step(float* params, const float* grads, size_t num_elements, int step, float* layer_norm_1, float* layer_norm_2, cudaStream_t stream) {
-        // Same bias-correction denominator as AdamW: step 0 divides by zero and step < 0 feeds
-        // std::pow a value it cannot use, both of which reach the kernel as a NaN scale.
+        // Same step validation as AdamW.
         if (step < 1) {
             throw std::invalid_argument("LAMBOptimizer::step: step must be >= 1 (it is the bias-correction exponent)");
         }
@@ -174,8 +141,7 @@ namespace cuda::neural::optimizers {
             v_data_->fill(0.0f);
         }
 
-        // Host-computed layer-adaptation ratio (phi_1/phi_2): a scalar, passed to
-        // the device kernel as an argument (v2.31 — the math itself runs on device).
+        // Host-computed layer-adaptation ratio (phi_1/phi_2) passed to the kernel.
         float rtw = 0.0f;
         if (config_.use_layer_adaptation && layer_norm_1 && layer_norm_2) {
             const float phi_1 = *layer_norm_1;
@@ -232,7 +198,7 @@ namespace cuda::neural::optimizers {
     }
 
     float compute_gradient_norm(const float* grads, size_t num_elements, GradientClipConfig::NormType norm_type, cudaStream_t stream) {
-        // Device reduction (v2.27): no D2H of the full gradient.
+        // Device reduction avoids copying the full gradient to the host.
         return detail::gradient_norm_device(grads, num_elements, norm_type, stream);
     }
 

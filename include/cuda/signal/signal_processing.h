@@ -7,11 +7,7 @@
  * @version 2.3
  *
  * @par Pointer convention
- * Every input pointer is a **device** pointer and every result is device-resident. This was
- * true of three of the four entry points and was stated nowhere; fir_filter additionally
- * copied its arguments with cudaMemcpyHostToDevice, which under unified virtual addressing
- * happens to resolve a device address anyway, so the inconsistency produced correct answers
- * and went unnoticed. All four copy DeviceToDevice now, and the convention is stated here.
+ * Every input pointer is a **device** pointer and every result is device-resident.
  */
 
 #include <cstddef>
@@ -56,15 +52,9 @@ namespace cuda::signal {
     /**
      * @brief Multi-level Haar wavelet decomposition
      *
-     * @warning @p n must be a **power of two**. The in-place layout halves the region at each
-     *          level and writes that level's detail coefficients immediately after the
-     *          approximation, which only lands correctly when the halving is exact. For any
-     *          other length the transform is silently lossy: an odd region leaves its last
-     *          sample untransformed, and the detail write then overwrites it. Measured
-     *          round-trip error before this was rejected: n=8 gives 9.5e-07, while n=5, 6, 7
-     *          and 12 give 5.0, 5.5, 7.0 and 10.5. A non-power-of-two length now throws
-     *          std::invalid_argument; pad to the next power of two and discard the padding
-     *          after the inverse.
+     * @warning @p n must be a **power of two**; the in-place layout is only lossless when
+     *          the halving is exact. Other lengths throw std::invalid_argument; pad to the
+     *          next power of two and discard the padding after the inverse.
      *
      * @param signal Device pointer, n elements
      * @param n Signal length; a power of two

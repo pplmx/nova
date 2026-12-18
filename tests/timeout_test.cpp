@@ -13,19 +13,15 @@ class TimeoutTest : public ::testing::Test {
 protected:
     void SetUp() override {
         (void)cudaDeviceSynchronize();
-        // The manager is a process-wide singleton. Reset it before each test
-        // so operations/callback state leaked by another case (e.g. cancelled
-        // or un-ended operations) never leaks into, and breaks, this one.
+        // Process-wide singleton: reset between tests so leaked operations/callback state do
+        // not break the next case.
         timeout_manager::instance().reset();
     }
 };
 
 TEST_F(TimeoutTest, TimeoutManagerSingletonIsAccessible) {
     auto& manager = timeout_manager::instance();
-    // The second half of the original condition was ">= 0" on an unsigned count, which is
-    // always true, so the whole assertion could not fail -- the compiler says so
-    // (-Wtype-limits). What a fresh singleton can actually promise is that it starts with
-    // nothing in flight.
+    // A fresh singleton starts with nothing in flight.
     EXPECT_EQ(manager.active_count(), 0u);
 }
 
@@ -172,9 +168,7 @@ TEST_F(TimeoutTest, TimeoutGuardMoveSemantics) {
 TEST_F(TimeoutTest, TimeoutCallbackIsInvoked) {
     auto& manager = timeout_manager::instance();
 
-    // Both are written by the watchdog thread and read here. As plain locals they are a data race,
-    // which ThreadSanitizer reports from TimeoutTest.TimeoutCallbackIsInvoked -- the poll below is
-    // exactly the read that races with the store.
+    // Written by the watchdog thread and read here; atomic avoids a data race.
     std::atomic<operation_id> callback_id {0};
     std::atomic<bool> callback_invoked {false};
 
@@ -189,23 +183,15 @@ TEST_F(TimeoutTest, TimeoutCallbackIsInvoked) {
 
     auto id = manager.start_operation("test_op", std::chrono::milliseconds {5});
 
-    // A fixed 30 ms sleep assumed the watchdog thread would get scheduled and fire within it.
-    // Under load it does not: this case failed in a full-suite run at load average 870 and passed
-    // when run alone. Poll for the condition instead, so the case tests whether delivery happens
-    // rather than whether the machine was idle.
-    //
-    // The allowance is 15 s, far above the ~30 ms the watchdog needs, because the callback is
-    // delivered by a background thread that competes with the rest of the machine: measured on
-    // this host a run of the same case took between 4.4 s and 16.4 s wall time while the device
-    // was under a load average of 750-870. A shorter cap turns host contention into a failure.
+    // Poll for delivery instead of a fixed sleep; the watchdog is a background thread and a
+    // short fixed budget fails under host load. Allow up to 15 s.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {15};
     while (!callback_invoked.load() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds {2});
     }
 
-    // The case is named for the callback being invoked; guarding the only assertion with
-    // `if (callback_invoked)` meant a callback that never fired asserted nothing and the case
-    // still passed. Callback delivery is the whole subject here.
+    // Assert callback delivery unconditionally; guarding it would let a callback that never
+    // fired pass.
     EXPECT_TRUE(callback_invoked) << "the watchdog should have expired a 5 ms operation within the 15 s allowance";
     if (callback_invoked) {
         EXPECT_EQ(callback_id.load(), id) << "the callback must receive the id of the operation that expired";
@@ -213,13 +199,9 @@ TEST_F(TimeoutTest, TimeoutCallbackIsInvoked) {
     manager.end_operation(id);
 }
 
-// Regression: the watchdog invoked the callback while holding mutex_, so a callback
-// that asked the manager anything about the operation it was handed deadlocked. The
-// natural callback does exactly that, and the process hung (measured: exit 124 on a
-// 12 s timeout, against 0 now). Both callback sites now release before calling.
-//
-// The guard is a thread with a deadline rather than an EXPECT, because a deadlock is
-// a hang: if this regresses, the case must fail rather than stall the suite.
+// The watchdog calls the callback after releasing mutex_; a callback that re-enters the
+// manager must not deadlock. Run the call in a thread with a deadline so a regression fails
+// rather than stalling the suite.
 TEST_F(TimeoutTest, CallbackMayCallBackIntoTheManager) {
     auto& manager = timeout_manager::instance();
 
@@ -255,9 +237,8 @@ TEST_F(TimeoutTest, CallbackMayCallBackIntoTheManager) {
     manager.end_operation(id);
 }
 
-// Regression: the watchdog re-examined every tracked operation on each tick, so one
-// expired-but-unended operation was reported once per pass -- 13 callbacks in 300 ms
-// with a 20 ms interval. A timeout notification that repeats is not a notification.
+// A timeout notification must not repeat: an expired operation is reported once, not on
+// every watchdog tick.
 TEST_F(TimeoutTest, AnExpiredOperationIsNotifiedOnce) {
     auto& manager = timeout_manager::instance();
 
@@ -289,21 +270,8 @@ TEST_F(TimeoutTest, ConfigDefaultTimeoutIsUsedWhenNotSpecified) {
     manager.end_operation(id);
 }
 
-// get_config() builds its answer in a function-local static and returns a reference to it:
-//
-//     const timeout_config& timeout_manager::get_config() const {
-//         static timeout_config config;
-//         ...
-//         return config;
-//     }
-//
-// Every caller therefore receives a reference to the SAME object. A caller that holds the
-// reference across a later get_config() -- or across another thread's call, since the write is
-// guarded but the object is shared -- sees the second caller's values through the reference it
-// took first. The existing case copies by value (`auto config = ...`), which hides it.
-//
-// A getter that hands out a reference has to hand out something that stays valid and unchanged
-// until the caller is done with it.
+// get_config() returns a reference into a shared function-local static; a returned reference
+// must stay valid and unchanged until the caller is done with it.
 TEST_F(TimeoutTest, TwoConfigReadsDoNotAliasTheSameObject) {
     auto& manager = timeout_manager::instance();
 
@@ -352,17 +320,8 @@ TEST_F(TimeoutTest, ConcurrentOperationsAreHandled) {
     EXPECT_EQ(manager.active_count(), 0u);
 }
 
-// start_operation() returns 0 when the manager is already at max_concurrent_operations. The
-// header said only "@return Unique operation ID", so a caller could not know 0 was a refusal,
-// and the queries it would naturally use to find out answer about an operation that does not
-// exist:
-//
-//     is_expired(0)    = false   -> "you have all the time in the world"
-//     is_cancelled(0)  = true    -> "you must stop"
-//     get_remaining(0) = 0 ms    -> "you are out of time"
-//
-// Three queries, two of them contradicting each other, none of them saying "this is not
-// tracked". is_tracked() answers that question directly.
+// start_operation() returns 0 when at max_concurrent_operations; is_tracked() distinguishes
+// a refusal from a real operation id that the other queries mishandle.
 TEST_F(TimeoutTest, RefusedOperationIsReportedAsUntracked) {
     auto& manager = timeout_manager::instance();
     timeout_config config;
@@ -390,8 +349,7 @@ TEST_F(TimeoutTest, RefusedOperationIsReportedAsUntracked) {
     manager.set_config(timeout_config {});
 }
 
-// timeout_context surfaces the same distinction, because the refusal happens inside its
-// constructor and a caller holding one has no other way to find out.
+// timeout_context surfaces the same distinction when construction is refused.
 TEST_F(TimeoutTest, TimeoutContextReportsWhetherItWasTracked) {
     timeout_manager& manager = timeout_manager::instance();
     timeout_config config;

@@ -37,18 +37,8 @@ TEST_F(LayerNormTest, LayerNormResultClearFreesMemory) {
     EXPECT_EQ(result.d_variance, nullptr);
 }
 
-// LayerNormResult owns six raw pointers and its destructor releases them (clear():
-// delete[] on the three host arrays, cudaFree on the three device ones). It declared no copy or
-// move operations, so the compiler generated a shallow copy: copying the struct makes two objects
-// own the same buffers, and both destructors release them.
-//
-//   { LayerNormResult a(100); LayerNormResult b(a); }   // b and a share every pointer
-//
-// That is a double free at scope exit, and the copy assignment additionally leaks the target's
-// previous buffers. Nothing in the type says it is exclusive, so a call returning it by value or a
-// container holding it is enough to trigger it.
-//
-// Asserted at compile time because the defect is a property of the declaration, not of a run.
+// LayerNormResult owns six raw host/device buffers; it must be non-copyable to
+// avoid a double free.
 TEST_F(LayerNormTest, ResultOwnsItsBuffersExclusively) {
     static_assert(!std::is_copy_constructible_v<LayerNormResult>, "an owning result must not be copyable: the copy would double-free its buffers");
     static_assert(!std::is_copy_assignable_v<LayerNormResult>, "copy assignment would leak the target's buffers and then double-free");
@@ -112,13 +102,7 @@ TEST_F(LayerNormTest, LayerNormOutputHasCorrectSize) {
     EXPECT_EQ(result.size, batch_size * normalized_shape);
 }
 
-// This case used to compute 1/sqrt(var + eps) with std::sqrt and compare it to a hardcoded
-// constant. It called no nova code at all: delete the rsqrt in layer_norm_kernel, or scale the
-// epsilon wrongly, and it still passed -- it was testing libm.
-//
-// It now drives layer_norm over a row whose mean and variance are known by hand ({1, 3} has mean 2
-// and population variance 1) and checks the normalised values, which is what the kernel's rsqrt
-// feeds into.
+// Drive layer_norm over {1, 3} (mean 2, variance 1) and check the normalised values.
 TEST_F(LayerNormTest, NormalisesARowWithKnownStatistics) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {

@@ -1,28 +1,8 @@
 """Bounded Z3 models of the Autotuner search and result-cache contract.
 
-Source of truth (line numbers from the tree at verification time, HEAD f815b14):
-
-* ``include/cuda/performance/autotuner.h:21-36`` -- ``AutotuneConfig`` and
-  ``AutotuneResult`` (defaults 256/64, ``best_time_ms``).
-* ``include/cuda/performance/autotuner.h:44-116`` -- ``tune_internal``: guard
-  against empty candidate lists and non-positive ``measure_iterations``; the
-  ``FLT_MAX`` sentinel; nested block/grid loops; ``best_time`` only decreases.
-* ``src/cuda/performance/autotuner.cpp:100-135`` -- cache load via
-  ``parse_result_fields``; malformed/infinite fields keep defaults (commit
-  ``d8740c4`` documents the old throwing parser).
-* ``src/cuda/performance/autotuner.cpp:137-220`` -- ``save_result`` /
-  ``load_cached_result`` keyed by kernel name + device id.
-* ``src/cuda/performance/autotuner.cpp:222-273`` -- ``AutotuneRegistry``
-  register/get/clear with the same key form.
-
-The search model is a bounded four-candidate transcript: each step records a
-symbolic measured time, updates the best only when strictly smaller, and after
-four steps the best must equal the minimum measured time (never the FLT_MAX
-sentinel).  The cache model tracks two symbolic keys and proves save->load
-consistency, overwrite (no duplicate entries), missing-key behaviour and clear.
-The sentinel is the exact FLT_MAX value. Literal history/duplicate/malformed
-cache rows were removed by the AUDIT_3 remediation; search and cache transitions
-remain.
+Search tracks four candidate times and a decreasing best (never FLT_MAX); cache
+checks save/load, overwrite, missing-key and clear keyed by kernel + device id.
+Source: ``autotuner.h`` and ``autotuner.cpp``.
 """
 
 from __future__ import annotations

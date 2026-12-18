@@ -13,17 +13,13 @@ namespace cuda::pipeline {
         : device_(device),
           capacity_(capacity),
           ping_is_active_(true) {
-        // Selecting the device is a side effect on the CALLING thread, so restore
-        // whatever was current before: a pipeline buffer must not silently migrate
-        // the caller's subsequent kernels to another device.
+        // Restore the calling thread's device; selecting one is a side effect.
         int previous_device = -1;
         const bool had_previous = cudaGetDevice(&previous_device) == cudaSuccess;
         CUDA_CHECK(cudaSetDevice(device_));
 
-        // The two allocations and the device restore form one step: if the second
-        // cudaMalloc fails, the constructor throws and the destructor never runs,
-        // so the first buffer would leak. Allocate through a guard that frees on
-        // the way out.
+        // Free the first allocation if the second cudaMalloc fails (the
+        // destructor does not run when the constructor throws).
         const cudaError_t ping_err = cudaMalloc(&ping_, capacity_);
         if (ping_err != cudaSuccess) {
             if (had_previous) {

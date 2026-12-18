@@ -1,16 +1,6 @@
 /**
  * @file buffer_thread_safety_test.cpp
- * @brief cuda::memory::Buffer has no lock, and sparse/matrix.hpp used to imply it did
- *
- * include/cuda/sparse/matrix.hpp carried "@note Thread-safe buffer operations". The buffers
- * it refers to are cuda::memory::Buffer: a raw pointer, a size, and no synchronisation.
- * resize() writes both members and frees the old pointer; copy_from() writes through the
- * pointer. Two threads writing one Buffer race, and a resize concurrent with any read can free
- * what the reader is using.
- *
- * What *is* safe is separate objects, and reading one that has stopped changing. These cases
- * pin that half — which is what the old note was reaching for — so the corrected wording has
- * something behind it.
+ * @brief cuda::memory::Buffer has no lock; separate objects and quiescent reads are safe
  */
 
 #include <cuda/memory/buffer.h>

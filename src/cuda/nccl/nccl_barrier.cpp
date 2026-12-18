@@ -37,9 +37,7 @@ namespace cuda::nccl {
 
         return safe_nccl_call(
             [&]() {
-                // NCCL requires device-resident pointers; a host stack `int` here
-                // silently corrupts the kernel (illegal memory access) — use a
-                // device buffer instead.
+                // NCCL requires device-resident pointers; use a device buffer.
                 cuda::memory::Buffer<int> dummy(1);
                 int* dummy_ptr = dummy.data();
                 return ncclAllReduce(dummy_ptr, dummy_ptr, 1, ncclInt32, ncclMin, comm, stream);
@@ -61,9 +59,7 @@ namespace cuda::nccl {
         return safe_nccl_call(
             [&]() {
                 ncclComm_t comm = get_comm(device);
-                // Same device-resident requirement as the no-device overload: a
-                // host stack int passed to ncclAllReduce is an illegal memory
-                // access on the GPU.
+                // Same device-resident requirement: use a device buffer.
                 cuda::memory::Buffer<int> dummy(1);
                 int* dummy_ptr = dummy.data();
                 return ncclAllReduce(dummy_ptr, dummy_ptr, 1, ncclInt32, ncclMin, comm, stream);

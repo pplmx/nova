@@ -11,9 +11,7 @@
 namespace cuda::neural::loss {
 
     float cross_entropy_loss(const float* predictions, const int* targets, float* output, int batch_size, int num_classes, const CrossEntropyConfig& config, cudaStream_t stream) {
-        // Dimension checks. With num_classes == 0 every max_logit stays -inf, sum_exp
-        // is 0 and the loss is NaN; with batch_size == 0 the mean divides by zero and
-        // the result was -nan. Both are rejected rather than returned as numbers.
+        // Reject invalid geometry; an empty batch returns 0.
         if (batch_size < 0 || num_classes <= 0) {
             throw std::invalid_argument(
                 "cross_entropy_loss: batch_size must be non-negative and num_classes "
@@ -24,17 +22,10 @@ namespace cuda::neural::loss {
             return 0.0f;
         }
 
-        // grid_size was computed here and never used: the launch below sizes its own grid
-        // from the same product, so this was a second copy of the arithmetic, not a
-        // parameter anything read.
-
         std::vector<float> log_probs(batch_size * num_classes);
         float total_loss = 0.0f;
 
-        // Every targets[b] indexes log_probs directly, so an out-of-range label read
-        // past the end of the buffer — measured to abort the process with
-        // "dumped core" for target 99 with 3 classes. Validate before the read and
-        // name the offending index in the error.
+        // Validate targets before indexing log_probs.
         for (int b = 0; b < batch_size; ++b) {
             if (targets[b] < 0 || targets[b] >= num_classes) {
                 throw std::invalid_argument("cross_entropy_loss: target " + std::to_string(targets[b]) + " at index " + std::to_string(b) + " is outside [0, "
@@ -48,13 +39,7 @@ namespace cuda::neural::loss {
                 max_logit = std::max(max_logit, predictions[b * num_classes + c]);
             }
 
-            // The softmax denominator must be the FULL sum over every class.
-            // Compute it first, then fill log_probs with it — using a running
-            // sum while filling (the pre-fix bug) made the "log-prob" for a target
-            // at position c use only the partial sum c' <= c, systematically
-            // under-reporting the loss for early targets (found by the v2.25
-            // MicroTrainer trajectory parity: device vs host fp64 loss diverged by
-            // ~1.7, the exact average of this bias over uniform targets).
+            // Compute the full softmax denominator before filling log_probs.
             float sum_exp = 0.0f;
             for (int c = 0; c < num_classes; ++c) {
                 float logit = predictions[b * num_classes + c] - max_logit;
@@ -81,12 +66,10 @@ namespace cuda::neural::loss {
         return config.reduction_mean ? total_loss / batch_size : total_loss;
     }
 
-    // Device cross-entropy-with-logits backward (v2.24):
+    // Device cross-entropy-with-logits backward:
     //   grad_logits[b*C+c] = (softmax_c(logits_b) - [c == targets[b]]) * scale
-    // with scale = 1/B for reduction_mean (matching the host forward), 1 otherwise.
-    // One thread per (b, c); the per-row max/sum is recomputed redundantly per
-    // class (C <= hundreds in practice, so the O(B*C^2) redundant work is cheap
-    // and keeps the kernel grid-stride-free and dependency-light).
+    // with scale = 1/B for reduction_mean, 1 otherwise. One thread per (b, c);
+    // per-row max/sum is recomputed per class.
     template <typename T>
     __global__ void cross_entropy_logits_backward_kernel(const T* logits, const int* targets, T* grad_logits, int batch_size, int num_classes, T scale) {
         int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -120,16 +103,7 @@ namespace cuda::neural::loss {
                 "cross_entropy_logits_backward requires positive batch_size and "
                 "num_classes");
         }
-        // The two dimensions are checked positive above, but their PRODUCT was not, and that
-        // product is what both the grid size and the kernel's own bound are computed from:
-        //
-        //     const int total = batch_size * num_classes;
-        //     const int grid_size = (total + block_size - 1) / block_size;
-        //
-        // 100000 * 100000 = 1e10 overflows int. The overflowed value makes every thread's bound
-        // check unreachable, so the launch succeeds, the gradient buffer is never written, and
-        // nothing reports it. FusedLayerNormSoftmax::forward in kernel_fusion.cu carries the same
-        // guard for the same reason; this entry did not.
+        // Reject batch_size * num_classes products that overflow int.
         const auto total_wide = static_cast<long long>(batch_size) * static_cast<long long>(num_classes);
         if (total_wide > static_cast<long long>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument("cross_entropy_logits_backward: batch_size * num_classes = " + std::to_string(total_wide)
@@ -151,15 +125,8 @@ namespace cuda::neural::loss {
         constexpr int kCeLossBlock = 256;  // multiple of 32 (full reduction masks)
         constexpr unsigned kCeFull = 0xffffffffu;
 
-        // Lane collapse of a per-thread max across the block. `red` must hold at
-        // least blockDim/32 floats; the reduced value is valid in ALL threads on
-        // return (kCeLossBlock threads are always active, so no partial-warp UB).
-        //
-        // The entry __syncthreads() is load-bearing — same convention as the v2.29
-        // block reductions (attention_kernels.cu): the helper both returns red[0]
-        // (read after the final barrier) and writes red[wid] at its start, so a
-        // subsequent call on the same buffer would race the previous call's readers
-        // without the entry barrier (compute-sanitizer racecheck-verified there).
+        // Block-wide max reduction; `red` needs blockDim/32 floats and the result is
+        // valid in all threads. The entry barrier prevents cross-call races on red.
         __device__ float ce_block_reduce_max(float v, float* red) {
             __syncthreads();
             for (int o = 16; o > 0; o >>= 1) {
@@ -207,14 +174,8 @@ namespace cuda::neural::loss {
             return red[0];
         }
 
-        // Mean/sum CE loss over a logits matrix, computed on-device (v2.30).
-        // One block per row: block-reduce the row max, then the row exp-sum, then
-        // thread 0 atomicAdds -log_softmax(target), scaled by 1/batch (mean) or 1
-        // (sum), into loss_out[0] (the wrapper zeroes it first). This is the exact
-        // host cross_entropy_loss math, just on device, so the training drivers can
-        // read ONE scalar back instead of the whole m*C logits buffer. The float
-        // atomicAdd ordering across blocks only perturbs the final sum at ~ulp level,
-        // inside the parity tolerance (same convention as v2.29's dV/dK atomics).
+        // Mean/sum CE loss over a logits matrix: one block per row, block-reduced
+        // max and exp-sum, then thread 0 atomicAdds -log_softmax(target) into out[0].
         __global__ void ce_loss_rows_kernel(const float* logits, const int* targets, float* out, int batch, int C, float loss_scale, int* bad_target) {
             extern __shared__ float red[];
             const int b = blockIdx.x;
@@ -223,17 +184,8 @@ namespace cuda::neural::loss {
             }
             const float* row = logits + static_cast<size_t>(b) * C;
 
-            // `t` indexes row[] below, so a target outside [0, C) reads past the end of this
-            // row -- possibly past the end of the logits allocation. The HOST cross_entropy_loss
-            // validates every target before using it ("target 99 at index 2 is outside [0, 3)"),
-            // but this device entry point only checked batch_size and num_classes, so the same
-            // inputs that throw on the host returned a plausible-looking loss here. Measured
-            // before this check: batch 4, C 3, targets {0,1,99,0} produced loss 1.223612 with
-            // cudaDeviceSynchronize returning cudaSuccess, where an in-range batch gives
-            // 1.098612 (ln 3).
-            //
-            // Record the first offending index for the host wrapper to throw with, and stop
-            // contributing so the returned scalar is not a partially-corrupt average.
+            // Record an out-of-range target for the host wrapper to throw; skip its
+            // loss contribution so the scalar is not partially corrupt.
             if (threadIdx.x == 0) {
                 const int t = targets[b];
                 if (t < 0 || t >= C) {
@@ -263,17 +215,13 @@ namespace cuda::neural::loss {
             }
         }
 
-        // Per-row argmax vs the target class; count of correct rows → the caller
-        // divides by batch_size (v2.30 evaluate companion).
+        // Per-row argmax vs target; count of correct rows (caller divides by batch_size).
         __global__ void accuracy_rows_kernel(const float* logits, const int* targets, float* correct, int batch, int C, int* bad_target) {
             const int b = blockIdx.x * blockDim.x + threadIdx.x;
             if (b >= batch) {
                 return;
             }
-            // Same out-of-range exposure as ce_loss_rows_kernel. Here targets[b] is only
-            // compared against an argmax, so the old code did not read out of bounds -- it
-            // silently counted the row as wrong. A target that cannot exist is a caller bug in
-            // both cases, so it is reported the same way.
+            // Report out-of-range targets the same way as ce_loss_rows_kernel.
             if (targets[b] < 0 || targets[b] >= C) {
                 atomicExch(bad_target, targets[b] == 0 ? -1 : targets[b]);
             }
@@ -293,11 +241,8 @@ namespace cuda::neural::loss {
 
     void cross_entropy_loss_device(
         const float* logits, const int* targets, float* loss_out, int batch_size, int num_classes, const CrossEntropyConfig& config, cudaStream_t stream) {
-        // Milestone v2.30 (P2): device mean/sum CE loss. The
-        // public host cross_entropy_loss() keeps its signature for host callers;
-        // this entry computes the identical scalar from device logits so the
-        // training drivers no longer round-trip the full logits buffer (the same
-        // D2H family v2.27/v2.29 removed from the other hot paths).
+        // Device mean/sum CE loss: computes the scalar on-device so callers avoid
+        // copying the full logits buffer back.
         if (batch_size <= 0 || num_classes <= 0) {
             throw std::invalid_argument(
                 "cross_entropy_loss_device requires positive batch_size and "
@@ -306,22 +251,11 @@ namespace cuda::neural::loss {
         const float loss_scale = config.reduction_mean ? 1.0f / static_cast<float>(batch_size) : 1.0f;
         const size_t shmem = (kCeLossBlock / 32) * sizeof(float);
 
-        // Same-stream cudaMemsetAsync is ordered before the kernel (in-order
-        // streams), so loss_out[0] is guaranteed zero before any atomicAdd. Check
-        // its return value like the launches — a failing memset would otherwise be
-        // silently swallowed (v2.30 reviewer LOW L1).
+        // Zero loss_out on the same stream before the kernel's atomicAdd.
         CUDA_CHECK(cudaMemsetAsync(loss_out, 0, sizeof(float), stream));
 
-        // Device-side target validation. The targets live on the device, so the caller cannot
-        // check them without a copy-back this entry point exists to avoid; the kernel records
-        // an offending index into this flag instead, and we read the single int afterwards.
-        // Zero means "all in range"; anything else is either an offending class index or the
-        // sentinel -1 for an offending target of 0.
-        // The scratch is released on the last line, and four throwing calls sit between the
-        // allocation and that line. A failure in any of them unwound without reaching the free:
-        // measured, failing the memset that initialises the flag left one stream-ordered
-        // allocation behind. The business check for an offending target is placed after the free
-        // and was always correct -- it is the CUDA error path that lacked the release.
+        // Device-side target validation flag: zero means all targets are in range;
+        // otherwise it holds the offending class index (-1 for an offending 0).
         int* bad_target = nullptr;
         CUDA_CHECK(cudaMallocAsync(&bad_target, sizeof(int), stream));
         auto release_scratch = [&bad_target, stream]() noexcept {
@@ -370,7 +304,7 @@ namespace cuda::neural::loss {
         if (batch_size <= 0 || num_classes <= 0) {
             throw std::invalid_argument("accuracy_device requires positive batch_size and num_classes");
         }
-        // Same-stream memset before the atomicAdd kernel (v2.30 reviewer LOW L1).
+        // Zero the counter on the same stream before the kernel.
         CUDA_CHECK(cudaMemsetAsync(correct_out, 0, sizeof(float), stream));
         int* bad_target = nullptr;
         CUDA_CHECK(cudaMallocAsync(&bad_target, sizeof(int), stream));
@@ -390,19 +324,7 @@ namespace cuda::neural::loss {
     }
 
     float focal_loss(const float* predictions, const int* targets, float* output, int batch_size, int num_classes, const FocalLossConfig& config, cudaStream_t stream) {
-        // This was the one entry in the file with no validation, and three separate failures
-        // followed from it:
-        //
-        //   batch_size < 0  -> probs(batch_size * num_classes) converts a negative count to size_t
-        //                      (std::length_error naming the container, not the parameter).
-        //   batch_size == 0 -> total_loss / batch_size divides by zero and returns NaN as a loss,
-        //                      where cross_entropy_loss returns 0.0f for the same input.
-        //   target out of range -> probs[b * num_classes + target_class] reads past the end of the
-        //                      vector; measured, the process dumped core.
-        //
-        // cross_entropy_loss, cross_entropy_logits_backward, cross_entropy_loss_device and
-        // accuracy_device all reject the same inputs, so the rules were stated four times and
-        // missed once.
+        // Validate geometry, pointers, and targets; an empty batch returns 0.
         if (batch_size < 0) {
             throw ::std::invalid_argument("focal_loss: batch_size must not be negative, got " + ::std::to_string(batch_size));
         }
@@ -430,12 +352,7 @@ namespace cuda::neural::loss {
                 max_logit = std::max(max_logit, predictions[b * num_classes + c]);
             }
 
-            // Two passes per row: accumulate the FULL softmax denominator first,
-            // then divide. The old code divided by the running partial sum while
-            // still accumulating — probs[class 0] was exp(logit0)/exp(logit0) ==
-            // 1.0 for every row regardless of the data, and only the final class
-            // got the correct denominator (the same bug class cross_entropy_loss
-            // was already fixed for).
+            // Compute the full softmax denominator before filling probs.
             float sum_exp = 0.0f;
             for (int c = 0; c < num_classes; ++c) {
                 sum_exp += expf(predictions[b * num_classes + c] - max_logit);
@@ -463,22 +380,11 @@ namespace cuda::neural::loss {
 
     float contrastive_loss(
         const float* embeddings1, const float* embeddings2, float* output, int batch_size, int embedding_dim, const ContrastiveLossConfig& config, cudaStream_t stream) {
-        // temperature divides a cosine similarity twice below (once per similarity, once per
-        // negative pair), so zero produces inf and then exp(inf), and a negative value inverts the
-        // ordering of the pair weights. The default is 0.07, but nothing stopped a caller passing
-        // zero explicitly — cross_entropy_loss above rejects its own degenerate geometry in the
-        // same way and this function had no checks at all.
+        // temperature must be positive: zero yields inf, negative inverts pair weights.
         if (!(config.temperature > 0.0f)) {
             throw std::invalid_argument("contrastive_loss: config.temperature must be positive, got " + std::to_string(config.temperature));
         }
-        // The batch was unchecked while the temperature was guarded. An empty batch skips both loops,
-        // leaving sum_exp_pos and sum_exp_neg at zero, and the final expression
-        //
-        //     -logf(sum_exp_pos / (sum_exp_pos + sum_exp_neg))     // 0/0
-        //
-        // returned NaN as a loss value. A negative one reached std::vector's size parameter and
-        // surfaced as length_error naming the container. cross_entropy_loss and focal_loss, the two
-        // siblings here that also take a batch, return 0.0f for an empty one and refuse a negative.
+        // Reject negative batch; an empty batch returns 0.
         if (batch_size < 0) {
             throw std::invalid_argument("contrastive_loss: batch_size must not be negative, got " + std::to_string(batch_size));
         }

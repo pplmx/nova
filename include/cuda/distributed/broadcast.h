@@ -7,10 +7,8 @@
  * Broadcasts data from a root GPU to all other GPUs in the mesh.
  * Each non-root GPU receives a copy of the root's data.
  *
- * @warning data must be a DEVICE pointer. With more than one device the pointer goes to
- * NCCL, which does not dereference host memory. The single-device path returns without
- * touching it, so a host pointer there appears to work and fails later when a second GPU is
- * present — the kind of difference that shows up only on the machine that matters.
+ * @warning data must be a device pointer. With more than one device the pointer goes to
+ * NCCL, which does not dereference host memory; the single-device path is a no-op.
  *
  * @example
  * @code
@@ -29,14 +27,8 @@
 namespace cuda::distributed {
 
     /**
-     * @class DistributedBroadcast
-     * @brief Multi-GPU broadcast collective operation
-     *
-     * Distributes data from a root GPU to all other GPUs in the mesh.
-     * Uses P2P peer copy with event-based synchronization.
-     *
-     * @note Single-GPU fallback: No-op, data is already in place.
-     * @note Non-root GPUs must call this function but data pointer is ignored.
+     * @brief Broadcasts data from a root GPU to all other GPUs via P2P peer copy.
+     * Single-GPU is a no-op; non-root GPUs still must call it, and their data is ignored.
      */
     class DistributedBroadcast {
     public:

@@ -1,23 +1,9 @@
 /**
  * @file checkpoint_test.cpp
- * @brief Model checkpointing contracts (milestone v2.32)
+ * @brief Model checkpointing contracts
  *
- * Milestone v2.32: the host-round-trip family is complete and the
- * train stack is real, but nothing persists — a trained MicroTrainer /
- * TransformerTrainer dies with the process, interrupted runs can't resume, and
- * models can't be exported. This file pins the new persistence surface on the
- * tp == 1 path (uninitialized NcclContext -> effective tp degree 1):
- *
- *  - AdamWOptimizer moment export/import (the optimizer-state path a resume
- *    needs — AdamW reads m/v, so weights alone diverge at the resumed step),
- *  - MicroTrainer::save_state / load_state,
- *  - TransformerTrainer::save_state / load_state,
- *
- * against these contracts: save->load roundtrip is byte-exact on weights and
- * moments; a restored trainer resumes to the same trajectory as the
- * uninterrupted one; a fresh (never-stepped) trainer roundtrips through the
- * zero-moment path; and a geometry/corrupt/truncated stream is rejected rather
- * than mis-restored. P1: all contracts RED against throw-stubs.
+ * Covers optimizer moment export/import, trainer save/load round-trips, resume
+ * parity, and rejection of mismatched/corrupt/truncated streams.
  */
 
 #include <gtest/gtest.h>
@@ -104,9 +90,8 @@ protected:
     }
 };
 
-// The optimizer-level oracle: exporting a stepped AdamW's m/v and importing
-// them into a fresh optimizer must reproduce the exact next update. params /
-// grads are device buffers (step() takes device pointers — v2.27).
+// Optimizer oracle: exporting a stepped AdamW's m/v and importing into a fresh
+// optimizer must reproduce the exact next update. params/grads are device buffers.
 TEST_F(CheckpointTest, AdamWMomentExportImportRoundtrip) {
     const size_t n = 256;
     OptimizerConfig cfg;

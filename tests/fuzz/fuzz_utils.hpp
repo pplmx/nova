@@ -20,17 +20,8 @@ namespace nova {
                 if (remaining() < sizeof(T)) {
                     return T {};
                 }
-                // memcpy, not a reinterpret_cast: offset_ advances by whatever the
-                // preceding ConsumeX() calls consumed, so data_ + offset_ carries no
-                // alignment guarantee. Dereferencing a T* there is undefined behaviour and
-                // UBSan reports it on every call --
-                //
-                //   runtime error: load of misaligned address ... for type
-                //   'const long unsigned int', which requires 8 byte alignment
-                //
-                // which is harmless on x86 and a fault on the strict-alignment targets this
-                // library also supports. memcpy of sizeof(T) bytes is defined for any
-                // alignment and compiles to the same single load.
+                // offset_ advances by however many bytes ConsumeX() consumed, so data_ + offset_
+                // has no alignment guarantee; memcpy of sizeof(T) bytes avoids misaligned T* UB.
                 T value {};
                 std::memcpy(&value, data_ + offset_, sizeof(T));
                 offset_ += sizeof(T);

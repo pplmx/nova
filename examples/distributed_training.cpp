@@ -2,21 +2,11 @@
  * @file distributed_training.cpp
  * @brief Multi-GPU distributed all-reduce demo using the cuda::distributed API
  *
- * The library is device-mesh based: the shared cuda::nccl::NcclContext singleton
- * discovers the visible GPUs, and cuda::distributed::DistributedReduce runs a
- * real NCCL collective across the whole group.
- *
- * The collective contract requires one thread per device, each pinned with
- * cudaSetDevice, with every rank entering the operation together. This example
- * follows exactly that shape: each rank owns a distinct local chunk filled
- * with its device id, runs all_reduce(Sum), and verifies that every rank ends
- * with the group's total.
- *
+ * Requires one thread per device, each pinned with cudaSetDevice.
  * Run (needs >= 2 visible GPUs):
  *   CUDA_VISIBLE_DEVICES=1,2 ./build/bin/distributed_training --chunk 1024
  *
- * On a single visible GPU the collective degenerates to a local copy and the
- * demo still verifies the identity result, so it is safe to run anywhere.
+ * On a single visible GPU the collective degenerates to a local copy.
  */
 
 #include <cuda/distributed/reduce.h>
@@ -96,9 +86,7 @@ int main(int argc, char** argv) {
     printf("Nova Distributed Training Example\n");
     printf("Visible devices: %d, Chunk: %d floats/rank\n", device_count, args.chunk);
 
-    // Initialise the shared NCCL context for the whole device mesh before any
-    // rank thread starts, so the per-rank collectives share one communicator
-    // set (the same readiness step the multi-GPU suites use).
+    // Initialise the shared NCCL context before any rank thread starts.
     auto& ctx = cuda::nccl::NcclContext::instance();
     try {
         ctx.initialize();

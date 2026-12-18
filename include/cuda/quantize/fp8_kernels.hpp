@@ -4,10 +4,7 @@
  * @defgroup fp8_kernels FP8 Kernels
  * @ingroup quantize
  *
- * Provides CUDA kernels for FP8 quantization and dequantization.
- *
- * @note Uses hardware-accelerated conversion on H100/H200
- * @see fp8_types.hpp For type definitions
+ * FP8 quantization and dequantization kernels.
  */
 
 #ifndef NOVA_CUDA_QUANTIZE_FP8_KERNELS_HPP

@@ -3,20 +3,8 @@
  * @brief Single-GPU (tp == 1) functional tests for the weight-managed
  *        TensorParallelLayers
  *
- * Milestone v2.21: the v1.3
- * ColumnParallelLayer / RowParallelLayer / TensorParallelMLP wrappers were
- * non-functional scaffolding that owned no weight storage and were disposed
- * as fail-fast stubs in v2.20. This milestone implements them for
- * real: each layer owns a device weight buffer (the rank's shard of the full
- * weight), set_weight() uploads and slices the full weight, and forward()
- * computes the documented sharded/replicated outputs.
- *
- * These tests cover the tp <= 1 path with an uninitialized NcclContext (0
- * devices -> effective tp degree 1): the layer degenerates to a plain
- * single-shard matmul on the full weight, no NCCL required. Every forward is
- * asserted against a single-GPU reference on the public matmul primitive
- * (plus the SiLU-gated MLP reference). The multi-GPU shard/AllReduce parity
- * paths live in tensor_parallel_multigpu_test.cpp.
+ * With an uninitialized NcclContext (effective tp 1) each layer runs a plain
+ * single-shard matmul; multi-GPU parity lives in tensor_parallel_multigpu_test.cpp.
  */
 
 #include <gtest/gtest.h>
@@ -240,11 +228,7 @@ TEST_F(TensorParallelLayersSingleGpuTest, SetWeightOverwritesBuffer) {
     EXPECT_TRUE(arrays_near(ref_b.data(), out.data(), out.size(), 1e-3f));
 }
 
-// ============================================================================
-// v2.23 backward reference tests — milestone v2.23 P1. These pin the
-// analytic gradient contract (dW = X^T dY, dX = dY W^T) on the tp<=1 path; they
-// are RED against the provisional throw-stub and go GREEN with the P2 backward.
-// ============================================================================
+// Backward references on the tp <= 1 path: dW = X^T dY, dX = dY W^T.
 
 TEST_F(TensorParallelLayersSingleGpuTest, ColumnParallelLayer_Backward_MatchesReference) {
     const int m = 8, k = 16, n = 32;
@@ -306,23 +290,12 @@ TEST_F(TensorParallelLayersSingleGpuTest, RowParallelLayer_Backward_MatchesRefer
     EXPECT_TRUE(arrays_near(ref_dW.data(), dW.data(), dW.size(), 1e-3f));
 }
 
-// Reference for the SiLU-gated MLP backward
-// (out = down(silu(gate) .* up), all weights full on the tp<=1 path):
-//   dsub = dY W_d^T            dW_d = sub^T dY
-//   dgate = dsub .* up .* silu'(gate)   dup = dsub .* silu(gate)
-//   dX = dgate W_g^T + dup W_u^T   dW_g = X^T dgate   dW_u = X^T dup
-// TensorParallelMLP computes its row count with a plain int multiply:
-//
-//     const int m = batch * seq;
-//     if (m <= 0) { throw_shape_error(...); }
-//
-// batch = seq = 65537 gives 4295098369, which wraps to 131073 -- a positive number, so the guard
-// passes and the call proceeds with a row count that has nothing to do with the inputs: scratch is
-// sized for 131073 rows and only those are computed, with no error reported.
-//
-// TransformerBlock, one file over, rejects this properly: checked_row_count() multiplies in
-// long long and refuses a product above INT_MAX. The MLP sits downstream of
-// TransformerBlock::forward, so the same shape reaches both and only one of them notices.
+// Reference for the SiLU-gated MLP backward (out = down(silu(gate) .* up), full
+// weights on tp <= 1):
+//   dsub = dY W_d^T, dW_d = sub^T dY
+//   dgate = dsub .* up .* silu'(gate), dup = dsub .* silu(gate)
+//   dX = dgate W_g^T + dup W_u^T, dW_g = X^T dgate, dW_u = X^T dup
+// TensorParallelMLP must reject batch * seq products that overflow int.
 TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_RejectsARowCountThatOverflowsInt) {
     const int h = 8, inter = 16;
     TensorParallelMLP mlp(uninitialized_ctx(), h, inter);
@@ -335,7 +308,7 @@ TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_RejectsARowCountThat
     std::vector<float> W_down(static_cast<size_t>(inter) * h, 0.1f);
     mlp.set_weight(W_gate.data(), W_up.data(), W_down.data());
 
-    // Below the guard's reach: the wrapped product is positive, so the call used to proceed.
+    // Wrapped product is positive; must be rejected rather than proceed.
     EXPECT_THROW(mlp.forward(nullptr, nullptr, 65537, 65537), std::invalid_argument) << "65537 * 65537 wraps to 131073 and passed the m <= 0 guard";
     EXPECT_THROW(mlp.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 65537, 65537), std::invalid_argument);
 
@@ -419,13 +392,7 @@ TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_Backward_MatchesRefe
     EXPECT_TRUE(arrays_near(ref_dW_d.data(), dWd.data(), dWd.size(), 2e-3f));
 }
 
-// ============================================================================
-// v2.24 training-step reference tests (milestone P1). These pin the
-// step(optimizer, grad_weight_full, step) contract: with the analytic grad
-// (dW = X^T dY) of one forward/backward, applying AdamW via the layer must
-// leave the weight shard equal to a host double-precision AdamW on the same
-// full weight. RED against the provisional throw-stub.
-// ============================================================================
+// Training-step reference tests: layer step() must match host double-precision AdamW.
 
 namespace {
 
@@ -445,10 +412,7 @@ namespace {
                          float wd) {
         const double b1p = std::pow(static_cast<double>(beta1), step);
         const double b2p = std::pow(static_cast<double>(beta2), step);
-        // Plain lr: the bias correction lives in m_hat/v_hat below. This line used to scale lr by
-        // sqrt(1-b2^t)/(1-b1^t) as well, mirroring the same double correction that
-        // AdamWOptimizer::step applied -- so this oracle agreed with the bug. Both were fixed
-        // together; a reference that repeats the implementation cannot catch it.
+        // Plain lr: bias correction lives in m_hat/v_hat below.
         const double lr_t = static_cast<double>(lr);
         for (size_t i = 0; i < n; ++i) {
             const double g = dw[i];
@@ -536,7 +500,7 @@ TEST_F(TensorParallelLayersSingleGpuTest, RowParallelLayer_Step_MatchesHostAdamW
 }
 
 // MLP step: chain gate/up/down shard steps. The reference applies host AdamW to
-// each full weight with the analytic per-weight grads from the v2.23 backward.
+// each full weight with the analytic per-weight grads from the backward tests above.
 TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_Step_MatchesHostAdamW) {
     const int m = 8, h = 16, inter = 48;
     std::vector<float> X(static_cast<size_t>(m) * h);
@@ -589,10 +553,8 @@ TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_Step_MatchesHostAdam
     d_d.copy_from(dWd.data(), dWd.size());
     EXPECT_NO_THROW(mlp.step(opt_g, opt_u, opt_d, d_g.data(), d_u.data(), d_d.data(), 1));
 
-    // Read the stepped shards back (tp==1: each shard is the full weight) and
-    // compare directly against the host AdamW images — a stricter check than a
-    // tolerance-masked forward (the v2.24 shared-optimizer finding passed 2e-2
-    // on forward but diverged in the weights).
+    // Read stepped shards back (tp == 1: full weight) and compare directly against
+    // host AdamW weights.
     std::vector<float> g_out(static_cast<size_t>(h) * inter);
     std::vector<float> u_out(static_cast<size_t>(h) * inter);
     std::vector<float> down_out(static_cast<size_t>(inter) * h);

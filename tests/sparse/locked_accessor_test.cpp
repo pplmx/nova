@@ -2,33 +2,8 @@
  * @file locked_accessor_test.cpp
  * @brief Accessors that read state another thread mutates must take the class's lock
  *
- * Three classes held a mutex and used it on every mutation path, but had accessors that
- * read the same state without it:
- *
- *   KVCacheAllocator::get_num_free_blocks()  read free_list_.size() unlocked, while
- *                                            allocate() takes the mutex before
- *                                            push_back/pop_back on it, and get_stats()
- *                                            in the same class takes the lock.
- *   MemoryPool::num_allocations()            read allocation_map_.size() unlocked, while
- *                                            allocate()/deallocate() write it under the
- *                                            mutex and get_metrics() takes a lock.
- *   NcclContext::initialized(), has_nccl()   read initialized_ unlocked, while
- *                                            initialize() writes it under init_mutex_.
- *                                            broken_, declared beside it, is atomic —
- *                                            so the problem was understood for one member
- *                                            and not the other.
- *
- * A mutex on the writer side does not protect a reader: reading a vector's size while
- * another thread pushes to it is undefined behaviour, not merely a stale value.
- *
- * DistributedMemoryPool::device_count() and is_single_gpu() were reviewed and left alone:
- * pools_ is filled in the constructor and never mutated afterwards, so unlocked reads are
- * correct there.
- *
- * These are thread-safety properties. The cases below verify that the accessors still
- * return correct values with the lock in place; they cannot prove the absence of a race —
- * that needs a sanitizer. ThreadSanitizer is not usable against these kernels, so the fix
- * rests on the code comparison above rather than on a detection result.
+ * DistributedMemoryPool::device_count()/is_single_gpu() need no lock because pools_ is
+ * immutable after construction. These cases verify accessor values, not race absence.
  */
 
 #include <cuda/memory/kv_cache_allocator.h>
@@ -115,11 +90,7 @@ namespace locked_accessor_test {
         });
 
         start.store(true, std::memory_order_release);
-        // The writer has to run long enough for the reader to interleave. My first version
-        // did eight allocations and finished before the reader was scheduled, so the reader
-        // sampled nothing and the assertion failed on samples == 0 — a test defect, not a
-        // finding about the pool. Repeating the allocate/release cycle gives the reader
-        // something to observe.
+        // Repeat cycles so the reader interleaves with the writer and observes state changes.
         while (samples.load(std::memory_order_relaxed) == 0) {
             std::this_thread::yield();
         }
@@ -148,16 +119,8 @@ namespace locked_accessor_test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // Unit-test geometry, not the production shape, for the reason FragmentationTest and
-        // streaming_cache_test.cpp both record: the default 32 heads x head_dim 128 x 32 layers
-        // over 64 blocks backs 64 x 16 x 32 x 128 x 32 x 2 x 4B = exactly 1 GiB, and the allocator
-        // takes it up front. Under `ctest -j8` that is one gigabyte per concurrent process on a
-        // shared card, which is how this case failed intermittently -- it passed at -j2 and in
-        // isolation, so the failure looked like device contention rather than a test that asks for
-        // more memory than its subject needs.
-        //
-        // What the case checks is a free-list property: allocate() hands out blocks, so the count
-        // get_num_free_blocks() reads must go down. Block geometry does not enter into it.
+        // Use small unit-test geometry: the production geometry allocates ~1 GiB upfront,
+        // which fails under parallel test runs. The check is free-list accounting.
         cuda::memory::KVCacheAllocatorConfig config;
         config.num_heads = 4;
         config.head_dim = 64;

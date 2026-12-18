@@ -6,11 +6,8 @@ protected:
     void SetUp() override { (void)cudaDeviceSynchronize(); }
 };
 
-// Compares two separate device-wide snapshots, so it lives in a ...SerialTest suite
-// and CMake registers it with RUN_SERIAL. get_metrics() and used() each call
-// cudaMemGetInfo, and another process allocating between the two calls is
-// indistinguishable from the function disagreeing with itself: the case failed with
-// "metrics.used_bytes: 3570991104 vs used(): 3573088256" under -j4 and passed alone.
+// Compares two separate device-wide cudaMemGetInfo snapshots, so it runs in a ...SerialTest
+// suite with RUN_SERIAL; another process allocating in between would skew the comparison.
 class MemoryMetricsSerialTest : public ::testing::Test {
 protected:
     void SetUp() override { (void)cudaDeviceSynchronize(); }

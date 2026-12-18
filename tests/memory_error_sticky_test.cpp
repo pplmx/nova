@@ -1,21 +1,10 @@
 /**
  * @file memory_error_sticky_test.cpp
- * @brief A failed device allocation must not leave an error for the next caller to read
+ * @brief A failed device allocation must not leave a sticky error for the next caller.
  *
- * CUDA's per-thread last-error is sticky: cudaMalloc returning cudaErrorMemoryAllocation
- * also stores that error, and cudaGetLastError() hands it to whoever asks next. Thrust and
- * CUB call cudaGetLastError() inside cub::CurrentDevice() to decide what device they are
- * on, so a stale error there is read as "the device is unusable".
- *
- * Measured: LongPromptIntegrationTest.LongPromptSequenceIsolation asks for the 68.7 GiB the
- * default KVCacheAllocatorConfig describes, gets an out-of-memory, and throws. Nothing
- * clears the pending error. The next test in the same process that touches Thrust --
- * SegmentedSortTest.SortByKeyBasic, ~200 registrations later -- fails with
- * "parallel_for failed: cudaErrorInvalidDevice: invalid device ordinal", which names
- * neither the allocation that failed nor the test that asked for it.
- *
- * The contract these cases pin: after a throwing allocation, a plain CUDA call by the next
- * caller must not see the previous caller's error.
+ * CUDA's per-thread last-error persists until read, and Thrust/CUB call
+ * cudaGetLastError() in cub::CurrentDevice(); a stale error there looks like an
+ * unusable device. After a throwing allocation, the next CUDA caller must see no error.
  */
 
 #include <cuda/memory/buffer.h>
@@ -53,8 +42,8 @@ namespace cuda::memory::test {
         constexpr size_t absurd = static_cast<size_t>(1) << 46;  // 64 TiB
         EXPECT_THROW((void)Buffer<void>(absurd), std::exception);
 
-        // The next caller must see no error. cudaGetLastError() returns the pending one and
-        // clears it, so this is exactly what Thrust's CurrentDevice() does.
+        // The next caller must see no error; cudaGetLastError() returns and clears the
+        // pending one, matching what Thrust's CurrentDevice() does.
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "a failed allocation left its error pending; the next CUDA caller inherits it";
 
         // And the device must still be fully usable.

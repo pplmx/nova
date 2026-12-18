@@ -83,9 +83,7 @@ namespace cuda::benchmark::nvtx {
 
 #else
 
-// The disabled build is the default one, and it uses std::int64_t below. <cstdint> was only
-// included inside the enabled branch, so a translation unit that took the #else path had no
-// declaration for it — found by compiling every header on its own.
+// <cstdint> is needed for std::int64_t in the disabled build.
 #include <cstdint>
 
 namespace cuda::benchmark::nvtx {

@@ -1,41 +1,8 @@
 """Bounded models of the inference Scheduler sequence/batch state machine.
 
-Source of truth (line numbers from the tree at verification time, HEAD 397d5ea):
-
-* ``include/cuda/inference/scheduler.h:15`` -- ``SequenceState`` enum
-  (``Waiting``, ``Running``, ``Finished``, ``Evicted``).
-* ``include/cuda/inference/scheduler.h:50-79`` -- ``SequenceManager``:
-  ``states_``, ``sequence_lengths_``, ``num_active_``, ``num_finished_``.
-* ``include/cuda/inference/scheduler.h:122-169`` -- add/update/complete/remove:
-  add increments active; complete only Running -> Finished; remove decrements
-  the counter matching the state and erases the entry.
-* ``include/cuda/inference/scheduler.h:246-251`` -- ``add_request`` creates the
-  sequence, the BlockManager entry and queues it in ``pending_requests_``.
-* ``include/cuda/inference/scheduler.h:253-260, 315-321`` -- ``get_batch`` /
-  ``step`` dispatch to continuous or static recomposition.
-* ``include/cuda/inference/scheduler.h:262-300`` -- ``on_token_generated``:
-  reads the BlockManager's ``num_tokens``, appends one token, updates the
-  SequenceManager length from the BlockManager, and completes at ``max_tokens``.
-  Commit ``30dac2e`` documents the pre-fix body, which recomputed
-  ``current + 1`` every call and could never finish a sequence.
-* ``include/cuda/inference/scheduler.h:302-313`` -- completion removes the id
-  from ``active_batch_`` and, for continuous batching, recomposes.
-* ``include/cuda/inference/scheduler.h:331-386`` -- prune/compose: continuous
-  fills every free slot; static only composes a cohort when the batch is empty.
-  Commit ``7f300e6`` documents the old static branch that did nothing, so
-  requests stayed pending forever.
-* ``include/cuda/inference/scheduler.h:388-390`` -- ``should_preempt`` is
-  ``active_batch_.size() >= max_batch_size``.
-
-Abstraction: three sequence ids, a maximum batch of 2, and ``SequenceState``
-collapsed to ``None`` / ``Running`` / ``Finished`` (``Waiting`` is never stored
-by ``states_``; ``Evicted`` is only the answer for an unseen id).  A real
-``get_sequence``/BlockManager check is modelled by the separate token system.
-The pending queue is a set, so which admissible ids a batch takes is
-nondeterministic instead of FIFO; the safety invariants are independent of the
-order.  The compose action fills a slot only from a Running pending id and
-respects the capacity/slot count; the static mode refuses to touch a non-empty
-batch exactly like the code.
+Three sequence ids and max batch 2; add/complete/remove update counters, static
+mode composes only when empty, and token generation completes at max_tokens.
+The pending queue is modelled as a set. Source: scheduler.h.
 """
 
 from __future__ import annotations
@@ -367,9 +334,7 @@ def _inv_free_effect(state: State, _step: int) -> Any:
 
 
 def _inv_static_no_admit_nonempty_batch(state: State, _step: int) -> Any:
-    # Static batching may only grow a batch from empty; a compose with a
-    # non-empty cohort is a no-op in the code, so the model's action is
-    # disabled. This checks the reachable-state consequence.
+    # Static compose only grows from empty; the action is disabled otherwise.
     return z3.Implies(
         state["last"] == LAST_COMPOSE,
         z3.Or(state["prev_batch_count"] == 0, batch_count(state) == state["prev_batch_count"]),
@@ -416,7 +381,7 @@ def _batch_checks() -> list[Check]:
         )
     )
 
-    # Static historical bug: the old branch did nothing, so pending never drained.
+    # Pre-fix variant: static compose is a no-op, so pending never drains.
     old_static_run = concrete_path(
         build_batch_system("old_static"),
         [("add_request", {}), ("add_request", {}), ("compose", {})],
@@ -512,7 +477,7 @@ def _batch_checks() -> list[Check]:
         )
     )
 
-    # Sanity: the old static model must be rejected by the fixed static proof.
+    # Sanity: fixed proof must reject the pre-fix static branch.
     results.append(
         run_check(
             old_static_path,
@@ -570,8 +535,7 @@ def build_token_system(variant: TokenVariant = "fixed") -> TransitionSystem:
 
     def on_token(state: State, _params: dict[str, Any]) -> dict[str, Any]:
         if variant == "old":
-            # Pre-fix: actual never advanced; the reported value was actual+1 on
-            # every call and the stale actual was compared with max_tokens.
+            # Pre-fix variant: actual never advances; reported actual+1 each call.
             return successor(
                 state,
                 reported=state["actual"] + 1,
@@ -696,7 +660,7 @@ def _token_checks() -> list[Check]:
         )
     )
 
-    # Historical bug 30dac2e: on_token_generated never advanced num_tokens.
+    # Pre-fix variant: on_token_generated never advances num_tokens.
     old_run = concrete_path(
         build_token_system("old"),
         [("start", {}), ("on_token", {}), ("on_token", {}), ("on_token", {})],

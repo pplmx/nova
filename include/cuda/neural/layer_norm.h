@@ -32,15 +32,8 @@ namespace cuda::neural {
         explicit LayerNormResult(int size);
         ~LayerNormResult();
 
-        /// Exclusive ownership: six buffers, released by the destructor through clear().
-        ///
-        /// The compiler-generated copy was shallow, so `LayerNormResult b(a)` made both objects own
-        /// the same six pointers and the two destructors released them twice. Copy assignment also
-        /// leaked whatever the target already held. Nothing in the type said it was exclusive, so a
-        /// by-value return or a container was enough to reach it.
-        ///
-        /// Moves transfer ownership and leave the source empty, which is what lets the type still be
-        /// returned by value.
+        /// Exclusive ownership: six buffers released by the destructor via clear().
+        /// Copy is deleted; moves transfer ownership and leave the source empty.
         LayerNormResult(const LayerNormResult&) = delete;
         LayerNormResult& operator=(const LayerNormResult&) = delete;
         LayerNormResult(LayerNormResult&& other) noexcept;
@@ -62,24 +55,15 @@ namespace cuda::neural {
      *
      * @param input             device pointer, batch_size * normalized_shape elements
      * @param gamma             optional device pointer, normalized_shape elements. May be null;
-     *                          both gamma and beta are skipped together, so passing one without
-     *                          the other silently drops the affine step rather than applying half
-     *                          of it.
+     *                          affine is skipped unless both gamma and beta are non-null.
      * @param beta              optional device pointer, normalized_shape elements; see gamma
      * @param output            device pointer, batch_size * normalized_shape elements
-     * @param mean              REQUIRED device pointer, batch_size elements. Null faults inside
-     *                          the kernel — the per-row mean is written unconditionally, unlike
-     *                          gamma and beta which are guarded by an `if (gamma && beta)`.
-     *                          Measured: passing nullptr here raises "an illegal memory access
-     *                          was encountered".
-     * @param variance          REQUIRED device pointer, batch_size elements; see mean
+     * @param mean              REQUIRED device pointer, batch_size elements; null faults
+     * @param variance          REQUIRED device pointer, batch_size elements; null faults
      * @param batch_size        number of rows
      * @param normalized_shape  elements per row
      * @param eps               variance floor
      * @param stream            CUDA stream
-     *
-     * The asymmetry between the two optional parameters and the two required ones is not
-     * something a caller can infer from the signature, and nothing said it before.
      */
     void layer_norm(const float* input,
                     const float* gamma,
@@ -96,16 +80,11 @@ namespace cuda::neural {
         const float* input, const float* gamma, const float* beta, float* output, int batch_size, int normalized_shape, float eps = 1e-5f, cudaStream_t stream = nullptr);
 
     /**
-     * @brief LayerNorm backward: analytic dL/dx, dL/dgamma, dL/dbeta (v2.28)
+     * @brief LayerNorm backward: analytic dL/dx, dL/dgamma, dL/dbeta
      *
-     * Forward was y = gamma * xhat + beta, xhat = (x - mean)/sqrt(var + eps) per
-     * row. Given the upstream gradient dL/dy:
-     *   dgamma[j] = sum_i dy[i][j] * xhat[i][j]
-     *   dbeta[j]  = sum_i dy[i][j]
-     *   per row i: dxhat[j] = dy[i][j] * gamma[j]; then
-     *     dL/dx[i][j] = inv_std_i * (H*dxhat[j] - sum_k dxhat[k] - xhat[j]*sum_k dxhat[k]*xhat[k]) / H
-     * Each row normalizes independently over the (replicated) hidden dim, so this
-     * is collective-free on the TP stack — same input as forward.
+     * Forward is y = gamma * xhat + beta, xhat = (x - mean) / sqrt(var + eps).
+     * Each row normalizes independently over the replicated hidden dim, so this is
+     * collective-free on the TP stack.
      */
     void layer_norm_backward(const float* input,
                              const float* gamma,
@@ -120,21 +99,11 @@ namespace cuda::neural {
 
     /**
      * @class LayerNorm
-     * @brief Trainable, replicated LayerNorm on the parallel stack (v2.28)
+     * @brief Trainable, replicated LayerNorm on the parallel stack
      *
-     * Milestone v2.28: the v2.21-27 stack trains exactly one
-     * model — an unnormalized single block (attention -> MLP). Real transformer
-     * blocks are pre-norm (LN -> MHA -> +x -> LN -> MLP -> +x), and the legacy
-     * free-function LayerNorm was forward-only (no backward, so untrainable).
-     * This class makes normalization trainable: it owns device gamma/beta (the
-     * affine scale/shift) and adds device forward + backward.
-     *
-     * Collective-free by construction: block inputs/outputs are replicated
-     * [m x hidden] on every rank (the v2.21-26 convention; only intermediate
-     * shards are rank-local), so a per-row norm over the full hidden dim is
-     * identical on every rank and gamma/beta are replicated [hidden] vectors —
-     * no AllReduce. The caller owns one AdamW per gamma/beta tensor and steps it
-     * (one-optimizer-per-tensor convention from the v2.24 cpp-review).
+     * Owns device gamma/beta and provides device forward/backward.
+     * Inputs/outputs are replicated [m x hidden] on every rank, so normalization
+     * needs no AllReduce. The caller owns one AdamW per gamma/beta tensor.
      */
     class LayerNorm {
     public:
@@ -171,7 +140,7 @@ namespace cuda::neural {
         void forward(const float* input, float* output, int batch, cudaStream_t stream = nullptr);
 
         /**
-         * @brief Backward: analytic dL/dx + per-hidden dgamma/dbeta (v2.28)
+         * @brief Backward: analytic dL/dx + per-hidden dgamma/dbeta
          * @param input Forward input [m x hidden] (replicated)
          * @param grad_output Upstream gradient [m x hidden] (replicated)
          * @param grad_input dL/dx [m x hidden] (replicated)
@@ -188,12 +157,10 @@ namespace cuda::neural {
         void copy_weights(float* gamma, float* beta) const;
 
         /**
-         * @brief Apply one AdamW step to the private gamma/beta (v2.28)
+         * @brief Apply one AdamW step to the private gamma/beta
          *
-         * gamma/beta are replicated full-[hidden] vectors on every rank, and the
-         * caller's grad_gamma/grad_beta are the full (replicated) analytic grads,
-         * so each rank runs the identical update — no AllReduce. Mirrors the
-         * one-optimizer-per-tensor convention of the layer step() surface.
+         * gamma/beta and their grads are full replicated [hidden] vectors, so each
+         * rank runs the identical update with no AllReduce.
          *
          * @param opt_gamma AdamW for gamma
          * @param opt_beta AdamW for beta
@@ -233,13 +200,8 @@ namespace cuda::neural {
     };
 
     namespace detail {
-        // v2.29 parallelized trainable LayerNorm compute: the P1 RED
-        // contract surface for the block/warp-reduction kernels that replace the
-        // one-thread-per-row ln_forward_trainable_kernel / ln_backward_stats_kernel
-        // (Round-28 LEARN M2 — fine at hidden<=64, a per-row serialization bottleneck
-        // at hidden>=512). Same semantics as LayerNorm::forward/backward and the free
-        // functions: x/y/dy/dx are [m x h] device buffers (replicated rows),
-        // gamma/beta/dgamma/dbeta are [h] vectors, h must be positive.
+        // Trainable LayerNorm kernels: same semantics as LayerNorm::forward/backward.
+        // x/y/dy/dx are [m x h] device buffers, gamma/beta/dgamma/dbeta are [h], h > 0.
         void layer_norm_forward_trainable(const float* x, const float* gamma, const float* beta, float* y, int m, int h, float eps, cudaStream_t stream = nullptr);
 
         void layer_norm_backward_trainable(

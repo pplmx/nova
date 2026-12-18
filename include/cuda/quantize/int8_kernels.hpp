@@ -4,10 +4,7 @@
  * @defgroup int8_kernels INT8 Kernels
  * @ingroup quantize
  *
- * Provides CUDA kernels for INT8 quantization and dequantization operations.
- *
- * @note Optimized for NVIDIA Tensor Cores
- * @see quantize_tensor.hpp For type definitions
+ * INT8 quantization, dequantization, histogram, and min/max kernels.
  */
 
 #ifndef NOVA_CUDA_QUANTIZE_INT8_KERNELS_HPP
@@ -30,20 +27,13 @@ namespace nova {
                 float scale {1.0f};
 
                 /**
-                 * @brief Zero point for asymmetric quantization, expressed in the DATA's units
+                 * @brief Zero point for asymmetric quantization, in the DATA's units
                  *
-                 * The kernels compute
+                 * quantize: q = round((v - zero_point) / scale)
+                 * dequantize: v = q * scale + zero_point
                  *
-                 *     quantize:    q = round((v - zero_point) / scale)
-                 *     dequantize:  v = q * scale + zero_point
-                 *
-                 * so zero_point is a value in the signal's own range, not an integer code. For a
-                 * calibrated asymmetric range it is the centre of [min, max], which maps min to
-                 * code -127 and max to +127.
-                 *
-                 * This is stated explicitly because three different conventions were previously in
-                 * use (this one, an integer zero point paired with q = v/scale + zp, and a third
-                 * in the calibrators) and asymmetric round trips did not return their input.
+                 * This is a signal value, not an integer code. For a calibrated asymmetric
+                 * range it is the centre of [min, max].
                  */
                 float zero_point {0.0f};
 

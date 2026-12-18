@@ -123,10 +123,7 @@ namespace cuda::testing {
                 return static_cast<LayerBoundary>(i);
             }
         }
-        // Not a layer. Returning LayerBoundary::Memory here made every unrecognised name a
-        // valid-looking Memory layer, including "Unknown" -- the very string
-        // layer_boundary_name() returns for an out-of-range value, so the module could not round
-        // trip its own output.
+        // Unrecognised name, including "Unknown" from layer_boundary_name().
         return std::nullopt;
     }
 

@@ -44,13 +44,6 @@ namespace cuda::raytrace {
     namespace {
 
         /// Write the "hit nothing" answer to every element of a results array.
-        ///
-        /// The zero-primitive case below cannot launch a kernel (a zero-sized grid is
-        /// "invalid configuration argument"), but returning without writing anything left the
-        /// caller's buffer holding whatever it held before -- measured, a poisoned entry read
-        /// back as hit == true with the poison's t_near. The header promises one BoxHit per ray
-        /// and that "a ray that hits nothing gets hit == false", which for zero boxes is every
-        /// ray.
         __global__ void fill_missed_box_hits_kernel(AABB::BoxHit* results, size_t num_rays) {
             const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i < num_rays) {
@@ -77,9 +70,7 @@ namespace cuda::raytrace {
             return;
         }
 
-        // Zero boxes is different: there is one answer per ray and it is "missed". Writing it
-        // costs one pass and keeps the caller's buffer consistent with the documented contract
-        // instead of leaving stale data that reads as hits.
+        // Zero boxes: every ray missed; fill results to honor the documented contract.
         if (num_boxes == 0) {
             const int grid = static_cast<int>((num_rays + kRayBlockSize - 1) / kRayBlockSize);
             fill_missed_box_hits_kernel<<<grid, kRayBlockSize, 0, stream>>>(results, num_rays);
@@ -98,7 +89,7 @@ namespace cuda::raytrace {
             return;
         }
 
-        // Same contract as the box batch: no spheres means every ray missed, not "no answer".
+        // Zero spheres: every ray missed, as in the box batch.
         if (num_spheres == 0) {
             const int grid = static_cast<int>((num_rays + kRayBlockSize - 1) / kRayBlockSize);
             fill_missed_sphere_hits_kernel<<<grid, kRayBlockSize, 0, stream>>>(results, num_rays);

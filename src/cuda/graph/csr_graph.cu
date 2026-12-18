@@ -29,28 +29,14 @@ namespace cuda::graph {
           d_row_offsets(nullptr),
           d_columns(nullptr),
           d_weights(nullptr) {
-        // Both dimensions are ints that were cast straight to size_t for the allocations below,
-        // which turns a negative into an enormous request rather than a refusal:
-        //
-        //     CSRGraph(-1, -1) -> new int[static_cast<size_t>(-1) + 1]  == new int[0]
-        //                      -> new int[static_cast<size_t>(-1)]      == new int[2^64-1]
-        //
-        // Measured: the vertex table silently allocates zero ints while the edge table throws
-        // std::bad_alloc, so the failure names neither the argument nor the limit. The neighbouring
-        // KVCacheAllocator rejects a negative block count in its own constructor for the same
-        // reason. A graph is also meaningless with a negative count, so this is a caller error the
-        // library can name rather than one it should absorb into an allocation attempt.
+        // Reject negative dimensions before casting them to size_t for allocation.
         if (num_vertices < 0) {
             throw ::std::invalid_argument("CSRGraph: num_vertices must not be negative, got " + ::std::to_string(num_vertices));
         }
         if (num_edges < 0) {
             throw ::std::invalid_argument("CSRGraph: num_edges must not be negative, got " + ::std::to_string(num_edges));
         }
-        // Three allocations in a row. If the second or third throws bad_alloc, this constructor never
-        // runs its destructor, so everything taken before the throw has no owner. The sizes come
-        // straight from the arguments, so a caller that asks for a graph larger than the host can hold
-        // reaches it -- and the first array is small next to the second when num_edges is large, which
-        // is exactly when the later ones fail.
+        // Constructor destructors do not run if allocation throws; release partial arrays.
         try {
             row_offsets = new int[static_cast<size_t>(num_vertices) + 1];
             columns = new int[static_cast<size_t>(num_edges)];
@@ -126,10 +112,7 @@ namespace cuda::graph {
     }
 
     void CSRGraph::upload() {
-        // The driver happens to reject a null host source for the non-empty row_offsets copy, but
-        // that is its behaviour rather than this function's contract, and the two trailing copies
-        // have length zero for an empty graph — which a driver is free to accept without touching
-        // the pointer. State what the requirement is instead of relying on that.
+        // Require host arrays explicitly; empty trailing copies are not validated by the driver.
         if (row_offsets == nullptr) {
             throw ::std::invalid_argument(
                 "CSRGraph::upload: row_offsets is null; construct with dimensions or fill the "
@@ -146,12 +129,8 @@ namespace cuda::graph {
     }
 
     void CSRGraph::free_device() {
-        // Using unchecked cudaFree: free_device() is called from clear() which
-        // is called from the destructor. Throwing here would be undefined
-        // behavior in a noexcept destruction context. cudaFree on invalid
-        // pointers returns a non-fatal error, so silent failure is acceptable
-        // during cleanup. Users needing error handling should check
-        // cudaGetLastError() after calling free_device() directly.
+        // Unchecked cudaFree: this runs from the destructor path, where throwing is
+        // undefined behaviour. Callers needing errors can check cudaGetLastError().
         if (d_row_offsets) {
             cudaFree(d_row_offsets);
             d_row_offsets = nullptr;
@@ -177,18 +156,13 @@ namespace cuda::graph {
 
         free_device();
 
-        // The counts describe the buffers, which no longer exist. Leaving them set
-        // made memory_usage() report memory the object had already released (measured:
-        // 64 bytes for a 3-vertex graph after clear()) and let any traversal compute
-        // bounds from vertices it cannot read.
+        // Counts describe the buffers; reset them after releasing.
         num_vertices = 0;
         num_edges = 0;
     }
 
     size_t CSRGraph::memory_usage() const {
-        // Report what is actually held. A default-constructed or cleared graph has no
-        // buffers, but the (num_vertices + 1) term still produced sizeof(int) and the
-        // function claimed 2 * sizeof(int) bytes — memory that does not exist.
+        // Report only buffers actually held.
         if (row_offsets == nullptr) {
             return 0;
         }
@@ -197,9 +171,7 @@ namespace cuda::graph {
     }
 
     std::unique_ptr<CSRGraph> create_csr_from_edges(const int* src_vertices, const int* dst_vertices, const float* weights, int num_vertices, int num_edges) {
-        // counts[src_vertices[i]]++ indexes a host array with caller-supplied data and no bound, so
-        // a vertex id outside [0, num_vertices) corrupts the heap rather than being reported. The
-        // adjacency overload below validates its inputs; this one validated nothing.
+        // Validate arguments before indexing counts[] with caller-supplied vertex ids.
         if (num_vertices <= 0) {
             throw ::std::invalid_argument("create_csr_from_edges: num_vertices must be positive, got " + ::std::to_string(num_vertices));
         }
@@ -212,10 +184,7 @@ namespace cuda::graph {
 
         auto graph = std::make_unique<CSRGraph>(num_vertices, num_edges);
 
-        // Both scratch arrays are held by a unique_ptr: the second new[] can throw bad_alloc, and the
-        // explicit delete[] calls below only cover the two range-check throws. A bad_alloc unwound
-        // straight past them, so counts was left with no owner. Measured before the change: failing
-        // the current_offset allocation leaves one host allocation live.
+        // Own the scratch arrays so a bad_alloc or range-check throw releases them.
         std::unique_ptr<int[]> counts(new int[num_vertices]());
         for (int i = 0; i < num_edges; ++i) {
             const int src = src_vertices[i];
@@ -235,9 +204,7 @@ namespace cuda::graph {
         for (int i = 0; i < num_edges; ++i) {
             int src = src_vertices[i];
             const int dst = dst_vertices[i];
-            // A destination outside the vertex range produces a graph whose column indices are
-            // invalid. validate_csr reports that afterwards, but storing it silently leaves the
-            // constructor's own output malformed and makes the caller responsible for noticing.
+            // Reject out-of-range destinations instead of returning malformed columns.
             if (dst < 0 || dst >= num_vertices) {
                 throw ::std::out_of_range("create_csr_from_edges: dst_vertices[" + ::std::to_string(i) + "] = " + ::std::to_string(dst) + " is outside [0, "
                                           + ::std::to_string(num_vertices) + ")");
@@ -276,10 +243,7 @@ namespace cuda::graph {
             int offset = graph->row_offsets[v];
             for (size_t i = 0; i < adjacency[v].size(); ++i) {
                 const int neighbour = adjacency[v][i];
-                // A neighbour index outside [0, num_vertices) produces a graph whose column
-                // indices are invalid. validate_csr would report that afterwards; storing it here
-                // means the constructor hands back a malformed result. create_csr_from_edges
-                // validates the same thing for its edge list, so this matches it.
+                // Reject invalid column indices instead of returning a malformed graph.
                 if (neighbour < 0 || neighbour >= num_vertices) {
                     throw ::std::out_of_range("create_csr_from_adjacency: adjacency[" + ::std::to_string(v) + "][" + ::std::to_string(i) + "] = " + ::std::to_string(neighbour)
                                               + " is outside [0, " + ::std::to_string(num_vertices) + ")");
@@ -310,9 +274,7 @@ namespace cuda::graph {
     }
 
     void csr_mv(const CSRGraph& graph, const float* x, float* y, cudaStream_t stream) {
-        // A zero-vertex graph yields a 0-block grid, which CUDA rejects with "invalid
-        // configuration argument". y = A*x over no rows is an empty result, so declining to launch
-        // is the correct answer rather than an error.
+        // Zero-vertex graph has an empty result; skip the zero-block launch.
         if (graph.num_vertices <= 0) {
             return;
         }
@@ -330,10 +292,8 @@ namespace cuda::graph {
             return;
         }
 
-        // y = A^T x: edge tid (u -> v) contributes x[u] (the edge's source, the
-        // row u whose range contains tid — not tid itself; only vertices with a
-        // single edge would coincide). Recover u by binary search over the prefix
-        // row_offsets array.
+        // y = A^T x: edge tid (u -> v) contributes x[u]; recover the source row u by
+        // binary search over row_offsets.
         int lo = 0;
         int hi = num_vertices;  // row_offsets[hi] == num_edges
         while (lo + 1 < hi) {
@@ -353,8 +313,7 @@ namespace cuda::graph {
         CUDA_CHECK(cudaMemsetAsync(y, 0, graph.num_vertices * sizeof(float), stream));
 
         int block_size = 256;
-        // Same zero-grid problem as csr_mv, but keyed on edges: no edges means the transpose
-        // product is y = 0, which the memset above has already written.
+        // No edges means y = 0, already written by the memset above.
         if (graph.num_edges <= 0) {
             return;
         }
@@ -384,9 +343,7 @@ namespace cuda::graph {
     }
 
     void compute_degrees(const CSRGraph& graph, int* out_degrees, int* in_degrees, cudaStream_t stream) {
-        // Guarded here as well as in pagerank_iteration: a zero-vertex graph yields a 0-block grid
-        // that the driver rejects. This function is public, so it should not depend on every caller
-        // remembering that. My first fix put the guard only in the caller and the call still failed.
+        // Zero-vertex graph would produce a rejected zero-block grid.
         if (graph.num_vertices <= 0) {
             return;
         }
@@ -410,9 +367,7 @@ namespace cuda::graph {
             return false;
         }
 
-        // The host arrays are raw pointers and the default constructor leaves them null, so a
-        // caller validating a graph it never filled in would dereference nullptr right here.
-        // Reporting an invalid graph is what this function is for; crashing is not.
+        // Null host arrays mean an invalid graph; report false rather than dereferencing.
         if (graph.row_offsets == nullptr) {
             return false;
         }

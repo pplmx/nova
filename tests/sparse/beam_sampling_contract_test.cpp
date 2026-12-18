@@ -1,38 +1,6 @@
 /**
  * @file beam_sampling_contract_test.cpp
  * @brief Contracts for the beam-search sampling path and configuration bounds
- *
- * src/cuda/inference/beam_search.cpp's sample_token() read
- *
- *     if (top_p < 1.0f)          -> TopPSampler(top_p)
- *     else if (top_k > 1)        -> top-k, then r = (seed % 1000) / 1000
- *     else                       -> TopPSampler(0.9f)     <- hardcoded
- *
- * and four defects came out of it, all measured before the fix:
- *
- * - The default config is top_k = 1, top_p = 1.0, which every caller reads as greedy.
- *   The final branch ignored both and sampled with top_p = 0.9: of 100 emitted tokens
- *   with an unmistakable argmax, 56 were not the argmax.
- *
- * - search() builds the seed as step * 1000 + beam, and the top-k branch drew
- *   r = (seed % 1000) / 1000 -- exactly beam / 1000. Every beam in a step therefore drew
- *   a number below the first atom's probability whenever that atom exceeded beam/1000.
- *   With four equally likely tokens and four beams, all 100 draws landed on one token and
- *   all four beams emitted an identical sequence.
- *
- * - The branch never consulted top_p once top_k > 1, so a (top_k, top_p) pair behaved as
- *   top_k alone.
- *
- * - enable_length_norm = false returned from compute_length_normalized_scores() without
- *   writing `score`, which is what prune_beams() and the final sort rank on. Every
- *   hypothesis stayed at its initial 0.0f. Measured on four beams with true log_probs
- *   -14.62, -13.62, -14.42, -15.22: the returned order was 14.62, 13.62, 14.42, 15.22,
- *   i.e. not monotone.
- *
- * Also covered: the constructor accepted a BeamSearchConfig that could not work (max_beams
- * = -4 surfaced as "vector::reserve", max_beams = 0 returned an empty result as a success),
- * the samplers accepted out-of-range parameters, and search() dereferenced a null
- * BlockManager on the default enable_reuse = true.
  */
 
 #include <cuda/inference/beam_search.h>
@@ -92,9 +60,7 @@ namespace cuda::inference::test {
 
     }  // namespace
 
-    // Regression: the default top_k = 1 / top_p = 1.0 config sampled with a hardcoded
-    // top_p = 0.9, so a "greedy" search was not greedy. Measured before the fix: 56 of 100
-    // emitted tokens were not the argmax.
+    // The default config (top_k = 1, top_p = 1.0) must be greedy.
     TEST(BeamSamplingContractTest, TopKOfOneIsGreedy) {
         const BeamSearchConfig config = base_config(25);
         ASSERT_EQ(config.top_k, 1) << "this case is about the default top_k";
@@ -118,15 +84,14 @@ namespace cuda::inference::test {
         EXPECT_EQ(non_argmax, 0) << non_argmax << " of " << total << " emitted tokens were not the argmax";
     }
 
-    // Regression: the top-k branch drew (seed % 1000) / 1000, which for search()'s own
-    // seed construction is beam/1000. All four beams saw the same draw.
+    // Beams in a step must not all draw the same pseudo-random value.
     TEST(BeamSamplingContractTest, TopKSpreadsItsDrawAcrossBeams) {
         BeamSearchConfig config = base_config(25);
         config.top_k = 4;
         config.top_p = 1.0f;
 
-        // Four equally likely candidates, then a token with no chance. A correct uniform
-        // draw over the top-4 set reaches all four; the old code reached one.
+        // Four equally likely candidates, then a token with no chance. A uniform draw over
+        // the top-4 set must reach all four.
         const std::vector<BeamHypothesis> result = search_with_logits(config, {1.0f, 1.0f, 1.0f, 1.0f, -20.0f});
 
         int per_token[4] = {0, 0, 0, 0};
@@ -158,14 +123,6 @@ namespace cuda::inference::test {
     }
 
     // The two knobs must compose: top_p narrows the top-k set rather than being ignored.
-    //
-    // NOTE ON DETECTION: this case passes against the unfixed implementation as well, so it is
-    // a guard rather than a regression test. The old top-k branch never read top_p, but its
-    // draw was (seed % 1000) / 1000 = beam / 1000, i.e. <= 0.003, which is below the leading
-    // candidate's probability in any peaked distribution -- so it returned that candidate and
-    // the result looked like correct top_p truncation by accident. What this case pins is the
-    // behaviour after the draw was fixed: with a real draw, a top_p below the leading token's
-    // mass must still exclude the tail.
     TEST(BeamSamplingContractTest, TopPNarrowsTheTopKSet) {
         // Tokens 0 and 1 carry almost all the mass; 2 and 3 are far behind. With top_k = 4
         // and top_p = 0.5 only the leading token survives, so nothing else may be emitted.
@@ -182,8 +139,7 @@ namespace cuda::inference::test {
         }
     }
 
-    // Regression: with length normalisation off, `score` was never written, so the final
-    // sort ranked four different hypotheses on the constant 0.0f.
+    // With length normalisation disabled, scores must still be written for ranking.
     TEST(BeamSamplingContractTest, RankingIsByLogProbabilityWhenNormalisationIsOff) {
         BeamSearchConfig config = base_config(11);
         config.enable_length_norm = false;
@@ -221,15 +177,13 @@ namespace cuda::inference::test {
         }
     }
 
-    // Regression: a null BlockManager with the default enable_reuse = true dereferenced
-    // nullptr inside search(). ASan reported a SEGV on address 0x160 in
-    // BlockManager::get_kv_cache() called from beam_search.cpp.
+    // A null BlockManager with default enable_reuse = true must be a no-op.
     TEST(BeamSamplingContractTest, NullBlockManagerIsUsableWithReuseEnabled) {
         BeamSearchConfig config = base_config(4, 2);
         config.enable_reuse = true;
         ASSERT_EQ(config.enable_reuse, BeamSearchConfig {}.enable_reuse) << "the default is what crashed";
 
-        // Constructing and running on nullptr used to segfault; both must be no-ops.
+        // Constructing and running on nullptr must be no-ops.
         BeamSearchManager manager(nullptr, config);
         cuda::memory::Buffer<float> embeddings(16);
         cuda::stream::Stream stream;
@@ -314,8 +268,8 @@ namespace cuda::inference::test {
         EXPECT_EQ(manager.get_config().max_beams, valid.max_beams) << "a rejected config must not be stored";
     }
 
-    // Regression: TopKSampler(0) returned an empty list from a successful sample(), and
-    // TopKSampler(-1) surfaced as "cannot create std::vector larger than max_size()".
+    // TopKSampler must reject non-positive k instead of returning empty or throwing an
+    // unrelated error.
     TEST(BeamSamplingContractTest, TopKRequiresAPositiveK) {
         const auto rejection = [](int k) {
             return message_from([k] {
@@ -336,8 +290,7 @@ namespace cuda::inference::test {
         EXPECT_TRUE(rejection(1).empty());
     }
 
-    // Regression: every out-of-range p sampled from the whole vocabulary (or never reached
-    // its cutoff) and returned a token as if it had worked.
+    // Top-P samplers must reject out-of-range p.
     TEST(BeamSamplingContractTest, TopPRequiresAProbability) {
         const auto rejection = [](float p) {
             return message_from([p] {
@@ -357,9 +310,7 @@ namespace cuda::inference::test {
         EXPECT_TRUE(rejection(0.5f).empty());
     }
 
-    // Regression: vocab_size reached the logits Buffer, so 0 surfaced as a CUDA "invalid
-    // argument" and a negative size as "out of memory". A prompt_length that leaves no room
-    // to generate returned max_beams empty hypotheses as if the search had succeeded.
+    // search() must reject invalid vocab_size and prompts that leave no room to generate.
     TEST(BeamSamplingContractTest, SearchRejectsArgumentsItCannotHonour) {
         BeamSearchConfig config = base_config(4, 2);
         BeamSearchManager manager(nullptr, config);

@@ -1,27 +1,6 @@
 /**
  * @file robustness_profile_test.cpp
  * @brief Contracts for the end-to-end robustness profile and its safety report
- *
- * src/cuda/testing/integration.cpp runs a small device-robustness profile and a
- * per-algorithm memory-safety report. Two defects were found.
- *
- * - The three device probes returned the creation status and dropped the handle:
- *
- *       void* ptr = nullptr;
- *       return cudaMalloc(&ptr, 1024 * 1024) == cudaSuccess;
- *
- *   Every run therefore leaked 1 MiB, a stream and an event — measured at 8388608
- *   bytes of device memory lost over five runs. A robustness suite that leaks is
- *   testing the wrong thing, and callers running it in a loop would eventually
- *   exhaust the device. Each probe now releases what it acquires; the same
- *   measurement reports 0 bytes.
- *
- * - validate_all_algorithm_memory_safety() reported all_safe = true with
- *   algorithms_validated = 6 while every one of its six lambdas was `return true;`.
- *   It inspected nothing and yet claimed memory-safety validation for six
- *   algorithms. The probes now exercise the allocation path each algorithm depends
- *   on and release what they take, so the verdict is backed by work. The two
- *   removed sorting backends were retired afterwards, leaving four probes.
  */
 
 #include <cuda/testing/integration.h>
@@ -58,20 +37,9 @@ namespace cuda::testing::test {
 
     }  // namespace
 
-    // Regression: five runs leaked 8388608 bytes.
-    //
-    // NOTE ON RELIABILITY: this case reads DEVICE-WIDE free-memory snapshots
-    // (cudaMemGetInfo aggregates every process), so any other process allocating
-    // between the two reads is indistinguishable from a leak. It therefore cannot run
-    // concurrently with other GPU tests. It lives in its own suite name so CMake can
-    // exclude it from the parallel discovery set and register it separately with
-    // RUN_SERIAL, which is where it means something.
-    // A batch-to-batch comparison was tried to work around that and is NOT usable: a
-    // steady per-run leak drops both batches equally, so the difference is near zero
-    // and the test stops detecting the very defect it exists for. The measurement is
-    // kept, with the constraint stated: run this suite serially, or with no competing
-    // GPU work, for the leak check to mean anything. It does catch the pre-fix code
-    // there, reporting 6291456 bytes lost across five runs against a 262144 tolerance.
+    // Device-wide free-memory snapshots require serial execution: any other process
+    // allocating between reads is indistinguishable from a leak. Measure a batch of
+    // runs to detect a steady per-run leak.
     TEST(RobustnessProfileSerialTest, RepeatedRunsDoNotLeakDeviceMemory) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -131,12 +99,8 @@ namespace cuda::testing::test {
         }
     }
 
-    // LIMITATION, stated rather than hidden: this case passes against both the empty
-    // `return true;` lambdas and the real probes, because it can only observe the
-    // report's shape. No public signal distinguishes "inspected nothing" from
-    // "inspected and found no issue" — which is precisely how the empty version went
-    // unnoticed. What the probes genuinely do is covered by the leak cases below and by
-    // exercising the allocation paths they share with the algorithms.
+    // This only observes report shape; the probes' real work is covered by the leak
+    // cases below.
     TEST(RobustnessProfileTest, SafetyReportReportsItsShape) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

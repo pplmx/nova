@@ -6,16 +6,9 @@ namespace cuda::memory {
     class FragmentationTest : public ::testing::Test {
     protected:
         void SetUp() override {
-            // Unit-test-sized geometry, not the production shape: 32 heads x head_dim 128 x 32
-            // layers over 256 blocks backs 256 * 16 * 32 * 128 * 32 * 2 * 4B = 4.3 GiB, which the
-            // allocator takes up front. On a host where another process holds most of each card
-            // that throws "CUDA error: out of memory" from buffer-inl.h in SetUp() and every case
-            // here fails before reaching its subject.
-            //
-            // Fragmentation is a property of the free list, not of the per-block geometry, so
-            // shrinking heads/head_dim/layers changes nothing these cases measure. Same reduction
-            // as streaming_cache_test.cpp, block_manager_edge_test.cpp and
-            // speculative_decoding_test.cpp.
+            // 32 heads x 128 head_dim x 32 layers over 256 blocks takes ~4.3 GiB up front and
+            // can OOM on saturated hosts; fragmentation depends on the free list, not head
+            // geometry, so shrink heads/head_dim/layers.
             KVCacheAllocatorConfig config {
                 .num_heads = 4,
                 .head_dim = 64,
@@ -32,31 +25,21 @@ namespace cuda::memory {
     TEST_F(FragmentationTest, AnalyzeFragmentation) {
         auto report = allocator->analyze_fragmentation();
 
-        // Both assertions used to be `>= 0` on a freshly built allocator: num_free_blocks is an int
-        // and ratio a float, so the pair held for every value the implementation could return --
-        // including the all-zero report produced by a ratio branch that never runs or fields that
-        // are never filled. That is the same shape as the defect that makes needs_compaction()
-        // permanently false, so the case was blind to the failure it most needed to catch.
-        //
-        // The fixture builds 256 blocks and allocates none, so the answers are exact.
+        // The fixture has 256 free blocks and no allocations; check exact values, not
+        // tautological >= 0 bounds.
         EXPECT_EQ(report.num_free_blocks, 256) << "every block is free in a fresh allocator";
         EXPECT_FLOAT_EQ(report.ratio, 100.0f) << "all 256 blocks free is 100% fragmentation by this report's definition";
         // The report measures free space in block_size_tokens units, not bytes (see
         // analyze_fragmentation: total_free is config_.block_size_tokens per free block).
         EXPECT_FLOAT_EQ(report.avg_free_block_size, 16.0f) << "one free run of uniform blocks, measured in tokens";
-        // The largest free BLOCK is one block; the largest free RUN is the whole pool, and this
-        // field reports the run. It said 16.0 here before, which was the size of a single block --
-        // the same constant it returned in every arrangement, so this assertion was holding the
-        // defect in place. See LargestFreeBlockIsTheLongestRunNotOneBlock.
+        // largest_free_block reports the longest contiguous run (here the whole pool), not the
+        // size of one block. See LargestFreeBlockIsTheLongestRunNotOneBlock.
         EXPECT_FLOAT_EQ(report.largest_free_block_size, 256.0f * 16.0f) << "every block is free, so the longest run is all 256 of them";
     }
 
     TEST_F(FragmentationTest, NeedsCompactionThreshold) {
-        // analyze_fragmentation().ratio is the FREE percentage (pinned by
-        // FragmentationReportEmptyPool/FullPool), and needs_compaction(t) triggers
-        // when free% > t (pinned by NeedsCompactionBelowThreshold/AboveThreshold and
-        // NeedsCompactionEdgeCases). A fresh allocator is 100% free, so it reports
-        // "needs compaction" for any threshold below 100.
+        // ratio is free percentage; needs_compaction(t) triggers when free% > t, so a fresh
+        // allocator (100% free) needs compaction for any threshold below 100.
         EXPECT_TRUE(allocator->needs_compaction(30.0f));
 
         EXPECT_TRUE(allocator->needs_compaction(0.0f));
@@ -96,18 +79,8 @@ namespace cuda::memory {
         EXPECT_LE(report_after.num_free_blocks, report_before.num_free_blocks);
     }
 
-    // largest_free_block_size answered "how big is one block", not "how big is the largest run".
-    //
-    // The loop took max() of config_.block_size_tokens on every iteration, so the field was
-    // constant: measured 16.0 tokens for a pool with one contiguous run of 64 free blocks, for a
-    // pool with 32 contiguous free blocks in the middle, and for a pool with 32 isolated
-    // single-block holes. The value exists to tell those three apart -- a caller sizing a request
-    // reads it to learn the largest extent it can satisfy in one allocation, and a constant says
-    // every request fits.
-    //
-    // Each state below is set up in its own allocator. Sharing one allocator would let freed
-    // blocks from an earlier state sit next to the blocks the next state frees, so a case meant to
-    // produce isolated holes could end up with a long run instead.
+    // largest_free_block_size must report the largest contiguous free run, not one block.
+    // Each state uses its own allocator so freed blocks from earlier states cannot merge.
     TEST_F(FragmentationTest, LargestFreeBlockIsTheLongestRunNotOneBlock) {
         const int block_tokens = allocator->get_block_size_tokens();
         const KVCacheAllocatorConfig config {
@@ -137,8 +110,8 @@ namespace cuda::memory {
             EXPECT_FLOAT_EQ(report.largest_free_block_size, static_cast<float>(32 * block_tokens)) << "32 free blocks in a row are one run of 32";
         }
 
-        // Fill everything, then free every other block: no two free blocks touch, so the longest
-        // run is one block even though 128 are free -- twice as many as the contiguous case.
+        // Free every other block: no two free blocks touch, so the longest run is one block even
+        // though 128 are free.
         {
             auto pooled = std::make_unique<KVCacheAllocator>(config);
             for (int i = 0; i < 256; ++i) {

@@ -1,28 +1,5 @@
 // Observation point for PROP-STREAMING-CACHE-NO-TSAN-RACE.
-//
-// fae24cae27 fixed StreamingCacheManager::evict_importance_weighted(): it collected the
-// sequence ids under prefetch_mutex_, released the lock, and then read
-// importance_weights_ inside the std::sort comparator -- an unordered_map lookup racing
-// update_importance(), which writes the same map under that mutex. The ordinary build shows
-// nothing: the map stays structurally intact (the keys already exist, so operator[] never
-// inserts), the read only sees a stale or torn float, and the eviction it drives still looks
-// plausible. property_fixes is not instrumented for it either. The observation point is this
-// ThreadSanitizer executable, which compiles src/cuda/memory/streaming_cache_manager.cpp into
-// itself: linking the ordinary library would leave the racing accesses uninstrumented and
-// report nothing. The property execs this probe and requires a clean exit.
-//
-// The allocator is a real KVCacheAllocator, not a stub, because the eviction path asks it for
-// the sequences that actually hold blocks (the fix commit also changed the candidate set) and
-// then frees them. It is the smallest one the constructor accepts: a 1-layer/1-head/1-dim,
-// 32-token, 4-block pool (1 KiB of device memory). Four sequences each hold exactly one block,
-// so every eviction round has something to rank and free without the allocator's own LRU
-// fallback muddying the path under test.
-//
-// The updater rewrites all four weights in a tight loop while the evictor frees and reallocates
-// the four sequences and calls evict_importance_weighted(1). On the pre-fix code the comparator
-// dereferences importance_weights_ outside the lock while the updater writes it under the lock,
-// so ThreadSanitizer reports the data race and the process exits 66; with the snapshot taken
-// under the lock the run is clean and exits 0.
+// Updater rewrites importance weights while evictor ranks candidates; TSan checks the lock.
 #include <cuda/memory/kv_cache_allocator.h>
 #include <cuda/memory/streaming_cache_manager.h>
 
@@ -75,9 +52,7 @@ int main() {
     std::thread evictor([&allocator, &manager, &start, &stop, block_tokens = allocator_config.block_size_tokens] {
         while (!start.load(std::memory_order_acquire)) {}
         while (!stop.load(std::memory_order_acquire)) {
-            // Drop and re-create one block per sequence so each round ranks four live
-            // candidates: the pre-fix comparator reads all four weights, then the loop frees
-            // the lowest-ranking sequence and the next round rebuilds the state.
+            // Drop and re-create one block per sequence so each round ranks four live candidates.
             for (int64_t sequence = 0; sequence < kSequences; ++sequence) {
                 allocator.free(sequence);
             }

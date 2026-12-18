@@ -19,8 +19,7 @@ namespace cuda::observability {
                 found = true;
                 stat.invocations++;
                 stat.total_time_us += elapsed_us;
-                // A launcher-created entry starts at 0 (see record_launch). The first
-                // timed invocation must seed the minimum rather than be clamped by it.
+                // A launcher-created entry starts at 0; the first timing seeds min/max.
                 if (stat.invocations == 1) {
                     stat.min_time_us = elapsed_us;
                     stat.max_time_us = elapsed_us;
@@ -66,10 +65,7 @@ namespace cuda::observability {
             stat.invocations = 0;
             stat.blocks_launched = blocks;
             stat.threads_per_block = threads_per_block;
-            // min_time_us defaults to DBL_MAX so the first recorded timing replaces
-            // it. An entry created here has never been timed, so reporting DBL_MAX
-            // leaked that sentinel to callers while max_time_us and avg_time_us in the
-            // same struct reported 0. Nothing has been measured, so nothing is minimal.
+            // Never timed, so report 0 rather than the DBL_MAX sentinel.
             stat.min_time_us = 0.0;
             stats_.push_back(stat);
         }
@@ -81,10 +77,7 @@ namespace cuda::observability {
                 return stat;
             }
         }
-        // Same sentinel, same reasoning as record_launch() above: the default struct carries
-        // min_time_us = DBL_MAX so the first timing replaces it, and returning that default verbatim
-        // handed the caller a record with a minimum of 1.797e308 beside max_time_us == 0 and
-        // invocations == 0. Nothing was measured for this name, so nothing is minimal.
+        // Unknown kernel: report 0 rather than the DBL_MAX sentinel.
         KernelStats unknown;
         unknown.min_time_us = 0.0;
         return unknown;
@@ -95,9 +88,7 @@ namespace cuda::observability {
           collector_(collector),
           blocks_(blocks),
           threads_per_block_(threads_per_block) {
-        // The destructor does not run when a constructor throws, so an event taken before the
-        // failure has no owner: failing the second create left the first alive (measured, one
-        // event). The members start null, so releasing only what was actually created is safe.
+        // The destructor does not run if construction throws; release created events here.
         try {
             CUDA_CHECK(cudaEventCreate(&start_));
             CUDA_CHECK(cudaEventCreate(&end_));
@@ -121,8 +112,7 @@ namespace cuda::observability {
         // failures are non-critical during teardown.
         cudaEventRecord(end_, collector_.stream());
         cudaStreamSynchronize(collector_.stream());
-        // record_kernel() is the exception: it throws from its own CUDA_CHECK on
-        // cudaEventElapsedTime, so the clean-up above being throw-free was not enough on its own.
+        // record_kernel() may throw on a CUDA error; do not let it escape the destructor.
         try {
             collector_.record_kernel(name_, start_, end_, blocks_, threads_per_block_);
         } catch (...) {
@@ -145,13 +135,7 @@ namespace cuda::observability {
             CUDA_CHECK(cudaSetDevice(device));
         }
 
-        // The device every query below describes: the one asked for, or the caller's current one
-        // when `device` is negative. That negative form is supported on purpose -- the switch above
-        // is conditional on `device >= 0` -- but the property lookup below used the raw parameter,
-        // so with device == -1 cudaGetDeviceProperties failed, the whole theoretical-occupancy
-        // branch was skipped, and the result mixed a measured active_blocks_per_sm with a
-        // theoretical_occupancy of exactly 0. Measured with a real kernel: active = 8,
-        // theoretical = 0.0000, which is not a value a running kernel can have.
+        // A negative device means the caller's current device, matching the conditional switch.
         const int query_device = (device >= 0) ? device : old_device;
 
         int active_blocks_per_sm = 0;

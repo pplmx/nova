@@ -19,8 +19,7 @@ namespace cuda::neural::fusion {
         explicit FusedMatmulBiasAct(const MatmulBiasActConfig& config);
         ~FusedMatmulBiasAct();
 
-        // Copy and move are deleted: the destructor destroys the cuBLAS handles it owns, so a copy
-        // would hold the same handles and destroy them twice.
+        // Non-copyable/non-movable: the destructor destroys the cuBLAS handle it owns.
         FusedMatmulBiasAct(const FusedMatmulBiasAct&) = delete;
         FusedMatmulBiasAct& operator=(const FusedMatmulBiasAct&) = delete;
         FusedMatmulBiasAct(FusedMatmulBiasAct&&) = delete;
@@ -35,11 +34,9 @@ namespace cuda::neural::fusion {
         void forward_impl(const float* A, const float* B, const float* bias, float* C, int m, int n, int k, cudaStream_t stream);
 
         MatmulBiasActConfig config_;
-        // Private cuBLAS handle used when the caller did not inject one via
-        // config_.handle. Never fall back to cuda::neural's global handle: setting
-        // a stream on that shared handle permanently rebinds it, and once the
-        // caller's stream is destroyed the global handle dangles and every later
-        // cublasSgemm via cuda::neural::matmul fails with EXECUTION_FAILED.
+        // Private cuBLAS handle used when config_.handle is null. Never use the
+        // global handle: binding a caller's stream to it outlives that stream and
+        // breaks later cuda::neural::matmul calls.
         cublasHandle_t owned_handle_ = nullptr;
     };
 

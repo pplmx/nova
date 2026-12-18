@@ -5,12 +5,8 @@
 
 using namespace cuda::neural;
 
-// These are CPU-only contracts (buffer-size formulas, profiler structs,
-// strategy enum values) — deliberately NO cudaDeviceReset() in SetUp: a reset
-// here destroys the CUDA context the shared NcclContext singleton's
-// communicators live on (undetectable to the context, per the v2.19
-// shared-reset convention), so an earlier suite's initialized communicators
-// go stale and a later multi-GPU suite hangs on them.
+// CPU-only contracts; do not cudaDeviceReset(): it invalidates the shared
+// NcclContext's communicators and later multi-GPU suites hang.
 class TensorParallelTest : public ::testing::Test {};
 
 TEST_F(TensorParallelTest, RequiredBufferSizeFormula) {
@@ -54,16 +50,8 @@ TEST_F(TensorParallelTest, EstimateMemoryPerGPU) {
     EXPECT_EQ(mem_4gpu, mem_1gpu / 4);
 }
 
-// estimate_memory_per_gpu() is a constexpr inline in a public header, and its divisions were
-// unguarded. estimate_memory_per_gpu(4096, 0) died with SIGFPE (measured, the process exited 136
-// from a floating-point exception) rather than returning. The one internal caller loops from
-// `tp >= 1`, so the crash was reachable only from outside the library -- which is exactly the
-// caller a public header cannot make assumptions about.
-//
-// A negative hidden_dim did not crash but returned 44: the cast to size_t wrapped and the product
-// of two wrapped values landed on a small number. 44 bytes is not an estimate of anything.
-//
-// Both now return 0, the answer max_tp_for_budget() already uses for "does not fit".
+// estimate_memory_per_gpu() must return 0 for non-positive or overflowing inputs instead
+// of dividing by zero (SIGFPE) or wrapping to a small estimate.
 TEST_F(TensorParallelTest, ADegreeOrDimensionThatIsNotPositiveReturnsZeroInsteadOfCrashing) {
     // These would abort the process before the guard existed, so reaching the assertions at all
     // is part of what the case checks.

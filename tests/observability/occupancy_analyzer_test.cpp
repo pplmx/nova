@@ -80,10 +80,7 @@ namespace cuda::observability::test {
     TEST_F(OccupancyAnalyzerTest, MinBlocksForFullOccupancy) {
         auto analysis = analyzer_->analyze(nullptr, 256, 0);
 
-        // analyze() answers a null kernel_func with an all-zero result — it cannot ask the driver
-        // about a kernel it was not given. My first attempt at this case asserted a high occupancy
-        // and failed for that reason; the zero result is the contract, and the conditional guard
-        // that used to be here meant the contract was never stated in either direction.
+        // analyze() on a null kernel_func must return an all-zero result.
         EXPECT_DOUBLE_EQ(analysis.theoretical_occupancy, 0.0) << "a null kernel has no occupancy to report";
         EXPECT_EQ(analysis.min_blocks_for_full_occupancy, 0);
         EXPECT_EQ(analysis.active_blocks_per_sm, 0);
@@ -95,13 +92,7 @@ namespace cuda::observability::test {
     TEST_F(OccupancyAnalyzerTest, RecommendedGridSizeCalculation) {
         auto rec = analyzer_->recommend(nullptr, 0);
 
-        // Same null-kernel contract as analyze(). The comment above this line used to say the
-        // assertion "used to be `>= 0` on a size, true by construction and checking nothing" --
-        // and the assertion right below it still was exactly that. recommended_grid_size is a
-        // size_t, so `>= 0` holds for every value, including a grid computed from a null kernel.
-        //
-        // recommend() with no kernel returns early with a fixed record, so the contract is an
-        // exact zero rather than a bound.
+        // recommend() with a null kernel returns an exact zero grid size.
         EXPECT_DOUBLE_EQ(rec.expected_occupancy, 0.0) << "a null kernel has no occupancy to recommend against";
         EXPECT_EQ(rec.recommended_grid_size, 0u) << "a null kernel cannot be given a grid to launch";
         EXPECT_EQ(rec.recommended_block_size, 256u) << "the documented default block size for the empty recommendation";

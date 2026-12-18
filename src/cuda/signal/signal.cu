@@ -47,9 +47,7 @@ namespace cuda::signal {
                 return;
             }
 
-            // num_coeffs == 0 makes `num_coeffs - 1` wrap to SIZE_MAX, so the bounds test
-            // below always took the start=0 branch and the loop then read coeffs[] past
-            // its end. An empty filter has no taps, so every output is zero.
+            // Empty filter has no taps; avoid num_coeffs - 1 underflow.
             if (num_coeffs == 0) {
                 output[idx] = 0.0f;
                 return;
@@ -89,8 +87,7 @@ namespace cuda::signal {
 
         void check_cufft(cufftResult status, const char* file, int line) {
             if (status != CUFFT_SUCCESS) {
-                // fft_types.h already maps every cufftResult to its enumerator name;
-                // reporting the bare integer here made a failure an opaque number.
+                // Report the enumerator name alongside the numeric code.
                 throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + " - cuFFT error: " + ::cuda::fft::result_name(status) + " ("
                                          + std::to_string(static_cast<int>(status)) + ")");
             }
@@ -101,9 +98,7 @@ namespace cuda::signal {
     }  // namespace
 
     ConvolutionResult fft_convolution(const float* signal, size_t signal_len, const float* kernel, size_t kernel_len, BoundaryMode mode) {
-        // The linear convolution is signal_len + kernel_len - 1 long, which underflows
-        // to SIZE_MAX when both inputs are empty: the code then tried to allocate
-        // 16 EiB. An empty input has an empty convolution.
+        // Empty input yields an empty convolution (also avoids length underflow).
         if (signal_len == 0 || kernel_len == 0) {
             ConvolutionResult empty;
             empty.output = memory::Buffer<float>(0);
@@ -111,9 +106,7 @@ namespace cuda::signal {
             return empty;
         }
 
-        // `mode` is not implemented — the result is the same full linear
-        // convolution regardless. Rejecting it is better than silently ignoring it
-        // and returning a buffer the caller believes honours the boundary rule.
+        // Only ZeroPadding is implemented; reject other modes rather than ignore them.
         if (mode != BoundaryMode::ZeroPadding) {
             throw std::invalid_argument("fft_convolution: only BoundaryMode::ZeroPadding is implemented");
         }
@@ -125,10 +118,7 @@ namespace cuda::signal {
         result.output = memory::Buffer<float>(output_size);
         result.output_size = output_size;
 
-        // Both inputs are device pointers, consistent with the rest of this module
-        // (haar_wavelet_* and fir_filter also read device data). The previous
-        // version copied the kernel one element at a time with cudaMemcpyHostToDevice,
-        // so a device-resident kernel was read out of host memory.
+        // Both inputs are device pointers, as throughout this module.
         memory::Buffer<float> signal_padded(fft_size);
         memory::Buffer<float> kernel_padded(fft_size);
         CUDA_CHECK(cudaMemset(signal_padded.data(), 0, fft_size * sizeof(float)));
@@ -136,12 +126,7 @@ namespace cuda::signal {
         CUDA_CHECK(cudaMemcpy(signal_padded.data(), signal, signal_len * sizeof(float), cudaMemcpyDeviceToDevice));
         CUDA_CHECK(cudaMemcpy(kernel_padded.data(), kernel, kernel_len * sizeof(float), cudaMemcpyDeviceToDevice));
 
-        // Linear convolution via the FFT needs the full complex pipeline: transform
-        // both inputs, multiply the spectra POINTWISE, then invert. The previous
-        // version ran a single R2C plan and then called cufftExecC2R on that same
-        // plan with frequency data, and never multiplied anything — the kernel's
-        // transform simply overwrote the signal's. Executing it raised
-        // CUFFT_INVALID_VALUE.
+        // Linear convolution via FFT: transform both inputs, multiply pointwise, invert.
         const int bins = static_cast<int>(fft_size / 2 + 1);
         const int block = 256;
         const int grid = (bins + block - 1) / block;
@@ -187,23 +172,8 @@ namespace cuda::signal {
             return empty;
         }
 
-        // The in-place layout below only works when every level halves the region exactly.
-        // For any other length the transform is LOSSY in a way nothing reported: a level
-        // transforms floor(curr_n / 2) pairs, so an odd curr_n leaves its last sample
-        // untouched, and the detail coefficients are then written to [curr_n/2, curr_n),
-        // which overwrites that sample and whatever the next level still needs.
-        //
-        // Measured round-trip error (forward then inverse, same length):
-        //     n=8  9.5e-07        n=7  7.000e+00
-        //     n=4  2.4e-07        n=6  5.500e+00
-        //     n=2  1.2e-07        n=5  5.000e+00
-        //     n=1  0               n=12 1.050e+01
-        // For n=5 the coefficients come out as [5, -2, ...] where index 4 still holds the
-        // raw sample 5 and index 1 was overwritten by level 1's detail. Every power of two
-        // up to 1024 round-trips with error ~2e-10, so the algorithm is right for the sizes
-        // it was written for; rejecting the rest is honest where silently corrupting data is
-        // not. A caller with an arbitrary length should pad to the next power of two (and
-        // discard the padding after the inverse).
+        // The in-place layout needs exact halving at every level; other lengths are
+        // silently lossy, so reject them.
         if ((n & (n - 1)) != 0) {
             throw std::invalid_argument("haar_wavelet_forward: length " + std::to_string(n) + " is not a power of two. The in-place Haar layout needs exact halving at every level; "
                                                                                               "for other lengths the rounding drops samples and the detail coefficients overwrite them, so the transform is silently "
@@ -226,11 +196,7 @@ namespace cuda::signal {
         memory::Buffer<float> temp_approx(n);
         memory::Buffer<float> temp_detail(n);
 
-        // Standard in-place Haar layout: after level L the approximation of length
-        // curr_n/2 lives at [0, curr_n/2) and that level's detail coefficients at
-        // [curr_n/2, curr_n). The previous version copied only the approximation back
-        // and dropped temp_detail entirely, so the transform was lossy and the
-        // inverse had nothing to add back.
+        // Layout: approximation at [0, curr_n/2), detail at [curr_n/2, curr_n).
         for (size_t level = 0; level < levels; ++level) {
             const size_t curr_n = n >> level;
             if (curr_n < 2) {
@@ -254,10 +220,7 @@ namespace cuda::signal {
         if (original_size == 0) {
             return memory::Buffer<float>(0);
         }
-        // Same reason as haar_wavelet_forward: the layout assumes exact halving, so a length
-        // that is not a power of two cannot describe coefficients this module produced.
-        // Rejecting it here keeps the mirror of the forward check rather than reconstructing
-        // garbage from a buffer that could never have been valid.
+        // Same power-of-two requirement as haar_wavelet_forward().
         if ((original_size & (original_size - 1)) != 0) {
             throw std::invalid_argument("haar_wavelet_inverse: original_size " + std::to_string(original_size) + " is not a power of two; haar_wavelet_forward rejects such lengths, so no "
                                                                                                                       "coefficient buffer this module produced can have it.");
@@ -266,8 +229,7 @@ namespace cuda::signal {
             throw std::invalid_argument("haar_wavelet_inverse: level count " + std::to_string(coeffs.levels) + " exceeds the representable depth for original_size "
                                         + std::to_string(original_size));
         }
-        // The coefficient buffer has to hold the whole transform. Reading original_size
-        // elements out of a shorter buffer walked off the end.
+        // The coefficient buffer must hold the full transform.
         if (coeffs.coefficients.size() < original_size) {
             throw std::invalid_argument("haar_wavelet_inverse: the coefficient buffer holds " + std::to_string(coeffs.coefficients.size()) + " elements but original_size is "
                                         + std::to_string(original_size));
@@ -288,12 +250,8 @@ namespace cuda::signal {
         memory::Buffer<float> detail(original_size / 2);
         memory::Buffer<float> stage(original_size);
 
-        // Reconstruction must start at the DEEPEST decomposition and grow outwards:
-        // the smallest region (original_size >> (levels-1), down to 2) is rebuilt
-        // first, and each pass doubles the region it reconstructs. Iterating the
-        // other way round rebuilt the full-length region first, which overwrote the
-        // detail coefficients the shallower levels still needed, and the result bore
-        // no resemblance to the input.
+        // Reconstruct from the deepest level outward so shallow detail coefficients
+        // are not overwritten before they are used.
         for (size_t step = 0; step < coeffs.levels; ++step) {
             const size_t curr_n = original_size >> (coeffs.levels - 1 - step);
 
@@ -329,13 +287,7 @@ namespace cuda::signal {
         memory::Buffer<float> d_coeffs(num_coeffs);
         memory::Buffer<float> d_output(signal_len);
 
-        // Both inputs are DEVICE pointers, consistent with every other entry point in this
-        // module (fft_convolution and haar_wavelet_forward copy DeviceToDevice). These two
-        // copies were HostToDevice, which treats the arguments as host addresses: measured,
-        // a device-resident input happened to produce the right answer anyway because unified
-        // virtual addressing resolves the source pointer either way, so nothing failed -- but
-        // it is not the contract, and a host-resident argument would have reached the kernel
-        // as an address the device cannot read.
+        // Both inputs are device pointers, as in every other entry point here.
         CUDA_CHECK(cudaMemcpy(d_signal.data(), signal, signal_len * sizeof(float), cudaMemcpyDeviceToDevice));
         if (num_coeffs > 0) {
             CUDA_CHECK(cudaMemcpy(d_coeffs.data(), coefficients, num_coeffs * sizeof(float), cudaMemcpyDeviceToDevice));

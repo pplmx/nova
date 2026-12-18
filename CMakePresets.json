@@ -30,7 +30,7 @@
     {
       "name": "release",
       "displayName": "Release",
-      "description": "Optimized Release build with unity builds",
+      "description": "Optimized Release build",
       "binaryDir": "${sourceDir}/build-release",
       "inherits": ["base"],
       "cacheVariables": {

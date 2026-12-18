@@ -7,25 +7,13 @@ namespace cuda::inference::test {
 
     namespace {
 
-        /// A BlockManagerConfig sized for a unit test.
-        ///
-        /// The struct's defaults are production-shaped: kv_cache_config defaults to 32 heads,
-        /// head_dim 128, 32 layers and 4096 blocks, which backs 4096 * 16 * 32 * 128 * 32 * 2 * 4B
-        /// = 68.7 GiB of KV cache. A case that sets only max_model_len / num_gpu_blocks therefore
-        /// still allocates that much, per process.
-        ///
-        /// That is what the "cudaMalloc contention" in this suite actually was. Measured with
-        /// ctest -j16: device usage jumped from 427 MiB to 67037 MiB and five of twelve concurrent
-        /// runs of one such case failed with "out of memory" from buffer-inl.h:127, while every
-        /// individual case passed when run alone. 26 cases here set a few fields and inherited the
-        /// rest; they now start from this instead.
+        /// Config sized for unit tests: production defaults back 68.7 GiB KV cache and can
+        /// OOM under parallel runs; long-prompt cases still need the block counts.
         BlockManagerConfig small_block_manager_config() {
             BlockManagerConfig config;
             config.max_model_len = 8192;
             config.block_size = 16;
-            // The block counts are what the long-prompt cases ask for (they hold sequences of
-            // 1000+ tokens), so they are NOT the knob to shrink. What made this suite allocate
-            // 68.7 GiB was kv_cache_config's per-block geometry, below.
+            // Block counts are needed by long-prompt cases; shrink per-block geometry instead.
             config.num_cpu_blocks = 2048;
             config.num_gpu_blocks = 2048;
             config.enable_cuda_graph = false;
@@ -62,15 +50,8 @@ namespace cuda::inference::test {
         BlockManagerConfig config_;
     };
 
-    // The constructor divides by block_size to size each sequence's block budget:
-    //
-    //     max_blocks_per_sequence_ = (max_model_len + block_size - 1) / block_size;
-    //
-    // block_size is a plain config field and nothing validates it, so a zero is an integer division
-    // by zero inside the constructor -- SIGFPE, before an object exists to inspect. The neighbouring
-    // KVCacheAllocator rejects a bad block_size_tokens in its own constructor, so the layer already
-    // treats this kind of config as the caller's responsibility to get right and the library's to
-    // check.
+    // Manager computes max_blocks_per_sequence_ = ceil(max_model_len / block_size);
+    // block_size=0 divides by zero, so it must be rejected in the constructor.
     TEST(BlockManagerConfigValidationTest, AZeroBlockSizeIsRefusedRatherThanDividedBy) {
         BlockManagerConfig config = small_block_manager_config();
         config.block_size = 0;
@@ -78,9 +59,8 @@ namespace cuda::inference::test {
         EXPECT_THROW((void)BlockManager(config), std::invalid_argument) << "a zero block_size must be reported, not divided by";
     }
 
-    // The same constructor's other numeric fields, guarded for the same reason: num_cpu_blocks sizes
-    // block_table_gpu_ through a size_t multiplication, so a negative value became an allocation
-    // request the caller saw as "out of memory" from buffer-inl.h rather than as a bad config.
+    // num_cpu_blocks sizes block_table_gpu_ via size_t multiplication; negative values must be
+    // rejected as config errors, not become allocation failures.
     TEST(BlockManagerConfigValidationTest, ANonPositiveBlockCountIsRefused) {
         BlockManagerConfig config = small_block_manager_config();
         config.num_cpu_blocks = -1;
@@ -236,11 +216,8 @@ namespace cuda::inference::test {
         EXPECT_GE(seq->block_table.size(), 10);
     }
 
-    // Element counts the manager's attention geometry requires. Previously these tests
-    // allocated 64 * 4 * 64 or 128 * 4 * 64 elements regardless of the configuration in use, which
-    // is short of what FlashAttention::forward needs — and because that function returned
-    // silently on a short buffer, the tests passed while computing nothing. Now forward throws,
-    // so the buffers have to match the config they are run against.
+    // Buffer sizes must match the configured attention geometry; FlashAttention::forward throws
+    // on short buffers rather than returning silently.
     inline size_t required_attention_elements(const BlockManagerConfig& config) {
         const auto& a = config.attention_config;
         return static_cast<size_t>(std::max(1, a.batch_size)) * static_cast<size_t>(std::max(1, a.seq_len)) * static_cast<size_t>(std::max(1, a.num_heads))
@@ -272,10 +249,8 @@ namespace cuda::inference::test {
         EXPECT_NO_THROW(manager->forward_batch(batch, query, output, *stream_));
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
 
-        // EXPECT_NO_THROW alone accepted a forward_batch that did nothing at all. The call ends
-        // in attention_->forward(), so the output buffer must have been written. It is seeded
-        // with a sentinel first: Buffer does not zero-initialise, so without the fill this check
-        // would be reading whatever cudaMalloc happened to return.
+        // forward_batch must write the output buffer; seed with a sentinel since Buffer is not
+        // zero-initialised.
         std::vector<float> host(query.size(), -12345.0F);
         output.copy_to(host.data(), host.size());
         bool wrote_something = false;
@@ -304,8 +279,7 @@ namespace cuda::inference::test {
         EXPECT_NO_THROW(manager->forward_batch(batch, query, output, *stream_));
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
 
-        // Same reason as the single-sequence case: the batch size is what differs here, so the
-        // check is that a larger batch is still written rather than silently skipped.
+        // Larger batch must still write its output rather than being skipped.
         std::vector<float> host(query.size(), -12345.0F);
         output.copy_to(host.data(), host.size());
         bool wrote_something = false;
@@ -319,12 +293,8 @@ namespace cuda::inference::test {
     }
 
     TEST_F(BlockManagerEdgeTest, SequenceIndexSpaceReusedAcrossCreateFreeChurn) {
-        // Regression: sequence → GPU block-table-slot
-        // indices were handed out with an ever-increasing counter that never reused
-        // freed slots, so after num_cpu_blocks cumulative create_sequence calls
-        // (128 in this fixture) the next sequence landed past the table and EVERY
-        // forward_batch threw out_of_range forever — a hard failure after any
-        // process that churns many short-lived sequences. Freed slots must recycle.
+        // Freed GPU block-table slots must be recycled, not handed out by an ever-increasing
+        // counter that exhausts the table after num_cpu_blocks creates.
         auto manager = std::make_unique<BlockManager>(config_);
 
         const int per_batch = 8;
@@ -341,8 +311,7 @@ namespace cuda::inference::test {
             }
         }
 
-        // The post-churn sequence's slot must land on a reused (or fresh-within-
-        // capacity) row, so a real forward must not trip the index guard.
+        // Post-churn sequence must land within the table so a real forward does not trip the guard.
         const int64_t final_id = ++next_id;
         manager->create_sequence(final_id, 64);
         const size_t attn_elements = required_attention_elements(config_);
@@ -353,23 +322,9 @@ namespace cuda::inference::test {
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
     }
 
-    // Regression: the GPU block table is laid out as num_cpu_blocks slots of
-    // max_blocks_per_sequence_ ints each, and max_blocks_per_sequence_ comes from max_model_len.
-    // create_sequence() sizes a sequence's own table from max_tokens and never compares the two.
-    // The index guard in update_block_table_gpu() checks where the copy STARTS, not how far it
-    // runs, so a sequence with more blocks than a slot holds copied its table over the next
-    // sequence's row.
-    //
-    // Why nothing caught it: measured against a 4-slot buffer of 512-int slots, a 1024-int table
-    // copied at index 0 runs from int 0 to int 1023 -- entirely inside the allocation, so the
-    // driver reports no error and the next row is simply gone. Only the last index runs past the
-    // end, and only there does cudaMemcpyAsync return cudaErrorInvalidValue. The silent case is
-    // the common one.
-    //
-    // The guard lives at the copy rather than in create_sequence() because a long block table is
-    // a legitimate intermediate state: the chunked-prefill cases build 16384-token tables under
-    // max_model_len 8192 and only ever append to them, never forward. What must not happen is
-    // publishing such a table to the GPU.
+    // GPU block table has num_cpu_blocks slots of max_blocks_per_sequence_ ints; the copy guard
+    // must reject a block table longer than a slot instead of overwriting the next row. The guard
+    // lives at publication since chunked prefill may build longer tables locally.
     TEST_F(BlockManagerEdgeTest, ForwardBatchRefusesATableLongerThanItsSlot) {
         auto manager = std::make_unique<BlockManager>(config_);
 
@@ -384,8 +339,7 @@ namespace cuda::inference::test {
         memory::Buffer<float> query(attn_elements);
         memory::Buffer<float> output(attn_elements);
 
-        // Index 0 is the silent-corruption case: without the guard this copy succeeds and
-        // overwrites the next sequence's row.
+        // Index 0 is silent corruption without the guard: the copy would overwrite the next row.
         EXPECT_THROW(manager->forward_batch({1}, query, output, *stream_), std::out_of_range) << "a 64-block table does not fit a 32-int slot and must not be copied into it";
 
         // The slot-sized boundary still publishes, so the guard is not simply refusing every
@@ -528,9 +482,7 @@ namespace cuda::inference::test {
     }
 
     TEST_F(BlockManagerCudaGraphTest, KVCacheAccessWithCudaGraph) {
-        // The empty skip ("allocation fails with CUDA OOM") was stale: the other
-        // BlockManagerCudaGraphTest cases use the same num_gpu_blocks=256 pool and
-        // run fine, so exercise the real KV-cache path under the CUDA-graph flag.
+        // Exercise the real KV-cache path with CUDA graphs enabled.
         BlockManagerConfig config = small_block_manager_config();
         config.enable_cuda_graph = true;
         config.num_gpu_blocks = 256;
@@ -577,11 +529,8 @@ namespace cuda::inference::test {
         config.block_size = 16;
         config.num_gpu_blocks = 512;
         config.max_model_len = 8192;
-        // Keep the KV allocator pool small: with the default num_blocks=4096 the
-        // allocator pre-allocates the whole KV cache up front (16 MB/block at
-        // block_size_tokens=16 -> 64 GB), which OOMs on anything but a very large
-        // GPU. num_gpu_blocks (manager hand-out pool) and kv_cache_config.num_blocks
-        // (allocator pool) are independent knobs since Round 11's decoupling.
+        // Keep allocator pool small: default 4096 blocks x 16 MB = 64 GB up front can OOM.
+        // num_gpu_blocks and kv_cache_config.num_blocks are independent knobs.
         config.kv_cache_config.block_size_tokens = 16;
         config.kv_cache_config.num_blocks = 256;
 
@@ -607,8 +556,7 @@ namespace cuda::inference::test {
         config.num_gpu_blocks = 512;
         config.max_model_len = 8192;
         config.kv_cache_config.block_size_tokens = 32;
-        // 32 MB/block at block_size_tokens=32: a small allocator pool avoids the
-        // 128 GB up-front KV cache allocation the 4096-block default would make.
+        // 32 MB/block at block_size_tokens=32; small pool avoids the 128 GB default allocation.
         config.kv_cache_config.num_blocks = 128;
 
         auto manager = std::make_unique<BlockManager>(config);
@@ -633,8 +581,8 @@ namespace cuda::inference::test {
         config.num_gpu_blocks = 512;
         config.max_model_len = 8192;
         config.kv_cache_config.block_size_tokens = 64;
-        // 64 MB/block at block_size_tokens=64: cap the allocator pool so the
-        // default 4096 blocks would not attempt a 256 GB up-front allocation.
+        // 64 MB/block at block_size_tokens=64; cap the pool so 4096-block default would not
+        // attempt a 256 GB up-front allocation.
         config.kv_cache_config.num_blocks = 64;
 
         auto manager = std::make_unique<BlockManager>(config);
@@ -657,8 +605,7 @@ namespace cuda::inference::test {
         BlockManagerConfig config = small_block_manager_config();
         config.block_size = 16;
         config.num_gpu_blocks = 256;
-        // Small allocator pool (see BlockSize16): 16 MB/block * 256 = 4 GB instead
-        // of the 64 GB the 4096-block default would reserve up front.
+        // Small allocator pool: 16 MB/block * 256 = 4 GB vs 64 GB default.
         config.kv_cache_config.num_blocks = 256;
 
         auto manager = std::make_unique<BlockManager>(config);
@@ -674,15 +621,8 @@ namespace cuda::inference::test {
     }
 
     TEST_F(DynamicBlockSizingTest, ForwardBatchWithDifferentBlockSizes) {
-        // Both configs need the per-block geometry as well as the block counts. Setting only
-        // num_blocks leaves heads/head_dim/layers at BlockManagerConfig's production defaults
-        // (32 x 128 x 32), which backs 128 * 16 * 32 * 128 * 32 * 2 * 4B = 2.1 GiB for config16 and
-        // the same for config32 -- allocated up front, twice, in one case. Where that does not fit,
-        // the constructor throws "CUDA error: out of memory" from buffer-inl.h and this single case
-        // fails while the rest of the suite (which uses small_block_manager_config()) passes.
-        //
-        // The subject here is that two managers with DIFFERENT block sizes can each forward a batch,
-        // so the geometry has to differ only in block_size / block_size_tokens.
+        // Pin per-block geometry too: num_blocks alone leaves 32x128x32 heads/dim/layers,
+        // backing 2.1 GiB per manager. Subject is two managers with different block sizes.
         BlockManagerConfig config16;
         config16.block_size = 16;
         config16.num_gpu_blocks = 256;
@@ -776,8 +716,7 @@ namespace cuda::inference::test {
         auto* seq = manager->create_sequence(1, 512);
         ASSERT_NE(seq, nullptr);
 
-        // block_table is reserved for the full max_tokens at creation, so appends
-        // up to max_tokens must not grow it beyond the reservation.
+        // block_table is reserved for max_tokens at creation; appends must not grow beyond it.
         const int initial_blocks = seq->block_table.size();
         EXPECT_EQ(initial_blocks, 512 / config.block_size);
 
@@ -924,52 +863,29 @@ namespace cuda::inference::test {
         config.num_gpu_blocks = 256;
         config.max_model_len = 8192;
 
-        // This case used to build the config and stop there, so no code under test ran.
-        //
-        // The obvious fix — construct a BlockManager and watch the free count — costs 65 GB
-        // of device memory on this hardware (measured: a request for 256 blocks produced
-        // 4096, because the manager sizes its pool to the available memory). Two tests in
-        // this suite doing that at once exhausts the device, which is exactly why
-        // LongPromptSequenceIsolation and this case were failing under ctest -j16 before
-        // the pool was ever inspected. Adding a second 65 GB allocation to prove a point
-        // about counters is a bad trade.
-        //
-        // What is asserted instead is the config contract this case is named after: the
-        // values it sets survive into the object the manager is built from, and the derived
-        // quantities are consistent.
+        // Assert the config contract (values survive into the manager config and derived
+        // quantities are consistent) rather than constructing a pool that would allocate ~65 GB.
         EXPECT_EQ(config.block_size, 16);
         EXPECT_EQ(config.num_gpu_blocks, 256);
         EXPECT_EQ(config.max_model_len, 8192);
         EXPECT_EQ(config.max_model_len / config.block_size, 512) << "a 8192-token model at 16 tokens per block spans 512 blocks";
 
-        // The settings as written are internally inconsistent: a full-length sequence needs
-        // 512 blocks, but only 256 are requested, so the pool is a quarter of the size the
-        // length limit implies. Measured, and asserted here as the observed relationship
-        // rather than as an ideal one, because changing the config numbers would change
-        // what the sibling tests exercise. The shortfall is real and is the reason this
-        // case is worth having at all: nobody had compared the two settings before.
+        // Config is intentionally inconsistent: full-length sequence needs 512 blocks but 256
+        // are requested; pin that observed shortfall.
         EXPECT_LT(config.num_gpu_blocks, config.max_model_len / config.block_size) << "documented shortfall: the requested pool cannot hold a full-length "
                                                                                       "sequence";
     }
 
     TEST_F(LongPromptIntegrationTest, LongPromptSequenceIsolation) {
-        // Deliberately NOT small_block_manager_config(): this case depends on the KV pool being
-        // too small for both sequences at once -- that shortfall is its subject. It passes with the
-        // production-shaped kv_cache_config and fails with the reduced one, because allocation then
-        // succeeds and the sequences legitimately share blocks. Left exactly as it was.
+        // Deliberately use production-shaped config (not small_block_manager_config()): this case
+        // depends on the pool being too small for both sequences.
         BlockManagerConfig config;
         config.block_size = 16;
         config.num_gpu_blocks = 256;
         config.max_model_len = 8192;
 
-        // The pool here is the production-shaped default because this case's subject depends on
-        // allocation FAILING for the second sequence -- see the case's own comment above.
-        // KVCacheAllocator's default geometry describes 68.7 GiB, so on a host that cannot supply
-        // that, construction throws cudaErrorMemoryAllocation and the case reports a failure for a
-        // reason unrelated to what it asserts. Skip there, the way
-        // kv_cache_allocator_test.cpp and distributed_pool_test.cu already do for device memory
-        // they cannot provide: the shortfall this case is about is only observable if the pool
-        // could have existed.
+        // Production-shaped pool may not fit on the host; skip if construction throws OOM,
+        // since the shortfall is only observable when the pool exists.
         std::unique_ptr<BlockManager> manager;
         try {
             manager = std::make_unique<BlockManager>(config);
@@ -1043,12 +959,7 @@ namespace cuda::inference::test {
         config.block_size = 16;
         config.num_gpu_blocks = 512;
         config.max_model_len = 2048;
-        // Pin the KV-cache geometry. Only three fields were set here, so kv_cache_config kept its
-        // defaults -- 32 heads, head_dim 128, 32 layers, 4096 blocks -- which back a 4096 * 16 *
-        // 32 * 128 * 32 * 2 * 4B cache: 68.7 GiB. This case creates two sequences of a few dozen
-        // tokens and asserted nothing about cache capacity, but every instance still allocated
-        // that much. Measured under ctest -j16 the device went from 427 MiB to 67037 MiB and five
-        // of twelve concurrent runs failed with "CUDA error: out of memory" from buffer-inl.h.
+        // Pin KV geometry; defaults back 68.7 GiB per instance, which OOMs under parallel runs.
         config.kv_cache_config = memory::KVCacheAllocatorConfig {
             .num_heads = 4, .head_dim = 64, .block_size_tokens = 16, .num_blocks = 1024, .num_layers = 1, .eviction_threshold_pct = 10, .enable_prefix_caching = true};
         config.attention_config =
@@ -1078,8 +989,7 @@ namespace cuda::inference::test {
 
         auto manager = std::make_unique<BlockManager>(config);
 
-        // Created for their side effect (the manager now owns sequences 1..5); the
-        // pointers are not needed here.
+        // Created for side effect; the manager owns sequences 1..5.
         [[maybe_unused]] auto* main_seq = manager->create_sequence(1, 1024);
         [[maybe_unused]] auto* beam1 = manager->create_sequence(2, 1024);
         [[maybe_unused]] auto* beam2 = manager->create_sequence(3, 1024);
@@ -1160,9 +1070,7 @@ namespace cuda::inference::test {
     }
 
     TEST_F(BeamSpeculativeIntegrationTest, BeamSpeculativeKVCacheAllocation) {
-        // The skip ("requires too much GPU memory") was stale: sibling
-        // BeamSpeculativeIntegrationTest cases use the same num_gpu_blocks=512 pool
-        // and run fine. Exercise the real KV-allocation path for beam sequences.
+        // Exercise the real KV-allocation path for beam sequences.
         BlockManagerConfig config = small_block_manager_config();
         config.block_size = 16;
         config.num_gpu_blocks = 512;

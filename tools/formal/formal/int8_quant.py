@@ -1,32 +1,8 @@
 """Bounded Z3 models of the INT8 quantization arithmetic.
 
-Source of truth (line numbers from the tree at verification time, HEAD 7a8f2bd):
-
-* ``include/cuda/quantize/int8_kernels.hpp:28-48`` -- ``QuantizationParams``
-  documents the contract that the kernels implement:
-  ``q = round((v - zero_point) / scale)`` and
-  ``v = q * scale + zero_point``, with ``zero_point`` in the data's units.
-* ``src/cuda/quantize/int8_kernels.cu:22-45`` -- symmetric and asymmetric
-  quantize kernels: ``__float2int_rn`` (round to nearest, ties to even), then
-  clamp to ``[-127, 127]``.
-* ``src/cuda/quantize/int8_kernels.cu:47-68`` -- dequantize kernels.  The
-  asymmetric form is ``q * scale + zero_point``; the old form
-  ``(q + zero_point) * scale`` is documented as the inverse of a different
-  scheme (commit history in the comment).
-* ``src/cuda/quantize/int8_kernels.cu:172-201`` -- calibrated kernel maps
-  ``[min_val, max_val]`` onto ``[-127,127]`` with ``scale = range/254`` and the
-  implicit ``zero_point = (min+max)/2``; it returns 0 for a range below
-  ``1e-6``.
-
-These checks are arithmetic/formula constraints, not proofs about the compiled
-CUDA kernel. The model works on the *ratio* ``r = (v - zero_point)/scale``
-rather than on
-``v`` directly, so the rounding/clamping properties do not require a particular
-value of ``scale``.  ``scale > 0`` is an assumption (the calibrators produce a
-positive scale); zero or negative scales are not modelled.  ``__float2int_rn``
-is modelled as round-to-nearest with ties to even.  The calculator uses exact
-Real/Int arithmetic; the C++ kernels work in float, so the last-bit rounding
-near a tie is outside the model (noted in README).
+Models q = round((v - zero_point) / scale) with ties-to-even and clamp to
+[-127, 127], using exact Real/Int arithmetic with scale > 0 assumed.
+Source: int8_kernels.{hpp,cu}.
 """
 
 from __future__ import annotations

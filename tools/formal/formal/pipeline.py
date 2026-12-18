@@ -1,32 +1,8 @@
 """Bounded Z3 models of the pipeline scheduler, activation buffers and stage balance.
 
-Source of truth (line numbers from the tree at verification time):
-
-* ``include/cuda/pipeline/pipeline_scheduler.h:58-77`` -- constructor contract:
-  ``num_stages``, ``num_microbatches`` and ``microbatch_size`` must be positive.
-* ``include/cuda/pipeline/pipeline_scheduler.h:131-135,148-161`` --
-  ``bubble_overhead_percent() = (K-1)/(M+K-1)*100`` for ``K > 1`` and 0 for
-  ``K <= 1``; ``recommend_microbatches`` is ``max(4K, 16)``.
-* ``src/cuda/pipeline/pipeline_scheduler.cpp:56-122`` -- 1F1B and interleaved
-  loops.  Commit ``8638fcc`` documents the old 1F1B loops that called
-  ``run_forward(stage=step >= K)`` and dropped most ``(stage, microbatch)``
-  pairs.
-* ``src/cuda/pipeline/activation_buffer.cpp:13-86`` -- ping/pong allocations,
-  swap, destructor; commit ``cef01b8`` documents the leaked first allocation on
-  a failed second ``cudaMalloc``.
-* ``src/cuda/pipeline/stage_balance.cpp:14-103`` -- profile/replace and
-  statistics over profiled stages only; commit ``8ae64c7`` documents the
-  negative-index write, the gap-as-zero averaging and NaN acceptance.
-* ``src/cuda/pipeline/stage_balance.cpp:105-166`` -- slowest/fastest skip
-  unprofiled gaps.
-
-The bubble and recommendation proofs are exact arithmetic over the positive
-counts the constructor now enforces.  The 1F1B coverage model is a bounded
-transcript of the current and pre-``8638fcc`` loop bodies for ``K=2, M=2``: four
-forward and four backward ``(stage,microbatch)`` pairs must each be visited
-once.  ActivationBuffer models the live ping/pong state and swap/destructor
-lifetimes; StageBalance models the gap and validation defects as arithmetic
-counterexamples.
+Covers bubble overhead (K-1)/(M+K-1)*100 for K > 1, max(4K, 16) recommendation,
+1F1B pair coverage, ping/pong lifetimes and stage-validation averaging. Source:
+pipeline_scheduler.{h,cpp}, activation_buffer.cpp, stage_balance.cpp.
 """
 
 from __future__ import annotations
@@ -202,11 +178,7 @@ def _schedule_script(variant: Literal["fixed", "old"] = "fixed") -> list[tuple[s
                 script.append(("backward", stage, mb))
         return script
 
-    # Pre-8638fcc 1F1B loops (K=2, M=2):
-    # for step in [0, M+K-1):
-    #   step<K: run_forward(0, step)
-    #   M>step>=K: run_backward(step-K, M-1); run_forward(step, step-K+1)
-    #   step>=M: run_backward(step-K, M+K-1-step)
+    # Pre-fix 1F1B loops: forward stage 0 before K, then shifted backward/forward pairs.
     for step in range(M + K - 1):
         if step < K:
             script.append(("forward", 0, step))
@@ -370,8 +342,7 @@ def build_activation_system(variant: Literal["fixed", "old_leak"] = "fixed") -> 
         )
 
     def alloc_fail(state: State, _params: dict[str, Any]) -> dict[str, Any]:
-        # Source constructor allocates ping then pong. On pong failure the fixed
-        # cleanup frees ping; the historical pre-cef01b8 body left it allocated.
+        # Allocates ping then pong; pre-fix variant leaves ping allocated on pong failure.
         if variant == "fixed":
             return system.updated(
                 state,
@@ -483,7 +454,7 @@ def _activation_checks() -> list[Check]:
             evidence=lambda _model: "after two swaps ping is active again; destructor releases both",
         )
     )
-    # Historical cef01b8: a failed pong cudaMalloc left ping allocated.
+    # Pre-fix variant: failed pong allocation leaves ping allocated.
     old_path = symbolic_path(build_activation_system("old_leak"), 2)
     results.append(
         run_check(
@@ -539,9 +510,7 @@ def _stage_checks() -> list[Check]:
             evidence="three-slot scenario: current mean 10 ms, old mean 6.667 ms (20/3)",
         )
     )
-    # The historical negative-stage out-of-bounds write is documented in
-    # README limitations; a literal -1 < size assertion is not a model trace and
-    # is deliberately not counted as a bounded proof or counterexample.
+    # Negative-stage out-of-bounds indexing is a static source issue, not a model trace.
     return results
 
 

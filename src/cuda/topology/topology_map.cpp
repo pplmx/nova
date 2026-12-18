@@ -11,9 +11,7 @@
 #include <set>
 #include <sstream>
 
-// Hostname lookup: <unistd.h> on POSIX, <winsock2.h> on Windows. Hostname is
-// the only symbol this file needs a platform header for, and it is needed by
-// detect(), whose NIC enumeration below is Linux-only.
+// Hostname lookup: unistd.h on POSIX, winsock2.h on Windows.
 #if defined(_WIN32)
 #include <winsock2.h>
 #else
@@ -22,11 +20,7 @@
 
 namespace {
 
-    /// Overwrite an environment variable.
-    ///
-    /// POSIX has setenv(). Windows has no setenv, only _putenv_s(), which also
-    /// takes overwrite semantics so the two calls match. std::getenv() is
-    /// portable and is what this file uses to read the value back.
+    /// Overwrite an environment variable (setenv / _putenv_s).
     bool set_env(const char* name, const std::string& value) {
 #if defined(_WIN32)
         return ::_putenv_s(name, value.c_str()) == 0;
@@ -40,11 +34,7 @@ namespace {
         return f.good();
     }
 
-    /// Parse a single integer out of a sysfs attribute.
-    ///
-    /// Returns nullopt for empty, non-numeric and out-of-range content instead of throwing:
-    /// every caller here treats "the driver did not report this" as a legitimate answer, and
-    /// an exception used to abort the whole enumeration.
+    /// Parse one sysfs integer; returns nullopt for empty, non-numeric, or out-of-range content.
     std::optional<long long> parse_sysfs_int(const std::string& text) {
         if (text.empty()) {
             return std::nullopt;
@@ -52,8 +42,7 @@ namespace {
         try {
             size_t consumed = 0;
             const long long value = std::stoll(text, &consumed);
-            // Trailing whitespace/newline is expected; trailing junk means the file is not
-            // the integer the caller expects.
+            // Allow trailing whitespace; reject trailing junk.
             for (size_t i = consumed; i < text.size(); ++i) {
                 const char c = text[i];
                 if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
@@ -88,21 +77,7 @@ namespace cuda::topology {
     }
 
     NicInfo TopologyMap::select_best_nic() const {
-        // Preference order, not a single "biggest number wins":
-        //
-        //   1. RDMA-capable and a known bandwidth    -- fastest fabric port
-        //   2. RDMA-capable with no bandwidth figure -- an InfiniBand port reports no
-        //      /sys/class/net/<if>/speed at all, because that attribute is Ethernet-only
-        //   3. any interface with a known bandwidth
-        //   4. whatever is left (the first NIC)
-        //
-        // The old body was `is_rdma_capable && bandwidth > best`, which silently reduced to
-        // "RDMA and a positive bandwidth". InfiniBand ports have no speed file, so their
-        // bandwidth is 0 and they could never win: measured on a host with four active IB
-        // ports, this returned a 10 GbE veth. network_type() then reported "Ethernet", and
-        // select_for_allreduce() -- which asks for "InfiniBand" before it will consider
-        // CollNet -- could not select the algorithm the fabric was there for.
-        // Lower is better. 0..3 are the four cases of the preference order above.
+        // Rank: RDMA with known speed, RDMA without speed, non-RDMA with speed, then other.
         const auto rank_of = [](const NicInfo& nic) {
             if (nic.is_rdma_capable) {
                 return nic.bandwidth_gbps > 0 ? 0 : 1;
@@ -124,8 +99,7 @@ namespace cuda::topology {
                 }
                 continue;
             }
-            // Within a rank, more bandwidth wins; ties keep the earlier interface, which
-            // keeps the result stable for a given host.
+            // Within a rank, more bandwidth wins; ties keep the earlier interface.
             if (nic.bandwidth_gbps > best->bandwidth_gbps) {
                 best = &nic;
             }
@@ -173,12 +147,7 @@ namespace cuda::topology {
                     continue;
                 }
 
-                // /sys/class/net holds a few entries that are not interfaces with a `type`
-                // file -- bonding_masters is the clearest example -- and directory_iterator
-                // happily lists them. Without this check such an entry became a NicInfo with
-                // type Unknown. Measured: bonding_masters was the FIRST entry, so it won
-                // select_best_nic() on every device below and reported the network as
-                // Unknown although four InfiniBand ports were present.
+                // Skip entries without a `type` file (e.g. bonding_masters).
                 const auto type_path = entry.path() / "type";
                 if (!file_exists(type_path.string())) {
                     continue;
@@ -187,10 +156,7 @@ namespace cuda::topology {
                 NicInfo nic;
                 nic.name = name;
 
-                // A type file that exists but reads as empty or non-numeric is a NIC whose
-                // sort the driver has not filled in; it used to reach std::stoi and throw,
-                // which the enclosing catch then turned into "stop enumerating", so every
-                // interface after it in the directory order was silently dropped.
+                // Missing or non-numeric type falls back to Unknown without aborting enumeration.
                 const std::string type_str = read_file(type_path.string());
                 const auto parsed_type = parse_sysfs_int(type_str);
                 if (!parsed_type.has_value()) {
@@ -213,19 +179,10 @@ namespace cuda::topology {
                 map.nics.push_back(nic);
             }
         } catch (const std::exception&) {
-            // Deliberate and documented: topology detection is best-effort. A machine without
-            // /sys/class/net (a container, an unusual kernel) has no NIC list to report, and
-            // failing detection there would prevent the caller from doing anything at all.
-            // Whatever was collected before the failure is returned. The caller distinguishes
-            // "no NICs found" from "a NIC with unknown properties" by looking at the vector's
-            // size, not by catching.
+            // Best-effort: return whatever was collected before the failure.
         }
 #else
-        // NIC enumeration reads /sys/class/net and per-interface type, address and
-        // speed files. That is Linux sysfs; on Windows and macOS it would silently
-        // yield an empty list anyway, so the hostname above is all that is reported
-        // and the caller sees nics.empty() as it would on a Linux machine without
-        // sysfs.
+        // NIC enumeration reads Linux sysfs; elsewhere nics stays empty.
 #endif
 
         return map;
@@ -244,12 +201,7 @@ namespace cuda::topology {
         if (!speed.has_value()) {
             return 0;
         }
-        // A negative speed means UNKNOWN, not infinite. "-1" is what the kernel writes for an
-        // interface whose speed the driver cannot report (virtual and bridged interfaces,
-        // some bonds). This returned the int directly from a uint64_t function, so -1 became
-        // 18446744073709551615 -- the LARGEST possible bandwidth. Measured on this host:
-        // six br-* interfaces reported that value, and because select_best_nic() takes the
-        // maximum, a Docker bridge outranked the machine's four InfiniBand ports.
+        // Negative speed means unknown, not a huge uint64_t bandwidth.
         if (*speed < 0) {
             return 0;
         }
@@ -291,11 +243,7 @@ namespace cuda::topology {
 
         num_nodes_ = static_cast<int>(node_group.size());
 
-        // local and cross describe the communicator split for THIS rank: how many ranks
-        // share its host, and how many are elsewhere. Both were set to 1 in the
-        // constructor and never assigned again, so they reported 1 for every topology --
-        // a value the only existing assertion (>= 1) could not distinguish from a real
-        // answer. Classify the same way classify_path does: same hostname is local.
+        // Count ranks sharing this hostname (local) vs elsewhere (cross).
         int local = 0;
         int cross = 0;
         for (const auto& node : all_nodes) {
@@ -351,11 +299,7 @@ namespace cuda::topology {
     AlgorithmConfig CollectiveSelector::select_for_allgather(uint64_t message_size_bytes, int num_workers) {
         AlgorithmConfig config;
 
-        // allgather used to return Ring unconditionally, ignoring both arguments,
-        // while select_for_allreduce and select_for_broadcast applied the same
-        // large-message threshold. The intent is the same heuristic: a ring passes
-        // data around and wins for small messages, while a tree (or collnet with
-        // enough ranks) shortens the critical path once the message is large.
+        // Same heuristic as other collectives: Ring for small messages, Tree for large ones.
         constexpr uint64_t TREE_THRESHOLD = 32 * 1024 * 1024;
 
         if (num_workers > 8 && message_size_bytes > TREE_THRESHOLD) {
@@ -387,14 +331,10 @@ namespace cuda::topology {
     }  // namespace
 
     void CollectiveSelector::set_nccl_env(const AlgorithmConfig& config) {
-        // NCCL reads the algorithm from NCCL_ALGO. Writing "NCCL_ALGO=Tree" into
-        // NCCL_TUNING, as this did, leaves NCCL_ALGO unset and the selection has no
-        // effect at all — measured: NCCL_ALGO was (unset) while NCCL_TUNING held
-        // "NCCL_ALGO=CollNet".
+        // NCCL reads the algorithm from NCCL_ALGO.
         set_env("NCCL_ALGO", algorithm_to_string(config.algorithm));
 
-        // Any extra tuning fragment the caller supplied is appended to NCCL_ALGO,
-        // which is where NCCL accepts the comma-separated form (e.g. "Ring,Tree").
+        // Append the caller's tuning fragment in comma-separated form.
         if (!config.nccl_tuning_env.empty()) {
             const std::string combined = algorithm_to_string(config.algorithm) + "," + config.nccl_tuning_env;
             set_env("NCCL_ALGO", combined);
@@ -404,13 +344,7 @@ namespace cuda::topology {
     AlgorithmConfig CollectiveSelector::from_env() {
         AlgorithmConfig config;
 
-        // NCCL_ALGO is a comma-separated list, not a single name: set_nccl_env above writes
-        // "Tree,LL128" whenever the caller supplies a tuning fragment, and NCCL itself accepts
-        // "Ring,Tree". Comparing the whole string against "Tree" therefore matched nothing and
-        // left the default Ring in place -- measured: NCCL_ALGO held [Tree,LL128] and from_env()
-        // returned Ring, so an algorithm the library had just published read back as a different
-        // one. Split the list and take the first entry that names a known algorithm; an entry that
-        // merely starts with a name ("Treehouse") is not that algorithm.
+        // NCCL_ALGO is a comma-separated list; take the first known algorithm name.
         const char* nccl_algo = std::getenv("NCCL_ALGO");
         if (nccl_algo != nullptr && *nccl_algo != '\0') {
             const std::string list = nccl_algo;
@@ -430,8 +364,7 @@ namespace cuda::topology {
                 }
 
                 const std::string entry = list.substr(first, last - first);
-                // The tuning fragment is whatever follows the algorithm, so a caller who set the
-                // variable by hand gets it back too rather than silently losing it.
+                // Remaining entries after the algorithm form the tuning fragment.
                 const std::string remainder = comma == std::string::npos ? std::string() : list.substr(comma + 1);
 
                 if (entry == "Ring") {
@@ -443,7 +376,7 @@ namespace cuda::topology {
                 } else if (entry == "Pipeline") {
                     config.algorithm = CollectiveAlgorithm::Pipeline;
                 } else {
-                    // Not a name this enum knows. Keep looking: "NVLS,Tree" names Tree second.
+                    // Unknown name; keep looking.
                     if (comma == std::string::npos) {
                         break;
                     }
@@ -463,10 +396,7 @@ namespace cuda::topology {
         BenchmarkResult result;
         result.algorithm = CollectiveAlgorithm::Ring;
 
-        // Both events released by a guard: the creates, the records, the synchronize and the
-        // elapsed-time query between them all can throw, and the destroys used to sit after all of
-        // them. Neither handle was initialised, so a failure on the second create left nothing a
-        // cleanup could have released even in principle.
+        // Guard destroys both events on any exit path.
         cudaEvent_t start = nullptr;
         cudaEvent_t stop = nullptr;
         struct EventGuard {

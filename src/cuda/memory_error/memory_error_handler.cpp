@@ -18,14 +18,7 @@ namespace nova::memory {
         std::atomic<bool> running {false};
         std::thread monitor_thread;
 
-        // Read by the monitor thread on every pass and assigned by the setters on any thread. They
-        // were plain members, so every set_* call raced the loop using them. TSan reports the
-        // callback specifically, because reading and assigning a std::function touch its internal
-        // pointers. comm_error_recovery.cpp's equivalent already made its interval atomic and takes
-        // its callback under a mutex; this is the same treatment.
-        //
-        // The interval is stored as a millisecond count because std::chrono::milliseconds is not an
-        // atomic-friendly type; the store and the load convert at the edges.
+        // Read by the monitor thread and assigned by setters concurrently; interval is in ms.
         std::atomic<int64_t> check_interval_ms {5000};
         std::atomic<float> warning_threshold {0.9f};
         std::atomic<float> critical_threshold {0.95f};
@@ -39,13 +32,7 @@ namespace nova::memory {
     };
 
     DeviceHealthMonitor& DeviceHealthMonitor::instance() {
-        // impl_ is a unique_ptr the class never allocated: the constructor is
-        // `= default`, so every member dereferenced a null Impl and the first call
-        // through any of them crashed. Allocate it here, where the singleton is
-        // created and the lifetime is unambiguous.
         static DeviceHealthMonitor monitor;
-        // A lambda cannot capture a function-local static by reference, so the
-        // object is passed in explicitly instead.
         static const bool initialized = [](auto& instance) {
             instance.impl_ = std::make_unique<DeviceHealthMonitor::Impl>();
             return true;
@@ -114,9 +101,7 @@ namespace nova::memory {
                         impl_->health_cache[i] = health;
                     }
 
-                    // Copied under the mutex and invoked outside it, so the assignment in
-                    // set_health_callback cannot be read mid-write, and a callback that calls back
-                    // into the monitor cannot deadlock on callback_mutex.
+                    // Copy under callback_mutex and invoke outside it to allow re-entry.
                     HealthCallback callback;
                     {
                         std::lock_guard lock(impl_->callback_mutex);
@@ -145,11 +130,7 @@ namespace nova::memory {
             return impl_->health_cache.at(device_id);
         }
 
-        // Note is_healthy = false: this record describes a device that was never measured.
-        // The field used to be `true` while status_message said "Unknown", so the two halves
-        // of one record disagreed, and is_device_healthy() -- which returns this same flag for
-        // known devices -- had to special-case the unknown path to answer `false`. A caller
-        // reading the struct directly saw "healthy" for a device the monitor had never seen.
+        // Unknown devices report is_healthy = false, matching the "Unknown" status.
         DeviceHealth health;
         health.device_id = device_id;
         health.is_healthy = false;
@@ -166,23 +147,12 @@ namespace nova::memory {
         if (impl_->health_cache.count(device_id)) {
             return impl_->health_cache.at(device_id).is_healthy;
         }
-        // Nothing has been measured for this device, so there is no evidence that it is
-        // healthy; reporting `true` here was an unmeasured claim, and it contradicted the
-        // sibling query: get_health() answers "Unknown" for the same id. Measured before this
-        // change, with monitoring running, ids -1, 8 and 99 all reported healthy:
-        //
-        //     get_health(-1)          -> msg "Unknown"
-        //     is_device_healthy(-1)   -> true
-        //
-        // `false` is the conservative answer for "not measured" -- a caller that gates work on
-        // device health must not proceed on an id the monitor has never seen.
+        // Not measured is not healthy; return false for unknown ids.
         return false;
     }
 
     void DeviceHealthMonitor::set_check_interval(std::chrono::milliseconds interval) {
-        // The monitor thread sleeps on this value at the end of every pass. Zero or negative makes
-        // the sleep a no-op, so the thread busy-polls cudaMemGetInfo on every device as fast as it
-        // can -- a monitoring feature that becomes the load it is meant to watch.
+        // Zero or negative would busy-poll cudaMemGetInfo.
         if (interval.count() <= 0) {
             throw std::invalid_argument("set_check_interval: interval must be positive, got " + std::to_string(interval.count()) + " ms");
         }
@@ -190,15 +160,7 @@ namespace nova::memory {
     }
 
     void DeviceHealthMonitor::set_memory_threshold(float warning_threshold, float critical_threshold) {
-        // The monitor evaluates these in order:
-        //     is_healthy = utilization < critical;
-        //     if (utilization >= critical) "Critical"
-        //     else if (utilization >= warning) "Warning"
-        //
-        // So warning must stay strictly below critical. With the pair inverted, the Warning branch
-        // is unreachable: anything that would warn is already past critical, and a device jumps
-        // straight from Healthy to Critical with no intermediate state. Equal values leave no
-        // warning band at all. Nothing checked either case; the pair was stored as given.
+        // Warning must stay strictly below critical so the Warning band is reachable.
         if (!(warning_threshold >= 0.0f) || !(critical_threshold <= 1.0f)) {
             throw std::invalid_argument("set_memory_threshold: thresholds are fractions of the device, got warning=" + std::to_string(warning_threshold)
                                         + " critical=" + std::to_string(critical_threshold));
@@ -233,8 +195,6 @@ namespace nova::memory {
 
     MemoryErrorHandler& MemoryErrorHandler::instance() {
         static MemoryErrorHandler handler;
-        // A lambda cannot capture a function-local static by reference, so the
-        // object is passed in explicitly instead.
         static const bool initialized = [](auto& instance) {
             instance.impl_ = std::make_unique<MemoryErrorHandler::Impl>();
             return true;
@@ -265,17 +225,7 @@ namespace nova::memory {
             impl_->reductions_triggered.fetch_add(1);
         }
 
-        // Copy the callback out, release the lock, then call it.
-        //
-        // The callback ran while callback_mutex was held, and register_error_callback() takes the
-        // same mutex -- so a callback that unregistered itself deadlocked the calling thread, and
-        // a standard non-recursive mutex cannot help. That is a plausible thing for a callback to
-        // do: it has just learned the device is failing, and its next move may be to stop being
-        // called. A callback that triggers another memory error has the same effect.
-        //
-        // The list holds at most one callback (register_error_callback replaces rather than
-        // appends), so copying it is one function object. Calling into user code outside the lock
-        // is the same rule timeout_manager.cpp states for its own callback.
+        // Copy the callback out and invoke it outside callback_mutex to allow re-entry.
         std::function<void(const MemoryError&)> callback;
         {
             std::lock_guard lock(impl_->callback_mutex);
@@ -295,9 +245,7 @@ namespace nova::memory {
     void MemoryErrorHandler::register_error_callback(std::function<void(const MemoryError&)> callback) {
         std::lock_guard lock(impl_->callback_mutex);
         if (!callback) {
-            // Passing an empty function is how a caller unregisters. Storing it
-            // made the list call bad_function_call on the next error, and because
-            // the list only ever grew there was no way to take a callback back.
+            // An empty callback unregisters.
             impl_->error_callbacks.clear();
             return;
         }
@@ -351,9 +299,7 @@ namespace nova::memory {
     }
 
     void MemoryErrorHandler::set_current_tp_degree(int degree) {
-        // get_recommended_tp_degree() computes std::max(1, current - reductions), so a degree of 0
-        // or below is not a tensor-parallel group size; storing one makes the recommendation
-        // arithmetic start from a value that cannot describe the deployment.
+        // Positive degree required; get_recommended_tp_degree() subtracts reductions from it.
         if (degree <= 0) {
             throw std::invalid_argument("set_current_tp_degree: degree must be positive, got " + std::to_string(degree));
         }
@@ -453,8 +399,6 @@ namespace nova::memory {
 
     DegradationManager& DegradationManager::instance() {
         static DegradationManager manager;
-        // A lambda cannot capture a function-local static by reference, so the
-        // object is passed in explicitly instead.
         static const bool initialized = [](auto& instance) {
             instance.impl_ = std::make_unique<DegradationManager::Impl>();
             return true;
@@ -495,9 +439,7 @@ namespace nova::memory {
     }
 
     MemoryError CudaErrorDetector::create_error(cudaError_t error, int device_id, size_t attempted_size) {
-        // Was declared in the header but never defined, so any caller failed to
-        // link. Classify through this detector so the category and severity match
-        // the rest of the API.
+        // Classify through this detector so category and severity match the rest of the API.
         MemoryError mem_error;
         mem_error.cuda_error = error;
         mem_error.device_id = device_id;

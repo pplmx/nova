@@ -40,10 +40,8 @@ namespace cuda::memory::test {
     }
 
     TEST_F(KVCacheAllocatorTest, AllocationDeallocation) {
-        // Failure here is a failure, not an environment problem. Skipping when allocate() or
-        // free() throws would have reported "passed" for a cache that cannot allocate or cannot
-        // release, which is exactly what this case exists to check. Only construction may skip,
-        // since it needs device memory the test cannot provide on a saturated machine.
+        // allocate()/free() failures are test failures; only construction may skip if device
+        // memory is unavailable.
         std::unique_ptr<KVCacheAllocator> allocator;
         try {
             allocator = std::make_unique<KVCacheAllocator>(config_);
@@ -280,14 +278,8 @@ namespace cuda::memory::test {
         EXPECT_EQ(blocks.size(), 1);
     }
 
-    // append() looked its sequence up once and then called evict(), which can erase that very
-    // sequence from sequence_blocks_: it evicts the least recently used one, and when this sequence
-    // is the oldest its blocks go first -- the last pop empties the vector and evict() erases the
-    // entry. The code after the call then used the stale iterator.
-    //
-    // Measured under ASan before the fix, on a four-block pool: heap-use-after-free reading
-    // it->second.back(), with evict's erase in the free stack. The pool sizes here are chosen so
-    // that the appended-to sequence is the one eviction reaches first.
+    // append() holds an iterator into sequence_blocks_ across evict(), which can erase this
+    // sequence; the code after eviction must not use the stale iterator.
     TEST_F(KVCacheAllocatorTest, AppendSurvivesEvictionOfItsOwnSequence) {
         KVCacheAllocatorConfig small = config_;
         small.num_blocks = 4;
@@ -571,15 +563,8 @@ namespace cuda::memory::test {
 
         auto report = allocator->analyze_fragmentation();
 
-        // The assertion used to sit inside `if (report.ratio > 30.0f)`. needs_compaction() calls
-        // analyze_fragmentation() itself, so the guard and the assertion were reading the same
-        // quantity: if that function regressed to always returning ratio = 0, the branch would not
-        // run, no assertion would execute, and the case would pass while needs_compaction() was
-        // permanently false. Both halves were broken together and neither noticed.
-        //
-        // The fixture's allocator has 128 blocks and this case allocates and then frees 50 of them,
-        // so every block is free again and the free percentage is exactly 100 (measured). That is
-        // above any threshold below 100, and a 100% threshold is not itself exceeded.
+        // needs_compaction() calls analyze_fragmentation() itself, so assert unconditionally on
+        // the exact 100% free state rather than guarding with a ratio branch.
         EXPECT_FLOAT_EQ(report.ratio, 100.0f) << "all 128 blocks are free after the frees";
         EXPECT_TRUE(allocator->needs_compaction(30.0f)) << "100% free is above a 30% threshold";
         EXPECT_TRUE(allocator->needs_compaction(99.0f)) << "100% free is above a 99% threshold";
@@ -612,32 +597,16 @@ namespace cuda::memory::test {
         EXPECT_GT(report.ratio, 0.0f);
     }
 
-    // prefill_chunk() had no caller and no test anywhere in the tree, and it puts a chunk's
-    // tokens in the wrong blocks once the sequence already holds KV.
-    //
-    //     if (needed > current) {
-    //         auto new_blocks = allocate(...);          // the newly grown blocks
-    //         blocks.insert(blocks.end(), new_blocks...);   // inserted FIRST
-    //     }
-    //     for (int idx : it->second) { blocks.push_back(...); }  // old blocks appended AFTER
-    //
-    // The copy loop walks `blocks` in order and advances the source offset per block, so the
-    // chunk's first tokens went into the blocks that were just added, and the sequence's existing
-    // blocks were overwritten with later tokens. Since a chunk is appended to a sequence that is
-    // still being prefilled (that is what chunked prefill IS), every chunk after the first
-    // clobbers the KV it was supposed to follow.
-    //
-    // get_blocks() reports the sequence's blocks in the order the sequence holds them, so the
-    // data actually written to device memory can be read back and compared with the chunk.
+    // prefill_chunk() must append new blocks after existing ones; get_blocks() order is the KV
+    // order, so read back device memory and compare each block's tokens.
     TEST_F(KVCacheAllocatorTest, ASecondPrefillChunkLandsAfterTheTokensAlreadyStored) {
         auto allocator = std::make_unique<KVCacheAllocator>(config_);
 
         const int tokens_per_block = config_.block_size_tokens;  // 16
         const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
 
-        // ChunkedPrefill::offset indexes the embedding buffer as well as the sequence, so the
-        // buffer holds the WHOLE prompt and each chunk points into it. Token i carries the
-        // constant i, which makes where a block landed readable from its first element.
+        // offset indexes the whole-prompt buffer; token i carries constant i, making block
+        // placement readable from the first element.
         const int total_tokens = tokens_per_block * 2;
 
         // Buffer is move-only, so each chunk gets its own copy of the whole prompt.
@@ -677,8 +646,7 @@ namespace cuda::memory::test {
         const auto blocks = allocator->get_blocks(1);
         ASSERT_EQ(blocks.size(), 2u) << "the chunked prefill grew the sequence to two blocks";
 
-        // Walk the sequence's blocks in the order get_blocks() reports -- that is the order the
-        // KV cache will be read back in -- and check the token each block holds.
+        // Check each block in get_blocks() order, the order the KV cache is read back in.
         for (size_t b = 0; b < blocks.size(); ++b) {
             std::vector<float> block_values(static_cast<size_t>(tokens_per_block) * elements_per_token);
             CUDA_CHECK(cudaMemcpy(block_values.data(), blocks[b]->data, block_values.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -690,24 +658,15 @@ namespace cuda::memory::test {
         }
     }
 
-    // The alignment case the first version of this test missed. A chunk that starts partway into
-    // a block touches MORE blocks than ceil(length / block_size), because the partly-filled block
-    // it begins in has to be counted. With block_size 16 and a chunk at offset 4 of length 16,
-    // the tokens span 4 + 16 = 20, i.e. 2 blocks -- ceil(16/16) = 1 would select only one block
-    // from the tail and drop the overflow.
-    //
-    // This case exists because the block-aligned one above could not see that: there
-    // already_held % block_size is 0, so an implementation that ignores the offset entirely still
-    // produces the right answer. Verified: mutating `already_held` to 0 leaves the aligned case
-    // green and fails this one.
+    // A chunk starting partway into a block spans ceil((offset + length) / block_size) blocks;
+    // this case catches an implementation that ignores the offset.
     TEST_F(KVCacheAllocatorTest, AMisalignedPrefillChunkFillsItsWholeSpan) {
         auto allocator = std::make_unique<KVCacheAllocator>(config_);
 
         const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
 
-        // ChunkedPrefill::offset indexes the embedding buffer as well as the sequence, so the
-        // buffer holds the WHOLE prompt and both chunks point into it. Token i carries the
-        // constant i, which makes where a block landed readable from its first element.
+        // offset indexes the whole-prompt buffer; token i carries constant i, making block
+        // placement readable from the first element.
         const int total_tokens = 28;  // 12 + 16
 
         // Buffer is move-only, so each chunk gets its own copy of the whole prompt.
@@ -758,11 +717,8 @@ namespace cuda::memory::test {
         EXPECT_FLOAT_EQ(read_token(0, 12), 12.0f) << "the second chunk continues inside block 0";
         EXPECT_FLOAT_EQ(read_token(0, 15), 15.0f);
 
-        // Block 1: tokens 16..31, all from the second chunk.
         EXPECT_FLOAT_EQ(read_token(1, 0), 16.0f) << "the second chunk's overflow reaches block 1";
-        // Block 1: tokens 16..27. The second chunk is 16 tokens starting at sequence offset 12, so
-        // 4 of them land in block 0 (slots 12..15) and the remaining 12 are here; the prompt holds
-        // 28 tokens in total, so slots 12..15 of block 1 are past the end and stay untouched.
+        // Block 1 holds tokens 16..27; slots 12..15 are past the 28-token prompt end.
         EXPECT_FLOAT_EQ(read_token(1, 0), 16.0f) << "the second chunk's overflow reaches block 1";
         EXPECT_FLOAT_EQ(read_token(1, 11), 27.0f) << "the last token of the prompt";
     }

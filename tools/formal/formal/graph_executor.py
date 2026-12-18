@@ -1,21 +1,8 @@
 """Bounded models of the production GraphExecutor capture/execute lifecycle.
 
-Source of truth (line numbers from the tree at verification time):
-
-* ``include/cuda/production/graph_executor.h:60-111`` -- state flags, parameter
-  slots (``MAX_PARAMS = 64``), capture/instantiate/launch/update_param/reset.
-* ``src/cuda/production/graph_executor.cu:75-120`` -- begin/end capture,
-  instantiate and launch; commit ``f37d3cc`` made ``cleanup_exec()`` clear
-  ``instantiated_`` so a recapture cannot leave a launchable flag over a null
-  executable. Commit ``43e730d`` documents the historical graph leak and
-  ``bc63bda`` the ignored parameter bound.
-* ``src/cuda/production/graph_executor.cu:166-204`` -- reset and cleanup.
-* ``src/cuda/production/graph_executor.cu:207-227`` -- ScopedCapture.
-
-The model tracks graph/exec ownership counts, capture/instantiated flags,
-parameter slot growth and reset/destructor cleanup.  It abstracts CUDA graph
-handles as counted resources and does not model device capture, node callbacks
-or GraphNode/ParameterNode objects.
+Tracks graph/exec ownership, capture and instantiated flags, parameter slots up to
+MAX_PARAMS, and cleanup/reset. Device capture and node objects are not modelled.
+Source: graph_executor.{h,cu}.
 """
 
 from __future__ import annotations
@@ -209,9 +196,8 @@ def build_system(variant: Variant = "fixed") -> TransitionSystem:
     system.add_action(
         "launch",
         launch,
-        # The C++ launch() checks instantiated_ only (graph_executor.cu:111-116).
-        # Do not add exec_live here: that stronger guard would hide the historical
-        # recapture defect the model must be able to replay.
+        # launch() checks instantiated_ only; a stronger exec_live guard would hide
+        # the recapture defect the model must replay.
         guard=lambda state, _params: state["instantiated"],
     )
     if variant == "old_param":
@@ -376,7 +362,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical pre-f37d3cc: cleanup_exec cleared exec_ but not instantiated_.
+    # Pre-fix variant: cleanup_exec clears exec_ but not instantiated_.
     old_inst_run = concrete_path(
         build_system("old_instantiated"),
         [
@@ -406,7 +392,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical 43e730d: second capture leaked the previous graph.
+    # Pre-fix variant: second capture leaks the previous graph.
     old_end_run = concrete_path(
         build_system("old_end"),
         [("begin_capture", {}), ("end_capture", {})],

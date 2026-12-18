@@ -1,54 +1,11 @@
 /**
  * @file attention_kernels.cu
- * @brief Device multi-head SDPA kernels (milestone v2.29)
+ * @brief Device multi-head scaled-dot-product attention kernels.
  *
- * Milestone v2.29: the public sdpa_forward/sdpa_backward in
- * tensor_parallel_attention.cpp used to compute multi-head scaled-dot-product
- * attention ON THE HOST — full D2H copies, host loops over
- * m x local_heads x m x head_dim, H2D copies back — once per block per
- * train_step. That was the binding deep-transformer training-latency
- * constraint (Round-28 LEARN M3; the v2.26 header deferred the move). This
- * module is the exact port of the host algorithm to CUDA, behind the detail::
- * entry points declared in tensor_parallel_attention.h and wired into the
- * public sdpa_forward/sdpa_backward in P2 (mirroring optimizers_kernels.cu).
- *
- * Layout (matches the public API): q/k/v/dq/dk/dv/out are [m x local_heads x
- * head_dim], position-major then head then dim; key j sits at
- * [j*local_heads*head_dim + h*head_dim + d].
- *
- * Parallel mapping:
- *
- * - Forward (head_dim <= 256): one warp per (position, head) query row, eight
- *   warps per block ordered head-major so the warps of a block stream the same
- *   head's key/value rows in lockstep and share the cache lines. Each lane owns
- *   ceil(head_dim/32) register slots of q, of the online-softmax output
- *   accumulator and of every key/value row; the key score is an all-lane warp
- *   reduction and the online softmax rescales the register accumulators only
- *   when a new max appears. No shared memory, no atomics, no block barriers.
- *   head_dim is dispatched to a register-slot template (1/2/4/8 slots per
- *   lane); larger head_dim keeps the original block-per-row kernel as a
- *   fallback.
- *
- * - Backward (head_dim <= 256): two warp-per-row kernels with no global
- *   atomics. Kernel A walks query rows (head-major), maintains the online
- *   softmax plus the two weighted sums needed for dQ (sum exp(s-max)*dP*k and
- *   sum exp(s-max)*k), writes dQ once and stores three per-query-row scalars
- *   (running max, 1/sum, weighted dP mean) in a small stream-ordered
- *   workspace. Kernel B walks key rows (head-major), recomputes scores and dP
- *   against the stored per-query-row stats, and writes dK/dV once. dq/dk/dv are
- *   fully overwritten (no pre-zeroing needed on this path). The workspace is
- *   allocated and released with cudaMallocFromPoolAsync/cudaFreeAsync from a
- *   private memory pool on the caller's stream, so its lifetime is
- *   stream-ordered and concurrent streams never share it.
- *
- * - Backward fallback (head_dim > 256): the original block-per-row kernel that
- *   reduces dQ in shared memory and accumulates dK/dV with global atomics; the
- *   wrapper zeroes dq/dk/dv first on this path.
- *
- * Dynamic shared memory: the fast paths use none; validate_sdpa_dims still
- * reserves (kSdpaBlock / 32 + head_dim) floats because the fallback kernels
- * need exactly that, and rejects a head_dim past the device limit with the
- * computed requirement.
+ * Forward and backward use warp-per-row online-softmax kernels for head_dim <= 256:
+ * forward writes the output directly; backward reuses per-query-row stats in a
+ * stream-ordered workspace so dQ/dK/dV are written once without atomics. For larger
+ * head_dim a block-per-row fallback uses shared memory and global atomics.
  */
 
 #include "cuda/neural/tensor_parallel_attention.h"
@@ -360,22 +317,11 @@ namespace cuda::neural {
             }
         }
 
-        // ---------------------------------------------------------------------
-        // Large-head_dim fallbacks (head_dim > 256): the original block-per-row
-        // kernels. Kept verbatim so arbitrary head_dim up to the shared-memory
-        // limit keeps its exact error contract and numeric behaviour.
-        // ---------------------------------------------------------------------
+        // Large-head_dim fallbacks (head_dim > 256): block-per-row kernels.
 
-        // Lane collapse of a per-thread sum/max across the block. `red` must hold at
-        // least blockDim/32 floats; the reduced value is valid in ALL threads on
-        // return (kSdpaBlock threads are always active, so no partial-warp UB).
-        //
-        // The entry __syncthreads() is load-bearing: this helper both returns `red[0]`
-        // (a read every thread issues after the final barrier) AND writes `red[wid]`
-        // (lane 0's STS) at its start. Kernels call it several times on the same
-        // buffer, so without the entry barrier the first writer of the next call races
-        // the last reader of the previous call (compute-sanitizer racecheck-verified;
-        // masked natively only by warp lockstep).
+        // Block-wide sum reduction; `red` needs blockDim/32 floats and the result is
+        // valid in all threads. The entry barrier prevents a later call's first write
+        // from racing the previous call's final read of red[0].
         __device__ float block_reduce_sum(float v, float* red) {
             __syncthreads();
             constexpr unsigned kFull = 0xffffffffu;
@@ -554,12 +500,8 @@ namespace cuda::neural {
                 throw std::invalid_argument(std::string(fn) + " requires positive m, local_heads, head_dim");
             }
 
-            // The fallback kernels use (kSdpaBlock / 32 + head_dim) floats of dynamic
-            // shared memory. Past the per-block limit CUDA rejects the launch with a
-            // generic "invalid argument", which names neither the parameter nor the
-            // limit — measured with head_dim = 20000, which needs 78 KiB against the
-            // 48 KiB default. Reject it here with the computed requirement so the
-            // caller knows what to change.
+            // Reject head_dim whose required dynamic shared memory exceeds the device
+            // per-block limit, before CUDA reports a generic invalid launch.
             constexpr int kReductionSlots = kSdpaBlock / 32;
             const size_t required_bytes = static_cast<size_t>(kReductionSlots + head_dim) * sizeof(float);
 
@@ -574,17 +516,10 @@ namespace cuda::neural {
 
         constexpr int kFastHeadDimMax = 256;  // 8 register slots per lane
 
-        // Stream-ordered scratch allocation from a library-owned memory pool. The
-        // default pool returns idle blocks to the OS, and on this setup the first
-        // allocation after such a release costs ~1 ms (measured with
-        // cudaMallocAsync + cudaFreeAsync + sync: ~1 ms with the default release
-        // threshold vs ~6 us when the pool keeps the block). The pool therefore
-        // keeps up to 32 MiB idle; workspaces above that may still be released,
-        // which only affects very large m * local_heads. One pool per device,
-        // created on first use and released by the singleton reset registry before
-        // a test harness resets the CUDA context (the same contract as the cuBLAS
-        // handle cache); ordinary process teardown does not call CUDA from a
-        // static destructor.
+        // Stream-ordered scratch from one library-owned pool per device, keeping up
+        // to 32 MiB idle to avoid costly reallocation. Pools are created on first use
+        // and released through the singleton reset registry before test harnesses
+        // reset the CUDA context.
         struct SdpaWorkspacePoolState {
             std::mutex mutex;
             std::unordered_map<int, cudaMemPool_t> pools;

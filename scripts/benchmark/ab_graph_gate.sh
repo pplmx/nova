@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
 #
-# Compare two nova_benchmarks builds for the graph-round claims.
-#
-# Compare the BFS/PageRank benchmarks against a baseline binary built before the
-# graph kernels were rewritten:
-#   git archive afce0a7 | tar -x -C /tmp/nova-baseline-graph
-#   cmake -S /tmp/nova-baseline-graph -B /tmp/nova-baseline-graph/build-release -G Ninja \
-#       -DCMAKE_BUILD_TYPE=Release -DNOVA_ENABLE_NCCL=ON -DNOVA_ENABLE_MPI=OFF
-#   cmake --build /tmp/nova-baseline-graph/build-release --target nova_benchmarks --parallel
+# Compare BFS/PageRank benchmarks between two nova_benchmarks builds.
 #
 # Usage:
 #   scripts/benchmark/ab_graph_gate.sh <baseline-bin> <current-bin>

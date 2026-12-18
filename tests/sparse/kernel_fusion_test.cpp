@@ -1,21 +1,6 @@
 /**
  * @file kernel_fusion_test.cpp
  * @brief Contracts for the fused neural kernels and their registry
- *
- * src/cuda/neural/fusion/kernel_fusion.cu fuses matmul+bias with an activation,
- * and layernorm+softmax into single passes. Four of its seventeen functions had
- * any test reference, so the elementwise maths and the registry behaviour had no
- * regression net.
- *
- * I checked the kernels before writing this and found no defect: the bias
- * broadcast uses idx % num_features correctly, relu and sigmoid are applied to
- * the biased value, and the layernorm+softmax kernel centres and scales before
- * dividing by the supplied row sum.
- *
- * Two interface behaviours are pinned as they are rather than changed, because
- * both are defensible for a configuration registry: an unknown fusion name is
- * ignored silently, and a disabled fusion still runs all three entry points
- * (the dispatcher's own choice is not observable through these functions).
  */
 
 #include <cuda/device/error.h>
@@ -134,8 +119,7 @@ namespace cuda::neural::fusion::test {
         registry.set_config(FusionConfig {});
     }
 
-    // Pinned as-is: a configuration registry that ignores an unknown key is a
-    // defensible design, and changing it to throw would break existing callers.
+    // Pinned as-is: a configuration registry ignores an unknown key.
     TEST(FusionKernelRegistryTest, UnknownNameIsIgnored) {
         auto& registry = FusionKernelRegistry::instance();
 
@@ -149,24 +133,8 @@ namespace cuda::neural::fusion::test {
 
     // ------------------------------------------------- fused matmul + bias -----
 
-    // All three fused_matmul_bias* entry points sized their launch from
-    //
-    //     int n = batch_size * num_features;
-    //
-    // and validated only that both dimensions were positive. The product was never bounded, so it
-    // wrapped, and what that does depends on where the wrapped value lands:
-    //
-    //     batch 50000 x features 50000 = 2.5e9  -> n = -1794967296, grid negative -> rejected
-    //     batch 65536 x features 65536 = 4.29e9 -> n = 0, grid 0                   -> rejected
-    //     batch 100000 x features 50000 = 5e9   -> n = 705032704, grid 2754034     -> LAUNCHES
-    //
-    // The first two surface as "invalid configuration argument" from the launch line, which names
-    // neither argument. The third is the one this case exists for: the wrapped n is still positive,
-    // so the launch succeeds and writes 705032704 of the 5e9 elements, leaving the rest of the
-    // caller's output untouched with no error reported anywhere.
-    //
-    // cross_entropy_logits_backward (loss/loss_functions.cu) and FusedLayerNormSoftmax::forward both
-    // gained this guard earlier; these three entries were the ones left out.
+    // fused_matmul_bias* must reject batch_size * num_features that overflows int before
+    // computing a grid.
     TEST(FusedMatmulBiasTest, RejectsAnElementCountThatOverflowsInt) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -178,7 +146,7 @@ namespace cuda::neural::fusion::test {
         // pointer is the right thing to pass -- if it were dereferenced, this case would crash
         // rather than fail an assertion.
         for (auto call : {&fused_matmul_bias, &fused_matmul_bias_relu, &fused_matmul_bias_sigmoid}) {
-            // The silently-partial case first: 100000 * 50000 wraps to a POSITIVE 705032704.
+            // The silently-partial case: 100000 * 50000 wraps to a positive value.
             EXPECT_THROW(call(nullptr, d_bias.data(), nullptr, 100000, 50000, nullptr), std::invalid_argument)
                 << "a product that wraps to a positive value must not launch a partial pass";
             // And the two that wrap to a non-positive extent.
@@ -334,20 +302,8 @@ namespace cuda::neural::fusion::test {
         EXPECT_NEAR(total, 1.0f, 1e-4f) << "each row's weights must sum to one";
     }
 
-    // forward() takes its scratch buffer before any validation, launches a grid shaped from the two
-    // extents, and frees the scratch only at the end:
-    //
-    //     float* row_sum;
-    //     CUDA_CHECK(cudaMalloc(&row_sum, batch_size * seq_len * sizeof(float)));
-    //     dim3 grid(batch_size, seq_len);
-    //     compute_row_sum_kernel<<<grid, block, 0, stream>>>(...);
-    //     ...
-    //     CUDA_CHECK(cudaFree(row_sum));
-    //
-    // Nothing rejects a non-positive extent, so a zero gives a zero-sized grid, the launch is
-    // rejected, and the CUDA_CHECK that reads it throws before the free is reached -- the scratch
-    // buffer is leaked. The three fused_matmul_bias entry points in the same file all return early
-    // for a non-positive extent; this class method does not.
+    // forward() must reject non-positive extents before cudaMalloc, otherwise the launch
+    // failure leaks the scratch buffer.
     TEST(FusedLayerNormSoftmaxTest, AZeroExtentIsRefusedAndLeavesNoScratchBehind) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -393,14 +349,8 @@ namespace cuda::neural::fusion::test {
         }
     }
 
-    // Two range limits were unguarded in the lines that build the launch:
-    //
-    //     dim3 grid(batch_size, seq_len);                       // gridDim.y caps at 65535
-    //     const int n = batch_size * seq_len * hidden_size_;    // int product, can wrap
-    //
-    // A seq_len past 65535 asks for a y-dimension CUDA rejects; a product past INT_MAX wraps, and a
-    // negative n becomes a huge unsigned grid_size. Either way the launch is rejected at a line that
-    // says nothing about which argument was wrong.
+    // forward() must reject seq_len > 65535 (gridDim.y limit) and a batch*seq*hidden
+    // product that overflows int.
     TEST(FusedLayerNormSoftmaxTest, RejectsExtentsThatCannotBeLaunched) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

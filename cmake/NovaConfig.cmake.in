@@ -1,10 +1,6 @@
 @PACKAGE_INIT@
 
-# The exported targets carry CUDAToolkit::cudart, CUDA::cublas and so on in their
-# link interfaces, so the consumer needs those imported targets before the target
-# file is read. Without this, find_package(nova) succeeded and then configure
-# failed with "The link interface of target Nova::cuda_impl contains
-# CUDAToolkit::cudart but the target was not found".
+# Exported targets reference these imported targets in their link interfaces.
 include(CMakeFindDependencyMacro)
 find_dependency(CUDAToolkit)
 # cuda_checkpoint links OpenSSL::Crypto, and cuda_comm/cuda_memory_error need
@@ -16,10 +12,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/NovaTargets.cmake")
 
 check_required_components(nova)
 
-# Feature matrix output. The conditions used to read NOVA_NCCL_ENABLED and
-# NOVA_MPI_ENABLED, which nothing defines -- they are compile DEFINITIONS on a
-# target, not configure variables -- so the message always took the else() branch
-# and reported [OFF] for a build with NCCL linked in.
+# Feature matrix output.
 if(@NOVA_NCCL_ENABLED_AT_CONFIGURE@)
     message(STATUS "Nova @PROJECT_VERSION@: NCCL [ON]")
 else()

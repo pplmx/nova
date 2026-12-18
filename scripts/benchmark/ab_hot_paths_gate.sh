@@ -1,24 +1,10 @@
 #!/usr/bin/env bash
 #
-# Compare two builds of nova_benchmarks for the follow-up hot-path claims.
-#
-# Compare the pre-optimization tree with the current one on the same machine,
-# alternating the two binaries so driver/clocks/tenant changes move both. This
-# script performs that comparison for the benchmark cases named below.
+# Compare hot-path benchmarks between two nova_benchmarks builds on the same
+# machine, alternating binaries so load changes affect both.
 #
 # Usage:
 #   scripts/benchmark/ab_hot_paths_gate.sh <baseline-bin> <current-bin>
-#
-# The baseline binary is built from the commit that added the benchmark cases
-# (ad9c003), before the optimizations:
-#   git archive ad9c003 | tar -x -C /tmp/nova-baseline-ad9c003
-#   cmake -S /tmp/nova-baseline-ad9c003 -B /tmp/nova-baseline-ad9c003/build-release -G Ninja \
-#       -DCMAKE_BUILD_TYPE=Release -DNOVA_ENABLE_NCCL=ON -DNOVA_ENABLE_MPI=OFF
-#   cmake --build /tmp/nova-baseline-ad9c003/build-release --target nova_benchmarks --parallel
-#
-# Thresholds are conservative per benchmark: each is well below the measured
-# ratio in the report so a shared-machine wobble does not fail the gate, while a
-# regression back to the old implementation does.
 
 set -euo pipefail
 

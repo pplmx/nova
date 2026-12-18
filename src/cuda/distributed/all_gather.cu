@@ -2,15 +2,9 @@
  * @file all_gather.cu
  * @brief Multi-GPU all-gather implementation
  *
- * Single-GPU fallback (MGPU-13) is a plain copy. The multi-GPU path is a
- * genuine per-rank NCCL all-gather: each rank contributes its local block on
- * its own communicator, and every rank ends with recv = [rank 0][rank 1]...
+ * Single-GPU fallback is a plain copy. Multi-GPU is a per-rank NCCL all-gather:
+ * each rank contributes its local block and receives all blocks concatenated
  * in rank order (recv must hold count * device_count elements).
- *
- * Converged onto the verified NCCL layer in v2.17 (decision-v17-dist-ops-real-
- * multigpu). The pre-v2.17 P2P implementation read the caller's single
- * send_data as if every source had its own block, so each block came back as a
- * copy of the caller's own data — broken on real multi-GPU.
  */
 
 #include "cuda/distributed/all_gather.h"
@@ -82,8 +76,8 @@ namespace cuda::distributed {
             return;
         }
 
-        // Per-rank NCCL all-gather (blocking). Caller runs one thread per device,
-        // each pinned with cudaSetDevice, holding its own block in `send_data`.
+        // Per-rank NCCL all-gather (blocking); one thread per device pinned with
+        // cudaSetDevice, each holding its own block in send_data.
         int device = current_device();
         require_nccl_initialized("DistributedAllGather::all_gather");
         auto& ctx = cuda::nccl::NcclContext::instance();

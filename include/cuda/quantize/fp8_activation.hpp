@@ -4,9 +4,7 @@
  * @defgroup fp8_activation FP8 Activations
  * @ingroup quantize
  *
- * Provides FP8-compatible activation functions for quantized neural networks.
- *
- * @see fp8_types.hpp For FP8 type definitions
+ * FP8-compatible activation functions for quantized neural networks.
  */
 
 #ifndef NOVA_CUDA_QUANTIZE_FP8_ACTIVATION_HPP
@@ -65,11 +63,8 @@ namespace nova {
 
             }  // namespace activation
 
-            // The kernels and the host-callable entry points live in fp8_activation.cu.
-            // They used to be defined here inside `#ifdef __CUDACC__`, which meant a plain
-            // .cpp translation unit compiled the functions with an EMPTY body: calling
-            // cuda::relu() from host code linked successfully and returned without touching
-            // the output buffer. Only a .cu file ever saw the real implementation.
+            // Kernels and host-callable entry points live in fp8_activation.cu so plain
+            // .cpp translation units link the real implementation.
 
             template <typename T>
             void relu(const T* input, T* output, size_t n, cudaStream_t stream = 0);

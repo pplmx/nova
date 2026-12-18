@@ -1,15 +1,8 @@
 /**
  * @file peer_copy_thread_safety_test.cpp
- * @brief PeerCopy's enabled-pairs set has no lock, against what its header claimed
+ * @brief PeerCopy's enabled-pairs set has no lock; enabling peer access is not thread-safe
  *
- * include/cuda/mesh/peer_copy.h said "Provides thread-safe async P2P copy between GPUs".
- * enable_peer_access() reads and writes enabled_peer_pairs_, a std::set, with no mutex, and it
- * is a public method — the header's own example calls it directly. Two threads enabling peer
- * access at the same time race on that set. copy_async() never touches it, so concurrent
- * copies are fine; the constraint is on enabling.
- *
- * The header now says this. These cases pin the single-threaded contract that remains, since
- * a data race that happens to pass proves nothing about the race.
+ * copy_async() does not touch the set, so concurrent copies are fine.
  */
 
 #include <cuda/mesh/peer_copy.h>
@@ -41,11 +34,7 @@ namespace peer_copy_thread_safety_test {
 
         cuda::mesh::PeerCopy copier;
 
-        // The set that enable_peer_access() maintains is keyed on the ordered device pair, and
-        // the two calls below exercise it without needing P2P to exist on this machine. The
-        // existing PeerCopyTest.PeerAccessAvailableMultiGPU notes that the answer "may be true or
-        // false depending on hardware", so requiring true here would make this case a hardware
-        // probe rather than a check of the class.
+        // Exercise the ordered device-pair set without requiring P2P hardware support.
         const bool available = copier.peer_access_available(0, 1);
         if (!available) {
             // A pair that cannot access itself fails loudly instead of silently doing nothing —
@@ -64,9 +53,7 @@ namespace peer_copy_thread_safety_test {
 
         cuda::mesh::PeerCopy copier;
 
-        // Self-access returns before the set is consulted (enable_peer_access's first branch), so
-        // it is safe no matter what state the set is in — the one path that is genuinely
-        // thread-safe today.
+        // Self-access returns before consulting the set.
         EXPECT_TRUE(copier.peer_access_available(0, 0));
         EXPECT_NO_THROW(copier.enable_peer_access(0, 0));
         EXPECT_NO_THROW(copier.enable_peer_access(1, 1));

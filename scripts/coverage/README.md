@@ -48,14 +48,6 @@ build/coverage/
     └── untested_functions.txt
 ```
 
-## Requirements
-
-| ID      | Requirement           | Provided by                                    |
-| ------- | --------------------- | ---------------------------------------------- |
-| COVR-01 | HTML coverage report  | `generate_coverage.sh` (genhtml)               |
-| COVR-02 | Coverage gap analysis | `coverage_gaps.sh`                             |
-| COVR-03 | Per-module breakdown  | `generate_coverage.sh` + `coverage_summary.sh` |
-
 ## Dependencies
 
 - lcov (Linux: `apt install lcov`)
@@ -64,14 +56,9 @@ build/coverage/
 
 ## Threshold
 
-`coverage_summary.sh` exits non-zero when line coverage is below the minimum, so
-it can be the gate in a script. The minimum comes from, in order: an exported
-`NOVA_COVERAGE_MIN`, the `NOVA_COVERAGE_MIN` value in the build's CMakeCache.txt
-(what `-DNOVA_COVERAGE_MIN=90` writes), then a default of 80.
-
-The cache lookup matters: the option is a CMake CACHE variable and is never
-exported, so the script used to enforce 80 no matter what the build was
-configured with.
+`coverage_summary.sh` exits non-zero when line coverage is below the minimum. The
+minimum comes from an exported `NOVA_COVERAGE_MIN`, then `NOVA_COVERAGE_MIN` in
+the build's CMakeCache.txt, then a default of 80.
 
 ```bash
 cmake -B build-coverage -DNOVA_COVERAGE=ON -DNOVA_COVERAGE_MIN=90
@@ -83,5 +70,5 @@ bash ./scripts/coverage/coverage_summary.sh build-coverage   # fails below 90%
 ## CI
 
 Coverage does not run in CI: it needs a GPU to execute the suite, and the project
-has no self-hosted runner. See the "What does NOT run in CI" section of
-[docs/ci.md](../../docs/ci.md) for the local command sequence.
+has no self-hosted runner. See [docs/ci.md](../../docs/ci.md) for the local
+command sequence.

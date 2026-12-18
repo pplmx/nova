@@ -15,24 +15,7 @@ namespace cuda::neural::fusion {
 
     namespace {
 
-        /// Element count shared by the three fused_matmul_bias* entry points, checked for overflow.
-        ///
-        /// Each of them computed `int n = batch_size * num_features` and sized its grid from it,
-        /// and each validated only that both dimensions were positive. The product was not bounded,
-        /// so it wrapped. What that does to the launch depends on where the wrapped value lands:
-        ///
-        ///     batch 50000 x features 50000 = 2.5e9  -> n = -1794967296, grid negative
-        ///     batch 65536 x features 65536 = 4.29e9 -> n = 0, grid 0
-        ///     batch 100000 x features 50000 = 5e9   -> n = 705032704, grid 2754034
-        ///
-        /// The first two are rejected by the driver as "invalid configuration argument", naming
-        /// neither argument. The third is the dangerous one: the wrapped value is still positive,
-        /// so the launch SUCCEEDS and writes 705032704 of the 5e9 elements, leaving the rest of the
-        /// caller's output untouched with no error anywhere. Every kernel here bounds itself with
-        /// the same wrapped `n`, so the threads that do run agree they are in range.
-        ///
-        /// cross_entropy_logits_backward (loss/loss_functions.cu) and FusedLayerNormSoftmax::forward
-        /// just below both carry this guard already; these three were the ones left out.
+        /// Element count for fused_matmul_bias*, rejecting products that overflow int.
         inline int checked_element_count(const char* entry_point, int batch_size, int num_features) {
             const auto total = static_cast<long long>(batch_size) * static_cast<long long>(num_features);
             if (total > static_cast<long long>(::std::numeric_limits<int>::max())) {
@@ -89,10 +72,7 @@ namespace cuda::neural::fusion {
             int idx = b * seq_len + i;
             int offset = idx * hidden_size;
 
-            // The denominator has to be the sum of the SAME quantity the numerator uses:
-            // exp(layernormed). The previous version summed exp(raw input), so the two
-            // kernels divided by different quantities and the row did not sum to one —
-            // measured at 0.588 for a row that must sum to 1.
+            // Denominator sums the same exp(layernormed) quantity as the numerator.
             T mean = 0;
             for (int j = 0; j < hidden_size; ++j) {
                 mean += input[offset + j];
@@ -159,9 +139,7 @@ namespace cuda::neural::fusion {
     }
 
     void FusionKernelRegistry::register_fusion(const std::string& name, bool enabled) {
-        // Keep config_ in step with the per-fusion flags: is_fusion_enabled reads the
-        // flags while get_config returns config_, so updating only one of them made
-        // the two views disagree.
+        // Keep per-fusion flags and config_ in sync.
         if (name == "matmul_bias") {
             matmul_bias_enabled_ = enabled;
             config_.fuse_matmul_bias = enabled;
@@ -194,9 +172,7 @@ namespace cuda::neural::fusion {
     }
 
     void FusionKernelRegistry::set_config(const FusionConfig& config) {
-        // Storing config_ alone left the per-fusion flags untouched, so
-        // set_config(FusionConfig{}) — the obvious way to restore defaults — then
-        // is_fusion_enabled(...) reported the OLD values. Both views are updated.
+        // Update both config_ and the per-fusion flags.
         config_ = config;
         matmul_bias_enabled_ = config.fuse_matmul_bias;
         matmul_bias_activation_enabled_ = config.fuse_matmul_bias_activation;
@@ -208,9 +184,7 @@ namespace cuda::neural::fusion {
     }
 
     void fused_matmul_bias(const float* matmul_out, const float* bias, float* output, int batch_size, int num_features, cudaStream_t stream) {
-        // An empty batch has nothing to fuse. Without this the grid is zero-sized and the
-        // launch fails with "invalid configuration argument"; the file's other kernels
-        // already check their launch, these three did not.
+        // Empty batch: nothing to fuse.
         if (batch_size <= 0 || num_features <= 0) {
             return;
         }
@@ -223,9 +197,7 @@ namespace cuda::neural::fusion {
     }
 
     void fused_matmul_bias_relu(const float* matmul_out, const float* bias, float* output, int batch_size, int num_features, cudaStream_t stream) {
-        // An empty batch has nothing to fuse. Without this the grid is zero-sized and the
-        // launch fails with "invalid configuration argument"; the file's other kernels
-        // already check their launch, these three did not.
+        // Empty batch: nothing to fuse.
         if (batch_size <= 0 || num_features <= 0) {
             return;
         }
@@ -238,9 +210,7 @@ namespace cuda::neural::fusion {
     }
 
     void fused_matmul_bias_sigmoid(const float* matmul_out, const float* bias, float* output, int batch_size, int num_features, cudaStream_t stream) {
-        // An empty batch has nothing to fuse. Without this the grid is zero-sized and the
-        // launch fails with "invalid configuration argument"; the file's other kernels
-        // already check their launch, these three did not.
+        // Empty batch: nothing to fuse.
         if (batch_size <= 0 || num_features <= 0) {
             return;
         }
@@ -259,23 +229,13 @@ namespace cuda::neural::fusion {
     FusedLayerNormSoftmax::~FusedLayerNormSoftmax() {}
 
     void FusedLayerNormSoftmax::forward(const float* input, float* output, const float* gamma, const float* beta, int batch_size, int seq_len, cudaStream_t stream) {
-        // The scratch buffer is taken before anything is validated and freed only at the end, so a
-        // zero extent -- which gives a zero-sized grid, a rejected launch, and a thrown CUDA_CHECK
-        // before the free -- used to leak it outright. The fused_matmul_bias entry points in this
-        // file return early for a non-positive extent; this method now rejects it the same way, and
-        // the buffer is held by an owner so the release does not depend on reaching the last line.
+        // Reject non-positive extents before allocating scratch.
         if (batch_size <= 0 || seq_len <= 0) {
             throw ::std::invalid_argument("FusedLayerNormSoftmax::forward: batch_size and seq_len must be positive, got batch_size=" + ::std::to_string(batch_size)
                                           + " seq_len=" + ::std::to_string(seq_len));
         }
 
-        // The row product and the element product both feed the launch, and neither was bounded:
-        //
-        //     dim3 grid(batch_size, seq_len);                       // gridDim.y caps at 65535
-        //     const int n = batch_size * seq_len * hidden_size_;    // int product, can wrap
-        //
-        // Measured: seq_len = 65536 and the pair 65537 x 65537 both surfaced as "invalid
-        // configuration argument" from the launch line, naming neither argument.
+        // Bound rows by gridDim.y's 65535 limit and elements by int range.
         const auto rows = static_cast<long long>(batch_size) * static_cast<long long>(seq_len);
         if (rows > 65535) {
             throw ::std::invalid_argument("FusedLayerNormSoftmax::forward: batch_size * seq_len = " + ::std::to_string(rows)

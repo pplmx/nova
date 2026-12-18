@@ -1,22 +1,6 @@
 // Observation point for PROP-KV-APPEND-NO-USE-AFTER-FREE.
-//
-// 2547029895 fixed KVCacheAllocator::append() reading sequence_blocks_ through an iterator
-// that evict() can invalidate. append() looked the sequence up once and then called evict(),
-// which frees the least recently used sequence's blocks one at a time and erases the map
-// entry when the last of them is popped. The sequence being appended to can be that victim,
-// so everything after the call read a freed hash node. A normal build reads the adjacent
-// heap word and continues, which is why the fix commit calls the defect ASan-only.
-//
-// This executable is the property's observation point. It performs the public sequence from
-// the fix commit's report -- a four-block pool, sequence 1 holding one block, sequence 2 the
-// other three, then append(1, 16) -- and is compiled with -fsanitize=address, which reports
-// the heap-use-after-free and exits non-zero. Exit status 0 means nothing fired. It is a
-// separate target because the ASan runtime must not leak into property_fixes.
-//
-// The probe allocates device memory, so the ASan runtime needs protect_shadow_gap=0 on a CUDA
-// host: with the default shadow layout cudaMalloc fails with "out of memory" for every case,
-// which would read as a probe failure unrelated to the defect. The property below adds that
-// option along with detect_leaks=0 when it execs this binary.
+// Runs append under ASan to catch use-after-free of an evicted sequence's map entry.
+// Needs protect_shadow_gap=0 on CUDA hosts so cudaMalloc does not fail with OOM.
 #include <cuda/memory/kv_cache_allocator.h>
 
 int main() {

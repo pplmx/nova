@@ -67,11 +67,7 @@ namespace cuda::production {
 
         auto& pool = (stream.priority() == StreamPriority::Low) ? low_priority_pool_ : (stream.priority() == StreamPriority::High) ? high_priority_pool_ : normal_priority_pool_;
 
-        // Reject a stream the pool already holds. Releasing the same handle twice put two copies
-        // of it in the vector, and cleanup() then called cudaStreamDestroy on it twice —
-        // measured: the second release of an acquired stream faults the process. Returning here
-        // is the only safe answer: the caller either mistook the handle for a different one or
-        // is releasing something it no longer owns, and neither is a reason to corrupt the pool.
+        // Ignore a stream already in the pool to avoid double destroy on cleanup.
         for (const auto& existing : pool) {
             if (existing.get() == stream.get()) {
                 return;
@@ -104,8 +100,7 @@ namespace cuda::production {
 
         for (auto& stream : low_priority_pool_) {
             if (stream) {
-                // cleanup() is a public method that can be called at any time
-                // (not just from destructor), so CUDA_CHECK is safe here
+                // cleanup() is public, so throwing via CUDA_CHECK is safe.
                 CUDA_CHECK(cudaStreamDestroy(stream.get()));
             }
         }

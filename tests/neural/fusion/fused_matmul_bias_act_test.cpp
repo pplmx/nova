@@ -142,8 +142,8 @@ namespace cuda::neural::fusion::test {
 
 }  // namespace cuda::neural::fusion::test
 
-// FusedMatmulBiasAct owns a cuBLAS handle and its destructor destroys it. It deleted copy and move
-// so a second object cannot destroy the same handle.
+// FusedMatmulBiasAct owns a cuBLAS handle; copy and move are deleted so the
+// handle is destroyed once.
 TEST(FusedMatmulBiasActOwnershipTest, CopyAndMoveAreDeleted) {
     EXPECT_FALSE(std::is_copy_constructible_v<cuda::neural::fusion::FusedMatmulBiasAct>);
     EXPECT_FALSE(std::is_copy_assignable_v<cuda::neural::fusion::FusedMatmulBiasAct>);

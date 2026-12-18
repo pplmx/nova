@@ -1,27 +1,6 @@
 /**
  * @file benchmark_units_test.cpp
- * @brief Contracts for the units the quantize benchmarks report
- *
- * src/cuda/quantize/benchmark.cpp fills a BenchmarkResult whose throughput field is
- * named and printed as GB/s:
- *
- *     printf("%s: %.2f GB/s, ...", name.c_str(), throughput_gbps, ...);
- *
- * Three of its four computations produced something else entirely.
- *
- * - Two divided a BYTE count by a duration in MICROSECONDS. bytes / us is MB/s, not
- *   GB/s, so the figure was 1000x too large. Measured before the fix: a 1 MiB
- *   buffer reported 364088.88 GB/s, against an A100-80GB peak of about 2039 GB/s.
- *
- * - The FP8 GEMM benchmark divided a FLOP count by microseconds, which is a compute
- *   rate (TFLOP/s) placed in a bandwidth field — wrong unit AND wrong quantity.
- *
- * - Its sibling multiplied the FLOP count by 1e9 and divided by ms * 1e6, a
- *   combination that describes no physical quantity at all.
- *
- * All four now report bytes moved divided by elapsed seconds, in GB/s. After the fix
- * the same measurement reports 358.79 GB/s, which matches the bytes-accounting
- * arithmetic for that buffer size and sits below the device's peak as expected.
+ * @brief Contracts for the units the quantize benchmarks report (GB/s)
  */
 
 #include <cuda/quantize/benchmark.hpp>
@@ -64,7 +43,7 @@ namespace nova::quantize::test {
 
     }  // namespace
 
-    // Regression: this reported 364088.88 GB/s for a 1 MiB buffer.
+    // Throughput must be bytes per second in GB/s, not bytes per microsecond.
     TEST(BenchmarkUnitsTest, QuantizationThroughputIsPhysicallyPlausible) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -78,8 +57,7 @@ namespace nova::quantize::test {
         const BenchmarkResult result = bench.benchmark_fp8_quantization(data);
 
         EXPECT_GT(result.throughput_gbps, 0.0f);
-        // A single 1 MiB copy cannot exceed the device's peak. Allowing the full peak
-        // still rejects an answer off by the factor of 1000 that the old code produced.
+        // A 1 MiB copy cannot exceed the device peak; this still rejects a 1000x unit error.
         EXPECT_LT(result.throughput_gbps, peak * 1.5) << "reported " << result.throughput_gbps << " GB/s against a device peak of " << peak
                                                       << " GB/s; a bytes-per-microsecond quotient is 1000x too large";
     }
@@ -96,15 +74,13 @@ namespace nova::quantize::test {
 
         ASSERT_GT(result.latency_us, 0.0f) << "the measurement needs a duration";
 
-        // The benchmark counts the float input bytes it moves. Recompute from the
-        // reported latency and compare: agreement within 5% shows both numbers use the
-        // same unit. The old code differed by exactly three orders of magnitude.
+        // Recompute throughput from reported latency; agreement shows both use seconds.
         const double bytes = static_cast<double>(samples) * sizeof(float);
         const double expected_gbps = bytes / (static_cast<double>(result.latency_us) * 1e3);
         EXPECT_NEAR(result.throughput_gbps, expected_gbps, expected_gbps * 0.05) << "throughput and latency are not expressed in consistent units";
     }
 
-    // Regression: this divided FLOPs by microseconds inside a GB/s field.
+    // benchmark_fp8_gemm must report GB/s, not FLOP/s.
     TEST(BenchmarkUnitsTest, GemmThroughputIsPhysicallyPlausible) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

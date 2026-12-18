@@ -15,13 +15,6 @@ namespace cuda::neural::fusion {
 
     namespace {
 
-        // An `apply_bias_kernel(data, bias, num_elements)` used to live here. Nothing launched
-        // it, and its bias index was wrong: `bias[idx % (blockDim.x * gridDim.x)]` ties the
-        // broadcast position to the launch geometry rather than to the column, so it read a
-        // different bias element than the caller supplied (and ran off the end whenever the bias
-        // was shorter than the thread count). The live path is apply_bias_kernel_row below, which
-        // indexes `bias[col]` -- the arrangement a per-column bias requires.
-
         template <typename T>
         __global__ void apply_bias_kernel_row(T* data, const T* bias, int rows, int cols) {
             int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -35,8 +28,7 @@ namespace cuda::neural::fusion {
 
     FusedMatmulBiasAct::FusedMatmulBiasAct(const MatmulBiasActConfig& config)
         : config_(config) {
-        // Own a private handle unless the caller injected one; see the member
-        // comment in the header for why we never touch the global handle.
+        // Own a private handle unless the caller injected one.
         if (!config_.handle) {
             CUBLAS_CHECK(cublasCreate(&owned_handle_));
         }
@@ -65,9 +57,7 @@ namespace cuda::neural::fusion {
         CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, B, n, A, k, &beta, C, n));
 
         int num_elements = m * n;
-        // An empty tensor needs no activation, and ActivationType::None launches nothing in
-        // either branch, so the only thing a zero count can do here is create a zero-sized
-        // grid that the runtime rejects with "invalid configuration argument".
+        // Empty tensor: skip the rejected zero-sized launch.
         if (num_elements == 0) {
             return;
         }

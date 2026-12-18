@@ -38,11 +38,7 @@ namespace cuda::testing {
          * @brief Report whether this address has already been presented to this validator
          *
          * Records @p ptr and returns false the second and every later time the same address is
-         * seen. It cannot actually tell a double free from a reuse: CUDA exposes no "was this
-         * released" query, and an address handed back by a later cudaMalloc looks identical. Treat
-         * a false result as worth investigating, not as proof.
-         *
-         * Was `return true;` unconditionally — it never reported anything.
+         * seen. Cannot distinguish a double free from reuse by a later cudaMalloc.
          */
         bool check_double_free(const void* ptr);
 

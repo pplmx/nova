@@ -58,15 +58,7 @@ namespace cuda::pipeline {
         /**
          * @brief Construct pipeline scheduler
          *
-         * All three counts must be positive, and they are checked here rather than trusted.
-         * Nothing validated them before and every derived value was nonsense in a different
-         * way: with num_microbatches = 0 bubble_overhead_percent() reported exactly 100%,
-         * because its numerator K - 1 equalled its denominator M + K - 1 for a pipeline that
-         * would run nothing; with num_stages negative it reported 0% because the
-         * `num_stages_ <= 1` early return swallowed it; and run() iterated `stage < -2`,
-         * doing no work while still recording the completion event and setting
-         * completed_ = true. A caller reading those numbers had no way to tell a
-         * configuration mistake from a measurement.
+         * All three counts must be positive.
          *
          * @param ctx NCCL context
          * @param num_stages Number of pipeline stages; must be positive
@@ -122,9 +114,6 @@ namespace cuda::pipeline {
 
         /**
          * @brief Get samples per microbatch
-         *
-         * The constructor rejects a non-positive value, so the number is part of the shape the
-         * object was built with; without this accessor it was validated and then unreadable.
          */
         [[nodiscard]] int microbatch_size() const;
 

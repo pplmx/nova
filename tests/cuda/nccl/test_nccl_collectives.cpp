@@ -1,17 +1,9 @@
 /**
  * @file test_nccl_collectives.cpp
- * @brief Unit tests for NCCL collective operations
+ * @brief Unit tests for NCCL collective operations.
  *
- * Tests AllReduce, Broadcast, and Barrier operations with NCCL.
- * Tests are skipped if NCCL is not enabled.
- *
- * These tests drive a real multi-rank NCCL communicator group from a single
- * process: one thread per rank/device, each posting the collective on that
- * rank's communicator. NCCL collectives are per-rank — every rank must post
- * its op before any of them completes — which the old single-call style (one
- * buffer on one device, "device 0's communicator") could never express, and
- * was exactly why these tests had been gated behind NCCL_TESTS_AVAILABLE and
- * never run. Set NCCL_TESTS_AVAILABLE=1 and expose >=2 GPUs to run them.
+ * Drives a real multi-rank communicator from one process (one thread per rank/device).
+ * Set NCCL_TESTS_AVAILABLE=1 and expose >=2 GPUs to run.
  */
 
 #include <gtest/gtest.h>
@@ -42,30 +34,18 @@ namespace cuda::nccl {
 
     namespace {
 
-        // Barrier so every rank thread enters the collective together: a rank that
-        // posted its op waits for the others to post before any can complete, so the
-        // first thread would otherwise burn part of safe_stream_wait's timeout while
-        // the last thread is still starting up.
-        //
-        // The barrier is bounded (milestone v2.18 P3 harness-robustness
-        // fix, shared in distributed_test_common.h): a rank thread that dies before
-        // reaching the barrier fails the suite with RankBarrierTimeout instead of
-        // hanging the other ranks forever.
+        // Barrier so every rank thread enters the collective together (NCCL collectives are
+        // per-rank, so a late rank burns safe_stream_wait's timeout). The barrier is bounded:
+        // a dead rank fails with RankBarrierTimeout instead of hanging.
         using cuda::distributed::test::RankBarrierTimeout;
         using cuda::distributed::test::run_per_rank;
 
-        // Runs `per_rank(d)` on one thread per visible device, each pinned to its own
-        // device. cudaSetDevice is per-thread state, so this is the only way to issue
-        // each rank's part of a multi-device NCCL collective from one process.
-        //
-        // Thread exceptions (e.g. a CUDA_CHECK surfacing a sticky device error) are
-        // collected and rethrown once after all threads join — rethrowing from inside
-        // join() on the first thread would leave the others running and hit
-        // std::terminate instead of producing a normal test failure.
+        // Runs per_rank on one thread per visible device, each pinned via cudaSetDevice
+        // (per-thread state). Thread exceptions are collected and rethrown after all join.
 
     }  // namespace
 
-    // Test fixture for NCCL collective tests
+    // Fixture for NCCL collective tests
     class NcclCollectivesTest : public ::testing::Test {
     protected:
         void SetUp() override {
@@ -102,9 +82,7 @@ namespace cuda::nccl {
         constexpr static size_t kCount = 1024;
     };
 
-    // ============================================================================
-    // All-Reduce Tests
-    // ============================================================================
+    // All-reduce tests
 
     TEST_F(NcclCollectivesTest, AllReduceSum) {
         NcclAllReduce reduce(*context_);
@@ -129,8 +107,7 @@ namespace cuda::nccl {
 
             ASSERT_TRUE(result.ok()) << result.error_message;
 
-            // Each rank provided i+1, so after the all-reduce every rank sees
-            // ndev * (i+1).
+            // Each rank provided i+1, so after all-reduce every rank sees ndev * (i+1).
             std::vector<float> h_recv(kCount);
             recv.copy_to(h_recv.data(), kCount);
             for (size_t i = 0; i < kCount; ++i) {
@@ -161,7 +138,7 @@ namespace cuda::nccl {
 
             ASSERT_TRUE(result.ok()) << result.error_message;
 
-            // Rank d contributed (d+1)*(i+1); the sum is (i+1)*sum_{r=0}^{ndev-1}(r+1).
+            // Rank d contributed (d+1)*(i+1); sum is (i+1) * sum_{r=0}^{ndev-1}(r+1).
             data.copy_to(h_data.data(), kCount);
             const float factor = static_cast<float>(ndev * (ndev + 1) / 2);
             for (size_t i = 0; i < kCount; ++i) {
@@ -170,9 +147,7 @@ namespace cuda::nccl {
         });
     }
 
-    // ============================================================================
-    // Broadcast Tests
-    // ============================================================================
+    // Broadcast tests
 
     TEST_F(NcclCollectivesTest, BroadcastFromRoot) {
         NcclBroadcast broadcast(*context_);
@@ -203,9 +178,7 @@ namespace cuda::nccl {
         });
     }
 
-    // ============================================================================
-    // Barrier Tests
-    // ============================================================================
+    // Barrier tests
 
     TEST_F(NcclCollectivesTest, BarrierSync) {
         NcclBarrier barrier(*context_);
@@ -224,15 +197,11 @@ namespace cuda::nccl {
         });
     }
 
-    // ============================================================================
-    // Error Handling Tests
-    // ============================================================================
+    // Error handling tests
 
     TEST_F(NcclCollectivesTest, SafeNcclCallDetectsErrors) {
-        // safe_nccl_call must surface an immediate NCCL error as an NcclResult
-        // (never throw) with a human-readable message. The comm argument is unused
-        // when fn returns an error immediately, so pass rank 0's explicitly rather
-        // than resolving the (thread-local) current device.
+        // safe_nccl_call surfaces an immediate NCCL error as NcclResult (never throws),
+        // with a human-readable message; comm is unused on immediate error, so pass rank 0's.
         auto result = safe_nccl_call([]() -> ncclResult_t { return ncclInvalidArgument; }, context_->get_comm(0));
 
         EXPECT_FALSE(result.ok());
@@ -240,19 +209,12 @@ namespace cuda::nccl {
     }
 
     TEST_F(NcclCollectivesTest, AbortedCommPoisoningFailFast) {
-        // R16 review HIGH-B / milestone v2.18 P3: when the error layer
-        // aborts a communicator (timeout / async error), the owning context must
-        // learn about it — has_nccl() goes false so later users fail fast instead
-        // of silently reusing the dead communicator and hanging. destroy() then
-        // resurrects a clean context (destructor skips the nulled comm, no
-        // double-free). The fixture's per-test NcclContext keeps this isolated
-        // from the shared singleton other suites use.
+        // An aborted communicator must poison the owning context (has_nccl() false) so
+        // later users fail fast; destroy() then clears the broken state for fresh initialize().
         ASSERT_TRUE(context_->has_nccl());
 
-        // Faithfully model what safe_stream_wait / safe_nccl_call do on an abort:
-        // abort the communicator first (the error layer's action), then flag it
-        // dead on the context. Aborting first also releases the comm so destroy()
-        // skipping the nulled slot does not leak it.
+        // Model safe_stream_wait/safe_nccl_call on abort: abort comm first, then flag it
+        // dead on the context.
         ncclComm_t comm0 = context_->get_comm(0);
         ASSERT_NE(comm0, nullptr);
         ASSERT_EQ(ncclCommAbort(comm0), ncclSuccess);
@@ -285,19 +247,15 @@ namespace cuda::nccl {
         EXPECT_FALSE(context_->broken());
     }
 
-    // ============================================================================
-    // Type Conversion Tests
-    // ============================================================================
+    // Type conversion tests
 
     TEST_F(NcclCollectivesTest, TypeConversion) {
-        // Test to_nccl_dtype conversion
         EXPECT_EQ(NcclAllReduce::to_nccl_dtype(CUDA_R_32F), ncclFloat32);
         EXPECT_EQ(NcclAllReduce::to_nccl_dtype(CUDA_R_64F), ncclFloat64);
         EXPECT_EQ(NcclAllReduce::to_nccl_dtype(CUDA_R_16F), ncclFloat16);
         EXPECT_EQ(NcclAllReduce::to_nccl_dtype(CUDA_R_32I), ncclInt32);
         EXPECT_EQ(NcclAllReduce::to_nccl_dtype(CUDA_R_32U), ncclUint32);
 
-        // Test to_nccl_op conversion
         using RedOp = ::cuda::nccl::ReductionOp;
         EXPECT_EQ(NcclAllReduce::to_nccl_op(RedOp::Sum), ncclSum);
         EXPECT_EQ(NcclAllReduce::to_nccl_op(RedOp::Min), ncclMin);
@@ -305,9 +263,7 @@ namespace cuda::nccl {
         EXPECT_EQ(NcclAllReduce::to_nccl_op(RedOp::Product), ncclProd);
     }
 
-    // ============================================================================
-    // All-Gather Tests
-    // ============================================================================
+    // All-gather tests
 
     TEST_F(NcclCollectivesTest, AllGatherBasic) {
         NcclAllGather gather(*context_);
@@ -350,9 +306,7 @@ namespace cuda::nccl {
         EXPECT_EQ(expected_recv, 200u);
     }
 
-    // ============================================================================
-    // Reduce-Scatter Tests
-    // ============================================================================
+    // Reduce-scatter tests
 
     TEST_F(NcclCollectivesTest, ReduceScatterBasic) {
         NcclReduceScatter reduce_scatter(*context_);
@@ -400,9 +354,7 @@ namespace cuda::nccl {
         EXPECT_EQ(expected_send, 200u);
     }
 
-    // ============================================================================
-    // Group Operations Tests
-    // ============================================================================
+    // Group operations tests
 
     TEST_F(NcclCollectivesTest, GroupHandleBatched) {
         const int ndev = context_->device_count();
@@ -411,9 +363,8 @@ namespace cuda::nccl {
             cudaStream_t stream;
             CUDA_CHECK(cudaStreamCreate(&stream));
 
-            // Buffers must outlive the group handle: the group's destructor executes
-            // the queued ops, so declaring them after the handle would free them
-            // first (reverse destruction order) and pass dangling pointers to NCCL.
+            // Buffers must outlive the group handle: its destructor executes queued ops,
+            // and reverse destruction would free them first.
             cuda::memory::Buffer<float> send(kCount);
             cuda::memory::Buffer<float> recv(kCount);
             std::vector<float> h_send(kCount, 1.0f);
@@ -423,23 +374,15 @@ namespace cuda::nccl {
 
                 group.add_all_reduce(send.data(), recv.data(), kCount, ncclFloat32, ncclSum);
                 EXPECT_EQ(group.operation_count(), 1u);
-            }  // destructor executes the queued ops
+            }  // destructor executes queued ops
 
             CUDA_CHECK(cudaStreamSynchronize(stream));
             CUDA_CHECK(cudaStreamDestroy(stream));
         });
     }
 
-    // The two cases above check operation_count() and result.ok(), neither of which notices a
-    // group that batches nothing: a collective issued outside its group still succeeds, and an
-    // ncclGroupEnd() that closes an empty group is not an error either.
-    //
-    // This one checks the number that comes back. NcclGroupHandle used to call ncclGroupEnd()
-    // BEFORE invoking the queued lambdas, so the group was already closed when each collective was
-    // issued and the batch degenerated to a sequence of independent calls. With correct ordering
-    // the same two operations still have to produce the same values, so the value check alone does
-    // not distinguish them -- what it does do is fail loudly if a future reordering breaks the
-    // collectives outright, and it is the only case in this suite that reads recv at all.
+    // Check recv values too: a group that batches nothing still returns ok(); correct ordering
+    // must also produce the right sums.
     TEST_F(NcclCollectivesTest, GroupHandleProducesTheReducedValues) {
         const int ndev = context_->device_count();
 
@@ -462,10 +405,8 @@ namespace cuda::nccl {
             cuda::memory::Buffer<float> recv2(kCount);
             {
                 NcclGroupHandle group(*context_, stream);
-                // Two collectives in one group. A single operation cannot distinguish a working
-                // batch from no batch at all, because one collective outside a group is also
-                // correct; NCCL only refuses the launch when collectives that belong together are
-                // issued out of step across ranks, which needs more than one operation to notice.
+                // Two collectives in one group; a single op cannot distinguish a group batch
+                // from independent launches.
                 group.add_all_reduce(send.data(), recv.data(), kCount, ncclFloat32, ncclSum);
                 group.add_all_reduce(send.data(), recv2.data(), kCount, ncclFloat32, ncclSum);
                 ASSERT_EQ(group.operation_count(), 2u);
@@ -488,11 +429,8 @@ namespace cuda::nccl {
         });
     }
 
-    // The destructor runs the queued operations when the caller never called execute(), and it
-    // cannot report a failure by throwing: a destructor is noexcept, so an escaping exception would
-    // terminate the process. It used to call execute() and throw the NcclResult away, so a caller
-    // using the RAII form had no way at all to learn that the collectives failed -- the object went
-    // away and the error with it. That is the shape of bug this case exists to keep out.
+    // The destructor runs queued ops when execute() was never called and is noexcept, so it
+    // must not discard a failure silently.
     TEST_F(NcclCollectivesTest, GroupHandleExposesTheDestructorResult) {
         const int ndev = context_->device_count();
 
@@ -512,8 +450,7 @@ namespace cuda::nccl {
                 EXPECT_TRUE(group.last_result().ok()) << "nothing has run yet, so nothing has failed";
                 after_destruction = group.last_result();
             }
-            // Read before destruction the value is still the initial one; the point is that the
-            // accessor exists and is stable, not that it changes here.
+            // Value is initial before destruction; this checks the accessor exists and is stable.
             EXPECT_TRUE(after_destruction.ok());
 
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -546,14 +483,7 @@ namespace cuda::nccl {
         });
     }
 
-    // The sharpest form of the constructor/execute split: a handle that queues nothing.
-    //
-    // Its destructor skips execute() because has_operations() is false, so with ncclGroupStart() in
-    // the constructor this object opened a NCCL group and nothing in its lifetime ever closed it.
-    // The next handle's collective is then issued inside a group that was never ended.
-    //
-    // This is the case the previous commit's ARepeatedExecuteDoesNotLeakAnOpenGroup could not reach:
-    // that one executed the first handle, which at least called ncclGroupEnd() once.
+    // Empty handle: its destructor skips execute(), so it must not leave an NCCL group open.
     TEST_F(NcclCollectivesTest, AnEmptyHandleDoesNotLeaveAGroupOpen) {
         const int ndev = context_->device_count();
 
@@ -564,8 +494,7 @@ namespace cuda::nccl {
             {
                 NcclGroupHandle group(*context_, stream);
                 EXPECT_FALSE(group.has_operations()) << "nothing was queued";
-                // Leaving the scope runs the destructor, which does nothing because the queue is
-                // empty -- the path that used to leave the group open.
+                // Leaving scope runs the empty-queue destructor.
             }
 
             cuda::memory::Buffer<float> send(kCount);
@@ -573,11 +502,8 @@ namespace cuda::nccl {
             std::vector<float> h_send(kCount, 1.0f);
             send.copy_from(h_send.data(), kCount);
 
-            // The value check is the point. If the empty handle above left a group open, NCCL's
-            // depth is already 1, so this handle's Start raises it to 2 and its End lowers it back
-            // to 1 -- the group is never actually ended and the collective is never launched. No
-            // call reports an error in that state, so a status-only assertion passes anyway; what
-            // changes is that recv never receives the sum.
+            // Value check is the point: a leaked open group makes this collective never launch
+            // while all status calls still report success.
             const float expected = static_cast<float>(ndev) * 1.0f;
             std::vector<float> h_recv(kCount, -1.0f);
 
@@ -598,19 +524,8 @@ namespace cuda::nccl {
         });
     }
 
-    // ncclGroupStart() ran in the CONSTRUCTOR and ncclGroupEnd() in execute_internal(), so a
-    // handle that never reached the end call left NCCL's group nesting depth one level too deep
-    // for the rest of the process. Two paths did that: a second execute() (the `executed_` early
-    // return) and a context without NCCL (the `!ctx_.has_nccl()` early return).
-    //
-    // This case takes the first path: construct, execute once, execute again. With the group
-    // opened in the constructor, the second call returned before closing it and every later
-    // collective in the process -- here the one issued by the next handle -- was absorbed into an
-    // unclosed group. NCCL reports that as a hang or a group-level failure rather than a wrong
-    // value, so the case also runs a fresh handle afterwards and requires it to succeed.
-    //
-    // Both calls are now made inside execute_internal() around the same loop, so no path can open
-    // a group without closing it.
+    // Group start/end must pair on every path; an early return (second execute() or a no-NCCL
+    // context) must not leave NCCL's group depth elevated.
     TEST_F(NcclCollectivesTest, ARepeatedExecuteDoesNotLeakAnOpenGroup) {
         const int ndev = context_->device_count();
 
@@ -635,12 +550,8 @@ namespace cuda::nccl {
                 EXPECT_NE(second.error_message.find("Already executed"), std::string::npos) << second.error_message;
             }
 
-            // A second handle in the same process still has to work, and "work" means the values.
-            //
-            // This case used to assert only result.ok() here, and that is precisely the assertion a
-            // leaked group survives: with NCCl's depth stuck at 1, this handle's Start raises it to
-            // 2 and its End lowers it to 1, so the collective is never launched and every call
-            // still returns success. The reduction arriving is the only observable difference.
+            // Second handle must still work and produce values; status-only assertions pass even
+            // when the group is leaked.
             const float expected = static_cast<float>(ndev) * 1.0f;
             std::vector<float> h_recv(kCount, -1.0f);
 
@@ -684,9 +595,7 @@ namespace cuda::nccl {
         });
     }
 
-    // ============================================================================
-    // Unified Ops API Tests
-    // ============================================================================
+    // Unified ops API tests
 
     TEST_F(NcclCollectivesTest, UnifiedOpsHasNccl) {
         NcclOps ops(*context_);
@@ -702,12 +611,8 @@ namespace cuda::nccl {
 
 #else  // NOVA_NCCL_ENABLED
 
-// Placeholders for the same names so a build without NCCL still reports what it is missing
-// rather than silently having no such tests. They were also named DISABLED_*, which is the
-// second half of a double disable: DISABLED_ removes them from the test list entirely, so
-// the GTEST_SKIP message that explains the absence was never printed. Which branch a build
-// takes is decided by NOVA_NCCL_ENABLED, not by the test runner, so DISABLED_ only ever hid
-// information here.
+// Placeholders so a build without NCCL reports what is missing; not DISABLED_, because
+// DISABLED_ removes them from the test list before GTEST_SKIP can explain.
 
 namespace cuda::nccl {
 

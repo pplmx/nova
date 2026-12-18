@@ -20,22 +20,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # Two of this job's assertions could never pass, so it failed on every
-      # pull request:
-      #
-      # 1. `test -d scripts/benchmark/baselines` asserted on a directory that
-      #    is not in the repository and never was; update_baseline.py creates
-      #    it at run time. Asserting its presence inverted the contract: a
-      #    fresh clone is exactly the state where it is legitimately absent.
-      # 2. The cmake configure step ran a project whose `project(... LANGUAGES
-      #    CXX CUDA)` line needs nvcc. This runner has no CUDA toolkit, so
-      #    configure stopped at "No CMAKE_CUDA_COMPILER could be found", and it
-      #    would also have failed on CMake 3.31.6 against a 4.0 minimum.
-      #
-      # What is left is what a GPU-less runner can honestly check: that the
-      # harness and the benchmark sources parse, and that the benchmark
-      # directory is wired into the build. Compiling and running them needs a
-      # device and stays local (see docs/ci.md).
+      # A GPU-less runner cannot configure the CUDA project or run the
+      # benchmarks; check the harness parses and the target is wired in.
       - name: Check benchmark files exist
         run: |
           test -f scripts/benchmark/run_benchmarks.py
@@ -51,9 +37,7 @@ jobs:
           done
           echo "benchmark scripts parse"
 
-      # No `cmake -B` here: see the note above. Checking the benchmark CMake
-      # file by parsing the top-level build for its add_subdirectory call is
-      # the part that needs no toolchain.
+      # No `cmake -B` here; inspect the build wiring without a toolchain.
       - name: Check the benchmark target is wired into the build
         run: |
           grep -Eq '^[[:space:]]*add_subdirectory\(benchmark\)' CMakeLists.txt

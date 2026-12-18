@@ -10,9 +10,6 @@ namespace cuda::memory {
     template class Buffer<float>;
     template class Buffer<double>;
 
-    // No explicit instantiation of Buffer<void>: that name is already an explicit specialization in
-    // buffer-inl.h, so `template class Buffer<void>;` here was silently a no-op ("explicit
-    // instantiation ... after an explicit specialization has no effect"). The specialization is what
-    // every Buffer<void> resolves to, and it does not need instantiating.
+    // Buffer<void> is explicitly specialized in buffer-inl.h, so it is not instantiated here.
 
 }  // namespace cuda::memory

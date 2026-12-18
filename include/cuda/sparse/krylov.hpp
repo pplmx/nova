@@ -1,32 +1,4 @@
-/**
- * @file krylov.hpp
- * @brief Krylov subspace iterative solvers
- * @defgroup krylov Krylov Subspace Solvers
- * @ingroup sparse
- *
- * Provides iterative solvers for sparse linear systems Ax = b:
- * - CG (Conjugate Gradient) for symmetric positive definite matrices
- * - GMRES (Generalized Minimal Residual) for non-symmetric matrices
- * - BiCGSTAB (Biconjugate Gradient Stabilized) for non-symmetric matrices
- *
- * Example usage:
- * @code
- * SolverConfig<float> config{
- *     .relative_tolerance = 1e-6f,
- *     .max_iterations = 1000,
- * };
- * ConjugateGradient<float> solver(config);
- * auto result = solver.solve(A, b, x);
- * if (result.converged) {
- *     std::cout << "Converged in " << result.iterations << " iterations\n";
- * }
- * @endcode
- *
- * @note Time complexity: O(nnz * iterations)
- * @note Requires preconditioner for difficult problems
- * @see preconditioner.hpp For preconditioning support
- * @see solver_workspace.hpp For workspace management
- */
+/** @file krylov.hpp @brief Krylov solvers: ConjugateGradient, GMRES, and BiCGSTAB. */
 
 #ifndef NOVA_CUDA_SPARSE_KRYLOV_HPP
 #define NOVA_CUDA_SPARSE_KRYLOV_HPP
@@ -185,10 +157,7 @@ namespace nova {
 
                 T b_norm = detail::norm2(b, n);
                 if (b_norm < std::numeric_limits<T>::epsilon()) {
-                    // b == 0: the exact solution is x = 0. Report it AND write it —
-                    // a converged result is a licence for the caller to read x, so
-                    // returning without touching x handed back whatever happened to be
-                    // in the caller's array.
+                    // b == 0: write x = 0 so a converged result has a valid solution.
                     detail::fill(x, T {0}, n);
                     result.converged = true;
                     result.iterations = 0;
@@ -216,10 +185,8 @@ namespace nova {
                     d_Ap.copy_to(h_Ap.data(), n);
 
                     T p_Ap = detail::dot_product(h_p.data(), h_Ap.data(), n);
-                    // Division-by-zero guard: p_Ap shrinks with the (converging) residual,
-                    // so an absolute epsilon() threshold fires spuriously in float and
-                    // stalls CG well above the requested tolerance (same defect as the
-                    // BiCGSTAB guards). Only a genuinely zero denominator is a breakdown.
+                    // Only a truly zero denominator is a breakdown; an epsilon() threshold
+                    // would fire spuriously and stall CG early.
                     if (std::abs(p_Ap) < std::numeric_limits<T>::min()) {
                         result.error_code = SolverError::BREAKDOWN;
                         break;
@@ -269,8 +236,7 @@ namespace nova {
 
                 result.iterations = this->config_.max_iterations;
                 result.residual_norm = detail::norm2(h_r.data(), n);
-                // Preserve a BREAKDOWN set inside the loop instead of reporting every
-                // exit as MAX_ITERATIONS.
+                // Preserve a BREAKDOWN set inside the loop.
                 if (result.error_code == SolverError::SUCCESS) {
                     result.error_code = SolverError::MAX_ITERATIONS;
                 }
@@ -307,10 +273,7 @@ namespace nova {
 
                 T b_norm = detail::norm2(b, n);
                 if (b_norm < std::numeric_limits<T>::epsilon()) {
-                    // b == 0: the exact solution is x = 0. Report it AND write it —
-                    // a converged result is a licence for the caller to read x, so
-                    // returning without touching x handed back whatever happened to be
-                    // in the caller's array.
+                    // b == 0: write x = 0 so a converged result has a valid solution.
                     detail::fill(x, T {0}, n);
                     result.converged = true;
                     result.iterations = 0;
@@ -542,13 +505,7 @@ namespace nova {
                     return result;
                 }
 
-                // restart_ bounds the outer loop by division:
-                //     for (int outer = 0; outer < config_.max_iterations / restart_; ++outer)
-                // so a restart of 0 is an integer division by zero and the process dies inside
-                // solve() before a result exists to inspect. A negative one makes the bound negative,
-                // the loop never runs, and the function reports MAX_ITERATIONS as though the budget
-                // had run out. GMRES above refuses both with the same error code; this entry point
-                // was the one that did not.
+                // Reject non-positive restart: the outer loop divides by restart_.
                 const int restart = restart_;
                 if (restart <= 0) {
                     result.error_code = SolverError::INVALID_MATRIX;
@@ -573,7 +530,7 @@ namespace nova {
                 T b_norm = detail::norm2(b, n);
 
                 if (b_norm < std::numeric_limits<T>::epsilon()) {
-                    // b == 0: x = 0 is exact. Write it, like the other solvers do.
+                    // b == 0: write x = 0 so a converged result has a valid solution.
                     for (int i = 0; i < n; ++i) {
                         x[i] = T {0};
                     }
@@ -782,10 +739,7 @@ namespace nova {
 
                 T b_norm = detail::norm2(b, n);
                 if (b_norm < std::numeric_limits<T>::epsilon()) {
-                    // b == 0: the exact solution is x = 0. Report it AND write it —
-                    // a converged result is a licence for the caller to read x, so
-                    // returning without touching x handed back whatever happened to be
-                    // in the caller's array.
+                    // b == 0: write x = 0 so a converged result has a valid solution.
                     detail::fill(x, T {0}, n);
                     result.converged = true;
                     result.iterations = 0;
@@ -808,25 +762,17 @@ namespace nova {
                     spmv(A, d_p.data(), d_temp.data());
                     d_temp.copy_to(h_temp.data(), n);
 
-                    // These are division-by-(near-)zero guards, so they must only trip on
-                    // a genuinely zero denominator. An absolute std::numeric_limits<T>::
-                    // epsilon() threshold fired spuriously once the residual is small
-                    // (e.g. t_t = <A s, A s> ~ 1.8e-7 for a float residual of 1.8e-5,
-                    // just under epsilon() ~ 1.2e-7), halting a healthy BiCGSTAB at
-                    // ~1e-5 instead of letting it converge to the 1e-6 tolerance.
+                    // Only a truly zero denominator is a breakdown; epsilon() can fire
+                    // spuriously at small residuals and stall BiCGSTAB.
                     if (std::abs(r_r_tilde) < std::numeric_limits<T>::min()) {
                         result.error_code = SolverError::BREAKDOWN;
                         break;
                     }
 
-                    // alpha = <rhat, r> / <rhat, A p>  (NOT <p, A p>: for rhat != p
-                    // these differ and using <p, A p> breaks the iteration after the
-                    // first step).
+                    // alpha = <rhat, r> / <rhat, A p>; <p, A p> would be wrong for rhat != p.
                     T rhat_v = detail::dot_product(h_r_tilde.data(), h_temp.data(), n);
 
-                    // Guard the actual denominator of alpha: when A p is (numerically)
-                    // orthogonal to rhat, alpha diverges and the iterate is silently
-                    // corrupted instead of failing loudly.
+                    // Guard alpha's denominator when A p is orthogonal to rhat.
                     if (std::abs(rhat_v) < std::numeric_limits<T>::min()) {
                         result.error_code = SolverError::BREAKDOWN;
                         break;
@@ -904,12 +850,8 @@ namespace nova {
 
                     T r_new_r_tilde = detail::dot_product(h_r.data(), h_r_tilde.data(), n);
 
-                    // These are division-by-(near-)zero guards, so they must only trip on
-                    // a genuinely zero denominator. An absolute std::numeric_limits<T>::
-                    // epsilon() threshold fired spuriously once the residual is small
-                    // (e.g. t_t = <A s, A s> ~ 1.8e-7 for a float residual of 1.8e-5,
-                    // just under epsilon() ~ 1.2e-7), halting a healthy BiCGSTAB at
-                    // ~1e-5 instead of letting it converge to the 1e-6 tolerance.
+                    // Only a truly zero denominator is a breakdown; epsilon() can fire
+                    // spuriously at small residuals and stall BiCGSTAB.
                     if (std::abs(r_r_tilde) < std::numeric_limits<T>::min()) {
                         result.error_code = SolverError::BREAKDOWN;
                         break;
@@ -927,8 +869,7 @@ namespace nova {
 
                 result.iterations = this->config_.max_iterations;
                 result.residual_norm = detail::norm2(h_r.data(), n);
-                // Preserve a BREAKDOWN recorded inside the loop instead of overwriting
-                // it with MAX_ITERATIONS (previously every breakdown was misreported).
+                // Preserve a BREAKDOWN recorded inside the loop.
                 if (result.error_code == SolverError::SUCCESS) {
                     result.error_code = SolverError::MAX_ITERATIONS;
                 }

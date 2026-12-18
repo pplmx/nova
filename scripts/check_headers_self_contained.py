@@ -1,23 +1,7 @@
 #!/usr/bin/env python3
 """Check that every header under include/ compiles as the sole include of a translation unit.
 
-A header that names a type without including what declares it still compiles inside the library,
-because some other header has already been pulled in first. Anyone including it directly -- which is
-what the header exists for -- gets a compile error naming a type they never used. The tree has a test
-for this (tests/sparse/header_self_containment_test.cpp), but it covers the five headers that had
-broken; the other ~159 have no such check.
-
-The four that broke and were fixed by hand, for reference:
-
-    cuda/async/stream_manager.h           std::clamp with no <algorithm>
-    cuda/benchmark/nvtx.h                 std::int64_t with no <cstdint>
-    cuda/distributed/sequence_parallel.h  detail::check_comm_healthy outside its #if
-    image/types.h                         reached CUDA_CHECK through a device-only header
-
-Headers that use CUDA built-ins (threadIdx, blockIdx, __syncthreads) cannot compile under a host
-compiler by definition. They are reported separately and compiled with nvcc when it is available,
-rather than being counted as failures -- the distinction between "host header with a missing
-include" and "device header" is the whole point.
+Headers using CUDA built-ins are reported separately and compiled with nvcc when available.
 
 Usage:
     python3 scripts/check_headers_self_contained.py [--root DIR] [--jobs N]
@@ -85,11 +69,7 @@ def main(argv: list[str]) -> int:
 
     all_headers = sorted(p for p in include_root.rglob("*") if p.suffix in (".h", ".hpp", ".cuh"))
 
-    # -inl.h files are implementation fragments meant to be included from their declaring header,
-    # not included directly: buffer-inl.h's own file comment says "include AFTER extern \"C\"
-    # context", and it names Buffer<> without declaring it because buffer.h does. Holding them to
-    # the same standard as a public header would demand they pull in their own declaration and
-    # then declare it twice.
+    # -inl.h files are implementation fragments included after their declaring header.
     headers = [p for p in all_headers if not p.name.endswith("-inl.h")]
     inl = len(all_headers) - len(headers)
     if not headers:

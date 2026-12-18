@@ -1,31 +1,6 @@
 /**
  * @file sobel_edge_bounds_test.cpp
- * @brief Contracts for the Sobel edge kernel's output bounds
- *
- * src/cuda/image/sobel_edge.cu launches a 16x16 grid rounded up from the image size, so
- * threads outside the image exist. Its boundary branch wrote through an index derived
- * from x and y WITHOUT first rejecting those out-of-range threads:
- *
- *     if (x == 0 || x >= width - 1 || y == 0 || y >= height - 1) {
- *         size_t outIdx = (y * width + x) * 3;
- *         output[outIdx] = 0;                     // x or y may be past the image
- *         ...
- *     }
- *
- * For a 10x10 image the grid covers x and y up to 15, so the write landed at byte 495
- * of a 300-byte buffer. cudaGetLastError reported success because the overrun fell in
- * the allocator's padding; compute-sanitizer names it directly:
- *
- *     Invalid __global__ write of size 1 bytes
- *         Access at 0x... is out of bounds
- *
- * (five such reports)
- *
- * Out-of-range threads now return before any index is formed, and an empty image is a
- * no-op instead of a zero-sized grid. compute-sanitizer reports 0 errors afterwards.
- *
- * The kernel's gradient arithmetic was checked and is correct: the standard Sobel
- * operators in x and y, the perceptual luma weights, and the threshold comparison.
+ * @brief Contracts for the Sobel edge kernel's output bounds and gradient arithmetic
  */
 
 #include <cuda/image/sobel_edge.h>
@@ -85,7 +60,7 @@ namespace sobel_edge_bounds_test {
 
     }  // namespace
 
-    // Regression: this wrote past the end of the output buffer.
+    // Out-of-range grid threads must not write past the output buffer.
     TEST(SobelEdgeBoundsTest, ImageSmallerThanOneBlockStaysInsideTheBuffer) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -101,8 +76,7 @@ namespace sobel_edge_bounds_test {
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 
-        // The buffer must still hold exactly its own bytes; a wrote-past-the-end cannot
-        // be observed from this buffer, but the call must not corrupt the allocation.
+        // The call must not corrupt the allocation or write past its own bytes.
         const auto result = output.read();
         ASSERT_EQ(result.size(), width * height * 3);
     }

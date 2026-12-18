@@ -18,10 +18,7 @@ namespace cuda::performance {
             return;
         }
 
-        // The two events are created by throwing calls, and the destructor skips everything when
-        // !valid_ -- so a failure between them left the first event owned by nobody. Measured: failing
-        // the second creation left one live event. Creation is guarded here instead, so whichever of
-        // the three calls throws releases what exists.
+        // Guard event creation so a failure releases any event already created.
         CUDA_CHECK(cudaEventCreate(&start_));
         cudaError_t err = cudaEventCreate(&stop_);
         if (err == cudaSuccess) {
@@ -31,11 +28,7 @@ namespace cuda::performance {
             cudaEventDestroy(start_);
             start_ = nullptr;
             stop_ = nullptr;
-            // Thrown directly, NOT through CUDA_CHECK: the macro expands to
-            //     cudaError_t err = err;
-            // because its own parameter shadows this local, so the exception carried an
-            // indeterminate value instead of the failure that got us here. gcc reports it as
-            // "'err' may be used uninitialized" pointing at the macro's throw line.
+            // Throw directly: CUDA_CHECK's parameter would shadow this local `err`.
             throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
         }
         valid_ = true;
@@ -74,12 +67,7 @@ namespace cuda::performance {
 
         std::lock_guard lock(mutex_);
 
-        // start_timer() takes two events and then inserts the timer into a map, and stop_timer() is
-        // the only place that destroys them. A failed second create, a failed record, or a
-        // std::string/unordered_map allocation that throws bad_alloc therefore leaked what had
-        // already been created -- and neither handle was initialised, so cleanup could not tell.
-        //
-        // The guard owns them until the map insert has taken over.
+        // Guard owns the events until the map insert takes over.
         ActiveTimer timer;
         struct PendingEvents {
             ActiveTimer& timer;
@@ -124,10 +112,7 @@ namespace cuda::performance {
         float time_ms = 0.0f;
         CUDA_CHECK(cudaEventElapsedTime(&time_ms, timer.start, timer.stop));
 
-        // record_kernel() takes mutex_ itself, so calling it here deadlocked: this function
-        // already holds that lock and std::mutex is not recursive. Measured — start_timer()
-        // followed by stop_timer() never returned. The record is appended directly instead,
-        // which is what record_kernel does, under the lock this frame already owns.
+        // Append directly rather than calling record_kernel(), which would re-lock mutex_.
         kernel_metrics_.push_back({std::string(name), time_ms, 0, 0.0f});
 
         CUDA_CHECK(cudaEventDestroy(timer.start));

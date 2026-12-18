@@ -2,17 +2,8 @@
  * @file signal_handler_state_test.cpp
  * @brief Contracts for the shutdown flag's observable state
  *
- * include/cuda/preemption/preemption_handler.h installs handlers for SIGTERM and SIGUSR1.
- * Reviewing that file against POSIX's async-signal-safe list turned up a real problem that
- * this test does NOT exercise, because it cannot: the handler takes a std::mutex, calls a
- * function-local-static accessor, reads a steady_clock and invokes a std::function. None of
- * those are permitted in a signal handler, and the one that matters most is the mutex — a
- * signal arriving while the same thread holds g_signal_mutex deadlocks permanently.
- *
- * Fixing that is a redesign (self-pipe or signalfd, with the callback run from a reader
- * thread), not a local edit, so it has not been attempted. The header now carries the
- * warning. What is tested here is only the state machine around the flag: that the accessor
- * reports what the flag holds, and that a request can be observed and cleared.
+ * The signal handler itself is not async-signal-safe (documented in the header); these
+ * cases cover only the flag state machine and the self-pipe dispatch path.
  */
 
 #include <cuda/preemption/preemption_handler.h>
@@ -63,9 +54,7 @@ namespace signal_handler_state_test {
     }
 
     TEST(SignalHandlerStateTest, ACoordinatedCheckpointWithoutACallbackReportsFailure) {
-        // checkpoint_coordinated() documented itself as returning true only when a callback
-        // ran and succeeded. With none registered it must return false rather than claim a
-        // save happened.
+        // With no callback registered, checkpoint_coordinated() must return false.
         nova::preemption::ShutdownCoordinator& coordinator = nova::preemption::ShutdownCoordinator::instance();
 
         nova::preemption::ShutdownConfig config;
@@ -73,9 +62,7 @@ namespace signal_handler_state_test {
         config.shutdown_timeout = std::chrono::seconds(1);
         coordinator.initialize(config);
 
-        // The coordinator is a process-wide singleton and a callback registered by an earlier
-        // test survives. My first version of this case assumed a clean slate and failed when
-        // run after one that registered a callback — the assumption was wrong, not the code.
+        // Reset callback state: the coordinator is a process-wide singleton.
         coordinator.set_checkpoint_callback(nullptr);
 
         EXPECT_FALSE(coordinator.checkpoint_coordinated()) << "no callback is registered, so nothing can have been saved";
@@ -112,9 +99,8 @@ namespace signal_handler_state_test {
         EXPECT_FALSE(coordinator.checkpoint_coordinated()) << "the callback reported failure and must not be reported as success";
     }
 
-    // The signal path now runs through a self-pipe: the handler does nothing but write(2) a
-    // byte, and a dispatcher thread runs the callback outside signal context. These cases
-    // exercise that path end to end with raise(), which is the only way to see it.
+    // Signal handling uses a self-pipe: the handler writes a byte and a dispatcher thread
+    // runs callbacks. raise() exercises that path end to end.
     TEST(SignalHandlerDispatchTest, TheCallbackRunsAfterASignalIsRaised) {
         nova::preemption::SignalHandler& handler = nova::preemption::SignalHandler::instance();
 
@@ -122,8 +108,7 @@ namespace signal_handler_state_test {
         handler.set_shutdown_callback([&received](int signal) { received.store(signal); });
         handler.install_handlers();
 
-        // Poll for the dispatcher rather than sleeping a fixed time: the point is that the
-        // callback eventually runs, not that it runs within some deadline.
+        // Poll for the dispatcher; callback timing is not fixed.
         std::raise(kUserSignal);
         for (int i = 0; i < 400 && received.load() == 0; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -151,9 +136,8 @@ namespace signal_handler_state_test {
     TEST(SignalHandlerDispatchTest, InstallAndUninstallAreRepeatable) {
         nova::preemption::SignalHandler& handler = nova::preemption::SignalHandler::instance();
 
-        // Each cycle builds a new self-pipe and joins a new dispatcher. A leak of either, or a
-        // join against a thread that already finished, would show up as a hang or a failure
-        // here rather than as a slow leak somewhere else.
+        // Each cycle builds a new self-pipe and joins a new dispatcher; leaks or bad joins
+        // would hang or fail here.
         for (int i = 0; i < 3; ++i) {
             std::atomic<int> received {0};
             handler.set_shutdown_callback([&received](int signal) { received.store(signal); });
@@ -171,11 +155,8 @@ namespace signal_handler_state_test {
     TEST(SignalHandlerDispatchTest, RepeatedInstallAndUninstallDoesNotLeakFileDescriptors) {
         nova::preemption::SignalHandler& handler = nova::preemption::SignalHandler::instance();
 
-        // install_handlers() creates a pipe and uninstall_handlers() must close both ends.
-        // Counting /proc/self/fd before and after a run of cycles is the direct check; a leak
-        // here would exhaust descriptors in a long-lived process that restarts preemption.
-        // /proc/self/fd is Linux-only, and so is this check: Windows has no pipe
-        // to leak here (the handler waits on an event) and macOS has no /proc.
+        // install_handlers() opens a pipe; uninstall_handlers() must close both ends.
+        // Check /proc/self/fd on Linux only.
         const auto count_open_fds = [] {
             DIR* dir = ::opendir("/proc/self/fd");
             if (dir == nullptr) {

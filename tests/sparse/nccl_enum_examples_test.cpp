@@ -1,19 +1,6 @@
 /**
  * @file nccl_enum_examples_test.cpp
- * @brief NCCL's op and type enums are C-style and must not be written with a scope
- *
- * Two headers showed the scoped form in their usage examples:
- *
- *     ncclRedOp_t::ncclSum
- *     ncclDataType_t::ncclFloat32
- *
- * Neither compiles. ncclRedOp_t and ncclDataType_t are typedefs in nccl.h, not classes or
- * namespaces, so `::` is a syntax error. A caller copying the example got a build failure with
- * nothing to suggest the example itself was wrong. The headers now show the bare names.
- *
- * The static_asserts below are the check: if either enum ever changed into a scoped
- * enumeration, these cases stop compiling and the examples' wording gets revisited. Compiling
- * this file is most of what it verifies.
+ * @brief NCCL's op and type enums are C-style and must be written without scope
  */
 
 #include <cuda/nccl/nccl_all_reduce.h>

@@ -15,17 +15,8 @@ namespace cuda::inference {
             config.max_model_len = 2048;
             config.block_size = 16;
             config.num_gpu_blocks = 32;
-            // Without this the block geometry is BlockManagerConfig's PRODUCTION default -- 32
-            // heads, head_dim 128, 32 layers, 4096 blocks -- which backs
-            // 4096 * 16 * 32 * 128 * 32 * 2 * 4B = 68.7 GiB and was allocated per process. On a
-            // host where that much is not free the constructor throws and every case in this
-            // suite skips, which is what happened here: the whole suite reported SKIPPED and the
-            // guard below turned a real allocation failure into "no test ran".
-            //
-            // Only num_gpu_blocks was set, and that is not what sizes the KV cache. The geometry
-            // is, and a unit-test-sized one is about 1 MiB: 4 heads, head_dim 64, 1 layer,
-            // 1024 blocks. This is the same fix tests/inference/block_manager_edge_test.cpp got in
-            // 04434b5; this suite was simply missed.
+            // Pin unit-test-sized KV geometry (4 heads, 64 head_dim, 1 layer, 1024 blocks ~ 1 MiB);
+            // production defaults back 68.7 GiB and make every case skip on smaller hosts.
             config.kv_cache_config = memory::KVCacheAllocatorConfig {
                 .num_heads = 4, .head_dim = 64, .block_size_tokens = 16, .num_blocks = 1024, .num_layers = 1, .eviction_threshold_pct = 10, .enable_prefix_caching = true};
             try {
@@ -58,14 +49,10 @@ namespace cuda::inference {
         EXPECT_EQ(spec_runner->get_config().draft_depth, 6);
     }
 
-    // Requesting an unimplemented feature must fail fast at the configuration
-    // boundary rather than silently running plain chain-only drafting.
+    // Unimplemented features must fail fast at the configuration boundary.
     TEST_F(SpeculativeDecodingTest, UnimplementedFeatureFlagsFailFast) {
-        // Every case below expects the same exception type, and the messages are what tell the
-        // reader which flag was refused. EXPECT_THROW(..., std::exception) alone would be
-        // satisfied by a throw from anywhere in configure(), including an unrelated bug; naming
-        // the flag in the message makes the rejection specific. The helper checks the type and
-        // the text so both are pinned.
+        // Check exception type and message naming the refused flag, so unrelated throws do not
+        // satisfy the test.
         const auto expect_rejected_flag = [](auto&& callable, const std::string& flag) {
             try {
                 callable();
@@ -84,8 +71,7 @@ namespace cuda::inference {
         tree.enable_tree_attention = true;
         expect_rejected_flag([&] { spec_runner->configure(tree); }, "enable_tree_attention");
 
-        // The runner constructor must reject a tree-enabled config too (a config
-        // can bypass configure() by going straight to the constructor).
+        // Runner constructor must also reject tree-enabled configs (bypassing configure()).
         SpeculativeDecodingConfig by_ctor;
         by_ctor.enable_tree_attention = true;
         expect_rejected_flag([&] { SpeculativeDecodingRunner thrown(block_manager.get(), by_ctor); }, "enable_tree_attention");
@@ -104,11 +90,8 @@ namespace cuda::inference {
     }
 
     TEST_F(SpeculativeDecodingTest, SnapshotRollbackCommit) {
-        // These three calls return void and kv_snapshot_ is private with no accessor, so this
-        // case can only establish that the sequence is callable and does not fault. That is a
-        // real limit, not an oversight: the manager's own state is reachable through
-        // get_active_sequences(), but the snapshot itself is not exposed, so nothing here can
-        // show that a rollback restored anything.
+        // These void calls are callable/no-fault checks only; kv_snapshot_ is private and not
+        // exposed, so rollback contents cannot be inspected.
         const auto before = block_manager->get_active_sequences().size();
 
         spec_runner->snapshot_kv_state();
@@ -136,13 +119,7 @@ namespace cuda::inference {
         EXPECT_NEAR(avg_kl, 0.0f, 0.001f);
     }
 
-    // compute_average_kl_divergence() divides by history_.size(). Before any sample is recorded
-    // that is 0.0f / 0, which is NaN, and NaN propagates through every comparison a caller makes
-    // -- `if (avg_kl < threshold)` is false for NaN, so an "average divergence is acceptable"
-    // check silently reads as unacceptable, or `std::isfinite` checks fail for a tracker that has
-    // simply not run yet.
-    //
-    // Measured by mutation: deleting the empty-history guard left every tracker case green.
+    // compute_average_kl_divergence() must return a finite value on empty history (0 / 0 = NaN).
     TEST(LogProbTracker, AnEmptyTrackerReportsFiniteValues) {
         LogProbTracker tracker;
 
@@ -173,9 +150,7 @@ namespace cuda::inference {
 
         EXPECT_EQ(config.draft_depth, 4);
         EXPECT_EQ(config.acceptance_threshold, 0.8f);
-        // The unimplemented-feature flags default to false: the default path is
-        // the honest chain-only drafting actually implemented, and any
-        // opt-in fails fast instead of silently lying about what it does.
+        // Unimplemented-feature flags default to false (honest chain-only drafting).
         EXPECT_FALSE(config.enable_tree_attention);
         EXPECT_FALSE(config.enable_async_draft);
         EXPECT_FALSE(config.enable_eagle3);
@@ -219,15 +194,8 @@ namespace cuda::inference {
         EXPECT_EQ(captured.draft_depth, 4);
     }
 
-    // Regression: rollback_kv_state() used to snapshot EVERY active sequence in the
-    // BlockManager and then free_sequence() each of them. A caller's live requests were
-    // therefore destroyed by a partially-rejected draft -- measured with two unrelated
-    // sequences active and a decode that failed acceptance, both were gone afterwards.
-    //
-    // This case used to assert the opposite (EXPECT_LT on the sequence count after a
-    // rollback), i.e. it pinned the destruction as the contract. The runner has no way to
-    // restore a sequence it deleted and BlockManager has no truncate, so the only correct
-    // behaviour is to leave sequences the runner did not create alone.
+    // rollback_kv_state() must leave caller-owned sequences alone; only the runner's scratch
+    // sequence may be rolled back.
     TEST_F(SpeculativeDecodingTest, KVSnapshotRollbackLeavesCallerSequencesAlone) {
         auto* seq1 = block_manager->create_sequence(200, 128);
         auto* seq2 = block_manager->create_sequence(201, 128);
@@ -266,8 +234,7 @@ namespace cuda::inference {
         memory::Buffer<float> draft_logits(vocab_size);
         memory::Buffer<float> target_logits(vocab_size);
 
-        // Stage on the host and upload: the previous code wrote to
-        // Buffer::data() (device memory) directly from the CPU, which segfaults.
+        // Stage logits on host and upload; writing device Buffer::data() from CPU segfaults.
         std::vector<float> h_draft(vocab_size, 0.0f);
         std::vector<float> h_target(vocab_size, 0.0f);
         h_target[0] = 0.5f;
@@ -415,12 +382,8 @@ namespace cuda::inference {
         EXPECT_GE(result.kl_divergence, 0.0f);
     }
 
-    // verify_draft_tokens() recorded into the runner's LogProbTracker and never reset it -- only
-    // decode() does, at the top of its body. The tracker accumulates and
-    // compute_average_kl_divergence() divides by the whole history, so a second verification
-    // reported an average diluted by everything the first one recorded. Measured before the fix:
-    // two IDENTICAL verifications reported -0.032491285 and -0.043321714; after it both report the
-    // same number, because each call now describes only itself.
+    // verify_draft_tokens() must reset its LogProbTracker so each call's average describes only
+    // that verification.
     TEST_F(SpeculativeDecodingTest, EachVerificationReportsOnlyItsOwnKlDivergence) {
         const int vocab_size = 64;
         memory::Buffer<float> draft_logits(vocab_size);
@@ -451,21 +414,17 @@ namespace cuda::inference {
         const auto second = spec_runner->verify_draft_tokens(draft_tokens, draft_logits, target_logits, stream);
         EXPECT_NE(second.kl_divergence, 0.0f) << "the models disagree, so this call has a contribution of its own";
 
-        // The decisive check: repeating the SAME verification must report the same number. While
-        // the tracker still carried history, the average was diluted by everything recorded
-        // before, so each repeat read differently from the last.
+        // Repeating the same verification must report the same average.
         const auto third = spec_runner->verify_draft_tokens(draft_tokens, draft_logits, target_logits, stream);
         EXPECT_FLOAT_EQ(third.kl_divergence, second.kl_divergence) << "two identical verifications must report the same divergence";
 
-        // And one verification after another must not accumulate in the tracker either: the
-        // history belongs to the call that produced it.
+        // Consecutive verifications must not accumulate history.
         auto& tracker = spec_runner->get_logprob_tracker();
         EXPECT_EQ(tracker.get_history().size(), draft_tokens.size()) << "the tracker holds one call's records, not every call's";
     }
 
     TEST_F(SpeculativeDecodingTest, TreeAttentionMaskApplication) {
-        // Tree attention is not implemented: requesting it must fail fast (a tree
-        // mask is never silently dropped), it must not "apply" a no-op.
+        // Tree attention is unimplemented: requesting it must fail fast.
         SpeculativeDecodingConfig config;
         config.enable_tree_attention = true;
         config.draft_depth = 3;
@@ -473,9 +432,7 @@ namespace cuda::inference {
     }
 
     TEST_F(SpeculativeDecodingTest, TreeAttentionDisabled) {
-        // The default path — chain-only drafts — does not request the tree mask;
-        // configure() and apply_tree_attention_mask() both complete cleanly (the
-        // mask is the identity for a chain) and report the honest flag value.
+        // Default chain-only path completes and reports the flag honestly.
         SpeculativeDecodingConfig config;
         config.enable_tree_attention = false;
         config.draft_depth = 3;
@@ -504,15 +461,11 @@ namespace cuda::inference {
 
         auto draft_tokens = spec_runner->generate_draft_tokens(embeddings, 32, stream, [](memory::Buffer<float>&, const std::vector<int64_t>&, bool, const stream::Stream&) {});
 
-        // The name of this case is about a count and it asserted nothing. draft_depth is the
-        // number of tokens the drafter may propose per step, so the result cannot exceed it and
-        // a configured depth of five must not produce more.
+        // draft_depth bounds the number of tokens the drafter proposes per step.
         EXPECT_LE(static_cast<int>(draft_tokens.size()), 5) << "the drafter proposed more tokens than draft_depth allows";
     }
 
-    // Regression: the runner hardcoded sequence id 0 for its scratch sequence. Sequence 0 is
-    // the FIRST id create_sequence() hands out, so any caller holding it -- the ordinary case
-    // -- made both entry points throw "Sequence 0 already exists" before doing any work.
+    // Runner must not hardcode scratch sequence id 0, which callers may already own.
     TEST_F(SpeculativeDecodingTest, DecodeDoesNotCollideWithACallerSequenceIdZero) {
         auto* caller_seq = block_manager->create_sequence(0, 128);
         ASSERT_NE(caller_seq, nullptr);
@@ -535,10 +488,7 @@ namespace cuda::inference {
         EXPECT_NE(block_manager->get_sequence(0), nullptr) << "the caller's sequence 0 was taken over or freed";
     }
 
-    // Regression: a partially-rejected draft ran rollback_kv_state(), which freed EVERY
-    // active sequence. Measured before the fix with two unrelated caller sequences (701,
-    // 702) and an acceptance threshold the draft could not meet: decode() returned with
-    // get_active_sequences() at 0 and both sequences gone.
+    // Partially-rejected draft must not free unrelated caller sequences.
     TEST_F(SpeculativeDecodingTest, APartialRejectDoesNotDestroyCallerSequences) {
         auto* first = block_manager->create_sequence(701, 128);
         auto* second = block_manager->create_sequence(702, 128);
@@ -569,9 +519,7 @@ namespace cuda::inference {
         EXPECT_EQ(block_manager->get_active_sequences().size(), 2u);
     }
 
-    // Whatever the verification outcome, the runner's own scratch sequence is released.
-    // Before the split between caller-owned and runner-owned sequences, the commit path left
-    // the verify sequence behind and the rollback path took the caller's sequences with it.
+    // Runner releases its own scratch sequence on both commit and rollback paths.
     TEST_F(SpeculativeDecodingTest, EveryDecodeReleasesItsScratchSequence) {
         auto* caller_seq = block_manager->create_sequence(801, 128);
         ASSERT_NE(caller_seq, nullptr);
@@ -606,12 +554,8 @@ namespace cuda::inference {
     }
 
     TEST_F(SpeculativeDecodingTest, DecodeRunsReplayAndVerifiesPerPosition) {
-        // Full decode() path: the draft pass is replayed on the verify sequence
-        // with one draft + one target forward per position (not 2k-1 appends), and
-        // each drafted token is scored against its own position's logits. The
-        // no-op forward leaves logits garbage, so no acceptance is guaranteed —
-        // the test guards the accounting/lifecycle (no throw, no over-append,
-        // bounded output, tracker consistent).
+        // Full decode() path: verify accounting/lifecycle (no throw, no over-append, bounded
+        // output, consistent tracker) with a no-op forward.
         SpeculativeDecodingConfig config;
         config.draft_depth = 4;
         config.vocab_size = 256;
@@ -652,8 +596,7 @@ namespace cuda::inference {
         stream::Stream stream;
 
         auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>&, bool, const stream::Stream&) {
-            // Stage on the host and upload: logits is a device buffer, so writing
-            // logits.data() from the CPU segfaults.
+            // Stage logits on host and upload; writing device data from CPU segfaults.
             std::vector<float> h(128);
             for (int i = 0; i < 128; ++i) {
                 h[i] = static_cast<float>(i);
@@ -693,18 +636,8 @@ namespace cuda::inference {
         }
     }
 
-    // The draft is SAMPLED with the configured temperature and then VERIFIED without it:
-    //
-    //   generate_draft_tokens:  probs[i] = std::exp((logits[i] - max_logit) / temperature);
-    //   verify_draft_tokens:    sum += std::exp(logits[i] - max_logit);   // no temperature
-    //
-    // Speculative decoding's acceptance rule min(1, p_target/p_draft) is rejection sampling: it is
-    // only the correct ratio when p_draft is the distribution the token was actually drawn from.
-    // At temperature 1 the two coincide, which is the only temperature any existing case uses.
-    //
-    // The observable consequence is a reported probability that cannot be the one sampling used.
-    // With a strongly peaked distribution and a high temperature, a tail token is reachable by the
-    // sampler but softmax_prob() reports a probability so small that the ratio becomes degenerate.
+    // Draft sampling applies the configured temperature while verification does not; the reported
+    // probability must match the temperature the draft was actually drawn from.
     TEST_F(SpeculativeDecodingTest, TheReportedDraftProbabilityIsTheOneSamplingUsed) {
         const int vocab_size = 16;
         SpeculativeDecodingConfig config;
@@ -723,8 +656,7 @@ namespace cuda::inference {
         draft_logits.copy_from(h_logits.data(), vocab_size);
         target_logits.copy_from(h_logits.data(), vocab_size);
 
-        // The token the sampler would reach with measurable probability at T = 8, but essentially
-        // none at T = 1.
+        // Token reachable with real probability at T=8 but essentially none at T=1.
         std::vector<int> draft_tokens = {5};
 
         stream::Stream stream;
@@ -749,8 +681,7 @@ namespace cuda::inference {
 
         ASSERT_GT(at_configured_temperature, 10.0 * at_unit_temperature) << "the two readings must be far enough apart for the assertion to mean something";
 
-        // The probability the caller is shown has to be the one the draft was drawn from, i.e. the
-        // configured temperature's.
+        // Reported probability must reflect the configured temperature.
         EXPECT_NEAR(reported, at_configured_temperature, at_configured_temperature * 0.01)
             << "reported " << reported << ", configured-temperature softmax gives " << at_configured_temperature << ", unit-temperature gives " << at_unit_temperature;
     }
@@ -760,7 +691,7 @@ namespace cuda::inference {
         memory::Buffer<float> draft_logits(vocab_size);
         memory::Buffer<float> target_logits(vocab_size);
 
-        // Stage on the host and upload (device writes from the CPU segfault).
+        // Stage on host and upload (device writes from CPU segfault).
         std::vector<float> h_draft(vocab_size, 0.0f);
         std::vector<float> h_target(vocab_size, 0.0f);
         draft_logits.copy_from(h_draft.data(), vocab_size);
@@ -790,15 +721,8 @@ namespace cuda::inference {
         EXPECT_EQ(cfg.temperature, 1.2f);
     }
 
-    // compute_average_kl_divergence() divided by history_.size() while its numerator skipped every
-    // entry whose probability underflowed to zero, so each skipped entry diluted the answer.
-    //
-    // Measured: nine entries with draft log-prob -1e30 (exp underflows to 0) plus one real entry
-    // contributing 0.3466 gave a total of 0.3466 and an average of 0.0347 instead of 0.3466.
-    //
-    // A confident draft model produces exactly those underflowed entries, so the more confident
-    // the draft, the more the reported divergence was understated -- the opposite of what a quality
-    // signal is for.
+    // compute_average_kl_divergence() must skip entries with underflowed probability in the
+    // denominator too, not dilute the average.
     TEST_F(SpeculativeDecodingTest, AverageKlDivergenceAveragesOnlyTheEntriesItCounted) {
         LogProbTracker tracker;
 

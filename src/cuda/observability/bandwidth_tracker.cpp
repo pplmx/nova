@@ -7,16 +7,8 @@ namespace cuda::observability {
 
     namespace {
 
-        /// Releases whatever measure_transfer() has taken so far, on any exit.
-        ///
-        /// Every acquisition in that function used to carry its release at the bottom, behind a run
-        /// of CUDA_CHECK calls that can all throw. A cudaEventCreate that failed therefore leaked
-        /// the two buffers, and a failure on the second create also leaked the first event --
-        /// measured at one allocation plus one event, and two allocations plus one event.
-        ///
-        /// The members are the raw handles the function works with; it assigns each one as soon as
-        /// the acquisition succeeds, so the guard always knows exactly what it owns. Destructor does
-        /// not throw: it releases without CUDA_CHECK, which a destructor must not do anyway.
+        /// Releases whatever measure_transfer() acquired, on any exit including throws.
+        /// Each handle is assigned as soon as acquisition succeeds.
         struct TransferResources {
             void* device = nullptr;
             void* host = nullptr;
@@ -62,10 +54,7 @@ namespace cuda::observability {
             if (cudaMallocHost(&h_ptr, size_bytes) != cudaSuccess) {
                 return result;
             }
-            // HostToDevice and DeviceToHost both need a device-side buffer as
-            // source (DtH) or destination (HtD). Previously only HtD allocated
-            // d_ptr, so measure_device_to_host() copied from a null d_ptr and
-            // failed with cudaErrorInvalidValue.
+            // Both directions need a device-side buffer as source or destination.
             if (cudaMalloc(&d_ptr, size_bytes) != cudaSuccess) {
                 return result;
             }
@@ -135,18 +124,11 @@ namespace cuda::observability {
             CUDA_CHECK(cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device));
             CUDA_CHECK(cudaDeviceGetAttribute(&memory_bus_width, cudaDevAttrGlobalMemoryBusWidth, device));
 
-            // Peak bandwidth = clock * bus width * 2 / 8. The factor of two is the
-            // DDR double-pumping that every GDDR/HBM part uses: two transfers per
-            // clock. Without it the result was EXACTLY half the real figure — measured
-            // 968.5 GB/s for the d2d path on an A100-80GB whose specification and
-            // measured peak are both 2039 GB/s. The same formula elsewhere in this
-            // repository (get_device_properties in device_info.h) already applies the
-            // factor of two.
+            // Peak bandwidth = clock * bus width * 2 / 8; the factor of two is DDR.
             const double memory_clock_ghz = memory_clock_khz / 1e6;
             const double bus_width_bytes = memory_bus_width / 8.0;
 
-            // Keep both, so the accessors below can report the hardware the model was built
-            // from. They were computed here and dropped.
+            // Retain the hardware figures for the accessors below.
             result.memory_clock_ghz = memory_clock_ghz;
             result.memory_bus_width_bits_value = static_cast<double>(memory_bus_width);
 

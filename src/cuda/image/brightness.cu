@@ -23,10 +23,7 @@ namespace cuda::image {
     }
 
     void adjustBrightnessContrast(const uint8_t* d_input, uint8_t* d_output, size_t width, size_t height, float contrast_factor, float brightness_offset) {
-        // Every sibling in src/cuda/image/ guards this; this one was missed. A zero extent makes a
-        // zero-sized grid dimension, which CUDA rejects with a generic "invalid configuration
-        // argument" — measured for both width == 0 and height == 0 — and adjusting nothing is
-        // an ordinary request.
+        // Zero extent is a no-op; a zero-sized grid would be rejected by CUDA.
         if (width == 0 || height == 0) {
             return;
         }

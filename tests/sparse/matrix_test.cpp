@@ -101,10 +101,8 @@ namespace nova::sparse::test {
         EXPECT_FLOAT_EQ(h_values[2], 2.0f);
     }
 
-    // Regression: FromEdgeList wrote every row offset as `edges.size()`, so all
-    // rows claimed the whole edge array. rows()/nnz()/values still looked right,
-    // which is why the structural assertions above never caught it — the matrix
-    // multiplied wrong. Pin the per-row structure itself.
+    // FromEdgeList row offsets must describe per-row edges rather than all pointing at
+    // edges.size().
     TEST(SparseMatrixTest, FromEdgeListBuildsPerRowOffsets) {
         // 0 -> 1, 1 -> 2, 2 -> 0: one out-edge per vertex.
         std::vector<std::pair<int, int>> edges = {{0, 1}, {1, 2}, {2, 0}};
@@ -204,10 +202,7 @@ namespace nova::sparse::test {
         EXPECT_THROW(SparseMatrix<float>::FromEdgeList(edges, 3, &too_few), std::invalid_argument);
     }
 
-    // Regression: copy_to_host copied `num_rows_ + 1` offsets and `nnz()` values
-    // unconditionally. A default-constructed matrix owns zero-length buffers, so
-    // the copy ran with a count past the allocation and CUDA rejected it with
-    // "invalid argument" — merely inspecting an empty matrix threw.
+    // copy_to_host on an empty matrix must not copy past its zero-length buffers.
     TEST(SparseMatrixTest, CopyToHostOnDefaultConstructedMatrix) {
         SparseMatrix<float> matrix;
 
@@ -233,12 +228,8 @@ namespace nova::sparse::test {
         EXPECT_TRUE(h_col_indices.empty());
     }
 
-    // Regression: FromHostData copied sizes taken from the INPUT vectors rather
-    // than validating them against (num_rows, nnz = values.size()). A row_offsets
-    // vector that was too long wrote past the num_rows+1 device allocation; one
-    // that was too short left the last offset as uninitialized device memory, so
-    // the matrix silently produced garbage rows. A col_indices/values length
-    // mismatch was accepted the same way.
+    // FromHostData must validate input sizes against num_rows and nnz rather than
+    // trusting the vectors' lengths.
     TEST(SparseMatrixTest, FromHostDataRejectsWrongRowOffsetCount) {
         std::vector<float> values = {1.0f, 2.0f};
         std::vector<int> col_indices = {0, 1};

@@ -141,9 +141,8 @@ namespace cuda::nccl {
      * @class NcclContext
      * @brief NCCL communicator pool with lazy initialization
      *
-     * Manages per-device NCCL communicators and provides thread-safe access.
-     * Uses dependency injection pattern for testability with singleton fallback
-     * for simple cases (per D-01).
+     * Manages per-device NCCL communicators and provides thread-safe access,
+     * with dependency injection and a singleton fallback.
      *
      * Thread-safety: All public methods are thread-safe for concurrent access
      * from multiple threads, except during initialization/destruction.
@@ -165,7 +164,7 @@ namespace cuda::nccl {
     class NcclContext {
     public:
         /**
-         * @brief Get singleton instance for simple cases (per D-01)
+         * @brief Get singleton instance for simple cases
          * @return Reference to global NcclContext
          */
         static NcclContext& instance();
@@ -205,17 +204,9 @@ namespace cuda::nccl {
          *
          * Uses DeviceMesh::instance() to discover available devices.
          *
-         * @warning In a build with NOVA_ENABLE_NCCL=OFF this returns normally, sets the
-         * initialized flag and fills in the device count, but creates no communicators: the body
-         * of create_streams_and_comms() is inside `#if NOVA_NCCL_ENABLED`. Measured on such a
-         * build: initialize() did not throw, initialized() returned 1 and device_count() returned
-         * 8, while any collective then failed with "multi-GPU all-reduce requires an initialized
-         * NCCL context" -- from a context the caller had just been told was initialized.
-         *
-         * Treat initialized() as "initialize() has been called", not as "collectives can be
-         * issued". Contract-wise this is the wrong place to make the check meaningful without a
-         * design change (creating zero communicators cannot be distinguished from a single-device
-         * mesh), so it is documented rather than changed.
+         * @warning In a NOVA_ENABLE_NCCL=OFF build this returns normally and sets the
+         * initialized flag and device count, but creates no communicators. initialized()
+         * means initialize() was called, not that collectives can run.
          */
         void initialize();
 
@@ -234,13 +225,10 @@ namespace cuda::nccl {
         ncclComm_t get_comm(int device) const;
 
         /**
-         * @brief Get the NCCL communicator for the currently-active device
+         * @brief Get the NCCL communicator for the currently active device.
          *
-         * NCCL collectives must be issued with the communicator whose rank owns
-         * the send/recv buffers and stream (the device set with cudaSetDevice on
-         * the calling thread). Hard-coding rank 0's communicator is only correct
-         * when the caller's data happens to live on device 0, so collectives
-         * resolve the communicator through this instead.
+         * NCCL collectives must use the communicator of the device set with
+         * cudaSetDevice on the calling thread, not rank 0's.
          *
          * @return NCCL communicator for the current device
          * @throws NcclException if context not initialized or device not in group
@@ -256,14 +244,10 @@ namespace cuda::nccl {
         cudaStream_t get_stream(int device) const;
 
         /**
-         * @brief Resolve a device's rank within this NCCL group
+         * @brief Resolve a device's rank within this NCCL group.
          *
-         * The NCCL rank is the position of @p device in this context's configured
-         * device list, NOT the raw CUDA device index. They coincide only for the
-         * default mesh-init group {0..n-1}; with a custom/subset
-         * NcclContextConfig they diverge, so any code that derives a rank from the
-         * raw index is wrong for non-default groups. Use this to map correctly in
-         * both cases.
+         * The rank is the device's position in this context's configured device
+         * list, not the raw CUDA device index.
          *
          * @param device CUDA device index
          * @return NCCL rank (0-based position in the group)
@@ -272,15 +256,8 @@ namespace cuda::nccl {
         [[nodiscard]] int rank_of_device(int device) const;
 
         /**
-         * @brief Check if NCCL context is initialized
-         * @return true if initialized
+         * @brief Whether initialize() has completed (thread-safe).
          */
-        /// Whether initialize() has completed.
-        ///
-        /// initialized_ is written inside initialize() under init_mutex_, and this accessor
-        /// read it without one. A lock on the writer side does not protect the reader: the
-        /// pair is a data race, and broken_ next to it is atomic precisely because that was
-        /// understood for the other member.
         [[nodiscard]] bool initialized() const {
             std::lock_guard<std::mutex> lock(init_mutex_);
             return initialized_;
@@ -293,24 +270,9 @@ namespace cuda::nccl {
         [[nodiscard]] int device_count() const { return device_count_; }
 
         /**
-         * @brief Check if NCCL is available and functional
-         * @return true if context has valid communicators
+         * @brief Whether NCCL is usable: initialized, not broken, and has at least one
+         * live communicator. False in NOVA_NCCL_ENABLED=OFF builds.
          */
-        /// Whether NCCL is usable: initialised, not broken, and has at least one live
-        /// communicator.
-        ///
-        /// This is the readiness gate callers use before entering a collective, so it has to
-        /// be true only when a collective can actually run. It tested !communicators_.empty(),
-        /// which is not the same question: create_streams_and_comms() resizes the vector to
-        /// device_count_ unconditionally and only the NCCL branch fills it, so in a
-        /// NOVA_ENABLE_NCCL=OFF build the vector holds device_count_ null entries and this
-        /// function answered true. Measured on this host with NCCL compiled out:
-        ///
-        ///     NOVA_NCCL_ENABLED=0 has_nccl=1 device_count=2
-        ///
-        /// every caller then posted a collective that returned "NCCL not enabled". A build
-        /// with no NCCL is the case where the answer matters most, and it was the case that
-        /// was wrong. The check is now for a non-null communicator.
         [[nodiscard]] bool has_nccl() const {
             std::lock_guard<std::mutex> lock(init_mutex_);
 #if NOVA_NCCL_ENABLED
@@ -327,14 +289,10 @@ namespace cuda::nccl {
         /**
          * @brief Record that a communicator was aborted by the error layer
          *
-         * Called by the communication-error layer (safe_nccl_call /
-         * safe_stream_wait) when it aborts a communicator after a timeout or
-         * async error. The communicator is nulled out so destroy() does not
-         * double-free it (ncclCommDestroy on an already-aborted comm is UB), and
-         * the context is marked broken — has_nccl() returns false so subsequent
-         * collectives fail fast instead of silently trusting dead communicators
-         * (the R16 review HIGH-B poisoning). Recovery requires destroy() + a
-         * fresh initialize().
+         * Called by the error layer after it aborts a communicator. The slot is
+         * nulled out so destroy() does not double-free it, and the context is
+         * marked broken so collectives fail fast. Recovery requires destroy() +
+         * a fresh initialize().
          *
          * @param comm The aborted communicator (must belong to this context)
          * @return true if @p comm was found and forgotten

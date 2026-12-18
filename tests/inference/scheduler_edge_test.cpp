@@ -20,8 +20,8 @@ namespace cuda::inference::test {
                                        .num_kv_heads = 2,
                                        .head_dim = 64,
                                        .block_size = 16,
-                                       // One layer, like scheduler_test.cpp: the default 32 made
-                                       // every Scheduler in this fixture take 2 GiB of KV cache.
+                                       // One layer keeps per-Scheduler KV cache small (default 32
+                                       // would take 2 GiB).
                                        .num_layers = 1};
         }
 
@@ -262,10 +262,8 @@ namespace cuda::inference::test {
     }
 
     TEST_F(SchedulerEdgeTest, NonContinuousBatchingMode) {
-        // Static batching cohort semantics: pending requests join the active batch
-        // only when it is (re)composed, and slots freed mid-generation are not
-        // refilled. Previously this mode did nothing, so add_request() left every
-        // sequence stuck in pending_requests_ and get_batch() was always empty.
+        // Static batching: pending requests join only when the active cohort recomposes;
+        // slots freed mid-generation are not refilled.
         auto config_static = config_;
         config_static.enable_continuous_batching = false;
         config_static.max_batch_size = 2;
@@ -328,21 +326,8 @@ namespace cuda::inference::test {
         }
     }
 
-    // The Scheduler built its KV cache with num_layers hardcoded to 32, and SchedulerConfig had no
-    // field to change it. That is correct only for a 32-layer model.
-    //
-    // KVCacheAllocator sizes one block as num_layers * num_heads * head_dim * 2 * sizeof(float),
-    // so a model with MORE layers than the constant writes past the end of every block, and one
-    // with FEWER wastes the difference. Measured at the default shapes (max_batch_size 32,
-    // num_kv_heads 8, head_dim 128, block_size 16), the cache is max_batch_size*64 blocks:
-    //
-    //     12-layer model   3.0 GiB needed, 8.0 GiB allocated
-    //     40-layer model  10.0 GiB needed, 8.0 GiB allocated   <- short
-    //     80-layer model  20.0 GiB needed, 8.0 GiB allocated   <- short
-    //
-    // This pins that the value reaches the block manager rather than being replaced by a literal.
-    // The two geometry fields are read back from the Scheduler's own config, which is what the
-    // constructor passes to BlockManager.
+    // Scheduler must pass num_layers through to the KV cache geometry instead of hardcoding 32
+    // layers; block size is num_layers * num_heads * head_dim * 2 * sizeof(float).
     TEST_F(SchedulerEdgeTest, TheKvCacheIsSizedFromTheConfiguredLayerCount) {
         SchedulerConfig config = config_;
         config.num_layers = 7;

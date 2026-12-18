@@ -60,12 +60,8 @@ namespace cuda::performance {
         AutotuneResult tune_internal(Func kernel_func) {
             AutotuneResult best_result;
 
-            // A search needs both dimensions to have candidates and at least one
-            // measurement per candidate. Without these guards the loop body never ran
-            // and the FLT_MAX sentinel below was returned as the measured time, or
-            // measure_iterations == 0 produced 0/0 = NaN, which compares false against
-            // the sentinel and left it in place too. Both reported 3.40282e+38 ms as
-            // the best time — a value no timing can produce.
+            // Require a non-empty search space and positive measurement count so the
+            // loop always runs and does not return the max-float sentinel or NaN.
             if (config_.block_sizes.empty() || config_.grid_sizes.empty()) {
                 throw std::invalid_argument(
                     "Autotuner: the search space needs at least one block size and one "

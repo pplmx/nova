@@ -4,11 +4,8 @@
  * @defgroup fp8_gemm FP8 GEMM
  * @ingroup quantize
  *
- * Provides FP8 general matrix multiplication optimized for transformer workloads.
- * Uses shared-memory tiled CUDA-core kernels that decode the software FP8 formats, so
- * native FP8 tensor cores are not required and pre-Hopper GPUs such as A100 are supported.
- *
- * @see fp8_types.hpp For FP8 type definitions
+ * Shared-memory tiled CUDA-core kernels decoding software FP8, so native FP8
+ * tensor cores are not required.
  */
 
 #ifndef NOVA_CUDA_QUANTIZE_FP8_GEMM_HPP

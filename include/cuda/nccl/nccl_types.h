@@ -35,12 +35,7 @@ using ncclRedOp_t = int;
 using ncclDataType_t = int;
 using ncclResult_t = int;
 
-// Stub values for NCCL result codes.
-//
-// These MUST equal the real ncclResult_t values. They did not: SystemError was
-// 1 (real 2), InProgress was 2 (real 7), and ncclTimeout does not exist in any
-// released nccl.h. Code that maps a status back to a severity in a non-NCCL
-// build then classified the wrong failure.
+// Stub values for NCCL result codes; MUST equal the real ncclResult_t values.
 constexpr int ncclSuccess = 0;
 constexpr int ncclUnhandledCudaError = 1;
 constexpr int ncclSystemError = 2;
@@ -62,9 +57,7 @@ constexpr int ncclFloat32 = 7;
 constexpr int ncclFloat64 = 8;
 constexpr int ncclBfloat16 = 9;
 
-// Stub values for reduction ops, matching ncclRedOp_t. Max and Min were
-// previously defined the other way round, so a non-NCCL build computed a
-// minimum where the caller asked for a maximum.
+// Stub values for reduction ops, matching ncclRedOp_t.
 constexpr int ncclSum = 0;
 constexpr int ncclProd = 1;
 constexpr int ncclMax = 2;
@@ -118,12 +111,8 @@ namespace cuda::nccl {
      */
     [[nodiscard]]
     inline constexpr ncclDataType_t to_nccl_dtype(cudaDataType_t cuda_dtype) {
-        // No #if here. The stub block above defines every ncclDataType_t constant
-        // with the value the real nccl.h uses, so one table serves both
-        // configurations and the mapping can no longer disagree with itself. The
-        // branches that used to sit here returned a constant — 0 for the type,
-        // which is ncclInt8, for every input — so a non-NCCL build mapped
-        // CUDA_R_32F to int8 and reported every type as "unknown".
+        // No #if: the stub constants match the real nccl.h values, so one table
+        // serves both configurations.
         switch (cuda_dtype) {
             case CUDA_R_8I:
                 return ncclInt8;
@@ -139,8 +128,6 @@ namespace cuda::nccl {
                 return ncclFloat64;
             case CUDA_R_32I:
                 return ncclInt32;
-            // CUDA_R_32U had no case and fell through to ncclFloat32, so a
-            // uint32 collective silently reinterpreted its data as float.
             case CUDA_R_32U:
                 return ncclUint32;
             case CUDA_R_64I:
@@ -171,9 +158,7 @@ namespace cuda::nccl {
      */
     [[nodiscard]]
     inline constexpr ncclRedOp_t to_nccl_op(ReductionOp op) {
-        // No #if, for the same reason as to_nccl_dtype: the stub constants match
-        // nccl.h. The old non-NCCL branch returned 0 (ncclSum) for every input, so
-        // a Max reduction on such a build computed a sum.
+        // No #if: the stub constants match nccl.h.
         switch (op) {
             case ReductionOp::Sum:
                 return ncclSum;
@@ -196,9 +181,7 @@ namespace cuda::nccl {
      */
     [[nodiscard]]
     inline const char* dtype_name(ncclDataType_t dtype) {
-        // No #if: the stub constants match nccl.h, and the old non-NCCL branch
-        // returned "unknown" for every type, which made every diagnostic on such a
-        // build name no type at all.
+        // No #if: the stub constants match nccl.h.
         switch (dtype) {
             case ncclInt8:
                 return "int8";

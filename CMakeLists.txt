@@ -54,13 +54,8 @@ set(CMAKE_CUDA_ARCHITECTURES 75 80 90)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# clangd, .vscode/c_cpp_properties.json and docs/ide-setup.md all look for
-# compile_commands.json at the repository root, but CMake writes it into the
-# binary directory. With more than one build tree (build, build-ninja,
-# build-tidy, build-san, build-release, build-ci) there is no single directory
-# to point an editor at. Symlink the active build tree's database to the root
-# on every configure, so whichever tree was configured last is the one the
-# editor sees. The root file is gitignored.
+# CMake writes compile_commands.json into the binary dir; symlink the active
+# build tree's copy to the repository root for editors and clangd.
 if(CMAKE_EXPORT_COMPILE_COMMANDS)
     set(NOVA_COMPDB_LINK "${CMAKE_SOURCE_DIR}/compile_commands.json")
     if(EXISTS "${NOVA_COMPDB_LINK}" OR IS_SYMLINK "${NOVA_COMPDB_LINK}")
@@ -84,9 +79,7 @@ endif()
 find_package(CUDAToolkit REQUIRED)
 find_package(OpenSSL REQUIRED)
 # cuda_comm, cuda_memory_error and cuda_preemption link Threads::Threads.
-# FindOpenSSL only calls find_package(Threads) on Linux, so on Windows the
-# imported target was never defined and generation failed. Define it here so
-# the target does not depend on another find module's side effects.
+# FindOpenSSL only defines it on Linux, so define it explicitly here.
 find_package(Threads REQUIRED)
 
 # CUDA 13 moved the CCCL headers (thrust, cub, cuda/std) under
@@ -114,12 +107,8 @@ option(NOVA_ENABLE_MPI "Enable MPI for multi-node support" OFF)
 
 # Examples, tests and benchmarks (optional)
 #
-# ON by default so nothing existing changes. Off lets a consumer build just the
-# library and the `nova` demo, which is what the container image needs: those
-# subdirectories pull dependencies at configure time (benchmark/CMakeLists.txt
-# FetchContent's Google Benchmark, tests/CMakeLists.txt FetchContent's
-# GoogleTest), so they cost a network fetch and build time even when only the
-# `nova` target is requested.
+# Off builds only the library and the `nova` demo, avoiding FetchContent
+# fetches for Google Benchmark and GoogleTest.
 option(NOVA_BUILD_TESTS_AND_BENCHMARKS
        "Build examples, tests and benchmarks" ON)
 
@@ -127,51 +116,25 @@ option(NOVA_BUILD_TESTS_AND_BENCHMARKS
 option(NOVA_ENABLE_UNITY_BUILD "Enable unity build to speed up compilation" ON)
 
 # ccache support for faster rebuilds
-#
-# ON by default: ccache is a pure cache in front of the compiler and produces
-# the same object files, so the only effect of having it on without ccache
-# installed is the message below. Turning it off used to be the default, which
-# meant the option nobody flipped was the one that helps most.
 option(NOVA_USE_CCACHE "Enable ccache (or sccache) compiler launcher for faster rebuilds" ON)
 
 # mold linker support
 #
-# Link time is the part a compiler cache cannot help with: it reuses object
-# files, but every link still runs the linker. mold parallelises that step.
-#
-# It is worth measuring before expecting much: on this project a relink goes
-# from 224 ms to 105 ms, which is half the link step but well under 1% of a
-# full build, because the build is compile-bound. It is on by default anyway
-# because it is free when installed and scales with the number of targets.
-#
-# CMake 3.29 added LINKER_TYPE, and its MOLD value explicitly covers the
-# NVIDIA compiler on Linux, so no toolchain-specific flag juggling is needed.
-# CMAKE_LINKER_TYPE only affects targets defined after it is set, which is why
-# this sits before every add_library/add_executable.
+# CMAKE_LINKER_TYPE only affects targets defined after it is set, so this sits
+# before every add_library/add_executable.
 option(NOVA_USE_MOLD "Link with mold when it is available" ON)
 option(NOVA_USE_LLD "Link with lld when it is available (used only without mold)" ON)
 
 # Compiler warnings.
 #
-# The build enabled none, so the compiler reported nothing: no -Wall, no -Wextra, no
-# -Werror anywhere in CMakeLists.txt or cmake/. Two defects found by inspection in
-# earlier rounds -- a narrowing conversion to a launch parameter and an unused variable
-# standing in for a wrong unit conversion -- would both have been reported by the
-# compiler for free.
-#
-# The option defaults on. Turning it into -Werror is left to the caller
-# (-DNOVA_WARNINGS_AS_ERRORS=ON) rather than being the default, because the two
-# exemptions below are real and permanent for this tree: unused parameters are
-# unavoidable in the NCCL stubs compiled when NOVA_ENABLE_NCCL=OFF, and the CUDA
-# runtime still marks the shared-memory bank config calls deprecated even though a
-# guard legitimately saves and restores them.
+# -Werror is left to the caller (-DNOVA_WARNINGS_AS_ERRORS=ON): unused parameters
+# are unavoidable in NCCL stubs, and the CUDA shared-memory bank config calls are
+# deprecated despite being legitimately saved and restored.
 # Checkpoint compression codec. memory_optimizer.cpp selects a backend with
-# -DNOVA_USE_ZSTD / -DNOVA_USE_LZ4, and until now nothing defined either macro, so the "compressed"
-# path always fell through to the verbatim memcpy branch and has_compression_backend() was
-# permanently false. The code was written as an optional capability; these options make it one.
+# -DNOVA_USE_ZSTD / -DNOVA_USE_LZ4.
 #
-# Both stay OFF by default: turning them on changes what compress() writes to disk, and a checkpoint
-# produced with a codec must be read by a build with the same codec.
+# Both stay OFF by default: a checkpoint produced with a codec must be read by a
+# build with the same codec.
 option(NOVA_USE_ZSTD "Compress checkpoints with zstd (requires libzstd)" OFF)
 option(NOVA_USE_LZ4 "Compress checkpoints with lz4 (requires liblz4)" OFF)
 
@@ -202,10 +165,7 @@ if(NOVA_ENABLE_WARNINGS AND (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX
     # "-Werror>" as one token.
     foreach(warning_flag IN LISTS NOVA_CXX_WARNING_FLAGS)
         add_compile_options($<$<COMPILE_LANGUAGE:CXX>:${warning_flag}>)
-        # CUDA translation units compile host code through nvcc, which only forwards
-        # flags to the host compiler via -Xcompiler. Without this the .cu files were the
-        # one part of the tree the warnings never reached -- measured: enabling them
-        # surfaced six more, all unused-result.
+        # nvcc only forwards host compiler flags via -Xcompiler.
         add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${warning_flag}>)
     endforeach()
     message(STATUS "Compiler warnings: ${NOVA_CXX_WARNING_FLAGS}")
@@ -216,20 +176,8 @@ endif()
 option(NOVA_COVERAGE "Enable code coverage instrumentation" OFF)
 set(NOVA_COVERAGE_MIN "80" CACHE STRING "Minimum required line coverage percentage")
 
-# The instrumentation flag depends on the compiler, because lcov/gcov (the
-# only consumer scripts/coverage reads) understands gcov data, not LLVM
-# profile data:
-#
-#   - GCC     -> --coverage, emits .gcno/.gcda that lcov reads directly.
-#   - Clang   -> -fprofile-instr-generate -fcoverage-mapping would emit
-#                .profraw, which needs llvm-profdata/llvm-cov and which the
-#                lcov-based scripts cannot consume. Clang does support
-#                --coverage too (it forwards to the same gcov format), so use
-#                that to keep one pipeline.
-#
-# The previous code applied the Clang-only -fprofile-instr-generate to GCC as
-# well, and GCC rejects it outright, so NOVA_COVERAGE=ON never configured with
-# the GCC toolchain the CI uses.
+# Use --coverage for both compilers: lcov/gcov only consumes gcov data, and
+# Clang accepts --coverage as well.
 if(NOVA_COVERAGE)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         message(STATUS "Enabling gcov-compatible coverage instrumentation (${CMAKE_CXX_COMPILER_ID})")
@@ -245,13 +193,8 @@ endif()
 
 
 if(NOVA_USE_CCACHE)
-    # sccache is preferred over ccache even when both are installed, for a
-    # CUDA-specific reason: sccache understands nvcc and caches the picc/ptxas
-    # stages individually, while ccache cannot cache cicc and ptxas at all and
-    # misses whenever cudafe++ names its temporary files differently. Measured
-    # here, sccache reports 50% hits on CUDA compilations and 64% on CUBIN, and
-    # turns a 76.8 s cold build of the nova target into 30.6 s. sccache is also
-    # the one of the two that can share a cache between CI runners.
+    # Prefer sccache over ccache: sccache understands nvcc and caches the
+    # picc/ptxas stages, and can share a cache between CI runners.
     find_program(SCCACHE_PROGRAM sccache)
     find_program(CCACHE_PROGRAM ccache)
     if(SCCACHE_PROGRAM)
@@ -271,17 +214,11 @@ if(NOVA_USE_CCACHE)
     endif()
 endif()
 
-# Pick a faster linker when one is installed. Each candidate is accepted only
-# if the compiler in use can actually drive it: CMAKE_LINKER_TYPE assumes the
-# requested linker is fully compatible with the default one and does no option
-# translation, so a value the toolchain rejects would fail at link time rather
-# than at configure time.
+# Pick a faster linker when one is installed, probing that the compiler can
+# actually drive it (CMAKE_LINKER_TYPE does no option translation).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    # Two spellings per candidate, and they are not interchangeable:
-    # CMAKE_LINKER_TYPE wants the uppercase CMake enum (MOLD, LLD), while the
-    # compiler flag wants the lowercase driver name (-fuse-ld=mold). Checking
-    # the enum spelling with -fuse-ld= reports "failed" even when the linker
-    # is installed, so the mapping is explicit here.
+    # CMAKE_LINKER_TYPE takes the uppercase enum (MOLD, LLD); the compiler flag
+    # takes the lowercase driver name (-fuse-ld=mold).
     set(NOVA_LINKER_ENUM "")
     set(NOVA_LINKER_FLAG "")
     if(NOVA_USE_MOLD)
@@ -718,13 +655,8 @@ target_link_libraries(cuda_nccl PUBLIC
         CUDA::cudart
         cuda_device
 )
-# The documented -DNOVA_ENABLE_NCCL=OFF switch (see option() above) must
-# actually disable NCCL: before this gate the compile definition was keyed only
-# off library discovery, so the option was a no-op. When enabled,
-# keep the existing auto-detection (the NCCL_FOUND/NCCL::nccl branch is only
-# reached if cmake/FindNCCL.cmake is ever invoked — it is NOT today, so the
-# find_library fallback does the detection, which is why FindNCCL is not
-# activated as-is). The else() branch makes the OFF switch real.
+# Honor -DNOVA_ENABLE_NCCL=OFF. Detection uses the find_library fallback;
+# cmake/FindNCCL.cmake is not currently invoked.
 if(NOVA_ENABLE_NCCL)
         if(NCCL_FOUND AND TARGET NCCL::nccl)
                 target_link_libraries(cuda_nccl PUBLIC NCCL::nccl)
@@ -800,10 +732,7 @@ target_include_directories(cuda_comm PUBLIC
 target_link_libraries(cuda_comm PUBLIC
         CUDA::cudart
         Threads::Threads
-        # comm_error_recovery.cpp switches its whole NCCL error classification
-        # on NOVA_NCCL_ENABLED, which cuda_nccl exports. Without this link the
-        # macro was undefined in that translation unit, so #if treated it as 0
-        # and classify_from_nccl returned Unknown for every NCCL status.
+        # comm_error_recovery.cpp needs NOVA_NCCL_ENABLED, which cuda_nccl exports.
         cuda_nccl
 )
 
@@ -831,9 +760,8 @@ target_link_libraries(cuda_preemption PUBLIC
 
 add_library(cuda_impl STATIC ${ALL_CUDA_SOURCES})
 
-# Resolve the codec selected above. A missing library is an error when the option was asked for, not
-# a silent fallback: quietly dropping back to verbatim storage would leave a caller who enabled
-# compression with uncompressed checkpoints and no indication.
+# A missing codec library is an error when the option was requested, not a silent
+# fallback to verbatim storage.
 if(NOVA_USE_ZSTD AND NOVA_USE_LZ4)
         message(FATAL_ERROR "NOVA_USE_ZSTD and NOVA_USE_LZ4 are mutually exclusive; set at most one")
 endif()
@@ -856,13 +784,9 @@ elseif(NOVA_USE_LZ4)
         target_link_libraries(cuda_impl PRIVATE ${LZ4_LIBRARY})
         target_compile_definitions(cuda_impl PRIVATE NOVA_USE_LZ4=1)
 endif()
-# BUILD_INTERFACE for the source-tree paths, INSTALL_INTERFACE for the installed
-# tree. Without the split, exporting the target fails with "INTERFACE_INCLUDE_
-# DIRECTORIES property contains path ... which is prefixed in the source
-# directory", which is why the export was hand-written in the first place.
-#
-# The sub-directories under include/cuda are listed for the build tree only: the
-# install copies include/ wholesale, so a consumer includes "cuda/..." there.
+# BUILD_INTERFACE for source-tree paths, INSTALL_INTERFACE for the installed
+# tree. include/cuda subdirectories are listed for the build tree only, since the
+# install copies include/ wholesale.
 target_include_directories(cuda_impl PUBLIC
         $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${CUDA_DEVICE_DIR}>
@@ -917,11 +841,8 @@ if(NOVA_BUILD_TESTS_AND_BENCHMARKS)
       GIT_TAG v1.17.0
     )
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-    # GoogleTest ships its own install() rules, and FetchContent_MakeAvailable pulls them in by
-    # default. Measured before this line: `cmake --install` on a normal build put 12 gtest and 9
-    # gmock headers under <prefix>/include, alongside the 175 the library actually provides --
-    # so a consumer of Nova got GoogleTest's headers in their include path, with no indication
-    # they were not Nova's. Nothing this project installs depends on them.
+    # GoogleTest ships its own install() rules; keep its headers out of the
+    # Nova install prefix.
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
 endif()
@@ -953,18 +874,8 @@ message(STATUS "For faster builds, use: cmake -G Ninja -B build-ninja && cmake -
 
 include(CMakePackageConfigHelpers)
 
-# The exported target file used to be written by hand into the build tree, and it
-# described artifacts the install never placed:
-#
-#   add_library(Nova::cuda_impl STATIC IMPORTED)
-#   set_target_properties(... IMPORTED_LOCATION "@CMAKE_INSTALL_PREFIX@/lib/libcuda_impl.a")
-#
-# but nothing installed libcuda_impl.a or include/, so `cmake --install` produced
-# only GoogleTest and a package config that pointed into an empty prefix. A consumer
-# doing find_package(nova) then failed at link time with a missing library.
-#
-# The library, its public headers and the targets are installed and exported here,
-# so the config file refers to files that the same install writes.
+# Install and export the library, public headers and targets so NovaConfig.cmake
+# refers only to files this install writes.
 install(TARGETS cuda_impl cuda_api cuda_device cuda_algo cuda_nccl cuda_memory
         cuda_checkpoint cuda_comm cuda_memory_error cuda_mpi cuda_multinode
         cuda_preemption cuda_topology
@@ -1006,10 +917,8 @@ write_basic_package_version_file(
     COMPATIBILITY SameMajorVersion
 )
 
-# NovaTargets.cmake is written by install(EXPORT ...) above; only the config and
-# version files are listed here. Listing the generated target file too made
-# `cmake --install` fail at the last step with "file INSTALL cannot find
-# .../NovaTargets.cmake", after everything else had already been copied.
+# NovaTargets.cmake is written by install(EXPORT ...) above; only list the config
+# and version files here.
 install(
     FILES
         ${CMAKE_CURRENT_BINARY_DIR}/novaConfig.cmake

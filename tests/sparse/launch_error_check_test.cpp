@@ -1,25 +1,6 @@
 /**
  * @file launch_error_check_test.cpp
  * @brief Every kernel launch must report its own failure
- *
- * A launch that fails leaves its error pending on the CUDA error channel. An entry point
- * that does not check clears it only by accident, when some later CUDA call happens to
- * call cudaGetLastError itself — so the failure surfaces at an unrelated place, on an
- * unrelated call, and is reported as if it belonged there.
- *
- * Comparing entry points inside each directory turned up six that launched without
- * checking, while their siblings did:
- *
- *     sync_batch_norm_forward_inference   (18 siblings checked, this one did not)
- *     fused_matmul_bias, _relu, _sigmoid  (kernel_fusion.cu's other kernels checked)
- *     magnitude, power_spectrum           (fft.cu's plan entry points checked)
- *     apply_activation                    (launched inside a switch, never checked)
- *
- * All six now check. Four of them additionally accepted an empty extent, which produced a
- * zero-sized grid — the failure that made the missing check observable:
- *
- *     sync_batch_norm_forward_inference(batch=0)  -> cudaErrorInvalidConfiguration (9)
- *        left pending, with no exception raised
  */
 
 #include <cuda/fft/fft.h>
@@ -49,7 +30,7 @@ namespace launch_error_check_test {
 
     }  // namespace
 
-    // Regression: this left cudaErrorInvalidConfiguration pending and raised nothing.
+    // Empty input must be rejected without leaving a pending CUDA error.
     TEST(LaunchErrorCheckTest, InferenceBatchNormRejectsAnEmptyBatch) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -119,7 +100,7 @@ namespace launch_error_check_test {
         cudaFree(d_var);
     }
 
-    // Regression: the three fusion entry points accepted an empty batch.
+    // Fusion entry points must reject an empty batch.
     TEST(LaunchErrorCheckTest, FusionEntryPointsAcceptAnEmptyBatch) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -134,7 +115,7 @@ namespace launch_error_check_test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "an empty batch must not leave a launch error behind";
     }
 
-    // Regression: the two FFT helpers accepted zero bins.
+    // FFT helpers must reject zero bins.
     TEST(LaunchErrorCheckTest, SpectrumHelpersAcceptZeroBins) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

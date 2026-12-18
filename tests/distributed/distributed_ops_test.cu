@@ -3,13 +3,10 @@
 
 /**
  * @file distributed_ops_test.cu
- * @brief Tests for multi-GPU distributed operations
+ * @brief Tests for multi-GPU distributed operations (all-reduce, broadcast, all-gather, barrier).
  *
- * Tests all-reduce, broadcast, all-gather, and barrier synchronization.
- * Multi-GPU tests run for real via a thread-per-rank harness (one thread per
- * device, each pinned with cudaSetDevice), the same pattern the NCCL suite
- * and distributed matmul use. Single-GPU fallback tests
- * verify the code path works on single-GPU CI runners.
+ * Multi-GPU cases run via the thread-per-rank harness; single-GPU fallback cases verify
+ * the code path on single-GPU CI runners.
  */
 
 #include <gtest/gtest.h>
@@ -43,12 +40,8 @@
 using namespace cuda::distributed;
 using namespace cuda::mesh;
 
-// The thread-per-rank harness (RankBarrier + run_per_rank) lives in
-// distributed_test_common.h, shared with the NCCL suite, distributed matmul,
-// and SyncBatchNorm tests. The bounded barrier is the milestone v2.18 P3
-// harness-robustness fix: a rank thread that dies before reaching
-// the barrier fails the suite with RankBarrierTimeout instead of hanging the
-// other ranks forever.
+// Thread-per-rank harness (RankBarrier + run_per_rank) lives in distributed_test_common.h;
+// its bounded barrier fails with RankBarrierTimeout instead of hanging.
 using cuda::distributed::test::RankBarrierTimeout;
 using cuda::distributed::test::run_per_rank;
 
@@ -69,13 +62,9 @@ namespace {
         return true;
     }
 
-    // Gate + NCCL bootstrap shared by the real multi-GPU tests: returns true when
-    // a genuine run is possible (>= 2 GPUs, NCCL-enabled build, shared NcclContext
-    // initialized). Initialization is idempotent across tests (R15 design);
-    // failures (e.g. no NCCL in this build) report false. If the shared singleton
-    // is broken (a prior genuine abort), it is self-healed first — a one-off flake
-    // must not turn the rest of the suite into silent skips. GTEST_SKIP
-    // is a void-return macro, so the callers — not this predicate — issue the skip.
+    // Gate + NCCL bootstrap for multi-GPU tests: true when >=2 GPUs, NCCL build, and shared
+    // NcclContext is initialized (self-healing a broken context first). GTEST_SKIP must be
+    // issued by callers.
     bool multigpu_nccl_ready() {
         if (DeviceMesh::instance().device_count() < 2) {
             return false;
@@ -95,9 +84,7 @@ namespace {
 
 }  // namespace
 
-// ============================================================================
 // Test fixtures
-// ============================================================================
 
 class DistributedReduceTest : public ::testing::Test {
 protected:
@@ -119,9 +106,7 @@ protected:
     void SetUp() override { DeviceMesh::instance().initialize(); }
 };
 
-// ============================================================================
-// DistributedReduce Tests
-// ============================================================================
+// DistributedReduce tests
 
 TEST_F(DistributedReduceTest, NeedsMultiGpu) {
     int device_count = DeviceMesh::instance().device_count();
@@ -205,9 +190,7 @@ TEST_F(DistributedReduceTest, SingleGpuMax) {
     }
 }
 
-// ============================================================================
-// DistributedBroadcast Tests
-// ============================================================================
+// DistributedBroadcast tests
 
 TEST_F(DistributedBroadcastTest, SingleGpuFallback) {
     auto& mesh = DeviceMesh::instance();
@@ -254,9 +237,7 @@ TEST_F(DistributedBroadcastTest, SingleGpuBroadcastNonRoot) {
     }
 }
 
-// ============================================================================
-// DistributedAllGather Tests
-// ============================================================================
+// DistributedAllGather tests
 
 TEST_F(DistributedAllGatherTest, SingleGpuFallback) {
     auto& mesh = DeviceMesh::instance();
@@ -309,9 +290,7 @@ TEST_F(DistributedAllGatherTest, SingleGpuDataPreserved) {
     }
 }
 
-// ============================================================================
-// MeshBarrier Tests
-// ============================================================================
+// MeshBarrier tests
 
 TEST_F(MeshBarrierTest, SingleGpuBarrier) {
     auto& mesh = DeviceMesh::instance();
@@ -327,12 +306,8 @@ TEST_F(MeshBarrierTest, NoDeadlock) {
     auto& mesh = DeviceMesh::instance();
     int n = mesh.device_count();
 
-    // This test primarily verifies no deadlock occurs: 10 back-to-back
-    // barriers, every rank entering each one. On multi-GPU the barrier is a
-    // genuine per-rank NCCL collective, so one thread per device must enter —
-    // a single host thread calling synchronize() repeatedly would stall the
-    // collective (the pre-v2.18 event-poll hid this by not rendezvousing at
-    // all).
+    // Verifies no deadlock: 10 back-to-back barriers with every rank entering each one; on
+    // multi-GPU each rank is an NCCL collective participant.
     MeshBarrier barrier;
 
     if (n <= 1) {
@@ -378,9 +353,7 @@ TEST_F(MeshBarrierTest, IsBarriering) {
     EXPECT_FALSE(barrier.is_barriering());
 }
 
-// ============================================================================
-// MeshStreams Tests
-// ============================================================================
+// MeshStreams tests
 
 TEST(MeshStreamsTest, Singleton) {
     auto& instance1 = MeshStreams::instance();
@@ -391,20 +364,16 @@ TEST(MeshStreamsTest, Singleton) {
 TEST(MeshStreamsTest, SingleGpuInitialization) {
     MeshStreams& streams = MeshStreams::instance();
 
-    // Initialize for single GPU
     streams.initialize(1);
 
     EXPECT_TRUE(streams.initialized());
     EXPECT_EQ(streams.device_count(), 1);
 
-    // Should be able to get stream for device 0
     EXPECT_NE(streams.get_stream(0), nullptr);
     EXPECT_NE(streams.get_event(0), nullptr);
 }
 
-// ============================================================================
-// DeviceMesh Integration Test
-// ============================================================================
+// DeviceMesh integration test
 
 TEST(DeviceMeshIntegration, MultiGpuAvailable) {
     auto& mesh = DeviceMesh::instance();
@@ -414,7 +383,6 @@ TEST(DeviceMeshIntegration, MultiGpuAvailable) {
     EXPECT_GE(n, 1);
 
     if (n > 1) {
-        // Verify we can check peer access
         EXPECT_TRUE(mesh.can_access_peer(0, 0));  // Self access always works
 
         // Check that at least some peer access exists
@@ -426,41 +394,16 @@ TEST(DeviceMeshIntegration, MultiGpuAvailable) {
                 }
             }
         }
-        // Note: On systems without P2P support, this may be false
-        // That's OK - the fallback path handles it
+        // Systems without P2P support may return false; the fallback path handles it.
     }
 }
 
-// ============================================================================
-// Multi-GPU Real Tests — thread-per-rank harness
-// (these paths were never exercised; every "Requires single GPU" skip in this
-// file had a single-GPU-only guard)
-// ============================================================================
+// MeshBarrier multi-GPU tests: assert rendezvous semantics — a rank is not released
+// until every rank has reached the barrier.
 
-// ============================================================================
-// MeshBarrier multi-GPU real tests — thread-per-rank (milestone v2.18)
-// ============================================================================
-//
-// The legacy MeshBarrier (barrier.cu, pre-v2.18) is a per-instance host
-// event-poll: it records one event per device on internally-created streams and
-// host-polls completion. When driven from real per-rank threads (the collective
-// contract) it has never been exercised — `NoDeadlock` runs single-host-thread.
-// These tests assert the *rendezvous semantics* of a barrier: a rank must not be
-// released until every rank has reached the barrier (`reached[]` all set after
-// `synchronize()` returns), which a premature event-fire on empty streams
-// violates. They are gated on the same shared NCCL readiness predicate as the
-// data-op tests so they stay valid after P2 converges MeshBarrier onto
-// NcclBarrier (which requires NCCL).
-
-// Tagged/flag-based rendezvous check shared by the barrier tests: each rank sets
-// `reached[d]=true` immediately before entering the barrier; after the barrier
-// call each rank asserts every `reached[]` flag is set (no rank was released
-// before all ranks arrived). `released[d]` is set only after that check passes,
-// so the barrier must have genuinely waited for all ranks.
-//
-// These FAILED RED against the legacy event-poll MeshBarrier (rank 0 released
-// before rank 1 reached). Converging barrier.cu onto NcclBarrier enabled them
-// as its acceptance tests.
+// Rendezvous check shared by the barrier tests: each rank sets reached[d] before
+// entering; after the barrier every rank asserts all reached[] flags are set.
+// released[d] is set only after that check passes.
 TEST_F(MeshBarrierTest, MultiGpu_BarrierRendezvous) {
     if (!multigpu_nccl_ready()) {
         GTEST_SKIP() << "Requires >= 2 GPUs with NCCL_TESTS_AVAILABLE=1";
@@ -475,9 +418,8 @@ TEST_F(MeshBarrierTest, MultiGpu_BarrierRendezvous) {
     }
 
     run_per_rank(n, [&](int d) {
-        // Deliberately stagger rank arrival: rank d sleeps d*15ms before
-        // entering the barrier. A correct barrier must still wait for the slow
-        // rank; a premature-release barrier returns while reached[] is unset.
+        // Stagger rank arrival (rank d sleeps d*15ms); a correct barrier still waits for
+        // the slow rank.
         if (d > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(d * 15));
         }
@@ -499,10 +441,8 @@ TEST_F(MeshBarrierTest, MultiGpu_BarrierRendezvous) {
     }
 }
 
-// Rendezvous through the async variant: each rank posts the barrier on its own
-// stream, then synchronizes that stream before the rendezvous check. This is
-// the multi-GPU coverage for synchronize_async (the pre-convergence AsyncBarrier
-// test is single-GPU-only).
+// Async variant: each rank posts the barrier on its own stream and synchronizes it
+// before the rendezvous check.
 TEST_F(MeshBarrierTest, MultiGpu_SynchronizeAsyncRendezvous) {
     if (!multigpu_nccl_ready()) {
         GTEST_SKIP() << "Requires >= 2 GPUs with NCCL_TESTS_AVAILABLE=1";
@@ -540,10 +480,8 @@ TEST_F(MeshBarrierTest, MultiGpu_SynchronizeAsyncRendezvous) {
     }
 }
 
-// Contract: on a multi-GPU box synchronize_devices() accepts only the full
-// NCCL group; a proper subset (e.g. a single device) must throw rather than
-// silently device-sync on the calling thread's device (the pre-v2.18 event-poll
-// honored neither the device list nor a real rendezvous).
+// On multi-GPU, synchronize_devices() accepts only the full NCCL group; a proper
+// subset must throw rather than silently device-sync.
 TEST_F(MeshBarrierTest, MultiGpu_SynchronizeSubsetThrows) {
     if (!multigpu_nccl_ready()) {
         GTEST_SKIP() << "Requires >= 2 GPUs with NCCL_TESTS_AVAILABLE=1";
@@ -595,8 +533,8 @@ TEST_F(MeshBarrierTest, MultiGpu_SynchronizeDevicesRendezvous) {
     }
 }
 
-// DistributedReduce: each rank contributes distinct local data; every rank must
-// end with the group sum (rank r sends base (r+1), element i adds i).
+// DistributedReduce: each rank contributes base (r+1) plus i; every rank must end
+// with the group sum n(n+1)/2 + n*i.
 TEST_F(DistributedReduceTest, MultiGpu_AllReduceDistinctData) {
     if (!multigpu_nccl_ready()) {
         GTEST_SKIP() << "Requires >= 2 GPUs with NCCL_TESTS_AVAILABLE=1";
@@ -655,8 +593,8 @@ TEST_F(DistributedReduceTest, MultiGpu_AllReduceInPlace) {
     }
 }
 
-// DistributedAllGather: each rank contributes distinct data; every rank must
-// end with recv = [rank 0 block][rank 1 block]... in rank order.
+// DistributedAllGather: each rank contributes distinct data; every rank receives blocks
+// concatenated in rank order.
 TEST_F(DistributedAllGatherTest, MultiGpu_AllGatherDistinctData) {
     if (!multigpu_nccl_ready()) {
         GTEST_SKIP() << "Requires >= 2 GPUs with NCCL_TESTS_AVAILABLE=1";
@@ -723,10 +661,5 @@ TEST_F(DistributedBroadcastTest, MultiGpu_BroadcastDistinctData) {
     }
 }
 
-// The three MultiGpu_* data-op tests above were written in Round 17 P1 as
-// ready regression tests; P1 proved they FAIL against the legacy
-// host-staged/P2P implementations of the high-level distributed ops. The ops
-// were re-routed onto the verified NCCL layer, and the tests are now enabled:
-// each posts a genuine per-rank NCCL collective from one thread per device.
-// `MeshBarrier` convergence (per-instance host event poll) is tracked
-// separately.
+// Each MultiGpu_* data-op test posts a genuine per-rank NCCL collective from one
+// thread per device.

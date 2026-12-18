@@ -1,26 +1,10 @@
 /**
  * @file tensor_parallel_block_test.cpp
- * @brief Single-GPU (tp == 1) tests for the v2.28 pre-LN residual
- *        TransformerBlock and the deep TransformerTrainer
+ * @brief Single-GPU (tp == 1) tests for the pre-LN residual TransformerBlock
+ *        and deep TransformerTrainer
  *
- * Milestone v2.28: the v2.26 mini-transformer was a
- * single unnormalized block — attention -> MLP, no LayerNorm, no residual.
- * This file pins the NEW contracts on the tp <= 1 path (uninitialized
- * NcclContext -> effective tp 1):
- *
- *   1. TransformerBlock forward:  y = x + MLP(LN2(x + MHA(LN1(x)))) equals a
- *      host fp64 whole-block reference (independent LN + attention + MLP),
- *   2. TransformerBlock backward: the block grad-input and all eleven weight
- *      grads equal the host fp64 analytic reference (this is what pins the
- *      residual backprop wiring — the composition bug class),
- *   3. TransformerTrainer (N blocks + final LN) drives loss descent and
- *      accuracy rise on the learnable synthetic classification task.
- *
- * The multi-GPU shard==single-GPU parity lives in
- * tensor_parallel_block_multigpu_test.cpp.
- *
- * P1-RED: TransformerBlock/TransformerTrainer are provisional throw-stubs, so
- * these tests fail here and turn GREEN with the P2 composition.
+ * Forward/backward are compared against host fp64 whole-block references; the
+ * trainer must descend loss and raise accuracy on a learnable task.
  */
 
 #include <gtest/gtest.h>
@@ -104,11 +88,7 @@ namespace {
         }
     }
 
-    // ---------------------------------------------------------------------------
-    // Host fp64 multi-head self-attention forward/backward (VERBATIM from the
-    // v2.26 tensor_parallel_attention_test.cpp references, which the green v2.26
-    // suite validates).
-    // ---------------------------------------------------------------------------
+    // Host fp64 multi-head self-attention forward/backward references.
     void host_attention_forward(const float* X, const float* Wq, const float* Wk, const float* Wv, const float* Wo, float* out, int m, int heads, int hd, int hidden) {
         const int qkv = heads * hd;
         const int stride = qkv;  // position-major stride for k/v
@@ -274,7 +254,7 @@ namespace {
     }
 
     // ---------------------------------------------------------------------------
-    // Host fp64 gated-MLP (silu(gate) .* up -> down), matching the v2.21 layers.
+    // Host fp64 gated-MLP (silu(gate) .* up -> down).
     // ---------------------------------------------------------------------------
     void host_mlp_forward(const float* X, const float* Wg, const float* Wu, const float* Wd, float* out, int m, int h, int inter) {
         std::vector<float> gate(m * inter), up(m * inter), sub(m * inter);
@@ -540,18 +520,7 @@ TEST_F(TransformerBlockTest, BlockForwardMatchesHostReference) {
     EXPECT_TRUE(arrays_near(ref.data(), out.data(), out.size(), 2e-3f)) << "block forward differs from the host fp64 whole-block reference";
 }
 
-// forward() takes batch and seq separately and immediately multiplies them into a row count:
-//
-//     const int m = batch * seq;
-//     ensure_scratch(m);
-//     const int total = m * hidden_;
-//
-// Nothing rejects a negative argument or a product that does not fit an int. With
-// batch = seq = 65536 the product is exactly 0, and with 46341 * 46341 it wraps negative. A
-// negative m then passes ensure_scratch()'s `scratch_m_ >= m` test -- -2147483648 <= anything --
-// so the function returns without allocating any scratch, and the callers below it are handed
-// that negative m as a length. The constructor validates its own dimensions; this entry point
-// validated nothing.
+// forward() must reject non-positive batch/seq and products that overflow int.
 TEST_F(TransformerBlockTest, ForwardRejectsShapesWhoseRowCountOverflows) {
     const int hidden = 8, heads = 4, hd = 2, inter = 16;
     TransformerBlock block(uninitialized_ctx(), hidden, heads, hd, inter, 1e-5f);
@@ -566,20 +535,8 @@ TEST_F(TransformerBlockTest, ForwardRejectsShapesWhoseRowCountOverflows) {
     EXPECT_THROW(block.forward(d_x.data(), d_y.data(), 8, 0), std::invalid_argument) << "a zero sequence length must be refused";
 }
 
-// The row-count guard above bounds `batch * seq`, but both callers then multiply that row count by
-// hidden_ and hand the result to elementwise_add() as an element count:
-//
-//     const int m = checked_row_count(batch, seq);
-//     ensure_scratch(m);
-//     const int total = m * hidden_;          // <- unguarded
-//
-// That second product wraps for ordinary shapes. m = 1000000 with hidden = 4096 is 4.1e9, which
-// comes back as -198967296. elementwise_add() sizes its grid from the count and only skips a ZERO
-// grid, so a negative one reaches the launch, the add is skipped, and the call reports success --
-// the block returns with `output` never written.
-//
-// Note which buffer is NOT at fault: ensure_scratch() sizes the scratch in size_t, so the
-// allocations are large but well-formed. What was wrong is the count the kernels are handed.
+// The row count times hidden_ must also be checked for int overflow before passing to
+// elementwise_add().
 TEST_F(TransformerBlockTest, ForwardRejectsAnElementCountThatOverflows) {
     // hidden 4096 with a row count of 1000000 is the overflow; the other dims stay tiny so the
     // only thing that could fail is the element-count guard.
@@ -594,13 +551,8 @@ TEST_F(TransformerBlockTest, ForwardRejectsAnElementCountThatOverflows) {
     EXPECT_THROW(block.forward(d_x.data(), d_y.data(), /*batch=*/1000, /*seq=*/1000), std::invalid_argument)
         << "rows * hidden past INT_MAX must be refused before the kernels are sized with it";
 
-    // The same bound has to hold on the backward path, which computes the identical product.
-    // Argument order follows the header: input, grad_output, grad_input, dln1_gamma, dln1_beta,
-    // dwq, dwk, dwv, dwo, dln2_gamma, dln2_beta, dwg, dwu, dwd, batch, seq.
-    //
-    // One-element placeholders throughout: the guard now runs BEFORE ensure_scratch() allocates the
-    // m * hidden_ scratch, so nothing here is dereferenced. Sizing these to the real shapes would
-    // need 8.4 GB of scratch, which is the reason the ordering mattered in the first place.
+    // Backward shares the same element-count bound. One-element placeholders suffice because
+    // the guard runs before ensure_scratch() allocates.
     cuda::memory::Buffer<float> d_one(1);
     EXPECT_THROW(block.backward(d_x.data(),
                                 d_y.data(),
@@ -736,10 +688,7 @@ TEST_F(TransformerBlockTest, BlockBackwardMatchesHostReference) {
     EXPECT_TRUE(arrays_near(ref_dX.data(), dX.data(), dX.size(), 2e-3f)) << "block grad-input differs from the host fp64 reference";
 }
 
-// The block must also be correct when seq > 1 (batch*seq rows): LayerNorm and
-// the residual adds normalize/sum over every [batch*seq x hidden] row, and the
-// MHA/MLP consume all m = batch*seq rows. Regression for the reviewer C1 fix
-// (TransformerBlock had used batch as the row count -> device OOB at seq > 1).
+// seq > 1 must work: all rows [batch*seq x hidden] are normalized and transformed.
 TEST_F(TransformerBlockTest, BlockForwardMatchesHostReferenceSeq2) {
     const int batch = 2, seq = 4, m = batch * seq;
     const int hidden = 8, heads = 4, hd = 2, inter = 16, qkv = hidden;
@@ -907,13 +856,8 @@ TEST_F(TransformerBlockTest, BlockBackwardMatchesHostReferenceSeq2) {
     EXPECT_TRUE(arrays_near(ref_dX.data(), dX.data(), dX.size(), 2e-3f)) << "block grad-input (seq=2) differs from the host fp64 reference";
 }
 
-// ============================================================================
-// v2.28 capstone single-GPU: a DEEP (N-block, pre-LN, residual)
-// mini-transformer — final LN head, logits == the [m x hidden] head output —
-// must train on the tp <= 1 path: loss descends over K AdamW steps and top-1
-// accuracy rises above chance. This is what v2.26's single unnormalized block
-// could not do.
-// ============================================================================
+// Deep single-GPU trainer: pre-LN residual transformer must descend loss and rise
+// above chance top-1 accuracy.
 TEST_F(TransformerBlockTest, DeepTransformerTrainingConverges) {
     const int m = 16, hidden = 8, heads = 4, hd = 2, inter = 16, K = 60;
     const int blocks = 3;
@@ -995,10 +939,8 @@ TEST_F(TransformerBlockTest, DeepTransformerTrainingConverges) {
     EXPECT_GT(acc_k, acc_0 + 0.1f);
 }
 
-// seq > 1 must work through the whole trainer (regression for the reviewer C1
-// fix: blocks previously sized/normalized on batch rows only, an OOB at
-// batch*seq rows). A few seq=2 train_steps must return finite losses that
-// actually move (the teacher task is learnable at fixed seq).
+// seq > 1 must work through the whole trainer: a few seq=2 train_steps must return
+// finite, moving losses on the learnable teacher task.
 TEST_F(TransformerBlockTest, TrainerSupportsSeqGreaterThanOne) {
     const int batch = 4, seq = 2, m = batch * seq;
     const int hidden = 8, heads = 4, hd = 2, inter = 16;

@@ -12,10 +12,7 @@ namespace cuda::inference {
 
     namespace {
 
-        /// Checks the inputs every sampler reads unconditionally: logits[0] is
-        /// dereferenced before any size test, and temperature divides the logits.
-        /// vocab_size == 0 aborted the process, a negative size surfaced as an unrelated
-        /// std::vector error, and temperature == 0 made every probability NaN.
+        /// Validate vocab_size > 0 and temperature > 0 for the samplers.
         void validate_sampling_inputs(int vocab_size, float temperature, const char* fn) {
             if (vocab_size <= 0) {
                 throw std::invalid_argument(std::string(fn) + ": vocab_size must be positive, got " + std::to_string(vocab_size));
@@ -25,22 +22,14 @@ namespace cuda::inference {
             }
         }
 
-        /// The top-p sampler's only parameter. It is a cumulative probability, so the
-        /// meaningful range is (0, 1]. Nothing checked it: p = 0 and p = -0.5 fell through
-        /// the cutoff loop without ever accumulating past p and sampled from the whole
-        /// vocabulary, p = 1.5 never reached its cutoff, and p = NaN made every comparison
-        /// false -- all four returned token 0 from peaked logits as if they had sampled.
+        /// top_p is a cumulative probability and must be in (0, 1].
         void validate_top_p(float p, const char* fn) {
             if (!(p > 0.0f && p <= 1.0f)) {
                 throw std::invalid_argument(std::string(fn) + ": top_p must be in (0, 1], got " + std::to_string(p));
             }
         }
 
-        /// Everything the sampling maths divides by or indexes with. The values were
-        /// previously unvalidated until the first decode step: max_beams = -4 surfaced as
-        /// "vector::reserve" from initialize_beams, max_beams = 0 returned an empty result
-        /// as if search had run, and a bad temperature or top_p only threw once a forward
-        /// pass had already produced logits.
+        /// Validate beam-search configuration values before decoding starts.
         void validate_beam_config(const BeamSearchConfig& config, const char* fn) {
             if (config.max_beams < 1) {
                 throw std::invalid_argument(std::string(fn) + ": max_beams must be at least 1, got " + std::to_string(config.max_beams));
@@ -65,10 +54,7 @@ namespace cuda::inference {
 
     TopKSampler::TopKSampler(int k)
         : k_(k) {
-        // `k` is how many tokens survive, so it cannot be zero or negative. Nothing checked
-        // it: k = 0 returned an empty list from a successful call, and k = -1 surfaced as
-        // "cannot create std::vector larger than max_size()", an error about a container
-        // rather than about the argument.
+        // k is how many tokens survive and must be at least 1.
         if (k < 1) {
             throw std::invalid_argument("TopKSampler: k must be at least 1, got " + std::to_string(k));
         }
@@ -100,10 +86,7 @@ namespace cuda::inference {
         std::iota(indices.begin(), indices.end(), 0);
         std::partial_sort(indices.begin(), indices.begin() + effective_k, indices.end(), [&probs](int a, int b) { return probs[a] > probs[b]; });
 
-        // Shuffle each run of tied probabilities. One pass of adjacent swaps is not a shuffle:
-        // with three tied entries it reaches only the permutations made by swapping (1,0) then
-        // (2,1), so the third entry never reaches the first position. A caller reading
-        // top_k.front() as the drawn token could not draw the last tied candidate at all.
+        // Shuffle each run of tied probabilities so ties are broken uniformly.
         std::mt19937 rng(static_cast<uint64_t>(seed));
         int run_start = 0;
         for (int i = 1; i <= effective_k; ++i) {
@@ -186,9 +169,7 @@ namespace cuda::inference {
     }
 
     void BeamSearchManager::configure(const BeamSearchConfig& config) {
-        // Validated here as well as in the constructor: configure() is the documented way to
-        // change the bounds after construction, and a bad config used to survive until the
-        // first decode step, after the forward pass had already produced logits.
+        // Validate before replacing the active config.
         validate_beam_config(config, "BeamSearchManager::configure");
         config_ = config;
     }
@@ -212,12 +193,7 @@ namespace cuda::inference {
     }
 
     void BeamSearchManager::compute_length_normalized_scores() {
-        // score is what prune_beams() and the final sort rank on, so it must be written on
-        // both paths. Leaving it alone when length normalisation is disabled left every
-        // hypothesis at its initial 0.0f, and the ranking then sorted on a constant:
-        // measured with four beams whose true log_probs were -14.62, -13.62, -14.42 and
-        // -15.22, the returned order was 14.62, 13.62, 14.42, 15.22 -- not monotone, i.e.
-        // an arbitrary order presented as a shortest-first beam list.
+        // score is used for pruning and ranking, so it must be set on both paths.
         if (!config_.enable_length_norm) {
             for (auto& hyp : hypotheses_) {
                 hyp.score = hyp.log_prob;
@@ -268,26 +244,7 @@ namespace cuda::inference {
     }
 
     int BeamSearchManager::sample_token(const float* logits, int vocab_size, uint64_t seed) {
-        // The branch table used to read:
-        //
-        //   top_p < 1.0            -> TopPSampler(top_p)
-        //   else if top_k > 1      -> top-k, then draw with r = (seed % 1000) / 1000
-        //   else                   -> TopPSampler(0.9f)      <- hardcoded 0.9
-        //
-        // Three defects came out of that. The final branch ignored the configuration
-        // entirely: the default config is top_k = 1, top_p = 1.0, which every caller reads as
-        // greedy, and it sampled with top_p = 0.9 instead -- measured on 100 emitted tokens
-        // with a clear argmax, 56 of them were not the argmax. The top-k branch drew
-        // r = (seed % 1000) / 1000, and search() builds the seed as step * 1000 + beam, so r
-        // was beam / 1000: every beam in a step drew essentially the same number, below the
-        // first atom's probability whenever that atom exceeded beam/1000. With four equally
-        // likely tokens and four beams, 100 of 100 draws landed on token 1 and all four beams
-        // emitted an identical sequence. The branch also never consulted top_p once top_k > 1,
-        // so a (top_k, top_p) pair behaved as top_k alone.
-        //
-        // The contract now: top_k = 1 is greedy (the argmax, no sampling); otherwise top-k
-        // narrows the candidates and top-p narrows them further, and the draw comes from the
-        // sampler's own mt19937 rather than from the raw seed.
+        // top_k = 1 is greedy; otherwise top-k and top-p narrow the candidates before sampling.
         const int effective_k = std::min(config_.top_k, vocab_size);
 
         if (effective_k <= 1) {
@@ -354,11 +311,7 @@ namespace cuda::inference {
                                                           int vocab_size,
                                                           const stream::Stream& stream,
                                                           std::function<void(memory::Buffer<float>&, const std::vector<int64_t>&, const stream::Stream&)> forward_fn) {
-        // vocab_size is passed straight to the logits Buffer, so a non-positive value
-        // surfaced from cudaMalloc as "invalid argument" or "out of memory" -- an allocator
-        // message for a caller error. prompt_length sizes the generated region: when it is
-        // not smaller than max_length the loop body never runs and search() returns
-        // max_beams empty hypotheses, which reads as a successful search.
+        // Validate vocab_size and prompt_length before allocating logits or looping.
         if (vocab_size <= 0) {
             throw std::invalid_argument("BeamSearchManager::search: vocab_size must be positive, got " + std::to_string(vocab_size));
         }
@@ -389,10 +342,7 @@ namespace cuda::inference {
             next_hypotheses_.clear();
             int beam_idx = 0;
 
-            // logits is a device buffer; the softmax/sampling below is host-side,
-            // so stage a host copy first (dereferencing Battery::data() on the CPU
-            // would read device memory — the same segfault class the speculative
-            // runner guards against).
+            // Stage device logits on host for host-side sampling.
             std::vector<float> h_logits(vocab_size);
             logits.copy_to(h_logits.data(), vocab_size);
             const float* logits_data = h_logits.data();
@@ -431,11 +381,7 @@ namespace cuda::inference {
 
                 new_hyp.finished = (token == config_.eos_token_id);
 
-                // enable_reuse is a request, not a guarantee: it needs a BlockManager to
-                // fork from, and the constructor accepts a null one for callers that only
-                // want beam bookkeeping. Dereferencing it unconditionally crashed the
-                // process under ASan on the DEFAULT config (enable_reuse = true), so the
-                // header's "may be null" was a contract no code honoured.
+                // Reuse requires a non-null BlockManager with a KV cache.
                 if (config_.enable_reuse && block_manager_ != nullptr && hyp.sequence_id >= 0) {
                     auto* kv_cache = block_manager_->get_kv_cache();
                     if (kv_cache) {

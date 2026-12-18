@@ -35,12 +35,9 @@ namespace cuda::distributed {
         int rank = 0;
         int world_size = 1;
         void* comm = nullptr;
-        /** Opaque pointer to the owning NcclContext (a cuda::nccl::NcclContext*),
-         *  or null. When the caller also passes a live `comm`, set this so a failed
-         *  collective aborts the communicator and flips the context's has_nccl()
-         *  false — the self-healing initialize() path can then re-establish NCCL
-         *  instead of letting every later NCCL user silently reuse a dead comm.
-         *  May stay null when `comm` is null (single-GPU fallback). */
+        /** Opaque NcclContext* owning `comm`, or null. When set, failed collectives
+         *  abort the comm and flip the context's has_nccl() false so it can be
+         *  re-initialized. May stay null when `comm` is null. */
         void* nccl_context = nullptr;
         /** Feature dim of the Q/K/V rows. Required by the multi-GPU ring attention
          *  (RingSequenceParallelism) to compute the per-token dot products; the
@@ -74,11 +71,6 @@ namespace cuda::distributed {
         SequenceParallelConfig config() const { return config_; }
 
     private:
-        // The collective bodies live inline in gather_kv / scatter_output /
-        // all_reduce_sequence; the private all_gather/reduce_scatter/all_reduce
-        // _internal helpers that used to be declared here were removed — they were
-        // declared but never defined or called.
-
         SequenceParallelConfig config_;
     };
 
@@ -131,18 +123,9 @@ namespace cuda::distributed {
             return ncclAllReduce(sendbuf, recvbuf, count, datatype, op, comm, stream);
         }
 
-        // Surface a raw NCCL collective failure. `poison` distinguishes the two cases
-        // under the same policy as the comm-error layer (safe_nccl_call):
-        //   - poison == false: a synchronous caller error (e.g. a deliberate
-        //     invalid-argument call) — thrown WITHOUT poisoning, because a negative
-        //     test must not flip has_nccl() false for every later NCCL user in the
-        //     process.
-        //   - poison == true: the communicator itself is broken (async/comm-level
-        //     error) — abort + poison the owning context so has_nccl() goes false and
-        //     the self-healing initialize() path can recover instead of a silent hang
-        //     on the dead comm.
-        // ncclGetErrorString is only called on a real failure; `code` is a valid NCCL
-        // error code here.
+        // Throw a raw NCCL collective failure. `poison` follows safe_nccl_call's
+        // policy: false for a synchronous caller error (comm stays usable), true
+        // for a broken communicator (abort and poison the owning context).
         [[noreturn]] inline void collect_failed(const char* where, const char* op, ncclResult_t code, void* comm, void* nccl_context, bool poison) {
             if (poison) {
                 cuda::nccl::poison_failed_comm(comm, nccl_context);
@@ -150,25 +133,16 @@ namespace cuda::distributed {
             throw std::runtime_error(std::string(where) + ": NCCL " + op + " failed (" + std::to_string(static_cast<int>(code)) + ": " + ncclGetErrorString(code) + ")");
         }
 
-        // Run one raw NCCL collective (fn must return ncclResult_t) with comm-error
-        // layer-compatible handling. Never returns on failure: an immediate non-success
-        // is a caller error (thrown, not poisoned); an error detected AFTER a
-        // successful enqueue — the single-shot ncclCommGetAsyncError poll below — is a
-        // broken communicator and is poisoned (see collect_failed).
+        // Run one raw NCCL collective with comm-error-layer-compatible handling.
+        // Never returns on failure; errors after a successful enqueue are poisoned.
         template <typename Fn>
         inline void checked_collective(const char* where, const char* op, Fn&& fn, void* comm, void* nccl_context) {
             const ncclResult_t rc = fn();
             if (rc != ncclSuccess) {
                 collect_failed(where, op, rc, comm, nccl_context, /*poison=*/false);
             }
-            // Enqueue succeeded; one-shot async poll for a comm-level failure (e.g. a
-            // peer rank's transport died mid-collective). A broken comm that has
-            // ALREADY reported an error must be noticed here, not left for the
-            // caller's cudaStreamSynchronize. ncclInProgress means the op is still in
-            // flight with no error yet — proceed (the same "keep waiting, not a
-            // failure" reading safe_nccl_call's poll loop uses; a single-shot poll
-            // cannot hold for a hang, the caller's eventual stream sync is that
-            // backstop). Only a reported non-in-progress error is a broken comm.
+            // Enqueue succeeded; one-shot async poll for a comm-level failure.
+            // ncclInProgress means the op is still in flight, not failed.
             ncclResult_t async_err = ncclSuccess;
             if (ncclCommGetAsyncError(static_cast<ncclComm_t>(comm), &async_err) != ncclSuccess) {
                 collect_failed(where,
@@ -183,13 +157,9 @@ namespace cuda::distributed {
             }
         }
 
-        // Fail-fast gate for a configured communicator. When the caller
-        // wired an owning NcclContext and that context is broken (has_nccl() false —
-        // a prior collective aborted and poisoned it), `config.comm` points at a DEAD
-        // communicator. Touching it is undefined (observed to SEGV in the ring-abort
-        // multi-GPU test), so throw a clear error before any NCCL call: the documented
-        // recovery is re-initializing the NcclContext (which re-establishes clean
-        // comms) rather than retrying a config that can never work again.
+        // Fail-fast gate: if the owning NcclContext is broken (has_nccl() false),
+        // config.comm points at a dead communicator. Throw before any NCCL call;
+        // recovery is re-initializing the NcclContext and rebuilding the config.
         inline void check_comm_healthy(const char* where, const void* comm, const void* nccl_context) {
             if (comm != nullptr && !cuda::nccl::comm_context_healthy(const_cast<void*>(nccl_context))) {
                 throw std::runtime_error(
@@ -248,11 +218,8 @@ namespace cuda::distributed {
         }
 
         auto dtype = detail::to_nccl_dtype(float {});
-        // Route the raw AllGather through the comm-error policy (checked_collective
-        // / nccl_recovery.h): a broken comm is aborted and poisons has_nccl() so
-        // the self-healing initialize path recovers, instead of the pre-fix
-        // behavior of silently discarding the ncclResult_t and scanning only the
-        // CUDA error.
+        // Route through checked_collective so a broken comm is aborted and poisons
+        // has_nccl() for recovery.
         detail::checked_collective(
             "SequenceParallelAttention::gather_kv",
             "AllGather(K)",
@@ -309,8 +276,7 @@ namespace cuda::distributed {
 
         if (config_.reduce_scatter_output) {
             auto dtype = detail::to_nccl_dtype(float {});
-            // Comm-error layer routing (see gather_kv for the rationale): a dead
-            // comm is aborted + poisons has_nccl() so self-healing can recover.
+            // Comm-error layer routing (see gather_kv).
             detail::checked_collective(
                 "SequenceParallelAttention::scatter_output",
                 "ReduceScatter",
@@ -361,10 +327,8 @@ namespace cuda::distributed {
 
     inline RingSequenceParallelism::RingSequenceParallelism(const SequenceParallelConfig& config)
         : config_(config) {
-        // A ring needs at least 2 ranks; world_size 0/1 would make the modulo
-        // below UB (division by zero) or self-loops. The multi-GPU ring path also
-        // fails fast without a valid world_size, so these stay -1 and are never
-        // used on the single-GPU fallback.
+        // A ring needs at least 2 ranks; smaller world_size leaves ranks at -1
+        // (never used on the single-GPU fallback).
         prev_rank_ = -1;
         next_rank_ = -1;
         if (config_.world_size >= 2) {
@@ -378,12 +342,9 @@ namespace cuda::distributed {
     inline void RingSequenceParallelism::send_recv_kv(
         memory::Buffer<float>& send_k, memory::Buffer<float>& send_v, memory::Buffer<float>& recv_k, memory::Buffer<float>& recv_v, size_t count, const Stream& stream) {
 #if NOVA_NCCL_ENABLED
-        // Ring step: send this rank's block clockwise to next_rank_ while receiving
-        // prev_rank_'s block counter-clockwise. The four P2P ops are enqueued as one
-        // ncclGroupStart/GroupEnd group: without group semantics NCCL serializes
-        // consecutive point-to-point ops on the communicator and the ring deadlocks
-        // (each rank's send blocks on a peer progress that never comes). Next/prev
-        // are resolved from config rank / world_size in the constructor.
+        // Send this rank's block to next_rank_ while receiving prev_rank_'s block.
+        // The four P2P ops must be in one ncclGroupStart/End group; without group
+        // semantics NCCL serializes them and the ring deadlocks.
         auto dtype = detail::to_nccl_dtype(float {});
         ncclComm_t comm = static_cast<ncclComm_t>(config_.comm);
         ncclGroupStart();
@@ -391,15 +352,12 @@ namespace cuda::distributed {
         const ncclResult_t r2 = ncclRecv(recv_k.data(), count, dtype, prev_rank_, comm, stream.get());
         const ncclResult_t r3 = ncclSend(send_v.data(), count, dtype, next_rank_, comm, stream.get());
         const ncclResult_t r4 = ncclRecv(recv_v.data(), count, dtype, prev_rank_, comm, stream.get());
-        // The group end is where an actual transport failure surfaces: per-op calls
-        // inside a group only validate arguments and enqueue; the rendezvous errors
-        // (dead peer / broken comm) are reported by ncclGroupEnd.
+        // Per-op calls inside a group only validate and enqueue; transport errors
+        // surface at ncclGroupEnd.
         const ncclResult_t group = ncclGroupEnd();
         if (r != ncclSuccess || r2 != ncclSuccess || r3 != ncclSuccess || r4 != ncclSuccess) {
-            // Immediately-rejected op = caller error (bad peer / count / dtype) —
-            // preserve the per-op ncclResult_t for diagnosis, but do NOT poison:
-            // a deliberate invalid-argument call must not break every later NCCL
-            // user (same policy as safe_nccl_call's synchronous-error branch).
+            // Immediately rejected op = caller error; preserve per-op codes for
+            // diagnosis but do not poison the context.
             throw std::runtime_error(
                 "RingSequenceParallelism::send_recv_kv: NCCL send/recv rejected "
                 "(ring KV exchange; send-K="
@@ -407,12 +365,8 @@ namespace cuda::distributed {
                 + ")");
         }
         if (group != ncclSuccess) {
-            // The enqueued ring exchange failed en-route: the communicator is in an
-            // indeterminate state and must never be reused — abort it and notify
-            // the owning context (has_nccl() -> false) so later collectives fail
-            // fast and the self-healing initialize() path can recover, instead of
-            // the pre-fix behavior of throwing while leaving a poisoned comm
-            // silently live for every subsequent user.
+            // Enqueued exchange failed en-route: abort the comm and poison the
+            // owning context so later collectives fail fast.
             cuda::nccl::poison_failed_comm(config_.comm, config_.nccl_context);
             throw std::runtime_error(
                 "RingSequenceParallelism::send_recv_kv: NCCL ring KV group failed "
@@ -440,11 +394,9 @@ namespace cuda::distributed {
             return;
         }
 
-        // Multi-GPU ring sequence parallelism (milestone v2.22): each
-        // rank owns a local sequence shard of Q/K/V. The ring walks P-1 remote
-        // blocks (send_recv_kv) and accumulates each with online softmax, so the
-        // per-rank output is the local queries' attention over the FULL KV
-        // sequence. Numeric scale 1/sqrt(hidden) matches the attention reference.
+        // Each rank owns a local Q/K/V shard; the ring walks the other P-1 blocks
+        // and accumulates each with online softmax, producing attention over the
+        // full KV sequence.
         const int hidden = config_.hidden_dim;
         if (hidden <= 0) {
             throw std::invalid_argument(
@@ -463,16 +415,11 @@ namespace cuda::distributed {
                 "a live communicator (config.comm)");
         }
 #if NOVA_NCCL_ENABLED
-        // check_comm_healthy lives in the detail namespace, which only exists when NCCL is
-        // enabled. Calling it unconditionally meant this header did not compile in a build
-        // without NCCL — found by compiling every header on its own. Without NCCL there is no
-        // poisoned communicator to re-check, so the call is simply absent.
+        // detail::check_comm_healthy exists only when NCCL is enabled.
         detail::check_comm_healthy("RingSequenceParallelism::ring_attention", config_.comm, config_.nccl_context);
 #endif
-        // The ring must walk exactly the gates' parallelism degree: a config whose
-        // world_size disagrees with sequence_parallel_size would silently attend
-        // only a prefix of the full sequence — fail fast instead (the class of
-        // "silent partial attention" this milestone set out to eliminate).
+        // The ring must walk the full parallelism degree; a mismatch would silently
+        // attend only a prefix of the sequence.
         const int sp = config_.world_size;
         if (sp < 2 || sp != config_.sequence_parallel_size) {
             throw std::invalid_argument(
@@ -491,7 +438,7 @@ namespace cuda::distributed {
             output = memory::Buffer<float>(elems);
         }
 
-        // Buffer geometry in size_t so the intermediate sizes cannot overflow int.
+        // Buffer geometry in size_t to avoid int overflow.
         const size_t block_elems = static_cast<size_t>(local_seq) * hidden;
         memory::Buffer<float> running_max(local_seq);
         memory::Buffer<float> running_l(local_seq);

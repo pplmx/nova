@@ -38,9 +38,7 @@ namespace cuda::memory_opt {
     }
 
     size_t CheckpointCompressor::compress(const void* input, size_t input_size, void* output, size_t output_capacity) {
-        // Every path reports bytes WRITTEN or 0 for "did not fit". Reporting success for a
-        // buffer it could only partly fill is the one answer a caller cannot recover from,
-        // because the returned size is indistinguishable from a real compression result.
+        // Report bytes written, or 0 when output cannot hold the result.
         const auto record = [this](size_t written) {
             std::lock_guard<std::mutex> lock(mutex_);
             total_compressed_bytes_ += written;
@@ -66,8 +64,7 @@ namespace cuda::memory_opt {
 #if NOVA_USE_ZSTD
         compressed_size = ZSTD_compress(output, output_capacity, input, input_size, config_.compression_level);
         if (ZSTD_isError(compressed_size)) {
-            // The codec could not fit the result. Fall back to a copy when it fits, and
-            // refuse when it does not -- a truncated copy is not recoverable data.
+            // Codec did not fit; fall back to a copy if it fits, otherwise refuse.
             if (input_size > output_capacity) {
                 return 0;
             }
@@ -86,15 +83,7 @@ namespace cuda::memory_opt {
             compressed_size = static_cast<size_t>(lz4_size);
         }
 #else
-        // No codec is compiled into this build, so the input is stored verbatim. The path used
-        // to memcpy min(input_size, output_capacity) bytes and report that count, so with a
-        // buffer smaller than the input it silently truncated and returned a success-looking
-        // size:
-        //
-        //     in=4096 cap=100 -> returned 100
-        //
-        // The other three paths already refuse in that situation; this one now does too,
-        // which also makes the two builds behave the same way from the caller's side.
+        // No codec compiled in: copy verbatim, or return 0 if it does not fit.
         if (input_size > output_capacity) {
             return 0;
         }
@@ -135,13 +124,7 @@ namespace cuda::memory_opt {
     GradientAccumulator::GradientAccumulator(int max_accumulation_steps)
         : max_accumulation_steps_(max_accumulation_steps),
           accumulated_gradients_(0) {
-        // A non-positive accumulation count is not a smaller accumulation, it is a different
-        // behaviour: is_ready_to_apply() compares `current_step_ >= max_accumulation_steps_ - 1`,
-        // and with max == 0 that bound is -1, so the very first add_gradient() makes the
-        // accumulator report ready. Measured at step 0 with a single 2-element gradient:
-        // max=-3 and max=0 both returned ready=true, meaning gradient accumulation is silently
-        // disabled and every microbatch is applied on its own. Rejecting it here keeps the
-        // comparison away from a bound the caller cannot have meant.
+        // Require at least 1 step; 0 would make is_ready_to_apply() true immediately.
         if (max_accumulation_steps < 1) {
             throw ::std::invalid_argument("GradientAccumulator: max_accumulation_steps must be at least 1, got " + ::std::to_string(max_accumulation_steps));
         }
@@ -150,25 +133,10 @@ namespace cuda::memory_opt {
     GradientAccumulator::~GradientAccumulator() {}
 
     void GradientAccumulator::add_gradient(int step, const float* gradient, size_t size) {
-        // Every microbatch's gradient is SUMMED. This used to also reset whenever `step` differed
-        // from current_step_:
-        //
-        //     if (step != current_step_) { reset(); current_step_ = step; resize(size, 0); }
-        //
-        // so in the ordinary pattern -- one call per microbatch with an increasing step -- each
-        // call threw away everything accumulated so far and kept only its own gradient. Measured
-        // with 4 microbatches of 1,2,3,4: get_accumulated_gradient() returned 4.0 where the sum is
-        // 10.0, while is_ready_to_apply() still returned true, so a trainer would have applied a
-        // gradient that was only the LAST microbatch. The existing case could not see it because it
-        // passes the same {1,2} vector at every step, which sums the same either way.
-        //
-        // `step` is recorded rather than acted on: is_ready_to_apply() reports readiness from it,
-        // and current_step() is readable. Re-using a step accumulates, which is what two
-        // microbatches of the same step mean.
+        // Every microbatch's gradient is summed; `step` is recorded for readiness checks only.
         current_step_ = step;
 
-        // A caller that changes the gradient width mid-accumulation cannot be summed into the
-        // existing buffer, so the buffer is replaced -- but only when the size really changed.
+        // Replace the buffer when the gradient width changes.
         if (accumulated_gradients_.size() != size) {
             accumulated_gradients_.assign(size, 0.0f);
         }
@@ -177,10 +145,7 @@ namespace cuda::memory_opt {
             accumulated_gradients_[i] += gradient[i];
         }
 
-        // Gradient data is present from this call onwards. This must be set
-        // regardless of whether step==current_step_ (e.g. the very first call
-        // with step 0), otherwise the first accumulated microbatch would never
-        // mark the accumulator as holding data.
+        // Mark gradients present even for the first call at step 0.
         has_gradients_ = true;
     }
 
@@ -225,15 +190,8 @@ namespace cuda::memory_opt {
     }
 
     void MemoryDefragmenter::defragment() {
-        // The callback is user code and must not run under mutex_: it may call back into this
-        // class, and a non-recursive mutex makes that a deadlock -- the rule the timeout_manager
-        // and memory_error_handler callbacks are documented to follow. So the block list and the
-        // callback are copied out under the lock, the reallocation runs unlocked, and the results
-        // are written back under the lock.
-        //
-        // The copy is sorted the same way the old in-place sort sorted blocks_, so the order the
-        // callback observes is unchanged. A block unregistered while the callback was running is
-        // skipped on the way back rather than resurrected.
+        // Copy block list and callback under mutex_ and invoke the callback unlocked to avoid
+        // deadlock; write results back under the lock, skipping blocks unregistered meanwhile.
         std::vector<MemoryBlock> snapshot;
         ReallocateCallback callback;
         {
@@ -276,15 +234,7 @@ namespace cuda::memory_opt {
         }
     }
 
-    /// Gaps between the registered blocks, in address order.
-    ///
-    /// Only the space BETWEEN blocks is fragmentation. Both accessors below used to seed the walk
-    /// with prev_end = 0, so the first block's own address counted as free space: with two live
-    /// 1000-byte allocations and nothing free between them, get_total_fragmentation() returned
-    /// 93866660274872 and get_largest_free_block() 93866660274864 -- the process's virtual address
-    /// of the first allocation, read as free bytes. Measured on this host.
-    ///
-    /// Shared because the two accessors had the same bug in the same shape and would otherwise drift.
+    /// Gaps between registered blocks in address order; only space between blocks is fragmentation.
     std::vector<size_t> MemoryDefragmenter::free_gaps_locked() const {
         std::vector<std::pair<size_t, size_t>> ranges;
         ranges.reserve(blocks_.size());
@@ -381,17 +331,13 @@ namespace cuda::memory_opt {
         MemoryOptimizationStats stats;
         stats.compressed_bytes = total_compressed_bytes_;
         stats.original_bytes = total_original_bytes_;
-        // Guard the DENOMINATOR, not the numerator. The old condition asked whether
-        // anything was recorded at all and then divided by total_compressed_bytes_, so
-        // recording an original size with nothing compressed produced +inf.
+        // Guard the denominator so an empty compressed total does not produce inf.
         stats.compression_ratio = total_compressed_bytes_ > 0 ? static_cast<float>(total_original_bytes_) / static_cast<float>(total_compressed_bytes_) : 1.0f;
         stats.gradient_accumulation_buffers = gradient_accumulation_steps_;
         stats.total_fragmentation = 0;
         stats.num_allocations = 0;
         stats.num_defragmentations = num_defragmentations_;
-        // These two flags were stored by their setters and read by nothing, so a caller
-        // could not tell whether its configuration took, and the stats could not explain
-        // a zero compression ratio. Reported now.
+        // Report the stored configuration flags.
         stats.compression_enabled = compression_enabled_;
         stats.defragmentation_enabled = defragmentation_enabled_;
         return stats;
@@ -482,9 +428,7 @@ namespace cuda::memory_opt {
             return true;
         }
 
-        // A zero initial_pool_size makes utilization inf: should_grow() would then always answer
-        // yes and should_shrink() never. PoolTuningConfig is public and the field can be set to
-        // anything, so the divisor is checked rather than assumed.
+        // Guard the divisor; initial_pool_size is public and may be 0.
         if (config_.initial_pool_size == 0) {
             return false;
         }
@@ -529,9 +473,7 @@ namespace cuda::memory_opt {
         return detect_workload_profile_locked();
     }
 
-    // Caller must hold mutex_. Kept separate from detect_workload_profile() so
-    // get_stats() can reuse the logic without recursively locking the same
-    // non-recursive std::mutex (which would self-deadlock).
+    // Caller must hold mutex_; separate so get_stats() can reuse it without recursive locking.
     WorkloadProfile AdaptiveMemoryPoolTuner::detect_workload_profile_locked() const {
         if (allocation_samples_.empty()) {
             return WorkloadProfile::Training;

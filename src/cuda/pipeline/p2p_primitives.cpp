@@ -18,28 +18,20 @@ namespace cuda::pipeline {
         : src_device_(src_device),
           dst_device_(dst_device),
           peer_access_(false) {
-        // cudaEventCreate and cudaDeviceEnablePeerAccess both act on the CURRENT
-        // device, while the arguments name a specific pair. Without selecting
-        // src_device_ first, enabling peer access either failed with
-        // "invalid argument" (the pair has nothing to do with whatever device the
-        // thread happened to be on) or silently configured the wrong one.
+        // Event creation and peer enabling act on the current device, so select
+        // src_device_ first and restore the caller's device at the end.
         int previous_device = -1;
         const bool had_previous = cudaGetDevice(&previous_device) == cudaSuccess;
         CUDA_CHECK(cudaSetDevice(src_device_));
 
-        // Everything from here to the end of the constructor acquires something, and a throwing
-        // constructor never runs the destructor -- so the events are created without throwing and
-        // released here if a later step fails. Measured before this guard: failing the second
-        // cudaEventCreate left send_event_ owned by nobody.
+        // Release acquired events if a later constructor step fails; the
+        // destructor does not run when the constructor throws.
         CUDA_CHECK(cudaEventCreate(&send_event_));
 
-        // send_event_ records on src_device_ (send_async) and recv_event_ records on
-        // dst_device_ (recv_async). A cudaEvent_t belongs to the device that created
-        // it, so both events on one device made the receive-side record fail with
-        // "invalid resource handle".
+        // send_event_ belongs to src_device_ and recv_event_ to dst_device_;
+        // a cudaEvent_t must be used on the device that created it.
         auto release_events_and_rethrow = [this](cudaError_t err) {
-            // Both events belong to the device that created them; send_event_ was made on
-            // src_device_, which is the device current when this runs.
+            // send_event_ belongs to src_device_, the current device here.
             if (recv_event_) {
                 cudaEventDestroy(recv_event_);
                 recv_event_ = nullptr;
@@ -48,13 +40,8 @@ namespace cuda::pipeline {
                 cudaEventDestroy(send_event_);
                 send_event_ = nullptr;
             }
-            // Thrown directly, NOT through CUDA_CHECK. The macro expands to
-            //     cudaError_t err = err;
-            // because its parameter is also called `err` -- the inner declaration shadows the
-            // lambda's parameter and initialises itself, so the exception carried an
-            // indeterminate value instead of the failure that got us here. gcc reports it as
-            // "'err' is used uninitialized" on this exact line (and "may be used uninitialized"
-            // on the throw below it).
+            // Thrown directly: CUDA_CHECK declares an inner `err` that shadows
+            // this parameter.
             throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
         };
 
@@ -74,9 +61,7 @@ namespace cuda::pipeline {
         int can_access = 0;
         const cudaError_t can_err = cudaDeviceCanAccessPeer(&can_access, src_device_, dst_device_);
         if (can_err != cudaSuccess) {
-            // An unsupported pair is a property of the topology, not an error the
-            // caller can act on here: leave peer_access_ false so the operations
-            // become explicit no-ops rather than throwing out of a constructor.
+            // Unsupported pair: leave peer_access_ false rather than throwing.
             can_access = 0;
             (void)cudaGetLastError();
         }
@@ -85,10 +70,7 @@ namespace cuda::pipeline {
         if (peer_access_) {
             const cudaError_t enable_err = cudaDeviceEnablePeerAccess(dst_device_, 0);
             if (enable_err == cudaErrorPeerAccessAlreadyEnabled) {
-                // Another P2PSendRecv (or the caller) already enabled this
-                // direction. That is the desired state, not a failure — and the
-                // previous code made constructing a second object for the same
-                // device pair throw.
+                // Peer access already enabled is the desired state, not an error.
                 (void)cudaGetLastError();
             } else if (enable_err != cudaSuccess) {
                 peer_access_ = false;
@@ -102,15 +84,11 @@ namespace cuda::pipeline {
     }
 
     P2PSendRecv::~P2PSendRecv() {
-        // Not using CUDA_CHECK here: throwing in a destructor is undefined
-        // behavior (C++11 destructors default to noexcept).
-        //
-        // Events belong to the device that was current when they were created
-        // (src_device_), so select it before destroying them and put the caller's
-        // device back afterwards.
+        // Not using CUDA_CHECK: throwing from a noexcept destructor terminates.
+        // Destroy each event on the device that created it, then restore the
+        // caller's device.
         int previous_device = -1;
         const bool had_previous = cudaGetDevice(&previous_device) == cudaSuccess;
-        // Each event must be destroyed on the device that created it.
         cudaSetDevice(src_device_);
         cudaEventDestroy(send_event_);
         cudaSetDevice(dst_device_);
@@ -121,9 +99,7 @@ namespace cuda::pipeline {
     }
 
     void P2PSendRecv::send_async(const void* data, size_t bytes, cudaStream_t stream) {
-        // A send with no destination is a caller error, not a successful no-op:
-        // returning silently dropped the data and the receiver waited forever for
-        // bytes that were never queued.
+        // A send with no registered destination is a caller error.
         if (!peer_access_) {
             throw std::runtime_error("P2PSendRecv::send_async: no peer access between device " + std::to_string(src_device_) + " and " + std::to_string(dst_device_));
         }
@@ -132,10 +108,7 @@ namespace cuda::pipeline {
                 "P2PSendRecv::send_async: no destination registered; call "
                 "recv_async() with the destination buffer before sending");
         }
-        // recv_async() records the size of the buffer it was given. Enforce it: the
-        // copy below writes `bytes` into that buffer, so a larger send runs past the
-        // end of the receiver's allocation. bytes_ was written and never read, so the
-        // limit the receiver declared was recorded and then ignored.
+        // Enforce the receive buffer size recorded by recv_async().
         if (bytes_ != 0 && bytes > bytes_) {
             throw std::runtime_error("P2PSendRecv::send_async: send size " + std::to_string(bytes) + " exceeds the registered receive buffer of " + std::to_string(bytes_)
                                      + " bytes");

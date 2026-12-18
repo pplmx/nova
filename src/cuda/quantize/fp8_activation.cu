@@ -2,11 +2,8 @@
  * @file fp8_activation.cu
  * @brief FP8 activation kernels and their host-callable entry points
  *
- * These used to live in fp8_activation.hpp behind `#ifdef __CUDACC__`. A plain
- * .cpp translation unit therefore compiled the entry points with an empty body,
- * so calling cuda::relu() from host code linked and returned without writing the
- * output buffer. Keeping the definitions in a CUDA translation unit gives every
- * caller the real implementation.
+ * Definitions live in this CUDA translation unit so plain .cpp callers get the
+ * real implementation.
  */
 
 #include <cuda/quantize/fp8_activation.hpp>
@@ -58,10 +55,7 @@ namespace nova {
                     return (n + kBlockSize - 1) / kBlockSize;
                 }
 
-                /// True when the launch has nothing to do. A zero-sized grid is rejected by CUDA
-                /// with "invalid configuration argument", which report_launch_error only prints to
-                /// stderr — so an empty tensor produced a launch failure that no caller could
-                /// observe through cudaGetLastError, because reading the error clears it.
+                /// True when there is nothing to launch; a zero-sized grid is rejected by CUDA.
                 inline bool empty_launch(std::size_t n) {
                     return n == 0;
                 }

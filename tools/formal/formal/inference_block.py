@@ -1,36 +1,9 @@
 """Bounded model of ``cuda::inference::BlockManager`` slot/block-table accounting.
 
-Source of truth (line numbers from the tree at verification time, HEAD 397d5ea):
-
-* ``include/cuda/inference/block_manager.h:16-28`` -- ``Sequence`` with
-  ``num_tokens``, ``max_tokens`` and ``block_table``.
-* ``include/cuda/inference/block_manager.h:60-74`` -- the GPU block table is
-  ``num_cpu_blocks`` slots of ``ceil(max_model_len / block_size)`` ints; a
-  published table longer than its slot overwrites the next row.
-* ``src/cuda/inference/block_manager.cpp:60-97`` -- ``create_sequence``:
-  sizes and allocates the whole table from ``max_tokens``; allocates KV blocks
-  before committing to the maps; reuses a freed ``free_indices_`` slot first,
-  otherwise takes ``num_allocated_sequences_``.
-* ``src/cuda/inference/block_manager.cpp:99-124`` -- ``append_tokens``: throws
-  when ``num_tokens + n > max_tokens``; grows the table only when the block
-  count rises (never in the normal create-from-``max_tokens`` lifecycle).
-* ``src/cuda/inference/block_manager.cpp:144-163`` -- ``free_sequence`` pushes
-  the slot into ``free_indices_``, frees the KV blocks and erases both maps.
-  Commit ``db6f447`` documents the old ever-increasing index / decrement bug
-  that double-booked a slot.
-* ``src/cuda/inference/block_manager.cpp:246-285`` -- ``update_block_table_gpu``:
-  rejects a table longer than the slot at publication; commit ``bdacdeb``
-  documents the old copy that silently overwrote the next row.
-
-Abstraction: two block-table slots, three sequence ids, 4 KV blocks,
-``block_size = 16`` tokens, ``max_model_len = 32`` tokens (a slot holds two
-blocks). Creating a sequence allocates ``ceil(max_tokens / 16)`` KV blocks and a
-table of the same length; appending within ``max_tokens`` does not grow the
-table. The fresh-slot/free-pool choice is modelled as "any slot in the free
-pool, otherwise the next fresh slot"; the code picks ``free_indices_.back()``
-(LIFO), which the safety invariants do not depend on. KV allocation failure is
-not modelled as a transition; a create whose blocks do not fit the pool is
-simply disabled (the real call throws and rolls back).
+Two slots, three sequence ids and four KV blocks; create allocates
+ceil(max_tokens/16) blocks and a matching table, publication rejects oversized
+tables, and append throws past max_tokens. KV failure is not modelled.
+Source: block_manager.{h,cpp}.
 """
 
 from __future__ import annotations
@@ -532,8 +505,7 @@ def checks() -> list[Check]:
             )
         )
 
-    # Historical slot-index bug db6f447: freeing decremented a counter that was
-    # already in use, so the next create double-booked a slot.
+    # Pre-fix variant: freeing decremented a live counter and double-booked a slot.
     old_slot_run = concrete_path(
         build_system("old_slots"),
         [
@@ -607,7 +579,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical block-table overrun bdacdeb: a 3-block table under a 2-block slot.
+    # Witness: a 3-block table in a 2-block slot.
     old_forward_run = concrete_path(
         build_system("old_forward"),
         [_create(0, 0, 48), ("forward_batch", {"seq": 0})],

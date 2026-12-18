@@ -11,9 +11,7 @@ TEST_F(BenchmarkTest, WarmupRunsExecuteBeforeMeasurement) {
     int warmup_count = 0;
     int measurement_count = 0;
 
-    // Count warm-up and measured calls separately: the case is named for the ordering,
-    // and counting only the total cannot distinguish it. The first warmup_iterations
-    // calls are warm-up by definition of the option.
+    // Count warm-up and measured calls separately to verify ordering.
     auto kernel = [&]() {
         if (warmup_count < 5) {
             warmup_count++;
@@ -39,19 +37,15 @@ TEST_F(BenchmarkTest, ResultsIncludeMeanAndStddev) {
     cuda::benchmark::Benchmark bench("variance_test");
     auto result = bench.run(kernel);
 
-    // `mean_ms >= 0.0` and `stddev_ms >= 0.0` hold for the initialisers, for any real
-    // measurement, and for a computation that never ran -- neither bound can fail, so neither
-    // said anything about the statistics. Timing an empty lambda can legitimately produce 0, so
-    // the meaningful invariants are the ones that relate the fields to each other.
+    // Timing an empty lambda can legitimately be 0, so check relationships between fields.
     EXPECT_GT(result.samples, 0) << "the run must produce samples for the statistics to describe";
 
     // A mean is a weighted average of the samples, so it cannot fall outside their range.
     EXPECT_GE(result.mean_ms, result.min_ms) << "the mean of the samples cannot be below the smallest";
     EXPECT_LE(result.mean_ms, result.max_ms) << "the mean of the samples cannot be above the largest";
 
-    // A standard deviation is non-negative and cannot exceed half the range: the sample farthest
-    // from the mean is at most max - min away, and the population standard deviation is at most
-    // that deviation. Both fields being 0.0 satisfies this, which is correct for a single sample.
+    // Population stddev is non-negative and at most half the range; both 0.0 is valid
+    // for a single sample.
     EXPECT_GE(result.stddev_ms, 0.0);
     EXPECT_LE(result.stddev_ms, (result.max_ms - result.min_ms)) << "stddev cannot exceed the spread of the samples it describes";
 }
@@ -112,26 +106,15 @@ TEST_F(RegressionTest, NoRegressionWhenPerformanceIsWithinTolerance) {
     EXPECT_TRUE(bench.compare_to_baseline(current));
 }
 
-// A baseline with mean_ms == 0 is division by zero. compute_statistics returns exactly that for an
-// empty measurement set (it fills in samples and returns the default-constructed result), and
-// measurement_iterations is not validated, so "the previous run measured nothing" is an ordinary
-// input:
-//
-//     double delta_percent = std::abs((current_mean - baseline_mean) / baseline_mean) * 100.0;
-//     return delta_percent <= options_.tolerance_percent;      // NaN <= x is false
-//
-// The result is a NEGATIVE verdict -- "regression detected" -- for a comparison that could not be
-// made, and format_regression_report() prints it as an inf/nan percentage. A comparison against a
-// baseline that holds no measurement has no answer; saying so is better than asserting a
-// regression that was never observed.
+// A zero baseline mean (empty measurement set) would divide by zero and produce NaN;
+// comparison against a baseline with no measurement has no answer rather than a regression.
 TEST_F(RegressionTest, ZeroBaselineDoesNotReportARegression) {
     cuda::benchmark::BenchmarkOptions options;
     options.warmup_iterations = 0;
     options.measurement_iterations = 0;
     cuda::benchmark::Benchmark bench("zero_baseline", options);
 
-    // The baseline is what a zero-iteration run produces: samples == 0, every timing field left at
-    // its default. Constructed directly so the case does not depend on a device.
+    // Baseline is what a zero-iteration run produces: no samples, default timing fields.
     cuda::benchmark::BenchmarkResult measured_nothing;
     ASSERT_EQ(measured_nothing.samples, 0u);
     ASSERT_DOUBLE_EQ(measured_nothing.mean_ms, 0.0);
@@ -196,10 +179,7 @@ TEST_F(RegressionTest, ReturnsTrueWithoutBaseline) {
     EXPECT_TRUE(bench.compare_to_baseline(current));
 }
 
-// Benchmark::run created two events and destroyed them at the end, past six CUDA_CHECKs and the
-// user's kernel. Any of those throwing leaked both events: the destroy calls sat after the throw
-// point. A kernel that throws is the reachable way in -- cudaEventCreate failing cannot be requested
-// through any public API, and the allocation injection covers cudaMalloc only.
+// Benchmark::run must release its CUDA events when the user's kernel throws.
 TEST(BenchmarkEventCleanupTest, AKernelThatThrowsStillDestroysBothEvents) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -218,7 +198,6 @@ TEST(BenchmarkEventCleanupTest, AKernelThatThrowsStillDestroysBothEvents) {
     }
     EXPECT_TRUE(threw) << "the kernel's exception must propagate";
 
-    // If the events had leaked, cudaGetLastError would still be clean -- the leak is invisible here.
-    // What this asserts is that the exception path exists and completes; ASan runs confirm the rest.
+    // The exception path exists and completes; ASan runs confirm the events did not leak.
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }

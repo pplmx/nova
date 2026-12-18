@@ -16,18 +16,12 @@ namespace cuda::graph {
 
     namespace {
 
-        // Shared by BFSResult::init_source and bfs(): both must reject an empty result or a
-        // source outside [0, num_vertices) with the same errors. bfs() does not call
-        // init_source() because the traversal overwrites the host arrays from the device.
+        // Shared by BFSResult::init_source and bfs(): both reject an empty result or an
+        // out-of-range source.
         void validate_bfs_source(int num_vertices, const int* distances, const bool* visited, int source) {
-            // A moved-from, cleared or empty result owns no buffers: the fills below
-            // would be no-ops over zero elements, but distances[source] and
-            // visited[source] then write through null — measured "dumped core".
             if (num_vertices <= 0 || distances == nullptr || visited == nullptr) {
                 throw ::std::invalid_argument("BFSResult::init_source: the result holds no vertices");
             }
-            // source indexes both arrays directly, so an out-of-range vertex would write
-            // past them.
             if (source < 0 || source >= num_vertices) {
                 throw ::std::invalid_argument("BFSResult::init_source: source " + ::std::to_string(source) + " is outside [0, " + ::std::to_string(num_vertices) + ")");
             }
@@ -52,9 +46,7 @@ namespace cuda::graph {
           d_visited(nullptr),
           visited_count(0),
           max_distance(0) {
-        // A throwing constructor does not run its own destructor, so anything acquired before the
-        // throw is lost. Both CUDA_CHECKs can fail — a large graph exhausting device memory is the
-        // ordinary way — and they sat after both host allocations.
+        // Release partial allocations if construction throws; the destructor will not run.
         distances = new int[num_vertices];
         try {
             visited = new bool[num_vertices];
@@ -140,9 +132,7 @@ namespace cuda::graph {
         }
         distances = nullptr;
         visited = nullptr;
-        // The counts describe the buffers. Leaving them set after the buffers are
-        // released made a later upload()/download() copy num_vertices elements
-        // through null pointers, and memory_usage() report memory that is gone.
+        // Counts describe the buffers; reset them after releasing.
         num_vertices = 0;
         visited_count = 0;
     }
@@ -160,14 +150,11 @@ namespace cuda::graph {
         constexpr int kBfsBlockSize = 256;
         constexpr int kBfsMaxGridBlocks = 65535;
         constexpr int kBfsWarpsPerBlock = kBfsBlockSize / 32;
-        // Per-block staging buffer for frontier appends. One global atomic per block (plus one
-        // per overflowed entry) replaces one atomic per discovered vertex, which was the single
-        // hottest serialization point of the traversal on large graphs.
+        // Per-block staging buffer reduces global atomics for frontier appends.
         constexpr int kBfsSharedFrontierCapacity = 512;
 
-        // Reduces per-thread visited/max-distance counters within a block and folds the block's
-        // totals into stats[0] (visited_count) and stats[1] (max_distance). All threads of the
-        // block must call it; warp shuffles require the full block to be converged.
+        // Folds per-thread visited/max-distance counters into stats[0] (visited_count) and
+        // stats[1] (max_distance). All threads in the block must call it.
         __device__ __forceinline__ void publish_block_stats(int local_count, int local_max, int* warp_count, int* warp_max, int* stats) {
             for (int offset = 16; offset > 0; offset >>= 1) {
                 local_count += __shfl_down_sync(0xffffffffu, local_count, offset);
@@ -197,8 +184,7 @@ namespace cuda::graph {
             }
         }
 
-        // Fallback initialiser for devices that cannot launch a cooperative kernel: fills both
-        // device arrays, seeds the level-zero frontier and clears the stats accumulators.
+        // Fallback initializer: fills arrays, seeds level-zero frontier, clears stats.
         __global__ void bfs_init_kernel(int* distances, bool* visited, int* frontier, int* stats, int source, int num_vertices) {
             const int stride = gridDim.x * blockDim.x;
             for (int v = blockIdx.x * blockDim.x + threadIdx.x; v < num_vertices; v += stride) {
@@ -213,10 +199,8 @@ namespace cuda::graph {
             }
         }
 
-        // Expands one BFS level for the fallback path. atomicCAS on the distance slot is the
-        // single discovery point: a vertex is claimed by exactly one thread no matter how many
-        // frontier vertices point at it, so its distance, its visited flag and its next-frontier
-        // slot are written exactly once.
+        // Expands one BFS level (fallback path). atomicCAS on the distance slot ensures a
+        // vertex is discovered and appended exactly once.
         __global__ void bfs_expand_kernel(const int* row_offsets,
                                           const int* columns,
                                           int* distances,
@@ -242,7 +226,7 @@ namespace cuda::graph {
             }
         }
 
-        // Fallback statistics pass for the fallback path, once the traversal has completed.
+        // Fallback statistics pass after traversal completes.
         __global__ void bfs_stats_kernel(const int* distances, int* stats, int num_vertices) {
             __shared__ int warp_count[kBfsWarpsPerBlock];
             __shared__ int warp_max[kBfsWarpsPerBlock];
@@ -261,14 +245,9 @@ namespace cuda::graph {
             publish_block_stats(local_count, local_max, warp_count, warp_max, stats);
         }
 
-        // Runs the whole level-synchronous traversal in one cooperative launch. a grid-wide
-        // barrier replaces one host round trip per level, which dominated low-diameter graphs.
-        //
-        // Double-buffered frontier and counts: each level resets the count it is about to fill
-        // one iteration ahead and publishes that zero through the barrier before any block
-        // appends to it. Rotating through three count buffers means a fast block resetting the
-        // next level's count never races with a slow block still reading the previous level's
-        // count, which keeps the traversal at one grid barrier per level.
+        // Runs the level-synchronous traversal in one cooperative launch, using a grid barrier
+        // instead of a host round trip per level. Three rotating count buffers let each level
+        // reset the next count ahead of time without racing a slow block reading the previous one.
         __global__ void bfs_cooperative_kernel(const int* row_offsets,
                                                const int* columns,
                                                int* distances,
@@ -387,9 +366,7 @@ namespace cuda::graph {
             int max_blocks;
         };
 
-        // Queries the device once per host thread and device. The occupancy query and attribute
-        // reads are cheap but not free, and the benchmark calls bfs() thousands of times on one
-        // device; caching keeps the cooperative decision out of the measured path.
+        // Cache cooperative-launch support per host thread and device.
         CooperativeLaunchInfo cooperative_launch_info() {
             int device = 0;
             CUDA_CHECK(cudaGetDevice(&device));
@@ -423,20 +400,15 @@ namespace cuda::graph {
         validate_bfs_source(result.num_vertices, result.distances, result.visited, source);
 
         CSRGraph& non_const_graph = const_cast<CSRGraph&>(graph);
-        // The graph owns its device arrays once uploaded; re-copying the CSR every call costs
-        // more than the traversal itself on the benchmark shapes. The header contract only
-        // promises an upload when the graph has not been uploaded yet.
+        // Upload only when the graph has no device arrays yet; the graph owns them after.
         if (non_const_graph.d_row_offsets == nullptr) {
             non_const_graph.upload();
         }
 
         const int n = graph.num_vertices;
 
-        // Compact frontier double buffer, three single-int frontier counts and a two-int result
-        // statistics buffer. The cooperative kernel rotates three count buffers one level ahead;
-        // the fallback resets its single next count between host-synchronised levels. Owned by
-        // unique_ptr so any CUDA_CHECK failure between allocation and return releases every
-        // working buffer.
+        // Frontier double buffer, three count buffers for cooperative rotation, and stats.
+        // Owned by unique_ptr so any CUDA_CHECK failure releases them.
         ::cuda::memory::unique_ptr<int> d_frontier_owned(n);
         ::cuda::memory::unique_ptr<int> d_next_frontier_owned(n);
         ::cuda::memory::unique_ptr<int> d_frontier_size_owned(1);
@@ -519,7 +491,6 @@ namespace cuda::graph {
         result.visited_count = host_stats[0];
         result.max_distance = host_stats[1];
 
-        // The working buffers are released by their destructors.
         return result;
     }
 

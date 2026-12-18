@@ -1,23 +1,8 @@
-"""Z3 models of the FP8 E4M3 / E5M2 encoding in ``fp8_types.hpp``.
+"""Z3 models of FP8 E4M3 / E5M2 encoding in ``fp8_types.hpp``.
 
-Source of truth at verification time:
-
-* ``include/cuda/quantize/fp8_types.hpp:61-190`` -- E4M3 layout/encode/decode,
-  including the current ``exp_bits == 0`` subnormal branch.
-* ``include/cuda/quantize/fp8_types.hpp:224-314`` -- E5M2 encode/decode; commit
-  ``a9999f2`` added the current ``exp <= 0`` encoder branch and the matching
-  ``exp_bits == 0`` decoder branch.
-* commits ``c7dc74f``/``786b978`` -- E4M3 subnormal/carry history. The E4M3
-  encoder history is **not** modelled here (it would require a separately
-  validated pre-fix encoder); only the current E4M3 decoder and the E5M2
-  historical decode/encode variants are retained.
-
-The decoder expressions reproduce the C++ field extraction and arithmetic
-exactly, with exact rational values in Z3's Real theory. The current E5M2
-decoder is modelled with the fixed subnormal branch. The historical
-pre-``a9999f2`` decoder/encoder are explicit ``old_*`` functions used only for
-the relabelled replays. Specials are checked as FP +/-infinity/NaN and signed
-zero, not by comparing a tag table with itself.
+Decoders reproduce field extraction with exact Real arithmetic; specials are
+checked as FP infinities, NaN and signed zero. ``old_*`` functions model the
+pre-fix decode/encode variants used by replay checks.
 """
 
 from __future__ import annotations
@@ -145,7 +130,7 @@ def subnormal_spec(fmt: Format, bits: z3.ArithRef) -> z3.ArithRef:
 
 
 def old_e5m2_magnitude(bits: z3.ArithRef) -> z3.ArithRef:
-    """Pre-a9999f2 E5M2 decoder: no exp_bits == 0 branch."""
+    """Pre-fix E5M2 decoder: no exp_bits == 0 branch."""
     exp_bits = _exponent_bits(bits, E5M2)
     mant = z3.ToReal(_mantissa_bits(bits, E5M2))
     normal_scale = _if_chain(exp_bits, [(e, _pow2(e - FORMAT_BIAS[E5M2])) for e in range(0, 32)])
@@ -180,7 +165,7 @@ def decode_special_fp(bits: z3.ArithRef) -> z3.ArithRef:
 
 
 def old_e4m3_decode_finite_value(bits: z3.ArithRef) -> z3.ArithRef:
-    """Pre-c7dc74f E4M3 decoder: no subnormal branch."""
+    """Pre-fix E4M3 decoder: no subnormal branch."""
     exp_bits = _exponent_bits(bits, E4M3)
     mant = z3.ToReal(_mantissa_bits(bits, E4M3))
     scale = _if_chain(exp_bits, [(e, _pow2(e - FORMAT_BIAS[E4M3])) for e in range(0, 16)])
@@ -237,7 +222,7 @@ def checks() -> list[Check]:
     bits = z3.Int("fp8_bits")
     lo, hi = bits_domain(bits)
 
-    # E4M3 subnormal decode is correct: exp_bits == 0 uses mantissa * 2^-9.
+    # E4M3 subnormal decode: exp_bits == 0 uses mantissa * 2^-9.
     results.append(
         _check(
             name="E4M3 subnormal decode uses the 2^-9 step",
@@ -254,7 +239,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Current E5M2 decoder has the subnormal branch (a9999f2).
+    # E5M2 decoder with the exp_bits == 0 subnormal branch.
     results.append(
         _check(
             name="E5M2 subnormal 0x01 decodes to 2^-16",
@@ -286,7 +271,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical E4M3 pre-fix decoder: 0x01 was decoded with the normal formula.
+    # Pre-fix E4M3 decoder: 0x01 used the normal formula.
     results.append(
         _check(
             name="historical: pre-c7dc74f E4M3 decoded 0x01 as 0.0087890625",
@@ -387,8 +372,8 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical pre-a9999f2: the E5M2 subnormal encoder folded the exponent into
-    # the low bits. Current source uses lround(f / step) and emits 0x01 for 2^-16.
+    # Pre-fix E5M2 encoder folded the exponent into low bits; current uses
+    # lround(f / step) and emits 0x01 for 2^-16.
     e = z3.Int("e5m2_exp_adjust")
     m = z3.Real("e5m2_mantissa")
     factor = z3.If(e == -2, z3.IntVal(32), z3.If(e == -1, z3.IntVal(16), z3.IntVal(8)))

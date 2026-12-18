@@ -11,11 +11,7 @@ namespace cuda::testing {
     /**
      * @brief Which check a boundary condition exercises
      *
-     * run_all_boundaries dispatches on this. Before it existed every condition was
-     * judged with test_allocation(), so an alignment or grid-size expectation was
-     * decided by whether cudaMalloc succeeded — "misaligned" and
-     * "oversubscribed_grid" both reported "Unexpectedly succeeded" because a 255-byte
-     * and a 65535^2-byte allocation are perfectly legal.
+     * run_all_boundaries dispatches on this to the matching check.
      */
     enum class BoundaryKind {
         Allocation,   ///< Exercises test_allocation()

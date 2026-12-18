@@ -23,10 +23,8 @@ namespace cuda::neural {
 
     namespace {
 
-        // The thread-per-rank harness (RankBarrier + run_per_rank) lives in
-        // distributed_test_common.h, shared with the NCCL suite, distributed ops, and
-        // distributed matmul. The bounded barrier (milestone v2.18 P3) makes
-        // a rank thread dying before the barrier a diagnosed failure instead of a hang.
+        // Thread-per-rank harness (RankBarrier + run_per_rank) lives in
+        // distributed_test_common.h; the bounded barrier reports a dead rank rather than hanging.
         using cuda::distributed::test::run_per_rank;
 
         // Genuine multi-GPU run is possible when >= 2 GPUs, NCCL_TESTS_AVAILABLE="1",
@@ -64,14 +62,8 @@ namespace cuda::neural {
         int original_device_ = 0;
     };
 
-    // forward_training and backward both read DeviceMesh::device_count() to decide whether to
-    // all-reduce. device_count() reports 0 until the mesh has been initialized, and neither entry
-    // point called initialize() -- only the test fixture did, with a comment saying so
-    // ("device_count() is 0 until the mesh is initialized"), which is why the gap never showed up
-    // here.
-    //
-    // The singleton cannot be un-initialized, so this case pins the property the fix relies on:
-    // initialize() is idempotent and leaves a usable count.
+    // forward_training/backward rely on DeviceMesh::device_count(), which is 0 until
+    // initialize(). initialize() must be idempotent and leave a usable count.
     TEST(SyncBatchNormMeshTest, InitializingTheMeshIsIdempotent) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -109,9 +101,7 @@ namespace cuda::neural {
 
     TEST_F(SyncBatchNormTest, SingleGPU_ForwardTraining) {
         auto& mesh = mesh::DeviceMesh::instance();
-        // DeviceMesh reports device_count() == 0 until initialize() is called; the
-        // mesh tests initialize it in their own SetUp, but this suite runs earlier
-        // in the process, so without this the tests skipped even on a real GPU.
+        // Initialize the mesh so tests do not skip on a real GPU.
         mesh.initialize();
         if (mesh.device_count() != 1) {
             GTEST_SKIP() << "Requires single GPU (multi-GPU covered by MultiGpu_MatchesGlobalBatchReference)";
@@ -293,10 +283,7 @@ namespace cuda::neural {
         CUDA_CHECK(cudaFree(d_d_beta));
     }
 
-    // Verifies backward() gradients against an independent CPU reference of the
-    // batch-normalization backward pass. The previous GPU implementation computed
-    // dx's denominator from the variance gradient (sqrtf(d_var)) which is NaN for
-    // negative d_var, so every output gradient was NaN.
+    // backward() gradients must match an independent CPU reference.
     TEST_F(SyncBatchNormTest, BackwardMatchesCPUReference) {
         auto& mesh = mesh::DeviceMesh::instance();
         mesh.initialize();
@@ -426,13 +413,8 @@ namespace cuda::neural {
         CUDA_CHECK(cudaFree(d_gamma));
     }
 
-    // Verifies the multi-GPU SyncBatchNorm path against an independent host
-    // reference computed over the GLOBAL batch (all ranks' shards concatenated, one
-    // logical rank). Before this fix, the per-rank all-reduce of saved_mean_/
-    // saved_var_ summed the local statistics without dividing by the number of
-    // ranks, so normalization used R x the true global mean/variance and the
-    // multi-GPU forward/backward diverged from the single-rank result (and the
-    // tests above now gate to a single GPU).
+    // The multi-GPU path must match a host reference over the global batch (all
+    // ranks' shards concatenated).
     TEST_F(SyncBatchNormTest, MultiGpu_MatchesGlobalBatchReference) {
         if (!multigpu_nccl_ready()) {
             GTEST_SKIP() << "Requires >= 2 GPUs with NCCL_TESTS_AVAILABLE=1";
@@ -588,10 +570,8 @@ namespace cuda::neural {
         }
     }
 
-    // forward_training computes inv_n = 1.0f / (batch_size * spatial_size) before launching, so a zero
-    // extent divides by zero: inv_n becomes inf and every mean, variance and normalised value follows
-    // it to NaN. num_features 0 gives grid_size = (0 + 255)/256 = 0, an invalid launch configuration.
-    // Neither was checked on this path; forward_inference got its guard earlier.
+    // forward_training must reject zero batch/spatial/features instead of producing
+    // NaN or zero-grid launches.
     TEST(SyncBatchNormBoundsTest, AZeroExtentIsRejectedByForwardTraining) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -608,18 +588,7 @@ namespace cuda::neural {
         EXPECT_THROW(bn.forward_training(in.data(), out.data(), 4, 0, nullptr), std::invalid_argument) << "spatial_size 0 divides by zero in inv_n";
     }
 
-    // forward_inference (the member function) computes its element count and both grids from
-    // batch_size and spatial_size with no validation, and neither launch is checked:
-    //
-    //     int n = batch_size * num_features_ * spatial_size;
-    //     inference_normalize_kernel<<<(n + block_size - 1) / block_size, block_size, 0, stream>>>(...);
-    //     scale_bias_kernel<<<...>>>(...);
-    //
-    // With a zero extent n is 0, the grid is 0, and CUDA rejects the launch -- but the error is never
-    // read here, so it stays pending and surfaces on some later unrelated call. forward_training,
-    // backward and the free function sync_batch_norm_forward_inference all reject a non-positive
-    // extent; this member function was the one that did not, and the free function's own comment
-    // ("Every other entry point in this file validates its extents") was not true because of it.
+    // forward_inference must reject non-positive extents before launching.
     TEST(SyncBatchNormExtentValidationTest, ForwardInferenceRejectsANonPositiveExtent) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -638,9 +607,7 @@ namespace cuda::neural {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "a refused call must not leave a pending launch error behind";
     }
 
-    // The constructor takes nine device buffers in a row. A constructor that throws does not run its
-    // destructor, so a failure part way through used to leave every buffer taken before it with no
-    // owner.
+    // The constructor allocates nine device buffers; a throw must release those already taken.
     TEST(SyncBatchNormConstructorExceptionSafetyTest, AFailedAllocationReleasesTheBuffersAlreadyTaken) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -659,16 +626,8 @@ namespace cuda::neural {
         EXPECT_EQ(cuda_test::live_allocation_count(), 0) << "buffers taken before the failure must be released, not left with no owner";
     }
 
-    // The nine buffers above are guarded, but the host scratch is allocated outside that guard:
-    //
-    //     try { ...nine cudaMalloc...; } catch (...) { release_buffers(); throw; }
-    //     float* h_data = new float[num_features];      // <- not covered by release_buffers()
-    //     try { ...cudaMemcpy...; } catch (...) { delete[] h_data; throw; }   // <- nor is this one
-    //
-    // If the host allocation throws, or any of the copies in the second try throws, the
-    // constructor unwinds without running its destructor and the nine device buffers have no
-    // owner. The second catch releases h_data but never calls release_buffers(), so it leaks the
-    // nine as well.
+    // Host allocation or copy failures in the constructor must also release the nine device
+    // buffers.
     TEST(SyncBatchNormAllocationFailureTest, HostScratchFailureReleasesTheDeviceBuffers) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -680,8 +639,7 @@ namespace cuda::neural {
         cuda_test::reset_allocation_count();
         cuda_test::reset_allocation_count();
 
-        // Nothing on the host is allocated before this point inside the constructor, so index 0 is
-        // the new float[] itself.
+        // Index 0 is the new float[], the first allocation inside the constructor.
         cuda_test::fail_host_allocation_after(0);
         EXPECT_THROW((void)SyncBatchNorm(8, 1e-5f, 0.1f), std::bad_alloc) << "the host scratch allocation was expected to fail";
         cuda_test::stop_failing_host_allocations();

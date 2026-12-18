@@ -2,24 +2,11 @@
  * @file tensor_parallel_layers.cpp
  * @brief Weight-managed tensor-parallel layer implementations
  *
- * Milestone v2.21: these wrappers are
- * no longer fail-fast stubs (v2.20 disposition). Each layer owns the
- * rank's shard of the model weight on device:
- *
- * - set_weight() uploads the full weight and slices this rank's shard using
- *   the NCCL group rank resolved through ctx_.rank_of_device() (the v2.20
- *   verified convention — raw device indices are wrong for non-default groups
- *   and would slice the wrong shard).
- * - ColumnParallelLayer::forward is a local shard matmul (sharded output, no
- *   communication); RowParallelLayer::forward adds a single block-wise
- *   AllReduce (replicated output); TensorParallelMLP composes them around the
- *   SiLU gated activation.
- *
- * Every GEMM is issued on the caller-visible op stream through a per-instance
- * cuBLAS handle (the shared handle is not thread-safe across the rank threads
- * — same rationale as TensorParallelMatmul), and the multi-GPU AllReduce is
- * ordered on that stream so the partial then the reduction compose correctly.
- * With tp <= 1 the layers degenerate to a plain full-weight matmul (no NCCL).
+ * Each layer owns its rank's weight shard. set_weight() slices the full weight
+ * using the NCCL group rank from ctx_.rank_of_device(). Every GEMM uses a
+ * per-instance cuBLAS handle on the op stream so ranks do not share a handle;
+ * the multi-GPU AllReduce is ordered on that stream. With tp <= 1 the layers
+ * run as a plain full-weight matmul without NCCL.
  */
 
 #include "cuda/neural/tensor_parallel_layers.h"
@@ -175,9 +162,8 @@ namespace cuda::neural {
         MatmulOptions opts;
         opts.handle = handle;
 
-        // grad-input: dX = dY @ W^T. The input is replicated, so this rank's
-        // contribution alone is partial: the full grad-input is the AllReduce of
-        // the per-rank dY W^T over the group (the never-run backward collective).
+        // grad-input: dX = dY @ W^T. The input is replicated, so per-rank
+        // contributions are AllReduced over the group.
         cuda::memory::Buffer<float> w_t(static_cast<size_t>(n_local) * k);
         cuda::memory::Buffer<float> dX_loc(static_cast<size_t>(m) * k);
         cuda::neural::transpose(weight_->data(), w_t.data(), in_features_, n_local, stream);
@@ -228,10 +214,8 @@ namespace cuda::neural {
         const int n_local = tp <= 1 ? out_features_ : out_features_ / tp;
         const size_t shard_elems = static_cast<size_t>(in_features_) * n_local;
 
-        // The rank's shard gradient is its column slice of the caller's full
-        // grad_weight buffer: cols [rank*n_local, +n_local) of each row. Extract it
-        // into a contiguous shard-sized buffer (tp==1: the full buffer is the
-        // shard, so a plain copy), then let AdamW step the private shard in place.
+        // Extract the rank's column slice of grad_weight into a contiguous shard
+        // buffer for AdamW.
         cuda::memory::Buffer<float> shard_grad(shard_elems);
         if (tp <= 1) {
             CUDA_CHECK(cudaMemcpyAsync(shard_grad.data(), grad_weight, shard_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -423,10 +407,7 @@ namespace cuda::neural {
         const int k_local = tp <= 1 ? in_features_ : in_features_ / tp;
         const size_t shard_elems = static_cast<size_t>(k_local) * out_features_;
 
-        // The rank's shard gradient is its contiguous row block of the full
-        // grad_weight buffer: rows [rank*k_local, +k_local) (tp==1: the whole
-        // buffer). Copy it into a shard-sized buffer and let AdamW step the
-        // private row shard in place.
+        // Extract the rank's contiguous row block of grad_weight for AdamW.
         cuda::memory::Buffer<float> shard_grad(shard_elems);
         const size_t row_off = static_cast<size_t>(tp <= 1 ? 0 : active_rank(ctx_)) * k_local;
         CUDA_CHECK(cudaMemcpyAsync(shard_grad.data(), grad_weight + row_off * static_cast<size_t>(out_features_), shard_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -501,12 +482,7 @@ namespace cuda::neural {
     }
 
     void TensorParallelMLP::forward(const float* input, float* output, int batch, int seq) {
-        // batch * seq in int wraps: 65537 * 65537 is 4295098369, which comes back as 131073 -- a
-        // positive number, so the `m <= 0` check below passes and every buffer downstream is sized
-        // for a row count unrelated to the inputs. Measured with the weights in place: the call ran
-        // on into the projections and failed inside cuBLAS as CUBLAS_STATUS_INVALID_VALUE, naming
-        // matmul.cu rather than the shape. TransformerBlock's checked_row_count() does this
-        // correctly one file over; the MLP it calls did not.
+        // Validate batch * seq before it is narrowed to int.
         if (batch <= 0 || seq <= 0) {
             throw_shape_error("TensorParallelMLP::forward requires batch > 0 and seq > 0");
         }
@@ -527,12 +503,7 @@ namespace cuda::neural {
 
     void TensorParallelMLP::backward(
         const float* input, const float* grad_output, float* grad_input, float* grad_gate_weight, float* grad_up_weight, float* grad_down_weight, int batch, int seq) {
-        // batch * seq in int wraps: 65537 * 65537 is 4295098369, which comes back as 131073 -- a
-        // positive number, so the `m <= 0` check below passes and every buffer downstream is sized
-        // for a row count unrelated to the inputs. Measured with the weights in place: the call ran
-        // on into the projections and failed inside cuBLAS as CUBLAS_STATUS_INVALID_VALUE, naming
-        // matmul.cu rather than the shape. TransformerBlock's checked_row_count() does this
-        // correctly one file over; the MLP it calls did not.
+        // Validate batch * seq before it is narrowed to int.
         if (batch <= 0 || seq <= 0) {
             throw_shape_error("TensorParallelMLP::backward requires batch > 0 and seq > 0");
         }
@@ -578,9 +549,7 @@ namespace cuda::neural {
                                  const float* grad_down,
                                  int step_no,
                                  cudaStream_t stream) {
-        // One AdamW per weight tensor: each shard's moments (m/v) are per-element
-        // and must belong to exactly one weight, or the up/down steps would reuse
-        // the gate history (cpp-review finding).
+        // One AdamW per weight tensor: moments are per-element and per-weight.
         gate_proj_->step(gate_optimizer, grad_gate, step_no, stream);
         up_proj_->step(up_optimizer, grad_up, step_no, stream);
         down_proj_->step(down_optimizer, grad_down, step_no, stream);

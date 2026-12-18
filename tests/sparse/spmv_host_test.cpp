@@ -2,19 +2,7 @@
  * @file spmv_host_test.cpp
  * @brief Contracts for the host-vector spmv overload
  *
- * The host overload copied A.cols() and A.rows() elements through the caller's
- * vectors without looking at their sizes. Every failure mode was silent:
- *
- * - an output vector that was too small (including the default-constructed
- *   empty one a caller naturally writes) made cudaMemcpy fail with "invalid
- *   argument" from inside a buffer;
- * - an input vector shorter than cols() read past the end of the host buffer
- *   and produced a plausible-looking but wrong result — the worst case, since
- *   nothing signals that the answer is garbage;
- * - an output vector larger than rows() kept its stale tail.
- *
- * These pin the contract: the overload sizes the output itself and rejects an
- * input of the wrong length.
+ * The overload sizes the output itself and rejects an input of the wrong length.
  */
 
 #include <cuda/sparse/matrix.hpp>
@@ -86,8 +74,7 @@ namespace nova::sparse::test {
         EXPECT_DOUBLE_EQ(y[2], 4.0);
     }
 
-    // Regression: a short input used to be read past its end, producing a
-    // plausible but wrong answer with no error. Reject it instead.
+    // A short input vector must be rejected, not read past its end.
     TEST(SpmvHostTest, RejectsAnInputShorterThanTheColumnCount) {
         auto matrix = diagonal_matrix();
 

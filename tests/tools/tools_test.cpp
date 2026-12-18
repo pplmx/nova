@@ -53,19 +53,15 @@ namespace cuda::tools::test {
 
     TEST_F(ToolsTest, BankConflictDetection) {
         int conflicts = detect_bank_conflicts(nullptr, 64, 32);
-        // The old assertion was EXPECT_GE(conflicts, 0) on a count that cannot be negative,
-        // so it could never fail. A stride of 32 over 64 elements visits indices 0 and 32; the
-        // scan for each i looks at j in (i, i+stride), so it counts the pairs it examines.
+        // A stride of 32 over 64 elements visits indices 0 and 32; for each i the scan
+        // examines j in (i, i+stride).
         EXPECT_GE(conflicts, 0);
         EXPECT_LE(conflicts, 64) << "a conflict count cannot exceed the number of elements examined";
         // Stride == num_elements visits exactly one group; stride 1 has no inner loop at all.
         EXPECT_EQ(detect_bank_conflicts(nullptr, 64, 1), 0) << "consecutive elements land in distinct banks";
     }
 
-    // Regression: the outer loop is `for (int i = 0; i < num_elements; i += stride)`, so a
-    // stride of 0 never advances. Measured: detect_bank_conflicts(nullptr, 32, 0) did not
-    // return within 3 seconds (killed at exit 124). A negative stride walked i backwards past
-    // zero. Both are caller errors the int parameter cannot prevent.
+    // A non-positive stride would loop forever or walk backwards; reject it as a caller error.
     TEST_F(ToolsTest, BankConflictDetectionRejectsANonPositiveStride) {
         for (int bad_stride : {0, -1, -32}) {
             EXPECT_THROW(detect_bank_conflicts(nullptr, 64, bad_stride), std::invalid_argument) << "stride " << bad_stride << " would loop forever or read backwards";
@@ -93,9 +89,8 @@ namespace cuda::tools::test {
         EXPECT_EQ(visualizer.get_event_count(), 0);
     }
 
-    // begin_event() creates two events and records the first, and end_event() is the only place
-    // that destroys them. A failure on the second create, or on the record, used to leave what had
-    // been taken with no owner -- and neither handle was initialised.
+    // begin_event() allocates two events; a failure on the second create or on record must
+    // release the first.
     TEST_F(ToolsTest, AFailedSecondEventCreateInBeginEventLeavesNothingBehind) {
         auto& visualizer = TimelineVisualizer::instance();
         visualizer.enable();
@@ -110,12 +105,7 @@ namespace cuda::tools::test {
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "the event created before the failure must be destroyed";
     }
 
-    // end_event() used to be the only place that took the two handles out of the maps, and it
-    // dropped them: they were copied into the KernelEvent it appended to events_, erased from
-    // start_events_/end_events_, and destroyed nowhere. Nothing ever read KernelEvent::start or
-    // KernelEvent::end afterwards, so every completed begin/end pair leaked both objects for the
-    // life of the process. Measured before the fix: one begin_event()/end_event() pair left
-    // live_event_count() at 2.
+    // end_event() must destroy both CUDA events while still recording the completed pair.
     TEST_F(ToolsTest, ACompletedEventPairReleasesBothCudaEvents) {
         auto& visualizer = TimelineVisualizer::instance();
         visualizer.clear();
@@ -129,9 +119,8 @@ namespace cuda::tools::test {
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "begin_event() creates two events; end_event() has to destroy them";
     }
 
-    // clear() ran over the two maps and destroyed only what was still in flight. A pair that had
-    // already ended had left its handles nowhere, so clearing did not release them either -- the
-    // leak survived the reset meant to recover from it.
+    // clear() must also release handles associated with completed event pairs, not only
+    // in-flight ones.
     TEST_F(ToolsTest, ClearReleasesNothingHeldByAFinishedEvent) {
         auto& visualizer = TimelineVisualizer::instance();
         visualizer.clear();
@@ -168,9 +157,7 @@ namespace cuda::tools::test {
         visualizer.record_kernel("kernel1", 1.0f);
         visualizer.record_memory_op("memcpy", 1024, 0.5f);
 
-        // The two exports returned void and nothing was checked, so a writer that produced an
-        // empty file — or failed to open it — passed. Both paths are now inspected: the files
-        // must exist and contain the recorded names.
+        // Both exports must create non-empty files containing the recorded event names.
         const std::string trace_path = nova::test::temp_path("nova_tools_trace_", ".json");
         const std::string json_path = nova::test::temp_path("nova_tools_timeline_", ".json");
 
@@ -197,17 +184,11 @@ namespace cuda::tools::test {
         EXPECT_EQ(visualizer.get_event_count(), 1);
     }
 
-    // Both exporters wrote the event name straight into the JSON string. A name holding a quote
-    // ended the string early, a backslash started an escape JSON never asked for, and a newline
-    // split the object -- the file then does not parse, and the writer reported nothing because
-    // it returned void. The sibling exporter in src/cuda/observability/timeline.cpp escapes every
-    // string it writes; this one escaped none of the three it writes.
+    // Exported event names must be JSON-escaped (quotes, backslashes, newlines).
     TEST_F(ToolsTest, TimelineExportEscapesTheEventName) {
         TimelineVisualizer& visualizer = TimelineVisualizer::instance();
         visualizer.clear();
 
-        // A quote, a backslash and a newline are the three that change the structure of a JSON
-        // document when written raw.
         visualizer.record_kernel("quote\"inside\\and\nnewline", 1.0f);
 
         const std::string trace_path = nova::test::temp_path("nova_tools_escape_trace_", ".json");
@@ -226,7 +207,6 @@ namespace cuda::tools::test {
             EXPECT_NE(contents.find("quote\\\"inside"), std::string::npos) << "the embedded quote is not escaped in " << path << ":\n" << contents;
             EXPECT_NE(contents.find("\\\\and"), std::string::npos) << "the backslash is not escaped in " << path << ":\n" << contents;
             EXPECT_NE(contents.find("\\nnewline"), std::string::npos) << "the newline is not escaped in " << path << ":\n" << contents;
-            // A raw quote would end the value halfway through the name.
             EXPECT_EQ(contents.find("quote\"inside"), std::string::npos) << "a raw quote survives in " << path << ", so the file is not valid JSON:\n" << contents;
         }
     }
@@ -250,16 +230,8 @@ namespace cuda::tools::test {
         EXPECT_EQ(stats.size(), 2);
     }
 
-    // `EXPECT_GE(utilization, 0.0f)` was true for every value a float can hold that is not
-    // negative, so the case named Utilization asserted nothing about utilization.
-    //
-    // The accessor divides an observed rate by get_memory_bandwidth_gbps(), and that denominator
-    // used to be bytes/second divided by 1024^3 while the field is named *_gbps and every other
-    // bandwidth figure in the tree is decimal. On an A100-80GB it reported 1899 against a
-    // published 2039, so a transfer running at the hardware's real peak reported 107.37%.
-    //
-    // The peak is read from the device attributes here rather than from the analyzer, so this
-    // case cannot pass by comparing the wrong denominator against itself.
+    // Utilization divides recorded bytes/second by the decimal GB/s device peak. The peak is
+    // read from device attributes here, independently of the analyzer.
     TEST_F(ToolsTest, BandwidthAnalyzerUtilizationStaysWithinOneHundredPercentAtPeak) {
         BandwidthAnalyzer& analyzer = BandwidthAnalyzer::instance();
         analyzer.clear();
@@ -293,9 +265,6 @@ namespace cuda::tools::test {
         // 4096 bytes in 2 ms is 2.048 MB/s, i.e. 0.002048 GB/s.
         analyzer.record_operation("test_op", 4096, 2.0f);
 
-        // This case used to stop after writing a file, so it passed whether the report
-        // contained the operation, was empty, or failed to write at all. Asserting on the
-        // recorded statistics is what makes it a test.
         const auto stats = analyzer.get_stats();
         ASSERT_FALSE(stats.empty()) << "the recorded operation produced no statistics";
         ASSERT_EQ(stats.front().name, "test_op");
@@ -320,10 +289,7 @@ namespace cuda::tools::test {
         EXPECT_EQ(traces.size(), 2);
     }
 
-    // The existing hint case only checked that enable_padding_hints() and
-    // is_padding_hints_enabled() agree with each other, which they always did: the flag was
-    // stored and read by its own accessor and by nothing else. suggest_padding() is the
-    // function that produces a padding hint, and it never consulted the switch.
+    // suggest_padding() must honor the enable_padding_hints() switch.
     TEST_F(ToolsTest, DisablingPaddingHintsStopsSuggestPaddingFromSuggesting) {
         SharedMemoryAnalyzer& analyzer = SharedMemoryAnalyzer::instance();
 

@@ -1,13 +1,6 @@
 /**
  * @file tensor_parallel_attention_multigpu_test.cpp
  * @brief Real thread-per-rank multi-GPU tests for TensorParallelMultiHeadAttention
- *
- * Milestone v2.26: the new TP attention block must match
- * a single-GPU full-weight reference on real multi-GPU, exactly like the
- * v2.21-25 layers. Each rank owns fully-local head shards (QKV column-
- * parallel), so the per-head SDPA has no cross-rank communication; only the
- * output row-projection AllReduces. Assembled forward outputs and backward
- * grad-weight slices must equal a host fp64 full-weight reference.
  */
 
 #include <gtest/gtest.h>
@@ -290,12 +283,8 @@ TEST_F(TensorParallelAttentionMultiGpuTest, MultiGpu_AttentionForwardMatchesRefe
     }
     auto& ctx = cuda::nccl::NcclContext::instance();
 
-    // heads, hd and hidden are the model being tested, not free parameters: the
-    // reference implementation in this file is written for this shape. The layer
-    // requires both qkv (heads*hd) and num_heads to divide evenly by the TP degree,
-    // which is the visible device count, so a machine whose count does not divide
-    // them cannot run this case at all. Skip with the reason rather than report a
-    // constructor exception as a test failure.
+    // heads, hd and hidden are pinned to this test's shape; skip when the visible
+    // device count cannot divide qkv, num_heads and hidden evenly.
     if (4 % device_count != 0 || (4 * 2) % device_count != 0 || 8 % device_count != 0) {
         GTEST_SKIP() << "this case pins heads=4, hd=2, hidden=8, which the " << device_count << " visible devices cannot shard evenly";
     }
@@ -422,14 +411,8 @@ TEST_F(TensorParallelAttentionMultiGpuTest, MultiGpu_AttentionBackwardMatchesRef
     EXPECT_TRUE(arrays_near(ref_dWo.data(), aWo.data(), qkv * hidden, 2e-2f)) << "assembled output-projection grad differs from the reference";
 }
 
-// ============================================================================
-// v2.26 capstone multi-GPU: a mini-transformer — attention feeding
-// the verified MLP, logits = MLP(attn(X)) — trains on real multi-GPU. Each
-// rank runs K identical AdamW steps over its shards; the assembled per-rank
-// weight shards after the run must match a single-GPU full-weight reference
-// run (tp==1, uninitialized context), and the loss must descend. This pins
-// "the trainable transformer trains the same sharded as full".
-// ============================================================================
+// Multi-GPU mini-transformer: K AdamW steps on sharded attention+MLP must match
+// a single-GPU full-weight reference, and the loss must descend.
 TEST_F(TensorParallelAttentionMultiGpuTest, MultiGpu_MiniTransformer_MatchesSingleGpu) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -444,17 +427,8 @@ TEST_F(TensorParallelAttentionMultiGpuTest, MultiGpu_MiniTransformer_MatchesSing
     }
     auto& ctx = cuda::nccl::NcclContext::instance();
 
-    // heads and hd describe the attention being tested, and inter is the MLP width;
-    // all three are sharded by the TP degree, so the device count has to divide them.
-    // The values above are a 4-head, hd=2 attention with a 16-wide MLP, which is what
-    // the reference implementation in this file expects -- they cannot simply be
-    // rescaled to whatever GPUs are present. Skip instead of failing a shape check the
-    // case is not about.
-    // The attention sharding divides HEADS, not the projected width. Checking (4 * 2) -- qkv --
-    // was wrong and let the case through on 8 devices: 8 % 8 == 0 looks fine, but 4 heads do not
-    // divide by 8, and the case then failed inside the layer constructor with "num_heads must
-    // divide evenly by the TP degree" instead of skipping. Both the head count and the MLP width
-    // have to divide.
+    // heads, hd and inter are sharded by the TP degree (device count), so skip when the
+    // visible device count cannot divide both heads and inter.
     if (device_count > 1 && (4 % device_count != 0 || 16 % device_count != 0)) {
         GTEST_SKIP() << "this case pins 4 attention heads and a 16-wide MLP, neither of which the " << device_count << " visible devices can shard evenly";
     }

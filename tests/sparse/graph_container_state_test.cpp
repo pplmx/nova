@@ -1,25 +1,6 @@
 /**
  * @file graph_container_state_test.cpp
  * @brief Contracts for the graph result containers' lifetime states
- *
- * include/cuda/graph/bfs.h and include/cuda/graph/csr_graph.h own raw host and
- * device buffers tracked by separate count fields. Round 50 fixed exactly this
- * mismatch in PageRankResult; the same defect existed in both of these.
- *
- * - BFSResult::clear() released distances and visited and nulled both, but left
- *   num_vertices and visited_count describing the buffers that no longer existed.
- *   Measured: after clear() on an 8-vertex result, num_vertices was still 8 while
- *   distances was (nil) — a later upload()/download() would have copied 8 elements
- *   through null pointers.
- *
- * - BFSResult::init_source wrote distances[source] and visited[source] with no
- *   state or range check, and measured "dumped core" on a moved-from result.
- *
- * - CSRGraph::clear() likewise left num_vertices and num_edges set, so
- *   memory_usage() reported 64 bytes for a 3-vertex graph whose buffers were
- *   already gone. memory_usage() also reported 2*sizeof(int) for a graph that never
- *   had any buffers at all, because the (num_vertices + 1) term is non-zero at zero
- *   vertices.
  */
 
 #include <cuda/graph/bfs.h>
@@ -62,7 +43,7 @@ namespace cuda::graph::test {
 
     // ------------------------------------------------------------ BFSResult ----
 
-    // Regression: num_vertices survived clear() while the buffers did not.
+    // clear() must reset counts along with the buffers.
     TEST(BFSResultStateTest, ClearResetsTheCountsAlongWithTheBuffers) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -78,7 +59,7 @@ namespace cuda::graph::test {
         EXPECT_EQ(result.visited_count, 0);
     }
 
-    // Regression: this wrote through null and aborted the process.
+    // init_source() must reject a moved-from/empty result instead of writing through null.
     TEST(BFSResultStateTest, InitSourceRejectsAReleasedResult) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -93,7 +74,7 @@ namespace cuda::graph::test {
         EXPECT_NE(message.find("no vertices"), std::string::npos) << message;
     }
 
-    // Regression: source indexed both arrays without a range check.
+    // init_source() must range-check source.
     TEST(BFSResultStateTest, InitSourceRejectsAnOutOfRangeVertex) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -151,7 +132,7 @@ namespace cuda::graph::test {
 
     // ------------------------------------------------------------ CSRGraph ----
 
-    // Regression: the counts survived clear() and memory_usage() reported freed memory.
+    // clear() must reset counts, and memory_usage() must not report freed memory.
     TEST(CSRGraphStateTest, ClearResetsCountsAndMemoryUsage) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -173,7 +154,7 @@ namespace cuda::graph::test {
         EXPECT_EQ(graph->memory_usage(), 0u) << "a cleared graph holds no memory, so it must not claim any";
     }
 
-    // Regression: this reported 2 * sizeof(int) for a graph with no buffers.
+    // An empty CSR graph has no buffers and must report 0 memory.
     TEST(CSRGraphStateTest, NeverAllocatedGraphReportsNoMemory) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

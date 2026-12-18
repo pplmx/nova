@@ -1,30 +1,9 @@
 /**
  * @file scan_race_test.cpp
- * @brief Contracts for the optimised exhaustive-scan kernel's shared-memory accesses
+ * @brief Contracts for the optimised exhaustive-scan kernel
  *
- * src/cuda/algo/scan.cu implements a Hillis-Steele inclusive scan. The optimised
- * variant fused the read and the write of each step into one guarded block:
- *
- *     for (int offset = 1; offset < size; offset *= 2) {
- *         if (tid >= offset) {
- *             temp[tid] += temp[tid - offset];      // read and write, no barrier
- *         }
- *         __syncthreads();
- *     }
- *
- * Thread `tid` reads temp[tid - offset] while thread `tid - offset` may be writing it
- * in the same step. compute-sanitizer --tool racecheck reports it:
- *
- *     Race reported between Read access at
- *     exclusiveScanOptimizedKernelImpl<int, 2>(...)+0x170
- *
- * (2 hazards). The loop now reads into a register, synchronises, then writes.
- *
- * Stated plainly: the results were already correct before the fix, because the value
- * a thread needs comes from the previous step as long as the hardware schedules the
- * read first, and it usually does. The cases below therefore pass against both
- * versions — they guard the arithmetic against a future change, not the race. Only
- * racecheck can see the defect, and it reports 0 hazards afterwards.
+ * These cases guard the arithmetic against future changes; compute-sanitizer
+ * racecheck is what observes the shared-memory race.
  */
 
 #include <cuda/algo/scan.h>

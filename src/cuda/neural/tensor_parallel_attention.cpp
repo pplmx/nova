@@ -1,22 +1,9 @@
 /**
  * @file tensor_parallel_attention.cpp
- * @brief Tensor-parallel Multi-Head Attention block (milestone v2.26)
+ * @brief Tensor-parallel Multi-Head Attention block
  *
- * Builds attention on the verified v2.21-25 layer conventions: Q/K/V as
- * ColumnParallelLayer (each rank owns contiguous head columns -> the rank's
- * heads are complete locally, so the per-head SDPA needs NO cross-rank
- * communication), output as RowParallelLayer (one block-wise AllReduce ->
- * replicated output). Backward follows the v2.23 pattern: row-layer backward
- * yields the local head-grads, SDPA backward gives dQ/dK/dV, and each QKV
- * column layer scatters its grad-weight slice and AllReduces the replicated-
- * input grad-input, summed to the full block grad-input.
- *
- * The multi-head SDPA itself (forward + analytic backward) runs on device in
- * attention_kernels.cu (milestone v2.29): the v2.26 host D2H/H2D
- * round-trip ran once per block per train_step and was the binding
- * deep-transformer training-latency constraint (Round-28 LEARN M3). The
- * public sdpa_forward/sdpa_backward now route straight to those kernels.
- * There is deliberately no separate single-GPU attention path here; the
+ * Q/K/V are column-parallel (each rank owns complete local heads), output is
+ * row-parallel with one AllReduce. SDPA runs in attention_kernels.cu; the
  * tensor-parallel layers also cover tp == 1.
  */
 
@@ -39,10 +26,6 @@ namespace cuda::neural {
         " called before set_weight: the block owns no weight shard yet "
         "(upload one via set_weight).");
         }
-
-        // The public SDPA surface routes straight to the device kernels in
-        // attention_kernels.cu (milestone v2.29): the v2.26 host D2H/H2D
-        // round-trip + CPU loops ran once per block per train_step and were deleted.
     }  // namespace
 
     void sdpa_forward(const float* q, const float* k, const float* v, float* out, int m, int local_heads, int head_dim, cudaStream_t stream) {
@@ -80,13 +63,9 @@ namespace cuda::neural {
         if (num_heads_ <= 0 || head_dim_ <= 0 || hidden_dim_ <= 0) {
             throw std::invalid_argument("TensorParallelMultiHeadAttention requires positive dims");
         }
-        // num_heads * head_dim (qkv) dividing by tp is guaranteed by the inner
-        // column/row layer ctors, but that does NOT imply num_heads % tp == 0
-        // (e.g. 4 heads, head_dim 2, tp 8): local_heads would truncate to 0 and
-        // the QKV projections become zero-sized. Enforce per-head divisibility so
-        // a wrong topology fails with a clear error, not a cuBLAS INVALID_VALUE
-        // at forward time (v2.26 latent gap surfaced by v2.33's 8-GPU checkpoint
-        // test; cpp-reviewer MEDIUM).
+        // The layer ctors bound num_heads * head_dim, but num_heads itself must
+        // also divide by tp or local_heads truncates to 0 (e.g. 4 heads,
+        // head_dim 2, tp 8).
         if (num_heads_ % tp_degree() != 0) {
             throw std::invalid_argument(
                 "TensorParallelMultiHeadAttention: num_heads must divide evenly by "
@@ -174,7 +153,7 @@ namespace cuda::neural {
                                                 const float* grad_wo,
                                                 int step_no,
                                                 cudaStream_t stream) {
-        // One AdamW per weight tensor — the per-tensor-moment convention.
+        // One AdamW per weight tensor.
         q_proj_->step(opt_q, grad_wq, step_no, stream);
         k_proj_->step(opt_k, grad_wk, step_no, stream);
         v_proj_->step(opt_v, grad_wv, step_no, stream);

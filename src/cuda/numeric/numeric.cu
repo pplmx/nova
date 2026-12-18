@@ -9,14 +9,6 @@
 
 namespace cuda::numeric {
 
-    // Three device kernels used to live here: trap_kernel, simpson_kernel and
-    // linear_interp_kernel. None of them was ever launched -- every entry point in this file
-    // computes on the host and then uses cudaMemcpy plus a device reduction -- and the first
-    // two could not have worked: both took `float (*func)(float)`, a HOST function pointer,
-    // and called it from device code. That compiles and launches, then fails at run time with
-    // cudaErrorInvalidProgramCounter (718), measured. Evaluating the integrand on the host and
-    // reducing on the device is the correct shape, and is what the live code does.
-
     MonteCarloResult monte_carlo_integration(float (*func)(float), float a, float b, size_t samples, float tolerance) {
         MonteCarloResult result;
         result.samples = samples;
@@ -29,11 +21,7 @@ namespace cuda::numeric {
             return result;
         }
 
-        // The old implementation filled h_func with uniform rand()/RAND_MAX in
-        // [0,1) and never called func, so every integrand "integrated" to
-        // ~(b-a)/2 (mean of uniforms times the interval width). Draw uniform
-        // samples in [a,b], evaluate the integrand on them, and estimate
-        // mean(func) * (b-a).
+        // Draw uniform samples, evaluate on the host, and estimate mean * width.
         memory::Buffer<float> d_func(samples);
         std::vector<float> h_func(samples);
 
@@ -64,8 +52,7 @@ namespace cuda::numeric {
     IntegrationResult trapezoidal_integration(float (*func)(float), float a, float b, size_t n) {
         IntegrationResult result;
 
-        // h = (b - a) / n divides by the interval count, so n == 0 produced inf and
-        // propagated NaN through every field. An empty integration range is zero.
+        // n == 0 would divide by zero; an empty integration range is zero.
         if (n == 0) {
             result.value = 0.0f;
             result.intervals = 0;
@@ -111,10 +98,9 @@ namespace cuda::numeric {
         const float h = (b - a) / (2.0f * static_cast<float>(n));
 
         memory::Buffer<float> f0(n), f1(n), f2(n);
-        // std::vector rather than three bare malloc()s: those were never checked for null, and the
-        // three CUDA_CHECK copies below can throw, which left all three arrays with no owner. This
-        // file includes no Thrust or libcu++ header, so unqualified std:: is ::std:: here (see
-        // docs/include-order.md).
+        // std::vector owns the host samples if a CUDA_CHECK copy below throws. This TU
+        // includes no Thrust/libcu++ header, so unqualified std:: is ::std::
+        // (see docs/include-order.md).
         std::vector<float> h_f0(n), h_f1(n), h_f2(n);
 
         for (size_t i = 0; i < n; ++i) {
@@ -152,14 +138,8 @@ namespace cuda::numeric {
         float fa = func(a);
         float fb = func(b);
 
-        // A root AT an endpoint is the answer for that endpoint, and the midpoint loop
-        // cannot find it: it only ever tests interior points, so for f(x) = x over [0, 1]
-        // the interval narrows towards 0 from above and the routine returned 1.0 -- the
-        // wrong end -- while reporting converged = true. Measured before this guard:
-        // root = 1.000e+00.
-        //
-        // The bracket test below also uses `fa * fb > 0` to reject, which an endpoint root
-        // satisfies as zero, so this has to come first.
+        // Check endpoints first: the midpoint loop only tests interior points, and the
+        // bracket test below would reject an endpoint root.
         if (fa == 0.0f) {
             result.root = a;
             result.residual = 0.0f;
@@ -174,8 +154,7 @@ namespace cuda::numeric {
         }
 
         if (fa * fb > 0) {
-            // No sign change, so the interval does not bracket a root. residual stays
-            // INFINITY rather than being left at whatever the last evaluation produced.
+            // No sign change means no bracketed root; residual stays INFINITY.
             return result;
         }
 
@@ -192,9 +171,7 @@ namespace cuda::numeric {
             }
 
             if (fa * fc < 0) {
-                // `fb = fc` used to be here. fb is read only by the two checks above this loop --
-                // the endpoint-is-a-root test and the bracket test -- and the loop decides with
-                // fa * fc, so the assignment was never read again.
+                // fb is only read by the endpoint and bracket checks above.
                 b = c;
             } else {
                 a = c;
@@ -213,13 +190,8 @@ namespace cuda::numeric {
         result.residual = INFINITY;
         result.converged = false;
 
-        // `residual` means |f(x)| at the reported root, matching bisection() next door.
-        // It used to hold |dx| -- the size of the last Newton step, not how far the function
-        // is from zero there. The two agree to first order near a simple root, which is why
-        // it went unnoticed, but they diverge where it matters: at a flat root |f| is much
-        // smaller than |dx| suggests, and for a scale-free statement about the answer the
-        // caller needs |f|. The step size is still what the loop tests for convergence,
-        // because that is the quantity that shrinks quadratically.
+        // residual is |f(x)| at the reported root, matching bisection(); the loop still
+        // tests convergence on step size, which shrinks quadratically.
         for (result.iterations = 0; result.iterations < max_iter; ++result.iterations) {
             float fx = func(result.root);
             float dfx = deriv(result.root);
@@ -252,9 +224,7 @@ namespace cuda::numeric {
     InterpolationResult linear_interpolation(const float* x, const float* y, size_t n) {
         InterpolationResult result;
 
-        // The coefficient count is (n - 1) * 2, which underflows to SIZE_MAX for
-        // n == 0 and asked the allocator for 32 exabytes ("out of memory"). Fewer
-        // than two points describe no segment at all.
+        // Fewer than two points describe no segment; also avoids (n - 1) underflow.
         if (n < 2) {
             result.n = n;
             result.x = memory::Buffer<float>(n);
@@ -275,10 +245,8 @@ namespace cuda::numeric {
         CUDA_CHECK(cudaMemcpy(result.x.data(), x, n * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(result.y.data(), y, n * sizeof(float), cudaMemcpyHostToDevice));
 
-        // Each slope divides by the segment width. A repeated or decreasing knot makes that zero or
-        // negative, turning the slope into inf and the intercept into inf - inf = NaN, both of which
-        // were written into the coefficients and evaluated by every later sample with no error
-        // reported. cubic_spline_interpolation below rejects the same input for the same reason.
+        // Repeated or decreasing knots make the segment width zero or negative, so the
+        // slope is undefined.
         for (size_t i = 0; i < n - 1; ++i) {
             if (!(x[i + 1] - x[i] > 0.0f)) {
                 throw std::invalid_argument(
@@ -288,14 +256,8 @@ namespace cuda::numeric {
             }
         }
 
-        // The coefficients are on the LOCAL variable t = xv - x[i], which is what the header
-        // documents and what cubic_spline_interpolation beside it writes. They used to hold the
-        // global intercept y[i] - slope * x[i], so a caller evaluating the documented formula
-        // got a wrong answer for every segment whose left knot was not zero -- the two forms
-        // differ by slope * x[i]. Measured with x = {1, 2, 3}, y = {10, 20, 30}: the documented
-        // formula evaluates segment 0 at x = 2 to 10, where the data says 20. Keeping x[i]
-        // makes the constant term the segment's own left value, which is what the spline stores
-        // and what makes the two interpolants interchangeable to a caller.
+        // Store coefficients on the local variable t = xv - x[i], so the constant term
+        // is the segment's left value y[i].
         float* h_coeffs = static_cast<float*>(malloc((n - 1) * 2 * sizeof(float)));
         for (size_t i = 0; i < n - 1; ++i) {
             h_coeffs[i * 2] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
@@ -315,13 +277,8 @@ namespace cuda::numeric {
         result.y = memory::Buffer<float>(n);
         result.coeffs = memory::Buffer<float>(n * 4);
 
-        // Fewer than two points describe no segment. Without this the loop below runs
-        // `i < n - 1` with n == 0, i.e. i < SIZE_MAX, reading x[1..] past the end of the
-        // caller's arrays, and the closing write targets h_coeffs[4 * SIZE_MAX + i] on a
-        // malloc(0) block. Measured before the guard: the process dumped core.
-        //
-        // linear_interpolation next door already returns an empty coefficient buffer for
-        // n < 2; this mirrors it.
+        // Fewer than two points describe no segment; avoids n - 1 underflow in the loop.
+        // Mirrors linear_interpolation, which returns an empty coefficient buffer.
         if (n < 2) {
             if (n > 0) {
                 CUDA_CHECK(cudaMemcpy(result.x.data(), x, n * sizeof(float), cudaMemcpyHostToDevice));
@@ -333,27 +290,7 @@ namespace cuda::numeric {
         CUDA_CHECK(cudaMemcpy(result.x.data(), x, n * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(result.y.data(), y, n * sizeof(float), cudaMemcpyHostToDevice));
 
-        // A NATURAL cubic spline: continuous second derivative with S'' = 0 at both ends.
-        //
-        // What was here before was not a spline at all. It wrote the linear form and left
-        // the cubic and quadratic slots at zero, so every segment was a straight line:
-        // measured on sin over [0, pi] with five knots, every segment had coefficient
-        // slots 0 and 1 exactly 0, and the midpoint error was 7.033e-02. A natural spline
-        // on the same knots is 1.064e-03 -- 66x better -- and that is what the name
-        // promises.
-        //
-        // Solve for the second derivatives M at each knot from the standard tridiagonal
-        // system, then write each segment on the local variable t in [0, h_i]:
-        //
-        //     S_i(t) = d + c*t + b*t^2 + a*t^3
-        //     a = (M[i+1] - M[i]) / (6 h_i)
-        //     b = M[i] / 2
-        //     c = (y[i+1] - y[i]) / h_i - h_i (2 M[i] + M[i+1]) / 6
-        //     d = y[i]
-        //
-        // The coefficient layout is unchanged (four floats per segment), so a caller that
-        // already evaluates a*t^3 + b*t^2 + c*t + d keeps working -- it just gets a cubic
-        // where it used to get a line.
+        // Natural cubic spline (S'' = 0 at both ends), stored as a*t^3 + b*t^2 + c*t + d.
         std::vector<float> h_i(n - 1);
         bool strictly_increasing = true;
         for (size_t i = 0; i < n - 1; ++i) {

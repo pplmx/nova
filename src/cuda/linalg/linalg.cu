@@ -24,8 +24,7 @@ namespace cuda::linalg {
 
         namespace {
 
-            /// cuSOLVER exposes no name lookup, so map the enumerators by hand. Reporting
-            /// the bare integer made every failure an opaque number.
+            /// cuSOLVER exposes no name lookup; map enumerators manually.
             const char* cusolver_status_name(cusolverStatus_t status) {
                 switch (status) {
                     case CUSOLVER_STATUS_SUCCESS:
@@ -69,14 +68,7 @@ namespace cuda::linalg {
 #define CUSOLVER_CHECK(call) check_cusolver(call, __FILE__, __LINE__)
 
         float compute_condition_number(const float* s, size_t rank) {
-            // The condition number is sigma_max / sigma_min, so it grows without bound
-            // as the matrix approaches singularity.
-            //
-            // Returning 0 in that case inverted the meaning: a condition number of zero
-            // describes a perfectly conditioned matrix, so the worst case was reported
-            // as the best. A singular matrix now reports infinity, and an empty
-            // spectrum (no singular values at all) reports NaN rather than a number that
-            // looks like a good condition.
+            // sigma_max / sigma_min: singular reports infinity, empty spectrum NaN.
             if (rank == 0) {
                 return std::numeric_limits<float>::quiet_NaN();
             }
@@ -93,11 +85,9 @@ namespace cuda::linalg {
             std::vector<float> V;  // row-major, eigenvectors as columns: V[row][col]
         };
 
-        // Cyclic-Jacobi symmetric eigendecomposition of a row-major symmetric matrix.
-        // M = V diag(w) V^T with w ascending and orthonormal V. Self-contained
-        // (no cuSOLVER): cusolverDnSsyevd has been observed non-conformant for
-        // general symmetric inputs on the target drivers, and a deterministic host
-        // solver keeps svd()/eigenvalue_decomposition() correct everywhere.
+        // Cyclic-Jacobi symmetric eigendecomposition of a row-major matrix:
+        // M = V diag(w) V^T with w ascending and orthonormal V. Host solver avoids
+        // driver-dependent cuSOLVER issues and is deterministic.
         SymEigen jacobi_symmetric_eigen(int n, std::vector<float> M) {
             SymEigen out;
             out.V.assign(static_cast<size_t>(n) * n, 0.0f);
@@ -176,15 +166,7 @@ namespace cuda::linalg {
     }  // namespace
 
     void svd(const float* A, size_t m, size_t n, SVDResult& result, SVDMode mode) {
-        // The mode parameter reached nothing: `(void)mode;` sat here and every mode returned the
-        // thin factorization, so a caller who asked for the FULL decomposition got buffers sized
-        // for the thin one -- U is m*min_dim rather than m*m -- and had no way to notice. A mode
-        // that is accepted and ignored is worse than one that is rejected.
-        //
-        // Thin and Full are implemented below. Randomized is not: it would need a randomized
-        // range finder and a different accuracy contract, so it is reported rather than answered
-        // with a different factorization. This mirrors the signal module, where an unimplemented
-        // BoundaryMode is rejected instead of silently returning the zero-padded result.
+        // Thin and Full are implemented; Randomized is rejected rather than ignored.
         if (mode == SVDMode::Randomized) {
             throw std::invalid_argument("svd: SVDMode::Randomized is not implemented; use Thin or Full");
         }
@@ -200,20 +182,13 @@ namespace cuda::linalg {
             return;
         }
 
-        // SVD via the Gram matrix + host Jacobi rotations, instead of cuSOLVER's
-        // cusolverDnSgesvd: on the target drivers that call is non-conformant for
-        // non-square inputs (an 'S'/'S' call on m < n returns
-        // CUSOLVER_STATUS_INVALID_VALUE, and on m > n it returned an incomplete
-        // right factor with info == 0). The old code additionally requested the
-        // FULL decomposition ('A'/'A') while sizing U/Vt for a truncation — an
-        // out-of-bounds write past the m*min_dim U allocation whenever m != n.
-        // A self-contained SVD is correct for every shape and deterministic.
+        // SVD via Gram matrix + host Jacobi rotations; cuSOLVER's Sgesvd is
+        // non-conformant for non-square inputs on target drivers.
         std::vector<float> hA(m * n);
         CUDA_CHECK(cudaMemcpy(hA.data(), A, m * n * sizeof(float), cudaMemcpyDeviceToHost));
 
-        // Full asks for the complete left basis, so the working buffer has to hold m columns; the
-        // first min_dim of them receive the singular vectors below, the rest are filled with an
-        // orthonormal basis of the left null space further down.
+        // Full mode completes the left basis to m columns; the extra columns are
+        // orthonormal basis vectors of the left null space.
         const bool full = (mode == SVDMode::Full);
         const size_t u_cols = full ? m : min_dim;
         std::vector<float> hU(m * u_cols, 0.0f);
@@ -294,12 +269,7 @@ namespace cuda::linalg {
         }
 
         if (full && u_cols > min_dim) {
-            // Complete the basis: Gram-Schmidt each canonical axis against the singular vectors
-            // already placed and against whatever has already been added, keeping only what is
-            // linearly independent. The singular vectors are orthonormal, so this yields an
-            // orthonormal set that spans the same m-dimensional space; the extra columns belong to
-            // the null space of the zero singular values, which is exactly what the full
-            // decomposition adds.
+            // Complete the orthonormal basis by Gram-Schmidt over canonical axes.
             size_t next = min_dim;
             for (size_t axis = 0; axis < m && next < m; ++axis) {
                 std::vector<float> candidate(m, 0.0f);
@@ -338,9 +308,7 @@ namespace cuda::linalg {
         result.U.copy_from(hU.data(), hU.size());
         result.S.copy_from(hS.data(), hS.size());
         result.Vt.copy_from(hVt.data(), hVt.size());
-        // The numerical rank counts singular values above a tolerance relative to
-        // the largest; reporting min_dim unconditionally claimed a full-rank matrix
-        // even when one or more singular values were zero.
+        // Numerical rank: singular values above a tolerance relative to the largest.
         const float largest = hS.empty() ? 0.0f : hS[0];
         const float rank_tolerance = largest * static_cast<float>(min_dim) * std::numeric_limits<float>::epsilon();
         size_t numerical_rank = 0;
@@ -362,11 +330,8 @@ namespace cuda::linalg {
             return;
         }
 
-        // Host Jacobi instead of cusolverDnSsyevd (non-conformant for general
-        // symmetric inputs on the target drivers — CUSOLVER_STATUS_EXECUTION_FAILED
-        // with garbage output on a non-diagonal matrix). Mirrors the old
-        // CUBLAS_FILL_MODE_UPPER convention: the strict upper triangle is read and
-        // reflected, so the caller need only fill one triangle.
+        // Host Jacobi avoids driver-dependent cuSOLVER issues. The upper triangle is
+        // read and reflected, so the caller need only fill one triangle.
         std::vector<float> hA(n * n);
         CUDA_CHECK(cudaMemcpy(hA.data(), A, n * n * sizeof(float), cudaMemcpyDeviceToHost));
         for (size_t i = 0; i < n; ++i) {
@@ -391,11 +356,7 @@ namespace cuda::linalg {
         }
         result.eigenvectors.copy_from(ev.data(), ev.size());
 
-        // syevd-class results (and this Jacobi solver) are ASCENDING, but the
-        // shared condition-number helper assumes the DESCENDING order cuSOLVER
-        // uses for SVD singular values — feeding ascending values reported
-        // min/max = 1/κ instead of κ. Compute max/min over the array so the
-        // result is order-independent.
+        // Compute max/min over the array; eigenvalues are ascending, unlike SVD input.
         float max_ev = std::numeric_limits<float>::lowest();
         float min_ev = std::numeric_limits<float>::max();
         for (size_t i = 0; i < n; ++i) {
@@ -419,15 +380,8 @@ namespace cuda::linalg {
 
         const size_t k = (m < n) ? m : n;
 
-        // cuSOLVER is column-major and everything else in this header is row-major, so the
-        // matrix is transposed in and both factors are transposed out. The previous version
-        // handed the row-major buffer over as-is and copied the factors back as-is, so the
-        // call factored A^T and both outputs were read in the wrong order.
-        //
-        // Measured on a 4x3 matrix: Q*R reconstruction error 1.364e+01, Q^T Q - I 8.659e-01,
-        // and R's strict lower triangle 7.892e-01 -- Q was not orthogonal and R was not
-        // triangular. After the transpose, on the same matrix and on a wide and a square one:
-        // reconstruction 8.749e-07 / 0 / 1.480e-06, Q^T Q - I 2.2e-07, R lower exactly 0.
+        // cuSOLVER is column-major while this header is row-major, so transpose the
+        // matrix in and both factors out.
         std::vector<float> h_A(m * n);
         CUDA_CHECK(cudaMemcpy(h_A.data(), A, m * n * sizeof(float), cudaMemcpyDeviceToHost));
         std::vector<float> h_A_col_major(m * n);
@@ -449,11 +403,7 @@ namespace cuda::linalg {
         int lwork_geqrf = 0;
         CUSOLVER_CHECK(cusolverDnSgeqrf_bufferSize(handle, static_cast<int>(m), static_cast<int>(n), Acopy.data(), static_cast<int>(m), &lwork_geqrf));
 
-        // orgqr has its OWN workspace query, and the two are not interchangeable: measured on
-        // a 4x3 matrix, geqrf asked for 786432 floats and orgqr for 33056. Passing the geqrf
-        // size happened to be safe here because it is the larger of the two, but nothing
-        // guarantees that ordering for every shape, so the buffer is sized to the larger of
-        // the two queries rather than to whichever was measured first.
+        // geqrf and orgqr have separate workspace queries; size for the larger.
         int lwork_orgqr = 0;
         CUSOLVER_CHECK(
             cusolverDnSorgqr_bufferSize(handle, static_cast<int>(m), static_cast<int>(k), static_cast<int>(k), Acopy.data(), static_cast<int>(m), tau.data(), &lwork_orgqr));
@@ -463,9 +413,7 @@ namespace cuda::linalg {
 
         CUSOLVER_CHECK(cusolverDnSgeqrf(handle, static_cast<int>(m), static_cast<int>(n), Acopy.data(), static_cast<int>(m), tau.data(), work.data(), lwork, devInfo.data()));
 
-        // R is the upper triangle of the factored matrix: cuSOLVER leaves the Householder
-        // reflectors below the diagonal, so the lower half must not be copied out as if it
-        // were part of R.
+        // R is the upper triangle; ignore Householder reflectors below the diagonal.
         std::vector<float> h_factor(m * n, 0.0f);
         CUDA_CHECK(cudaMemcpy(h_factor.data(), Acopy.data(), m * n * sizeof(float), cudaMemcpyDeviceToHost));
         std::vector<float> h_R(k * n, 0.0f);
@@ -519,10 +467,8 @@ namespace cuda::linalg {
         const cusolverStatus_t status =
             cusolverDnSpotrf(handle, CUBLAS_FILL_MODE_LOWER, static_cast<int>(n), Acopy.data(), static_cast<int>(n), work.data(), lwork, devInfo.data());
 
-        // A non-positive-definite matrix is a legitimate answer, not a failure of the call:
-        // spotrf returns CUSOLVER_STATUS_SUCCESS and reports the offending pivot in devInfo.
-        // Anything else is a real error and has to be raised rather than reported as
-        // "not positive definite", which is what ignoring `status` did.
+        // spotrf reports a non-PD matrix via devInfo under CUSOLVER_STATUS_SUCCESS;
+        // any other status is a real error.
         CUSOLVER_CHECK(status);
 
         int h_info = 0;
@@ -534,17 +480,7 @@ namespace cuda::linalg {
             return;
         }
 
-        // L is stored COLUMN-MAJOR by cuSOLVER (L[i][j] at Acopy[j * n + i], lower triangle
-        // j <= i) while everything else in this header is row-major. The previous version
-        // copied the raw buffer straight out and zeroed the strict UPPER triangle by
-        // row-major index -- which, on a column-major factor, cleared the wrong half.
-        //
-        // Measured on a 3x3 SPD matrix:
-        //     returned L^T (as read):  2  6 -8 / 12  1  5 / -16 -43  3
-        //     L * L^T reconstruction error: 2.016e+03
-        // The factor cuSOLVER produced was correct; it was being read in the wrong order.
-        // Transposed into a row-major lower-triangular L, the same matrix reconstructs with
-        // error 0.000e+00.
+        // cuSOLVER returns L column-major; transpose into row-major lower triangle.
         std::vector<float> h_factor(n * n, 0.0f);
         CUDA_CHECK(cudaMemcpy(h_factor.data(), Acopy.data(), n * n * sizeof(float), cudaMemcpyDeviceToHost));
 

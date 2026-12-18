@@ -45,16 +45,7 @@ namespace cuda::performance {
         int memory_bus_width = device_prop.memoryBusWidth;
         size_t bandwidth_bps = static_cast<size_t>(2) * static_cast<size_t>(memory_clock_khz) * 1000 * static_cast<size_t>(memory_bus_width) / 8;
 
-        // Divide by 1e9, not by 1024^3. The field is named *_gbps and every other bandwidth
-        // figure in the tree is decimal GB/s: bandwidth_tracker.cpp reports an A100-80GB at
-        // 2039 GB/s (its published peak), and roofline_model.cpp was corrected to the same
-        // number. Dividing bytes/second by a power of two here produced 1899 for the same
-        // hardware -- 6.9% low -- so two accessors in one library disagreed about one device.
-        //
-        // The visible consequence was in utilization: BandwidthAnalyzer::get_utilization_percentage()
-        // divides an observed rate by this value, so a transfer running at the hardware's real
-        // peak reported 107.4% instead of 100%. Measured before this change: 2.039 GB in 1 s
-        // against an A100-80GB gave 107.37%.
+        // Divide by 1e9: *_gbps is decimal GB/s everywhere else in the library.
         props.memory_bandwidth_gbps = bandwidth_bps / 1000000000ULL;
 
         for (int i = 0; i < 255 && device_prop.name[i] != '\0'; ++i) {

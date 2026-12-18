@@ -4,10 +4,7 @@
  * @defgroup qat Quantization-Aware Training
  * @ingroup quantize
  *
- * Provides simulation and conversion tools for QAT (Quantization-Aware Training).
- * Supports fake quantization operators and precision management.
- *
- * @see calibrator.hpp For calibration support
+ * Fake quantization, AMP precision management, and sensitivity analysis.
  */
 
 #include <cuda/quantize/calibrator.hpp>

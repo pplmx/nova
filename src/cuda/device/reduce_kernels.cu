@@ -7,20 +7,9 @@ namespace cuda::device {
 
     namespace {
 
-        /**
-         * @brief Identity element for a reduction operation
-         *
-         * The out-of-range slots of the last block contribute this value, so it must be
-         * neutral for the operation: 0 for SUM, the lowest representable value for MAX,
-         * and the highest for MIN. Initialising every slot to T{} (zero) was only
-         * correct for SUM — for MAX over an all-negative array the padding zero won and
-         * the kernel returned 0, and for MIN over an all-positive array it returned 0
-         * the same way.
-         *
-         * The bounds are built with bit operations because std::numeric_limits members
-         * are __host__ functions, which a __device__ function cannot call without
-         * --expt-relaxed-constexpr.
-         */
+        /// Identity element for a reduction operation: neutral for out-of-range slots.
+        /// Bounds use bit operations because numeric_limits members are host-only
+        /// without --expt-relaxed-constexpr.
         template <typename T>
         __device__ constexpr T reduce_identity(ReduceOp op) {
             if constexpr (std::numeric_limits<T>::is_integer) {
@@ -37,8 +26,7 @@ namespace cuda::device {
                 }
                 return T {};
             } else {
-                // for float/double, build the largest finite magnitude without calling
-                // any __host__ constexpr helper.
+                // Build the largest finite magnitude without host-only helpers.
                 const T huge = static_cast<T>(1e38) * static_cast<T>(1e38);
                 switch (op) {
                     case ReduceOp::SUM:
@@ -54,30 +42,19 @@ namespace cuda::device {
 
     }  // namespace
 
-    // Basic parallel reduction kernel
-    // Each block reduces a segment of size 2*blockDim.x using tree reduction
-    // Grid size should be ceil(size / (2*blockDim.x)) for full coverage
-    // __launch_bounds__(REDUCE_BLOCK_SIZE, 2) hints register usage for better occupancy
+    // Basic parallel reduction: tree reduction over blocks of 2*blockDim.x elements.
+    // __launch_bounds__(REDUCE_BLOCK_SIZE, 2) hints register usage for occupancy.
     template <typename T>
     __global__ __launch_bounds__(REDUCE_BLOCK_SIZE, 2) void reduce_basic_kernel(const T* input, T* output, size_t size, ReduceOp op) {
-        // Shared memory for block-level reduction
-        // Size matches blockDim.x for straightforward indexing
         __shared__ T sdata[REDUCE_BLOCK_SIZE];
 
-        // Thread index within block
         const size_t tid = threadIdx.x;
 
-        // Initialize to the operation's identity, not zero: zero is only neutral
-        // for SUM.
+        // Initialize to the operation's identity; zero is only neutral for SUM.
         T val = reduce_identity<T>(op);
 
-        // Each thread handles two elements per step (i and i+blockDim.x) and the
-        // grid strides over the input. The caller caps the grid, so a large input
-        // no longer needs one block per 2*blockDim elements: the old fixed one-pass
-        // grid allocated a partial-result buffer proportional to the input and
-        // launched thousands of blocks that each did almost no work. The stride is
-        // 2*blockDim*gridDim, so the union of all blocks still covers every index
-        // exactly once.
+        // Each thread reduces two elements per step with grid stride 2*blockDim*gridDim,
+        // covering every index exactly once while the caller caps the grid.
         const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x * 2;
         for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x * 2 + tid; i < size; i += stride) {
             if (op == ReduceOp::SUM) {
@@ -100,13 +77,10 @@ namespace cuda::device {
             }
         }
 
-        // Store to shared memory for block-level reduction
         sdata[tid] = val;
         __syncthreads();
 
-        // Tree reduction in shared memory
-        // Each step halves the number of active threads
-        // Loop unrolled by compiler with proper __syncthreads()
+        // Tree reduction in shared memory; each step halves active threads.
         for (size_t s = blockDim.x / 2; s > 0; s >>= 1) {
             if (tid < s) {
                 if (op == ReduceOp::SUM) {
@@ -120,19 +94,15 @@ namespace cuda::device {
             __syncthreads();
         }
 
-        // Write block result to output array
-        // Each block produces one output value
         if (tid == 0) {
             output[blockIdx.x] = sdata[0];
         }
     }
 
-    // Optimized reduction using warp-level primitives
-    // Warp shuffle reduces shared memory traffic and enables faster reductions
-    // ~30% faster than basic kernel for typical input sizes
+    // Optimized reduction using warp-shuffle primitives.
     template <typename T>
     __global__ __launch_bounds__(REDUCE_BLOCK_SIZE, 2) void reduce_optimized_kernel(const T* input, T* output, size_t size, ReduceOp op) {
-        // Larger shared memory to hold one value per warp (not per thread)
+        // One shared value per warp.
         __shared__ T sdata[REDUCE_OPTIMIZED_SHMEM_SIZE];
 
         const size_t tid = threadIdx.x;
@@ -161,32 +131,25 @@ namespace cuda::device {
             }
         }
 
-        // Warp-level reduction using shuffle instructions
-        // This is faster than shared memory reduction within a warp
+        // Reduce within each warp first, then across warps.
         val = warp_reduce(val, op);
 
-        // First thread of each warp writes its result to shared memory
-        // Threads 0, 32, 64, ... write their warp results
         if (tid % WARP_SIZE == 0) {
             sdata[tid / WARP_SIZE] = val;
         }
         __syncthreads();
 
-        // Final warp reduction across warp results in shared memory
-        // Only first WARP_SIZE threads participate
         if (tid < WARP_SIZE) {
             val = (tid < blockDim.x / WARP_SIZE) ? sdata[tid] : reduce_identity<T>(op);
         }
         val = warp_reduce(val, op);
 
-        // Write final block result
         if (tid == 0) {
             output[blockIdx.x] = val;
         }
     }
 
-// Explicit template instantiation for supported types
-// Required because kernel is defined in .cu file (NVCC compiles separately)
+// Explicit instantiations for supported types (kernels are defined in this .cu).
 #define REDUCE_KERNEL_INSTANTIATE(T)                                                 \
     template __global__ void reduce_basic_kernel<T>(const T*, T*, size_t, ReduceOp); \
     template __global__ void reduce_optimized_kernel<T>(const T*, T*, size_t, ReduceOp);

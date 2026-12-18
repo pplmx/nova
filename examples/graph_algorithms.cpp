@@ -49,8 +49,7 @@ namespace {
         printf("  --tolerance <f>     PageRank convergence tolerance (positive float)\n");
     }
 
-    // Positive-int parse with fail-fast validation (the old atoi silently
-    // accepted garbage as 0).
+    // Positive-int parse with fail-fast validation.
     bool parse_positive_int(const char* arg, int* out, const char* name) {
         char* end = nullptr;
         const long v = strtol(arg, &end, 10);
@@ -190,10 +189,7 @@ int main(int argc, char** argv) {
             std::vector<int> top = result.top_k(k);
             printf("PageRank converged in %d iterations (final delta %g)\n", result.iterations, result.final_delta);
             printf("Top %d pages: ", k);
-            // Rank magnitude depends on the node count: on a 10000-node graph every
-            // rank is near 1/10000, so a fixed %.3f printed the whole top-5 list as
-            // "0.000" -- the line meant to show the ranking conveyed nothing. Print
-            // enough significant digits to distinguish the entries instead.
+            // Use enough significant digits to distinguish ranks near 1/node_count.
             for (int i = 0; i < k; ++i) {
                 const float rank = result.rank_at(top[static_cast<size_t>(i)]);
                 printf("%d(%.3g) ", top[static_cast<size_t>(i)], static_cast<double>(rank));

@@ -40,10 +40,7 @@ namespace cuda::device {
         cublasStatus_t status_;
 
         static auto format_error(cublasStatus_t status, const char* file, int line) -> ::std::string {
-            // Report the enumerator, not the bare integer. "cuBLAS error: 3"
-            // tells a caller nothing; CUBLAS_STATUS_ALLOC_FAILED does. This
-            // stays local rather than calling nova::error::cublas_status_name so
-            // this lower-level header keeps no dependency on that layer.
+            // Report the enumerator name; kept local to avoid depending on nova::error.
             return ::std::string(file) + ":" + ::std::to_string(line) + " - cuBLAS error: " + status_name(status) + " (" + ::std::to_string(static_cast<int>(status)) + ")";
         }
 
@@ -94,9 +91,7 @@ namespace cuda::device {
         OperationContext context_;
     };
 
-// extra is listed explicitly: the aggregate had a default member initialiser, but
-// -Wmissing-field-initializers still fires for every field left off the list, and the
-// macro is used throughout the tests.
+// extra is listed explicitly to silence -Wmissing-field-initializers.
 #define CUDA_CONTEXT(op, dims, device) \
     ::cuda::device::OperationContext { \
         #op, dims, device, {}          \

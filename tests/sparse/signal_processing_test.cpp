@@ -1,26 +1,6 @@
 /**
  * @file signal_processing_test.cpp
  * @brief Contracts for the GPU signal processing entry points
- *
- * include/cuda/signal/signal_processing.h (implemented in src/cuda/signal/
- * signal.cu) provides convolution, Haar wavelets and FIR filtering. It had no
- * tests, and four defects lived in it:
- *
- * - fir_kernel computed `start = (idx >= num_coeffs - 1) ? ... : 0`. With
- *   num_coeffs == 0, `num_coeffs - 1` wraps to SIZE_MAX, so the comparison was
- *   always false, start stayed 0, and the loop then read coeffs[] past its end.
- *
- * - fft_convolution sized its output as `signal_len + kernel_len - 1`, which
- *   underflows to SIZE_MAX when both inputs are empty, and tried to allocate
- *   16 EiB.
- *
- * - The `mode` parameter was never read. A caller asking for Reflect or Wrap got
- *   the same zero-padded result with no indication, so the buffer silently did
- *   not honour the boundary rule it was asked for.
- *
- * - haar_wavelet_inverse trusted coeffs.levels against original_size. A
- *   mismatched pair drove `original_size >> (levels - level)` to zero, and the
- *   reconstruct kernel was launched with a zero block count.
  */
 
 #include <cuda/signal/signal_processing.h>
@@ -120,8 +100,7 @@ namespace cuda::signal::test {
         EXPECT_EQ(result.output_size, signal_values.size());
     }
 
-    // Regression: num_coeffs == 0 wrapped `num_coeffs - 1` to SIZE_MAX and the
-    // kernel then indexed coeffs[] out of bounds.
+    // num_coeffs == 0 must not underflow num_coeffs - 1 and index coeffs[] out of bounds.
     TEST(FirFilterTest, EmptyFilterProducesZeroesRatherThanReadingOutOfBounds) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -141,7 +120,7 @@ namespace cuda::signal::test {
         }
     }
 
-    // Regression: this underflowed to SIZE_MAX and tried to allocate 16 EiB.
+    // Empty inputs must not underflow the output size.
     TEST(FftConvolutionTest, EmptyInputsProduceAnEmptyResult) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -169,8 +148,7 @@ namespace cuda::signal::test {
         EXPECT_EQ(result.output_size, 0u);
     }
 
-    // Regression: `mode` was never read, so Reflect and Wrap silently behaved like
-    // ZeroPadding.
+    // The mode parameter must be honored (Reflect, Wrap, ZeroPadding).
     TEST(FftConvolutionTest, UnimplementedBoundaryModesAreRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -186,9 +164,7 @@ namespace cuda::signal::test {
         EXPECT_THROW(fft_convolution(signal.data(), signal_values.size(), kernel.data(), kernel_values.size(), BoundaryMode::Wrap), std::invalid_argument);
     }
 
-    // The convolution used to raise CUFFT_INVALID_VALUE: it ran one R2C plan and
-    // then called cufftExecC2R on that same plan with frequency data, never
-    // multiplying the two spectra. It now does the full transform pipeline.
+    // fft_convolution must run forward R2C, multiply the spectra, and inverse C2R.
     TEST(FftConvolutionTest, MatchesDirectConvolution) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -273,8 +249,8 @@ namespace cuda::signal::test {
         EXPECT_EQ(result.levels, 0u);
     }
 
-    // Regression: a level count larger than the size allows drove curr_n to zero and
-    // launched the reconstruct kernel with a zero grid.
+    // Level counts exceeding the signal size must be rejected rather than launching
+    // with a zero grid.
     TEST(HaarWaveletTest, InverseRejectsALevelCountThatCannotFitTheSize) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -291,10 +267,8 @@ namespace cuda::signal::test {
         EXPECT_THROW(haar_wavelet_inverse(bogus, 4), std::invalid_argument);
     }
 
-    // The forward transform used to compute each level's detail coefficients into a
-    // temporary and never store them, and the inverse rebuilt the full-length region
-    // first, overwriting detail the shallower levels still needed. Both are fixed,
-    // so the round trip is now exact.
+    // The forward transform must store detail coefficients for every level, and the
+    // inverse must preserve them so the round trip is exact.
     TEST(HaarWaveletTest, ForwardThenInverseReconstructsTheInput) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -337,22 +311,8 @@ namespace cuda::signal::test {
         }
     }
 
-    // ---------------------------------------------------------------------------
-    // Regressions for the two contract defects in signal.cu that the cases above
-    // did not reach.
-    // ---------------------------------------------------------------------------
-
-    // Regression: haar_wavelet_forward accepted any length but is only correct for powers of
-    // two. Measured round-trip error (forward then inverse, same length) before the guard:
-    //
-    //     n=8  9.5e-07       n=7  7.000e+00
-    //     n=4  2.4e-07       n=6  5.500e+00
-    //     n=2  1.2e-07       n=5  5.000e+00
-    //     n=1  0             n=12 1.050e+01
-    //
-    // An odd curr_n leaves its last sample untransformed, and the detail write to
-    // [curr_n/2, curr_n) then overwrites it. For n=5 the coefficients came out as
-    // [5, -2, ...] with index 4 still holding the raw sample and index 1 overwritten.
+    // haar_wavelet_forward is only correct for power-of-two lengths; other lengths must
+    // be rejected rather than leaving samples untransformed or overwriting them.
     TEST(HaarWaveletTest, NonPowerOfTwoLengthIsRejectedRatherThanSilentlyLossy) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -392,8 +352,7 @@ namespace cuda::signal::test {
         EXPECT_THROW(haar_wavelet_inverse(short_coeffs, 8), std::invalid_argument);
     }
 
-    // The guard must not narrow the sizes that already worked. Every power of two up to 64
-    // round-trips, which is what the algorithm is written for.
+    // Every power of two up to 64 must round-trip.
     TEST(HaarWaveletTest, EveryPowerOfTwoStillRoundTrips) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -417,11 +376,7 @@ namespace cuda::signal::test {
         }
     }
 
-    // Regression: fir_filter copied with cudaMemcpyHostToDevice while taking device pointers,
-    // unlike every other entry point in the module. Under unified virtual addressing the wrong
-    // direction still resolves the source, which is why it produced correct answers and went
-    // unnoticed; the corrected contract is device-in, and this pins the documented answer so a
-    // future change to the copy direction has a value to fail against.
+    // fir_filter takes device pointers, like every other entry point in the module.
     TEST(FirFilterTest, DeviceResidentInputProducesTheDocumentedConvolution) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -449,8 +404,7 @@ namespace cuda::signal::test {
         }
     }
 
-    // A zero-length signal has no samples to filter. It used to launch a 0-block grid, which the
-    // driver rejects.
+    // A zero-length signal has no samples to filter and must not launch a zero-block grid.
     TEST(FirFilterTest, ZeroLengthSignalProducesAnEmptyResult) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

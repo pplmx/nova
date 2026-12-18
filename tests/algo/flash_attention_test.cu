@@ -74,18 +74,9 @@ namespace cuda::algo::test {
         }
     }
 
-    // forward() throws when a caller buffer is too small; forward_bf16() and backward() return
-    // silently in the same situation:
-    //
-    //     if (query.size() < qe || ... || dv.size() < qe) {
-    //         return;
-    //     }
-    //
-    // forward()'s own comment explains why that is not acceptable -- BlockManager::forward_batch
-    // hands these entry points caller-provided buffers, and a caller cannot tell a silent return
-    // from a computed result. For backward the consequence is worse than an untouched output: dq,
-    // dk and dv keep whatever the caller left in them, and a training loop reads those as
-    // gradients.
+    // forward() throws on undersized caller buffers; forward_bf16() and backward() must do the
+    // same rather than return silently (backward would leave stale dq/dk/dv that a training
+    // loop reads as gradients).
     TEST_F(FlashAttentionTest, BackwardRejectsAnUndersizedGradientBuffer) {
         const size_t qe = static_cast<size_t>(default_config_.batch_size) * default_config_.seq_len * default_config_.num_heads * default_config_.head_dim;
 
@@ -190,9 +181,8 @@ namespace cuda::algo::test {
         std::vector<float> h_data(total_elements, 1.0f);
         query.copy_from(h_data.data(), total_elements);
         key.copy_from(h_data.data(), total_elements);
-        // Values vary by position (value[s] = s) so the causal mask (which removes
-        // future values) changes the output; with uniform Q=K=V=1.0 both variants
-        // reduce to the all-ones vector and can never differ.
+        // Values vary by position so the causal mask changes the output; uniform inputs
+        // would hide the difference.
         std::vector<float> h_value(total_elements, 0.0f);
         for (int s = 0; s < config.seq_len; ++s) {
             for (size_t x = 0; x < static_cast<size_t>(config.num_heads * config.head_dim); ++x) {
@@ -304,12 +294,8 @@ namespace cuda::algo::test {
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
     }
 
-    // This case used to allocate 64 bf16 elements per buffer against a geometry that needs 32768,
-    // and asserted only EXPECT_NO_THROW. forward_bf16 returned silently on the size mismatch, so
-    // the case passed while computing nothing at all -- it was asserting that a no-op did not
-    // throw. Now that an undersized buffer is refused (see the BackwardRejects and
-    // ForwardBf16Rejects cases above), the case has to supply buffers the call can actually use,
-    // and then it can check the result rather than the absence of an exception.
+    // Buffers must fit the geometry; an undersized call is refused, so this case can check
+    // actual output rather than just EXPECT_NO_THROW.
     TEST_F(FlashAttentionTest, BF16Support) {
         auto config = default_config_;
         config.is_fp16 = false;
@@ -332,7 +318,7 @@ namespace cuda::algo::test {
         ASSERT_NO_THROW(flash_attn->forward_bf16(output, softmax_lse, query, key, value, *stream_));
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
 
-        // A real pass now: the output must be finite rather than the untouched allocation.
+        // Output must be finite rather than the untouched allocation.
         std::vector<__nv_bfloat16> h_out(qe);
         output.copy_to(h_out.data(), bytes);
         int finite = 0;
@@ -345,24 +331,8 @@ namespace cuda::algo::test {
         EXPECT_EQ(finite, static_cast<int>(qe)) << "every output element must hold a finite value";
     }
 
-    // Regression: forward_bf16() passed ELEMENT counts to Buffer<void>::copy_to/from,
-    // which take BYTES.
-    //
-    //     query.copy_to(h_qb.data(), qe);    // qe is an element count
-    //
-    // Buffer<float>::copy_to takes an element count and Buffer<void>::copy_to takes bytes;
-    // the two sit next to each other in the same function. The bf16 calls therefore copied
-    // half of each buffer -- qe elements of __nv_bfloat16 is 2*qe bytes -- and because h_qb
-    // is a value-initialised std::vector the untouched half then read as 0.0, so half of
-    // every bf16 input was silently treated as zero.
-    //
-    // Measured directly rather than inferred: a byte-counted copy of n bytes into n bf16
-    // slots leaves slots n/2..n-1 at their prior contents (verified with a sentinel fill in
-    // a standalone program). The contract this case pins is the one the fix relies on, and
-    // it is testable without relying on attention numerics being sensitive to the missing
-    // half -- which they are not, because softmax renormalises and O = P*V stays in V's
-    // range regardless of how the query was mangled. Two earlier versions of this test tried
-    // to see the bug through forward_bf16's output and both passed with the bug re-injected.
+    // Buffer<void>::copy_to/from take BYTES while Buffer<float> takes element counts; bf16
+    // calls must convert element counts to bytes or half the buffer stays untouched.
     TEST_F(FlashAttentionTest, VoidBufferCopiesCountBytesNotElements) {
         constexpr size_t kElements = 256;
         constexpr size_t kBytes = kElements * sizeof(__nv_bfloat16);
@@ -370,8 +340,8 @@ namespace cuda::algo::test {
         memory::Buffer<void> buf(kBytes);
         ASSERT_EQ(buf.size(), kBytes) << "Buffer<void> is sized in bytes";
 
-        // Poison the whole buffer, then copy only the first half as BYTES, which is exactly
-        // what passing an element count did.
+        // Poison the whole buffer, then copy the first half as BYTES (what passing an element
+        // count did).
         std::vector<__nv_bfloat16> poison(kElements, __float2bfloat16(7.0f));
         buf.copy_from(poison.data(), kBytes);
 
@@ -387,7 +357,7 @@ namespace cuda::algo::test {
         EXPECT_FLOAT_EQ(__bfloat162float(back[kElements / 2]), 7.0f) << "a byte-counted copy of half the buffer must leave the rest alone";
         EXPECT_FLOAT_EQ(__bfloat162float(back[kElements - 1]), 7.0f);
 
-        // And the full-length call the fix uses writes all of it.
+        // Full-length call writes all of it.
         buf.copy_from(half.data(), kBytes / 2);
         std::vector<__nv_bfloat16> full(kElements, __float2bfloat16(0.5f));
         buf.copy_from(full.data(), kBytes);
@@ -395,10 +365,7 @@ namespace cuda::algo::test {
         EXPECT_FLOAT_EQ(__bfloat162float(back[kElements - 1]), 0.5f) << "a byte count of kBytes must fill every element";
     }
 
-    // forward_bf16 end-to-end, at a geometry the buffers actually fit. The earlier
-    // BF16Support case allocated 64-byte buffers against a geometry needing thousands of
-    // elements, so forward_bf16 returned at its size check and only EXPECT_NO_THROW was
-    // exercised -- it never ran the code it was named for.
+    // forward_bf16 end-to-end with buffers that fit the geometry.
     TEST_F(FlashAttentionTest, BF16RunsTheFullPathAtAMatchingGeometry) {
         auto config = default_config_;
         config.is_fp16 = false;
@@ -423,8 +390,7 @@ namespace cuda::algo::test {
         EXPECT_NO_THROW(flash_attn->forward_bf16(output, softmax_lse, query, key, value, *stream_));
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
 
-        // O = P*V with V constant is that constant, so this is a whole-buffer sanity check
-        // rather than a truncation detector, which is what the case above is for.
+        // O = P*V with constant V equals that constant: whole-buffer sanity check.
         std::vector<__nv_bfloat16> h_out(q_elements, __float2bfloat16(-12345.0f));
         output.copy_to(h_out.data(), q_elements * sizeof(__nv_bfloat16));
         for (size_t i = 0; i < q_elements; ++i) {
@@ -432,15 +398,8 @@ namespace cuda::algo::test {
         }
     }
 
-    // Regression: forward() indexed the output as o[i * H * D + d], omitting the
-    // head term, so every head wrote the same D contiguous elements and only the
-    // last head's result survived. The query row stride had the mirror defect:
-    // attention_row_probs used q + (i * H + 0) * D on a pointer already advanced by
-    // h * D, hard-coding head 0.
-    //
-    // Every pre-existing test in this file fills its buffers with a single constant,
-    // which is exactly the input for which those two bugs cancel out. This case
-    // gives each head its own value so a shared or mis-strided read cannot pass.
+    // Each head must write its own D-element slice; give each head a distinct q magnitude
+    // so shared or mis-strided head indexing cannot pass.
     TEST_F(FlashAttentionTest, HeadsReadAndWriteTheirOwnSlices) {
         FlashAttentionConfig config;
         config.batch_size = 1;
@@ -458,9 +417,8 @@ namespace cuda::algo::test {
         const size_t q_elements = config.batch_size * config.seq_len * config.num_heads * config.head_dim;
         const size_t kv_elements = config.batch_size * config.seq_len * config.num_kv_heads * config.head_dim;
 
-        // q[s][h][d] = 1 + h, so each head has a distinct magnitude. k and v are all
-        // ones, so the output of a row is a softmax-weighted average of ones, scaled
-        // by that head's q magnitude: distinct per head, identical across rows.
+        // q[s][h][d] = 1 + h gives each head a distinct scale; constant k/v makes rows
+        // within a head identical.
         std::vector<float> h_q(q_elements);
         for (int s = 0; s < config.seq_len; ++s) {
             for (int h = 0; h < config.num_heads; ++h) {
@@ -478,7 +436,7 @@ namespace cuda::algo::test {
         memory::Buffer<float> output(q_elements);
         memory::Buffer<float> softmax_lse(config.batch_size * config.num_heads);
 
-        // Sentinel: a value the computation can never produce by accident.
+        // Sentinel the computation cannot produce by accident.
         std::vector<float> h_unwritten(q_elements, -12345.0f);
         output.copy_from(h_unwritten.data(), q_elements);
 
@@ -501,16 +459,13 @@ namespace cuda::algo::test {
         }
         EXPECT_EQ(untouched, 0u) << untouched << " of " << q_elements << " output elements were never written; the head term is missing from the index";
 
-        // Each head keeps its own slice: heads with a larger q magnitude produce a
-        // larger output because the softmax is scale-invariant but the value
-        // weighting is not.
+        // Larger q magnitude yields larger output per head despite softmax scale invariance.
         for (int h = 0; h < config.num_heads; ++h) {
             const size_t index = (static_cast<size_t>(0) * config.num_heads + h) * config.head_dim;
             EXPECT_FALSE(h_out[index] == -12345.0f) << "head " << h << " row 0 was not written";
         }
 
-        // Rows within a head must agree (k/v are constant), which they cannot if the
-        // row stride skips whole heads.
+        // Rows within a head must agree, catching a row stride that skips heads.
         for (int h = 0; h < config.num_heads; ++h) {
             for (int d = 0; d < config.head_dim; ++d) {
                 const size_t row0 = (static_cast<size_t>(0) * config.num_heads + h) * config.head_dim + d;

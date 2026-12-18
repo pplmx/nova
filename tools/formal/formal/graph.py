@@ -1,28 +1,8 @@
 """Bounded Z3 models of BFS frontier/level and PageRank option contracts.
 
-Source of truth (line numbers from the tree at verification time, HEAD ac9a567):
-
-* ``src/cuda/graph/bfs.cu:180-247`` -- BFS working state: accumulated distances/
-  visited plus a freshly discovered frontier, merge kernel, ``changed`` flag and
-  ``current_level < n`` loop bound.  Commit ``2befaba`` documents the old loop
-  that ran exactly one level and the old frontier/accumulator aliasing.
-* ``src/cuda/graph/bfs.cu:249-260`` -- ``visited_count``/``max_distance`` count
-  distances >= 0.
-* ``include/cuda/graph/pagerank.h:16-56`` -- host/device ownership and
-  ``rank_at``/``top_k`` bounds.
-* ``src/cuda/graph/pagerank.cu:245-317`` -- option validation (damping in
-  [0,1), tolerance > 0, max_iterations > 0), zero-vertex early return, and the
-  ``iters_run < max_iterations`` convergence loop.  Commit ``2befaba`` documents
-  the old delta-vs-itself bug that converged in one iteration; commit
-  ``410385f`` documents the missing option validation; ``fd8c583`` the
-  zero-vertex divide-by-n.
-
-The BFS model is a bounded four-vertex path graph (0->1->2->3): a frontier
-expansion discovers only unvisited neighbours at ``level+1``, a level step
-folds the frontier into the accumulated state, and the loop stops when no new
-vertex appears.  This mirrors the double-buffer/merge contract rather than the
-GPU kernels.  PageRank checks are arithmetic over its option and iteration
-counters; ranks themselves are not re-simulated.
+BFS expands only unvisited neighbours at level+1 and stops when no new vertex
+appears; PageRank checks option validation and iteration bounds. Source:
+``src/cuda/graph/bfs.cu`` and ``pagerank.{h,cu}``.
 """
 
 from __future__ import annotations
@@ -338,7 +318,6 @@ def _bfs_checks() -> list[Check]:
     return results
 
 
-# PageRank literal/option-formula rows were removed (AUDIT_4 G-01); the BFS
-# path transition model is retained.
+# BFS path transition model.
 def checks() -> list[Check]:
     return _bfs_checks()

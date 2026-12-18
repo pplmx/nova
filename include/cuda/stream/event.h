@@ -13,9 +13,7 @@ namespace cuda::stream {
      * @class Event
      * @brief Move-only owner of a cudaEvent_t
      *
-     * Same ownership rules as Stream: created in the constructor, destroyed in the
-     * destructor, not copyable, and a move leaves the source null. Also undocumented before
-     * this note.
+     * Created in the constructor, destroyed in the destructor; a move leaves the source null.
      */
     class Event {
     public:
@@ -63,9 +61,7 @@ namespace cuda::stream {
             if (err == cudaErrorNotReady) {
                 return false;
             }
-            // Don't pass `err` through the CUDA_CHECK macro: it expands to
-            // `cudaError_t err = err;`, shadowing this variable and
-            // self-initializing from an uninitialized value (UB). Throw directly.
+            // Throw directly: CUDA_CHECK(err) declares its own err, shadowing this one (UB).
             throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
             return false;
         }

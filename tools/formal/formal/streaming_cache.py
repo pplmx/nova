@@ -1,37 +1,8 @@
 """Bounded models of ``cuda::memory::StreamingCacheManager`` bookkeeping.
 
-Source of truth (line numbers from the tree at verification time, HEAD 397d5ea):
-
-* ``include/cuda/memory/streaming_cache_manager.h:14-20`` -- streaming config
-  (prefetch cap, async eviction, eviction policy).
-* ``include/cuda/memory/streaming_cache_manager.h:48-78`` -- prefetch queue,
-  importance map and the eviction entry points.
-* ``src/cuda/memory/streaming_cache_manager.cpp:55-71`` -- ``prefetch_async``:
-  no-op when disabled; otherwise pushes one request with
-  ``min(tokens/block + 1, prefetch_ahead_blocks) * block`` tokens.
-* ``src/cuda/memory/streaming_cache_manager.cpp:76-140`` --
-  ``evict_importance_weighted``: validates the count, ranks the sequences that
-  actually hold blocks, frees whole sequences until the request is met, then
-  lets the allocator's LRU evict the remainder.  Commit ``c37dbdd`` documents
-  the old path that only saw explicitly weighted sequences: with no weights it
-  freed nothing and reported success.
-* ``src/cuda/memory/streaming_cache_manager.cpp:145-156`` --
-  ``should_evict_async`` is ``enable_async_eviction && free / total < 0.1``.
-* ``src/cuda/memory/streaming_cache_manager.cpp:180-200`` -- ``sync_prefetch``
-  runs each queued request once and clears the whole queue;
-  ``pending_prefetch_count`` is the queue size.
-
-The eviction model is deliberately a count abstraction: it tracks the allocator's
-free/allocated block totals, not sequence identities or importance ordering.  A
-fixed eviction may free more than the request because whole sequences are
-evicted, so the model allows any increase between ``n`` and ``total - free``; that
-is the guarantee the code's caller can rely on.  The old path is represented by
-"free nothing when no sequence has an explicit weight", which is the minimal
-counterexample from commit ``c37dbdd``.
-
-The queue counters ``requests/completed/pending`` are model ghost state, not
-members of the source class (which only keeps ``pending_prefetch_``); they are
-labelled abstract-queue bookkeeping and are not a source-queue proof.
+Prefetch clamps blocks to prefetch_ahead and pushes one request; eviction ranks
+weighted sequences and frees whole sequences until target. Queue counters are
+ghost state. Source: streaming_cache_manager.{h,cpp}.
 """
 
 from __future__ import annotations
@@ -189,8 +160,7 @@ def build_eviction_system(variant: Literal["fixed", "old"] = "fixed") -> Transit
         )
 
     def evict_old(state: State, params: dict[str, Any]) -> dict[str, Any]:
-        # Abstract old weighted path: a weighted sequence frees its own block
-        # run, not the whole pool; with no scored sequence nothing is freed.
+        # Pre-fix variant: weighted sequence frees its block run; no weights frees nothing.
         freed = params["freed_blocks"]
         return successor(
             state,

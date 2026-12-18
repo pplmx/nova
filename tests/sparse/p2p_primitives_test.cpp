@@ -1,24 +1,6 @@
 /**
  * @file p2p_primitives_test.cpp
  * @brief Contracts for the peer-to-peer send/receive primitives
- *
- * include/cuda/pipeline/p2p_primitives.h moves activations between pipeline
- * stages on different GPUs. It had no tests, and three defects lived in it:
- *
- * - The constructor called cudaEventCreate and cudaDeviceEnablePeerAccess
- *   without first selecting src_device_. Both act on the CURRENT device while
- *   the arguments name a specific pair, so enabling peer access for a pair the
- *   thread was not on failed with "invalid argument" — a buffer for devices 4
- *   and 5 could not be constructed at all unless something else had already
- *   selected device 4.
- *
- * - A second P2PSendRecv for the same pair threw "peer access is already
- *   enabled". The state it wanted is the state that already held.
- *
- * - send_async() returned silently when no destination had been registered, so
- *   the data was dropped and the receiver waited for bytes that were never
- *   queued. The op is also called in the documented order (send, then receive)
- *   in the header's own example, which made this reachable immediately.
  */
 
 #include <cuda/pipeline/p2p_primitives.h>
@@ -64,15 +46,8 @@ namespace cuda::pipeline::test {
 
     }  // namespace
 
-    // The constructor creates send_event_ and then keeps going:
-    //
-    //     CUDA_CHECK(cudaEventCreate(&send_event_));
-    //     CUDA_CHECK(cudaSetDevice(dst_device_));
-    //     CUDA_CHECK(cudaEventCreate(&recv_event_));      // or the peer-access probe below
-    //
-    // Anything that throws after the first creation unwinds the constructor without running the
-    // destructor, so send_event_ is left with no owner. Neither handle has a default initialiser
-    // either, so a partial construction is not even recognisable.
+    // The constructor creates send_event_ before peer access probing; a later throw must
+    // still release it.
     TEST(P2PSendRecvTest, ReleasesTheSendEventWhenConstructionFails) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
@@ -80,9 +55,7 @@ namespace cuda::pipeline::test {
             GTEST_SKIP() << "needs two visible devices, found " << device_count;
         }
 
-        // Check the injection reaches this translation unit before asserting on it: --wrap resolves
-        // at link time and a call compiled into the caller bypasses it entirely, in which case this
-        // case would assert on a path it never entered.
+        // Check the injection is reachable before asserting on it; --wrap resolves at link time.
         cuda_test::reset_event_count();
         cuda_test::fail_event_after(0);
         cudaEvent_t probe = nullptr;
@@ -95,11 +68,8 @@ namespace cuda::pipeline::test {
             GTEST_SKIP() << "cudaEventCreate injection does not reach this translation unit";
         }
 
-        // The probe above only shows the wrapper is reachable from this file; P2PSendRecv lives in a
-        // static library and --wrap only rewrites symbols left unresolved at link time. Under -O3 the
-        // library's own call can be inlined past the wrapper, in which case the injection has no
-        // effect on the subject. That is a property of the build, so restrict the case to
-        // unoptimised builds instead of guessing.
+        // Under -O3 the library call can be inlined past --wrap, so restrict the injection
+        // check to unoptimised builds.
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || defined(__OPTIMIZE__)
         GTEST_SKIP() << "cudaEventCreate injection does not reach library-internal calls in this build "
                         "(sanitizer instrumentation or optimisation resolves the symbol past --wrap)";
@@ -116,14 +86,7 @@ namespace cuda::pipeline::test {
     }
 
     TEST(P2PSendRecvTest, ExposesTheDevicePairItWasBuiltFor) {
-        // Constructing the pair needs both devices to exist, independently of whether
-        // they can reach each other. The case was missing this guard while every other
-        // case in the file has one, so running with a single visible device failed with
-        // "invalid device ordinal" from the constructor instead of skipping:
-        //
-        //   CUDA_VISIBLE_DEVICES=5 ./bin/nova-tests
-        //     --gtest_filter=P2PSendRecvTest.ExposesTheDevicePairItWasBuiltFor
-        //   p2p_primitives.cpp:36 - CUDA error: invalid device ordinal
+        // Needs two visible devices; skip otherwise.
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
             (void)cudaGetLastError();
@@ -140,8 +103,7 @@ namespace cuda::pipeline::test {
         EXPECT_EQ(p2p.has_peer_access(), peer_pair_available());
     }
 
-    // Regression: enabling peer access happened on whatever device the thread was
-    // on, so constructing a pair the thread was not sitting on failed.
+    // The constructor must select the source device before enabling peer access.
     TEST(P2PSendRecvTest, ConstructsRegardlessOfTheCallersCurrentDevice) {
         if (!peer_pair_available()) {
             GTEST_SKIP() << "no peer access between the test devices";
@@ -160,8 +122,7 @@ namespace cuda::pipeline::test {
         EXPECT_EQ(cudaSetDevice(original), cudaSuccess);
     }
 
-    // Regression: this threw "peer access is already enabled" once the first
-    // object had turned it on, making the pair unusable for a second stage.
+    // A second object for the same pair must tolerate peer access already being enabled.
     TEST(P2PSendRecvTest, TwoObjectsForTheSamePairCanCoexist) {
         if (!peer_pair_available()) {
             GTEST_SKIP() << "no peer access between the test devices";
@@ -214,7 +175,7 @@ namespace cuda::pipeline::test {
         EXPECT_EQ(cudaSetDevice(original), cudaSuccess);
     }
 
-    // Regression: this returned without doing anything, silently dropping the data.
+    // send_async() with no registered destination must report an error, not drop data.
     TEST(P2PSendRecvTest, SendWithoutARegisteredDestinationFailsLoudly) {
         if (!peer_pair_available()) {
             GTEST_SKIP() << "no peer access between the test devices";
@@ -289,14 +250,8 @@ namespace cuda::pipeline::test {
         }
     }
 
-    // Regression: recv_async() recorded the destination buffer's size in bytes_ and
-    // nothing ever read it. send_async() copies however many bytes its caller passes, so a
-    // send larger than the buffer the receiver registered ran past the end of that buffer
-    // -- the receiver had declared the limit, the transfer ignored it.
-    //
-    // bytes_ was write-only (a scan for members assigned but never read found it), which
-    // is the same shape as the BandwidthAnalysis setters: state that looks like a
-    // safeguard and enforces nothing.
+    // send_async() may not copy more bytes than the destination buffer recv_async()
+    // registered.
     TEST(P2PSendRecvTest, SendLargerThanTheRegisteredReceiveBufferIsRefused) {
         if (!peer_pair_available()) {
             GTEST_SKIP() << "no peer access between the test devices";
@@ -317,10 +272,8 @@ namespace cuda::pipeline::test {
         ASSERT_EQ(cudaSetDevice(kDstDevice), cudaSuccess);
         p2p.recv_async(destination, bytes, nullptr);
 
-        // Four times what the receiver said it could hold. The MESSAGE is asserted, not
-        // just the exception type: without that, an unrelated failure inside the copy (a
-        // peer-copy error, say) satisfies EXPECT_THROW and the test passes with the size
-        // check removed -- measured exactly that while probing this case.
+        // Four times the registered size; assert the message so an unrelated copy error
+        // cannot pass.
         try {
             p2p.send_async(source, 4 * bytes, nullptr);
             ADD_FAILURE() << "a send larger than the registered receive buffer was accepted";

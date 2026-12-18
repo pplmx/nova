@@ -4,8 +4,7 @@
  * @file nccl_broadcast.h
  * @brief NCCL-based broadcast collective operation
  *
- * Broadcasts data from one device (root) to all other devices in the mesh.
- * Used for weight synchronization in distributed training.
+ * Broadcasts data from a root device to all other devices (e.g. weight sync).
  *
  * @example
  * @code
@@ -34,8 +33,7 @@ namespace cuda::nccl {
      * @class NcclBroadcast
      * @brief NCCL broadcast for weight/data distribution
      *
-     * Broadcasts data from one root device to all other devices.
-     * Uses ncclBroadcast internally with safe_nccl_call for error handling.
+     * Broadcasts data from a root device to all other devices via ncclBroadcast.
      */
     class NcclBroadcast : public NcclCollective {
     public:
@@ -49,11 +47,7 @@ namespace cuda::nccl {
         NcclBroadcast(const NcclBroadcast&) = delete;
         NcclBroadcast& operator=(const NcclBroadcast&) = delete;
 
-        // Not movable. These read `= default` under a `// Movable` comment, which claimed a
-        // capability the type does not have: NcclCollective declares a destructor and deleted
-        // copies but no moves, so it has no move operation and any derived `= default` move is
-        // defined as deleted. Nothing in the tree moves one; declaring `= delete` puts the fact
-        // and its reason at the declaration instead of leaving it to a call site's error.
+        // Not movable: NcclCollective declares a destructor and no move operations.
         NcclBroadcast(NcclBroadcast&&) = delete;
         NcclBroadcast& operator=(NcclBroadcast&&) = delete;
 

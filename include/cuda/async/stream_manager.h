@@ -28,24 +28,14 @@ namespace cuda::async {
         int max_priority;
     };
 
-    /// The priority bounds for this device, in the order std::clamp requires: min_priority is the
-    /// LOWEST numerical value (the highest-priority stream) and max_priority the HIGHEST.
-    ///
-    /// cudaDeviceGetStreamPriorityRange reports the pair the other way round -- its first out
-    /// parameter is the *least* priority, which is the numerically larger value. Passing them
-    /// straight into a struct named min/max therefore inverted the range: measured on this machine
-    /// min_priority = 0 and max_priority = -5, so std::clamp(priority, 0, -5) had lo > hi and
-    /// violated its precondition -- undefined behaviour, and in practice the clamping never took
-    /// effect. The suite's own case asserts the inverted relationship (max - min <= 0), which is how
-    /// the bug stayed visible without being recognised.
+    /// Bounds ordered for std::clamp: min_priority is the lowest number (highest priority).
     inline PriorityRange get_stream_priority_range() {
         int least_priority = 0;
         int greatest_priority = 0;
         CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority));
 
         PriorityRange range;
-        // greatest_priority is the most privileged stream, which CUDA spells with the smaller
-        // number; the driver reports it second.
+        // cudaDeviceGetStreamPriorityRange returns greatest priority second.
         range.min_priority = greatest_priority;
         range.max_priority = least_priority;
         return range;
@@ -55,27 +45,13 @@ namespace cuda::async {
     public:
         StreamManager() = default;
 
-        /// Drop every cached stream, destroying the handles on the context that owns them.
-        ///
-        /// Callers must run this while that context is still alive. The reset registry does:
-        /// reset_all_singletons() runs before cudaDeviceReset() for exactly this reason (see
-        /// docs/ci.md).
+        /// Drop every cached stream, destroying handles; call while the CUDA context is alive.
         void release() {
             streams_.clear();
             priority_to_index_.clear();
         }
 
-        /// The destructor deliberately drops the vector WITHOUT destroying the streams.
-        ///
-        /// global_stream_manager() is a process-wide object, so this runs during
-        /// __run_exit_handlers, with no ordering relative to the driver's own teardown. A
-        /// cudaStreamDestroy from there faults inside libcuda when the context is already gone,
-        /// which is the crash cublasDestroy produced on the same path.
-        ///
-        /// The other caches of CUDA handles in this tree -- MeshStreams, NcclContext, CusparseContext
-        /// and the per-device cuBLAS cache -- are all intentionally leaked for it. This one cannot
-        /// be leaked by allocating it with new because existing callers hold a reference, so the
-        /// handles are released instead and the vector is dropped empty.
+        /// Drop cached handles without destroying streams: the CUDA context may already be gone.
         ~StreamManager() {
             for (auto& stream : streams_) {
                 (void)stream.release();

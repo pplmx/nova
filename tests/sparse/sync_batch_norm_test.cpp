@@ -1,23 +1,6 @@
 /**
  * @file sync_batch_norm_test.cpp
  * @brief Contracts for the synchronised batch-norm layer
- *
- * src/cuda/neural/sync_batch_norm.cu implements training and inference batch
- * normalisation. Five of its twenty-five functions had any test reference, and
- * the constructor accepted configuration that makes the layer produce NaN:
- *
- *   SyncBatchNorm bn(C, eps = 0.0f);    // constructed happily
- *   SyncBatchNorm bn(C, eps = -1e-5f);  // constructed happily
- *
- * eps exists precisely to keep sqrt(variance + eps) away from zero. With a
- * constant input (variance 0) both values produced NaN in every output element,
- * measured as "eps=0, constant input: out[0]=nan". A negative eps additionally
- * asks sqrtf() for the root of a negative number in general. num_features <= 0
- * was also accepted, which allocates nothing and launches zero-sized grids.
- *
- * The kernels themselves were checked and are correct: the biased variance, the
- * mean-centre-then-divide order, the gamma/beta affine step, and the running
- * statistic momentum update all match their definitions.
  */
 
 #include <cuda/device/error.h>
@@ -85,7 +68,7 @@ namespace cuda::neural::test {
 
     }  // namespace
 
-    // Regression: a non-positive eps made the forward pass produce NaN.
+    // A non-positive eps must be rejected instead of producing NaN.
     TEST(SyncBatchNormConstructionTest, NonPositiveEpsilonIsRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -117,27 +100,12 @@ namespace cuda::neural::test {
         EXPECT_NO_THROW(SyncBatchNorm(8, 1e-3f, 0.2f));
     }
 
-    // NOTE ON ISOLATION: forward_training runs a multi-GPU all-reduce when the
-    // process sees more than one device, and that path touches process-wide
-    // DeviceMesh/DistributedReduce state. Running this suite in the SAME process as
-    // the older SyncBatchNormTest fixture changes the result, because that fixture
-    // initialises the mesh first. Under ctest each case is its own process, so the
-    // suite is green there — which is how the project runs its tests. The assertions
-    // below keep to invariants (centring, mirror symmetry, finiteness) that a
-    // different reduction path cannot legitimately flip.
+    // forward_training() takes a multi-GPU all-reduce when more than one device is
+    // visible. These assertions stay within invariants that hold across reduction paths.
 
-    /// Fixture for the single-rank semantics below.
-    ///
-    /// forward() takes the distributed path whenever the process-wide mesh reports more
-    /// than one device, and that path is a COLLECTIVE: every rank must be in it at once. On
-    /// a multi-device host with communicators left initialised by an earlier NCCL test, a
-    /// single-threaded call does not merely produce a different answer -- it blocks
-    /// forever. Measured: the full NCCL-enabled single-process run reached 2095 cases and
-    /// hung here (killed at the timeout, exit 137).
-    ///
-    /// The paragraph above already described this hazard; the fixture enforces it. The
-    /// collective path has its own coverage in sync_batch_norm_test.cu, which drives it
-    /// with run_per_rank.
+    /// Fixture for single-rank semantics: forward() takes a collective path when the mesh
+    /// reports more than one device, which cannot run single-threaded. Collective coverage
+    /// is in sync_batch_norm_test.cu.
     class SyncBatchNormTrainingTest : public ::testing::Test {
     protected:
         void SetUp() override {

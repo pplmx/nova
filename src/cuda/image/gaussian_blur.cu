@@ -63,18 +63,8 @@ namespace {
 namespace cuda::image {
 
     void gaussianBlur(const memory::Buffer<uint8_t>& input, memory::Buffer<uint8_t>& output, size_t width, size_t height, float sigma, int kernel_size) {
-        // Neither argument was checked, and both have a way to produce a kernel of NaNs that silently
-        // turns the image into garbage:
-        //
-        //   sigma 0      -> the exponent is -(x*x)/(2*sigma*sigma), which divides by zero. Every
-        //                   weight becomes exp(-inf) = 0, sum stays 0, and the normalisation below
-        //                   computes 0/0 = NaN.
-        //   kernel_size 0 -> the fill loop never runs, sum stays 0, d_kernel is empty, and the two
-        //                   passes read and write nothing.
-        //
-        // A negative size makes std::vector<float> throw a length_error instead of a message about
-        // the argument, and an even size -- while the separable passes do run -- gives an asymmetric
-        // kernel because the centre index half = size/2 sits one past the true middle.
+        // sigma <= 0 divides by zero (NaN weights); kernel_size must be odd and positive
+        // so the kernel has a centered window.
         if (width == 0 || height == 0) {
             return;
         }

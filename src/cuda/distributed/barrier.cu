@@ -1,18 +1,11 @@
 /**
  * @file barrier.cu
- * @brief MeshBarrier implementation converged onto the verified NCCL layer
+ * @brief MeshBarrier implementation
  *
- * Multi-GPU barrier via a genuine per-rank `NcclBarrier` collective: each rank
- * enters from its own thread pinned with cudaSetDevice, and the collective
- * completes only when every rank has arrived (true rendezvous semantics).
- * Single-GPU fallback is a plain cudaDeviceSynchronize.
- *
- * This converges the last unconverged high-level distributed op onto the
- * verified NCCL layer. The pre-v2.18 implementation was a per-instance host
- * event-poll: it recorded an event per device on internally-created (empty)
- * streams and host-polled for completion — those events fire immediately, so a
- * rank was released without any cross-rank arrival signal (wrong barrier
- * semantics; proven by the MultiGpu_*Rendezvous tests).
+ * Multi-GPU barrier via a per-rank NcclBarrier collective: each rank enters
+ * from its own thread pinned with cudaSetDevice, and the collective completes
+ * only when every rank has arrived. Single-GPU falls back to
+ * cudaDeviceSynchronize.
  */
 
 #include "cuda/distributed/barrier.h"
@@ -30,9 +23,7 @@ namespace cuda::distributed {
 
     namespace {
 
-        // Fail fast (throw) when a multi-GPU group has no initialized NCCL context:
-        // the single-GPU fallback only applies to device_count <= 1, and the
-        // pre-v2.18 non-NCCL event-poll path performed no real barrier at all.
+        // Fail fast (throw) when a multi-GPU group has no initialized NCCL context.
         void require_nccl_initialized() {
             auto& ctx = cuda::nccl::NcclContext::instance();
             if (!ctx.has_nccl()) {
@@ -82,10 +73,8 @@ namespace cuda::distributed {
         auto& ctx = cuda::nccl::NcclContext::instance();
 
         barriering_.store(true, std::memory_order_release);
-        // Per-rank blocking NCCL barrier. Completes only when every rank has
-        // entered the same collective (true rendezvous). The stream is the
-        // context's per-device stream, matching the other distributed ops'
-        // ordering contract.
+        // Per-rank blocking NCCL barrier on the context's per-device stream;
+        // completes only when every rank has entered the collective.
         try {
             cuda::nccl::NcclBarrier barrier(ctx);
             cuda::nccl::NcclResult result = barrier.barrier(ctx.get_stream(current_device()));
@@ -109,11 +98,8 @@ namespace cuda::distributed {
         auto& ctx = cuda::nccl::NcclContext::instance();
 
         barriering_.store(true, std::memory_order_release);
-        // Per-rank NCCL barrier on the caller's stream (pre-v2.18 ignored the
-        // stream argument entirely). The underlying NcclBarrier::barrier_async
-        // waits for cross-rank completion before returning, so on success the
-        // rendezvous is genuinely done and barriering_ resets — matching
-        // synchronize(). Completes only when every rank has entered.
+        // Per-rank NCCL barrier on the caller's stream; barrier_async waits for
+        // cross-rank completion before returning, matching synchronize().
         try {
             cuda::nccl::NcclBarrier barrier(ctx);
             cuda::nccl::NcclResult result = barrier.barrier_async(stream);
@@ -137,11 +123,9 @@ namespace cuda::distributed {
         require_nccl_initialized();
         auto& ctx = cuda::nccl::NcclContext::instance();
 
-        // Only the full NCCL group can use the existing group communicator. A
-        // proper subset — including a 1-element request on a multi-GPU box —
-        // would need a sub-communicator (not exposed by NcclContext), and any
-        // group member not entering the collective would stall it; fail fast with
-        // a clear explanation instead.
+        // Only the full NCCL group is supported: a proper subset would need a
+        // sub-communicator (not exposed by NcclContext), and non-participating
+        // ranks would stall the collective.
         const std::vector<int> group = ctx.device_ids();
         std::vector<int> requested = devices;
         std::sort(requested.begin(), requested.end());

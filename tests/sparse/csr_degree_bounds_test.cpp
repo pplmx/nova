@@ -1,13 +1,6 @@
 /**
  * @file csr_degree_bounds_test.cpp
- * @brief CSRGraph::degree indexes row_offsets and must reject out-of-range vertices
- *
- * degree(v) returns row_offsets[v + 1] - row_offsets[v]. It is the only accessor in the class
- * that indexes an array — vertices() and edges() just read a count — and it checked nothing:
- * an out-of-range v read past the array, and a default-constructed graph dereferenced null.
- *
- * The existing cases in csr_graph_test only ask for legal vertices, so none of them reached
- * either state.
+ * @brief CSRGraph::degree must reject out-of-range vertices and empty graphs
  */
 
 #include <cuda/graph/csr_graph.h>
@@ -56,7 +49,7 @@ namespace csr_degree_bounds_test {
 
     TEST(CsrDegreeBoundsTest, ADefaultConstructedGraphIsRejectedNotFatal) {
         cuda::graph::CSRGraph graph;  // row_offsets is null
-        // Before the guard this dereferenced null for any v, including 0.
+        // A default-constructed graph checks the null buffers before indexing.
         EXPECT_THROW(graph.degree(0), std::out_of_range);
     }
 

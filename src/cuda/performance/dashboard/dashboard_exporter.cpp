@@ -46,21 +46,14 @@ namespace cuda::performance::dashboard {
     }
 
     void DashboardExporter::populate_header(DashboardData& data) const {
-        // gpu_name was the one header field never assigned, so every report carried
-        //     "gpu": ""
-        // and a reader could not tell which machine the numbers came from -- while the sections
-        // below it held real measurements. (title is not in that category: the struct member has a
-        // default of "Nova Performance Dashboard", which is what the export has always emitted.)
+        // Populate report metadata and device name when available.
         data.header.version = "2.11";
         std::time_t now = std::time(nullptr);
         char buf[64];
         std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
         data.header.timestamp = buf;
 
-        // The device name is read here and nowhere else in this class. A failed query is not an
-        // error for a report: the exporter works on a machine whose runtime is present, and a
-        // caller may legitimately produce a dashboard with no device attached. Leave the field
-        // empty in that case rather than reporting a placeholder as though it were a device.
+        // Leave gpu_name empty when no device is available.
         int device = 0;
         if (cudaGetDevice(&device) == cudaSuccess) {
             cudaDeviceProp properties {};
@@ -79,20 +72,7 @@ namespace cuda::performance::dashboard {
             data.roofline.peak_fp32_gflops = std::max(data.roofline.peak_fp32_gflops, peaks.fp32_gflops);
             data.roofline.peak_bandwidth_gbs = std::max(data.roofline.peak_bandwidth_gbs, peaks.hbm_bandwidth_gbs);
 
-            // max(), like the three peaks above it -- not assignment.
-            //
-            // This line used to be `data.roofline.ridge_point = model.ridge_point();`, so the
-            // report carried whichever registered model happened to be added last. Measured with a
-            // model at 9000 GFLOPS over 300 GB/s added first and one at 1000 GFLOPS over 200 GB/s
-            // added second: the peaks came out as the maxima (9000 GFLOPS) while the ridge came out
-            // as the second model's 5.00 and the first model's 30.00 was discarded. The ridge is
-            // derived from the peaks printed beside it, so a report whose peak and ridge come from
-            // different devices describes neither.
-            //
-            // max() rather than a mean because the other five fields in this loop are already
-            // maxima or sums: they describe the widest capability seen. A single ridge point
-            // cannot be derived from aggregated peaks either (that would need a mean), so the
-            // widest one is the figure consistent with the rest of the block.
+            // Peaks and ridge describe the widest registered capability.
             data.roofline.ridge_point = std::max(data.roofline.ridge_point, model.ridge_point());
 
             data.roofline.point_count += model.point_count();
@@ -131,22 +111,12 @@ namespace cuda::performance::dashboard {
     }
 
     void DashboardExporter::populate_kernels(DashboardData& data) const {
-        // add_kernel_count() writes straight into data_.kernels, and get_data() used to build its
-        // result from a fresh DashboardData that never incorporated data_, so the count the caller
-        // supplied reached nothing. Measured: add_kernel_count(12345) made is_empty() report false
-        // -- the value was stored -- while get_data().kernels.kernel_count stayed 0 and to_json()
-        // emitted "count": 0.
-        //
-        // There is no per-kernel data structure to aggregate here (the other three fields of
-        // KernelSection have no source at all), so this only has to not discard what was recorded.
-        // Keeping the max rather than assigning makes it safe whichever order the sections are
-        // filled in.
+        // Preserve the recorded count; no per-kernel metrics are aggregated yet.
         data.kernels.kernel_count = std::max(data.kernels.kernel_count, data_.kernels.kernel_count);
     }
 
     DashboardData DashboardExporter::get_data() const {
-        // Start from the accumulators the add_* accessors write into, then let the populate_*
-        // passes fill in the sections computed from the registered models and trackers.
+        // Merge stored accumulators with values computed from registered models and trackers.
         DashboardData d = data_;
         populate_header(d);
         populate_roofline(d);
@@ -170,9 +140,6 @@ namespace cuda::performance::dashboard {
 
         oss << "  \"roofline\": {\n";
         oss << "    \"peak_fp64_gflops\": " << std::fixed << std::setprecision(1) << data.roofline.peak_fp64_gflops << ",\n";
-        // populate_roofline() accumulates this one over every registered model and nothing wrote it
-        // out, so an FP32 workload's report carried the FP64 ceiling and no FP32 one -- the number
-        // a reader compares measured throughput against was simply absent.
         oss << "    \"peak_fp32_gflops\": " << data.roofline.peak_fp32_gflops << ",\n";
         oss << "    \"peak_bandwidth_gbs\": " << data.roofline.peak_bandwidth_gbs << ",\n";
         oss << "    \"ridge_point\": " << std::setprecision(2) << data.roofline.ridge_point << ",\n";

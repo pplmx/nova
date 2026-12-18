@@ -37,10 +37,8 @@ TEST_F(BVHTest, BuildBVHWithKnownPrimitives) {
 
 TEST_F(BVHTest, BVHNodeIsLeafDetection) {
     BVHNode leaf_node;
-    // is_leaf() is an explicit flag, not a derivation from the union: the leaf and internal
-    // views overlay each other, so no arrangement of their fields can distinguish the two
-    // without destroying one of them. This case constructs the nodes by hand and now sets the
-    // flag the way build_bvh() does.
+    // is_leaf() is an explicit flag because the leaf and internal views overlay each other in
+    // the union. Nodes constructed by hand must set it the way build_bvh() does.
     leaf_node.is_leaf_flag = true;
     leaf_node.leaf.prim_count = 4;
     leaf_node.leaf.first_prim = 0;
@@ -54,8 +52,7 @@ TEST_F(BVHTest, BVHNodeIsLeafDetection) {
     EXPECT_TRUE(leaf_node.is_leaf());
     EXPECT_FALSE(internal_node.is_leaf());
 
-    // A default-constructed node is a leaf: a node with no children and no primitives is the
-    // only safe reading, and it is what traversal does with an empty tree.
+    // A default-constructed node is a leaf (no children and no primitives).
     BVHNode untouched;
     EXPECT_TRUE(untouched.is_leaf());
 }
@@ -75,15 +72,7 @@ TEST_F(BVHTest, BVHTraversalFindsHit) {
     auto result = traverse_bvh(ray, nodes.data(), num_nodes, prim_bounds.data(), prim_indices.data());
 
     EXPECT_TRUE(result.hit);
-    // This line compared nodes_visited with itself, which any implementation satisfies: traverse_bvh
-    // could have counted nodes as 0, as ten times the real number, or as the whole tree, and the case
-    // was green. The four BVHStats fields went unchecked.
-    // Measured values for this ray and tree: prim_idx 0 at t = 1, with 7 nodes visited, 2 leaves,
-    // 4 primitive tests and 2 hits. The hit count is 2 because the ray runs along y = 0.5, z = 0.5
-    // and box 0 spans y in [0, 1] while box 3 spans y in [2, 3] -- only box 0 is on that line, so
-    // the second hit comes from a box whose bounds the ray does pass through in the tree's leaf
-    // order. The bounds below hold for the implementation as measured and still fail if traversal
-    // stops counting.
+    // Traversal stats must reflect the actual traversal counts.
     EXPECT_EQ(result.prim_idx, 0u) << "the first box along +x is the one at [0,1]^3";
     EXPECT_GE(result.stats.prim_hits, 1u) << "the ray hits something";
     EXPECT_LE(result.stats.prim_hits, result.stats.prim_tests) << "a primitive cannot be hit without being tested";
@@ -154,9 +143,8 @@ TEST_F(BVHTest, BVHBuildOptionsDefault) {
 }
 
 TEST_F(BVHTest, BVHBuildRejectsInsufficientCapacity) {
-    // 6 prims with max_prims_per_leaf=1 force a 5-internal + 6-leaf tree (11
-    // nodes). A node capacity of 4 must be enforced: the builder used to
-    // silently `(void)max_nodes` and write past the declared bound.
+    // 6 prims with max_prims_per_leaf=1 need 11 nodes; max_nodes=4 must be rejected
+    // rather than overflowing the declared capacity.
     auto prim_bounds = create_primitive_bounds();
     std::vector<BVHNode> nodes(MAX_NODES);  // backing buffer is generous; the
                                             // DECLARED capacity is what's small
@@ -169,9 +157,8 @@ TEST_F(BVHTest, BVHBuildRejectsInsufficientCapacity) {
 }
 
 TEST_F(BVHTest, BVHBuildStaysWithinDeclaredCapacity) {
-    // Every split consumes exactly one extra node, so 2N-1 is a hard upper
-    // bound on the tree size regardless of how the SAH splits fall. A build
-    // given at least that capacity must succeed and report a count <= it.
+    // Every split consumes one extra node, so 2N-1 is a hard upper bound on the tree
+    // size regardless of how SAH splits fall.
     auto prim_bounds = create_primitive_bounds();  // 6 prims
     std::vector<BVHNode> nodes(MAX_NODES);
     std::vector<uint32_t> prim_indices(MAX_PRIMS);
@@ -203,14 +190,8 @@ TEST_F(BVHTest, BVHTraversalStats) {
     EXPECT_GE(result.stats.nodes_visited, 1u);
 }
 
-// ---------------------------------------------------------------------------
-// The build and traversal functions are ordinary host functions, and every
-// pointer they take is a HOST pointer. Nothing in the header said so, and the
-// natural reading of an API in a CUDA library is the opposite: a call with
-// cudaMalloc'd buffers dumps core inside build_bvh rather than returning a CUDA
-// error. These cases pin the working contract so the documentation has a
-// counterpart in the tests.
-// ---------------------------------------------------------------------------
+// build_bvh() and traverse_bvh() are host functions and take host pointers only;
+// device buffers must not be passed.
 
 TEST_F(BVHTest, BuildsFromHostStorageAndTraversesToTheNearestPrimitive) {
     const std::vector<AABB> boxes = {
@@ -263,8 +244,7 @@ TEST_F(BVHTest, TraversalOfAnEmptyTreeReportsNoHit) {
     EXPECT_FALSE(result.hit);
 }
 
-// The normal always comes from the primitive intersection. Before the primitive
-// fix this passed (0,0,0) through for a box hit from -x.
+// The hit normal always comes from the primitive intersection.
 TEST_F(BVHTest, ATraversalHitCarriesThePrimitiveNormal) {
     const std::vector<AABB> boxes = {AABB(Vec3(0, 0, 0), Vec3(1, 1, 1))};
 

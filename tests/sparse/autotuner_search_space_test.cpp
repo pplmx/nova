@@ -1,23 +1,6 @@
 /**
  * @file autotuner_search_space_test.cpp
  * @brief Contracts for the autotuner's search-space handling
- *
- * include/cuda/performance/autotuner.h searches a block-size by grid-size grid and
- * keeps the fastest measurement. The best-time field starts at
- * std::numeric_limits<float>::max() so the first real measurement replaces it, but
- * the loop could complete without ever measuring anything:
- *
- *   block_sizes or grid_sizes empty      -> the nested loop never entered
- *   measure_iterations == 0              -> 0/0 = NaN, and NaN < FLT_MAX is false
- *
- * In both cases the sentinel was returned as the answer. Measured before the fix:
- *
- *   empty grid_sizes     -> best_time_ms = 3.40282e+38
- *   measure_iterations=0 -> best_time_ms = 3.40282e+38
- *
- * 3.4e38 milliseconds is roughly 10^28 years; no timing can produce it, so a caller
- * comparing configurations silently got a meaningless number instead of an error.
- * Both conditions now raise std::invalid_argument naming the offending setting.
  */
 
 #include <cuda/performance/autotuner.h>
@@ -57,11 +40,8 @@ namespace cuda::performance::test {
             return "";
         }
 
-        /// A search that measures quickly: one warm-up skipped, a couple of iterations.
-        ///
-        /// config_path points at a per-process temporary file. The default is the relative
-        /// path "autotune_config.json", and Autotuner::tune() persists its cache there — so
-        /// running these tests from the repository root rewrote a tracked file.
+        /// A search that measures quickly. config_path uses a per-process temporary file so
+        /// tune() does not rewrite a tracked file.
         AutotuneConfig small_config() {
             AutotuneConfig config;
             config.block_sizes = {256};
@@ -74,7 +54,7 @@ namespace cuda::performance::test {
 
     }  // namespace
 
-    // Regression: this returned FLT_MAX as the best measured time.
+    // Empty block_sizes must be rejected, not return FLT_MAX.
     TEST(AutotunerSearchSpaceTest, EmptyBlockSizesIsRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -90,7 +70,7 @@ namespace cuda::performance::test {
         EXPECT_NE(message.find("block size"), std::string::npos) << message;
     }
 
-    // Regression: same sentinel leak through the other empty dimension.
+    // Empty grid_sizes must be rejected, not return FLT_MAX.
     TEST(AutotunerSearchSpaceTest, EmptyGridSizesIsRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -106,7 +86,7 @@ namespace cuda::performance::test {
         EXPECT_NE(message.find("grid size"), std::string::npos) << message;
     }
 
-    // Regression: this produced NaN internally and also returned the sentinel.
+    // measure_iterations == 0 must be rejected instead of producing NaN.
     TEST(AutotunerSearchSpaceTest, ZeroMeasureIterationsIsRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

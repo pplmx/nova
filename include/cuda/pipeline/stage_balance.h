@@ -22,20 +22,12 @@ namespace cuda::pipeline {
      * Stages with >10% variance indicate imbalance.
      *
      * @par Only profiled stages take part in the statistics
-     * profile_stage(3, t) with no earlier calls leaves stages 0..2 unprofiled. Those gaps are
-     * not zero-cost stages and must not be averaged in: treating them as 0 ms made two
-     * genuinely equal 10 ms stages, profiled as 0 and 5, report a mean of 3.33 ms, a variance
-     * of 141% and "unbalanced" (measured). A stage index is a label, not a slot, so the mean
-     * and variance are computed over the entries that were actually profiled.
+     * Unprofiled stage indices are gaps, not zero-cost stages, and are excluded from the
+     * mean and variance.
      *
      * @par Times must be finite and non-negative
-     * profile_stage() rejects a negative stage index, a negative time and a non-finite (NaN or
-     * inf) time with std::invalid_argument. The index check is a memory-safety fix: a negative
-     * stage passed the `stage >= size()` test, so no resize happened and the assignment wrote
-     * before the vector's start -- measured as a heap-buffer-overflow WRITE. The value checks
-     * exist because a NaN time made variance_percent() return NaN, and NaN < threshold is
-     * false, so the validator reported a confident "unbalanced" from an input it never
-     * validated.
+     * profile_stage() throws std::invalid_argument for a negative stage index or a
+     * negative, NaN, or infinite time.
      *
      * @example
      * @code
@@ -112,8 +104,8 @@ namespace cuda::pipeline {
         /**
          * @brief First stage index past the highest one profiled
          *
-         * This is the size of the index range, not the number of profiled entries: profiling
-         * stages 0 and 5 gives 6. Use profiled_stage_count() for the other question.
+         * This is the size of the index range, not the profiled entry count: profiling
+         * stages 0 and 5 gives 6. Use profiled_stage_count() for the entry count.
          * @return One past the highest profiled index, or 0 if nothing has been profiled
          */
         [[nodiscard]] size_t stage_count() const;
@@ -121,8 +113,7 @@ namespace cuda::pipeline {
         /**
          * @brief Number of stages actually profiled
          *
-         * Unlike stage_count() this ignores gaps, so profiling stages 0 and 5 gives 2. The
-         * balance statistics are computed over these entries only.
+         * Unlike stage_count() this ignores gaps, so profiling stages 0 and 5 gives 2.
          */
         [[nodiscard]] size_t profiled_stage_count() const { return profiled_count_; }
 
@@ -136,10 +127,9 @@ namespace cuda::pipeline {
         static constexpr float BALANCE_THRESHOLD_PERCENT = 10.0f;
 
     private:
-        /// Time per stage index, as profiled. A slot is meaningful only where profiled_ is true.
+        /// Time per stage index; meaningful only where profiled_ is true.
         std::vector<float> compute_times_;
-        /// Which stage indices were actually profiled. A gap in compute_times_ is not a
-        /// zero-cost stage, so it must not enter the mean or the variance.
+        /// Which stage indices were profiled (gaps are not zero-cost stages).
         std::vector<bool> profiled_;
         /// Number of true entries in profiled_.
         size_t profiled_count_ = 0;

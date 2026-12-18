@@ -1,27 +1,8 @@
 """Bounded models of ``nova::error::retry_executor`` backoff and attempt bounds.
 
-Source of truth (line numbers from the tree at verification time):
-
-* ``include/cuda/error/retry.hpp:281-321`` -- ``retry_executor::execute``:
-  ``while (attempts_ < config_.max_attempts)``, breaker check before
-  ``++attempts_``, success returns, failure records and sleeps only when
-  ``attempts_ < config_.max_attempts``; falling out of the loop throws.
-* ``include/cuda/error/retry.hpp:244-263`` -- ``calculate_backoff``:
-  ``attempt`` is 1-indexed and throws below 1; ``max_delay`` above
-  ``numeric_limits<int>::max`` throws; the delay is
-  ``min(base * multiplier^(attempt-1), max_delay)`` truncated to ``int``.
-* ``include/cuda/error/retry.hpp:274-279`` -- ``full_jitter`` returns a value
-  between 0 and the computed delay, i.e. the *sleep* is intentionally not
-  monotone even though the computed delay is.
-* ``include/cuda/error/retry.hpp:53-68`` -- defaults: base 100 ms, multiplier
-  2.0, max delay 30 000 ms, max attempts 5, jitter enabled.
-* ``src/cuda/error/retry.cpp:88-103`` -- executor wiring; ``calculate_delay``
-  forwards to ``calculate_backoff``.
-
-The bound model keeps ``max_attempts`` symbolic and checks the loop shape.  The
-delay model fixes ``max_attempts = 5`` (the default) and keeps
-``base``/``multiplier``/``max_delay`` symbolic, because the backoff exponent must
-be a concrete integer for the query to stay in quantifier-free arithmetic.
+Attempt loop checks breaker before increment, sleeps only when attempts remain and
+otherwise throws; backoff is min(base*multiplier^(attempt-1), max_delay) with
+optional full jitter. Source: retry.{hpp,cpp}.
 """
 
 from __future__ import annotations

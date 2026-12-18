@@ -17,9 +17,7 @@ namespace cuda::mpi {
 
     namespace {
 
-        /// MPI can describe its own error codes; the exception used to print only the
-        /// integer, discarding the message MPI_Error_string already provides. Without
-        /// MPI linked there is no such table, so the code stays the only information.
+        /// MPI error string when MPI is enabled; otherwise a short message and code.
         std::string mpi_error_text(int error_code) {
 #if NOVA_MPI_ENABLED
             char buffer[MPI_MAX_ERROR_STRING] = {};

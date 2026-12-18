@@ -2,19 +2,9 @@
 
 /**
  * @file json_escape.h
- * @brief The one place a string is made safe to write into JSON or CSV
+ * @brief Shared helpers for writing strings into JSON or CSV
  *
- * Four modules grew their own copy of this function: the timeline exporter, the observability
- * tools, the flame-graph writer and the fusion profitability report. Three were byte-identical
- * and the fourth was the same logic as a member function. Each was added to fix the same real
- * defect -- a caller-supplied name streamed straight between quotes produces a document that is
- * not JSON, and the reader on the other side then stops the value at the embedded quote.
- *
- * Keeping four copies means a fifth writer starts from whichever one its author happens to find,
- * and a fix to one does not reach the others. This header is the single definition; callers
- * include it rather than carrying their own.
- *
- * Host-only, and self-contained: nothing here needs CUDA.
+ * Host-only and self-contained: nothing here needs CUDA.
  */
 
 #include <cstddef>
@@ -79,12 +69,8 @@ namespace cuda::utility {
     /**
      * @brief Quote @p field for CSV, doubling any double quote inside it
      *
-     * RFC 4180 escapes a literal quote by doubling it, and requires a field containing a quote, a
-     * comma or a newline to be wrapped in quotes. Wrapping without doubling -- which two exporters
-     * did -- lets a quote in the field close it early and shifts every later column by one. The
-     * field here is a caller-supplied kernel name.
-     *
-     * Commas and newlines are covered by the wrapping alone; only the quote needs the doubling.
+     * RFC 4180 escapes a literal quote by doubling it and wraps any field containing a quote,
+     * comma or newline in quotes.
      *
      * @param field the raw field text
      * @return the field with surrounding quotes and inner quotes doubled

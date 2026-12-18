@@ -1,17 +1,6 @@
 /**
  * @file singleton_reset_registry_test.cpp
- * @brief The singleton reset registry must actually contain something
- *
- * src/cuda/testing/test_isolation.cpp exposes register_singleton_resetter() and
- * reset_all_singletons(), and reset_all_singletons() simply walks the registry. Measured
- * before this change: no translation unit in the tree ever called the register function, so
- * the walk iterated an empty map. execute_isolated() reset the CUDA context and left every
- * singleton holding whatever the previous test had put there — the isolation facility did
- * less than its name says, and nothing reported it.
- *
- * The registry now contains at least the Profiler. These cases pin that it is non-empty and
- * that resetting really clears state, so the next singleton that should register has a
- * failing test to notice.
+ * @brief The singleton reset registry must be populated and resets must clear state
  */
 
 #include <cuda/testing/test_isolation.h>
@@ -40,7 +29,7 @@ namespace singleton_reset_registry_test {
 
     }  // namespace
 
-    // Regression: the registry was empty, so this count was 0.
+    // The registry must contain registered singletons.
     TEST(SingletonResetRegistryTest, TheRegistryCoversTheSingletonsThatHoldState) {
         // Nine are registered. Asserting a floor rather than the exact number keeps this from
         // failing every time another singleton joins, while still failing if the registry is
@@ -82,14 +71,8 @@ namespace singleton_reset_registry_test {
     }
 
     TEST(SingletonResetRegistryTest, RegisteringUnderTheSameNameReplacesRatherThanDuplicates) {
-        // Names are keys in a map, and the header documents replacement. A second registration
-        // must not grow the registry by one every time it runs.
-        //
-        // The callbacks below capture an atomic through a shared_ptr rather than a stack int.
-        // My first version captured locals by reference and left the registration in place when
-        // the test returned; the registry is process-wide, so a later reset_all_singletons()
-        // called into a destroyed frame. That was the SIGBUS a shuffled run kept producing.
-        // Unregistering at the end is the other half of the fix.
+        // Re-registering a name replaces it rather than growing the registry. Callbacks
+        // capture shared state, not stack locals, because the registry is process-wide.
         const size_t before = cuda::testing::registered_singleton_count();
 
         auto first_calls = std::make_shared<std::atomic<int>>(0);

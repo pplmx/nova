@@ -1,30 +1,8 @@
 #!/usr/bin/env python3
-"""Compile the cpp examples under docs/ and report the ones that fail for a reason other than
-undefined context variables.
+"""Compile the cpp examples under docs/ and report failures other than undefined context names.
 
-Nine rounds of checking these by hand found nine defects: a README memory example that named an
-include it did not have, an ARCHITECTURE snippet using cuda::error where every header declares
-nova::error, a SPARSE example calling a cg() function that does not exist, a QUANTIZATION example
-passing nine arguments to a six-argument forward(), and so on. Each was found by compiling the block,
-and none of them was visible by reading it.
-
-The hard part is that most blocks in docs/ are fragments: they reference A, config, calibration_data,
-stream -- names the surrounding prose introduces but no block defines. Those are not defects, and
-requiring every block to compile would mean inventing declarations for a dozen variables and burying
-the shape the example exists to show.
-
-So this checks something narrower. A block fails the check only when the compiler reports an error
-that is NOT one of:
-
-  - "X was not declared in this scope"           (undefined context variable)
-  - "X has not been declared"                    (same, for a type)
-  - "X is not a member of std"                   (missing standard header, reported separately)
-  - "expected primary-expression before ..."     (usually a knock-on from an undefined name)
-  - "X does not name a type"                     (same)
-
-What remains is the class that actually broke: a wrong argument type, a wrong arity, a member that
-does not exist on a known class, or a missing project header. Those are reported with the block's
-file and index.
+Most doc blocks are fragments, so errors that look like missing surrounding declarations are
+ignored; wrong argument types, arities, members or missing project headers are reported.
 
 Usage:
     python3 scripts/check_doc_examples.py            # report
@@ -41,10 +19,7 @@ import sys
 import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-# A block marked ```cpp-expected-failure is a counter-example: the prose around it explains that
-# this code does NOT compile, so compiling it and reporting the failure is reporting the point.
-# docs/include-order.md opens with two such blocks (the include order that breaks, and a minimal
-# reproduction of it) before showing the one that works.
+# A ```cpp-expected-failure block is intentionally non-compiling.
 BLOCK = re.compile(r"```cpp\n(.*?)```", re.S)
 COUNTER_EXAMPLE = re.compile(r"```cpp-expected-failure\n(.*?)```", re.S)
 

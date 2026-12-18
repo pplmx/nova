@@ -2,24 +2,8 @@
  * @file fuzz_target_compiles_test.cpp
  * @brief Keep algorithm_fuzz.cpp compiling and its three branches running
  *
- * tests/fuzz/algorithm_fuzz.cpp is a libFuzzer entry point, so nothing in the normal build
- * compiles it. That is how its scan and sort branches came to run host-side loops instead of
- * calling the library: a file nobody compiles cannot rot visibly.
- *
- * Including the .cpp here does two things. It keeps the file compiling as part of every build,
- * and the case below drives LLVMFuzzerTestOneInput directly, so all three branches execute in
- * the ordinary test run. Both branches were rewritten to call cuda::algo::inclusiveScan and
- * cuda::algo::radix_sort_keys after this file was found to be exercising only itself.
- *
- * This is not a substitute for fuzzing, which needs a libFuzzer driver and a clang build.
- *
- * LIMITATION, measured rather than assumed: these cases pass against both the library-calling
- * version and the earlier host-loop version of the scan and sort branches. They prove the file
- * compiles and that the entry point runs all three branches without crashing; they cannot tell
- * whether a branch reaches into the library. I checked that by stashing the rewrite and
- * re-running — both passed. What fixes that distinction is code review of the branch bodies,
- * not a test, and the branches now visibly call cuda::algo::inclusiveScan and
- * cuda::algo::radix_sort_keys.
+ * Proves the file compiles and all three branches run without crashing; it is not a
+ * substitute for fuzzing with a libFuzzer driver.
  */
 
 #include "../fuzz/algorithm_fuzz.cpp"

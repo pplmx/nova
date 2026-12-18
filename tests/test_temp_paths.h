@@ -2,11 +2,7 @@
 
 /**
  * @file test_temp_paths.h
- * @brief Portable process id and scratch paths for tests.
- *
- * Tests used <unistd.h> for ::getpid() and hardcoded "/tmp". Neither exists on
- * Windows: MSVC has no <unistd.h>, and there is no /tmp. Both are only used to
- * build a unique filename, so a portable equivalent is all the tests need.
+ * @brief Portable process id and scratch paths for tests (Windows-compatible).
  */
 
 #include <filesystem>
@@ -29,8 +25,7 @@ namespace nova::test {
 #endif
     }
 
-    /// Directory to write scratch files to. Tests previously hardcoded /tmp,
-    /// which does not exist on Windows.
+    /// Directory to write scratch files to.
     inline std::filesystem::path temp_dir() {
         return std::filesystem::temp_directory_path();
     }

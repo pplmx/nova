@@ -14,11 +14,7 @@
 namespace {
 
     void reset() {
-        // Was cudaDeviceReset(): that tears down the whole process context and leaves
-        // every singleton's cached handles stale, which libcuda dereferences rather than
-        // reporting when they are used again (measured: cuEventDestroy on a handle created
-        // before the reset segfaults). Synchronising gives these fixtures what they
-        // actually want -- no work still in flight from the previous case.
+        // Synchronise instead of cudaDeviceReset(), which invalidates singleton cached handles.
         (void)cudaDeviceSynchronize();
     }
 
@@ -117,14 +113,8 @@ TEST_F(MemoryPressureTest, AllocationLimit) {
     EXPECT_FALSE(pressure.allocate(1));
 }
 
-// Regression: allocate() was a load followed by an unconditional fetch_add, so concurrent
-// callers could all read the same used_bytes_, all pass the limit check, and all reserve. The
-// existing cases here are all single-threaded and therefore cannot see it. Measured with 128
-// threads released from a barrier, a 1000-byte limit and 100 bytes each: one run granted 56
-// allocations where at most 10 fit.
-//
-// The threads are released together deliberately -- staggering them lets each finish its
-// check-and-add before the next starts, and the defect disappears.
+// allocate() must check and update used_bytes_ atomically under concurrency; a load-then-add
+// races past the limit. Release threads together from a barrier to expose it.
 TEST_F(MemoryPressureTest, ConcurrentAllocationNeverOverCommitsTheLimit) {
     constexpr size_t kLimit = 1000;
     constexpr size_t kChunk = 100;  // at most 10 can fit
@@ -226,10 +216,8 @@ TEST_F(StressTest, ConcurrentStreamTest) {
     EXPECT_TRUE(cuda::production::run_concurrent_stream_test(config));
 }
 
-// run_concurrent_stream_test allocates one buffer per stream in a loop, each guarded by CUDA_CHECK,
-// and frees them in a separate loop after every stream has been synchronised. A cudaMalloc that
-// fails part way through -- or a synchronize that throws -- leaves the buffers taken before it with
-// no owner, because the free loop is never reached.
+// run_concurrent_stream_test must free previously allocated buffers if a later allocation or
+// synchronization throws.
 TEST_F(StressTest, AFailedStreamAllocationReleasesTheBuffersAlreadyTaken) {
     cuda::production::StressTestConfig config;
     config.max_concurrent_streams = 8;

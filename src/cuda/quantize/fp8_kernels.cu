@@ -27,9 +27,7 @@ namespace nova {
             }  // namespace detail
 
             void quantize_f32_to_fp8e4m3(const float* src, FP8E4M3* dst, size_t n, cudaStream_t stream) {
-                // Nothing to convert. The sibling file fp8_activation.cu already short-circuits on
-                // n == 0 (empty_launch); here the zero-sized grid reached CUDA and was rejected with
-                // a generic "invalid configuration argument".
+                // Empty input: skip the rejected zero-sized grid launch.
                 if (n == 0) {
                     return;
                 }
@@ -45,9 +43,7 @@ namespace nova {
             }
 
             void quantize_f32_to_fp8e5m2(const float* src, FP8E5M2* dst, size_t n, cudaStream_t stream) {
-                // Nothing to convert. The sibling file fp8_activation.cu already short-circuits on
-                // n == 0 (empty_launch); here the zero-sized grid reached CUDA and was rejected with
-                // a generic "invalid configuration argument".
+                // Empty input: skip the rejected zero-sized grid launch.
                 if (n == 0) {
                     return;
                 }
@@ -63,9 +59,7 @@ namespace nova {
             }
 
             void dequantize_fp8e4m3_to_f32(const FP8E4M3* src, float* dst, size_t n, float scale, cudaStream_t stream) {
-                // Nothing to convert. The sibling file fp8_activation.cu already short-circuits on
-                // n == 0 (empty_launch); here the zero-sized grid reached CUDA and was rejected with
-                // a generic "invalid configuration argument".
+                // Empty input: skip the rejected zero-sized grid launch.
                 if (n == 0) {
                     return;
                 }
@@ -81,9 +75,7 @@ namespace nova {
             }
 
             void dequantize_fp8e5m2_to_f32(const FP8E5M2* src, float* dst, size_t n, float scale, cudaStream_t stream) {
-                // Nothing to convert. The sibling file fp8_activation.cu already short-circuits on
-                // n == 0 (empty_launch); here the zero-sized grid reached CUDA and was rejected with
-                // a generic "invalid configuration argument".
+                // Empty input: skip the rejected zero-sized grid launch.
                 if (n == 0) {
                     return;
                 }

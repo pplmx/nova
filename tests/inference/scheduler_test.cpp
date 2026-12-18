@@ -20,11 +20,8 @@ namespace cuda::inference::test {
                                        .num_kv_heads = 2,
                                        .head_dim = 64,
                                        .block_size = 16,
-                                       // One layer, like the other unit-test geometry in this
-                                       // tree. The KV cache is max_batch_size*64 blocks of
-                                       // num_layers*num_kv_heads*head_dim floats for K and V, so
-                                       // the default 32 layers made this fixture take
-                                       // 1024*16*2*64*32*2*4B = 2 GiB per Scheduler.
+                                       // One layer keeps per-Scheduler KV cache small (default 32
+                                       // would take 2 GiB).
                                        .num_layers = 1};
         }
 
@@ -153,15 +150,8 @@ namespace cuda::inference::test {
         EXPECT_EQ(seq_after->num_tokens, tokens_before + 1);
     }
 
-    // on_token_generated() is the entry point a decode loop calls once per generated token, and
-    // nothing tested it -- the case named TokenGenerated beside this one only calls
-    // append_tokens() directly, so it never touches the scheduler method.
-    //
-    // The method reported a length to the SequenceManager computed as seq->num_tokens + 1, but it
-    // never advanced num_tokens itself: append_tokens() was not called, so every later call
-    // recomputed 0 + 1. It then compared the STALE num_tokens against max_tokens, so a sequence
-    // asked for 64 tokens and handed 64 generated ones stayed Running forever. Measured before the
-    // fix: after max_tokens calls the finished count was 0.
+    // on_token_generated() must advance num_tokens by one per call and finish the sequence at
+    // max_tokens.
     TEST_F(SchedulerTest, GeneratingMaxTokensCompletesTheSequence) {
         auto scheduler = std::make_unique<Scheduler>(config_);
 
@@ -177,8 +167,7 @@ namespace cuda::inference::test {
         EXPECT_EQ(scheduler->get_sequence_manager().get_num_active_sequences(), 0u);
     }
 
-    // The count has to advance one per call, or the completion test above could pass on a bound
-    // that happens to coincide. Read it back from the BlockManager, which is the owner.
+    // Count advances one per call; read it back from the BlockManager, which owns it.
     TEST_F(SchedulerTest, EachGeneratedTokenAdvancesTheTokenCount) {
         auto scheduler = std::make_unique<Scheduler>(config_);
 

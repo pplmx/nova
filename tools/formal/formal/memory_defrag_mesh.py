@@ -1,12 +1,8 @@
-"""Bounded model of the DeviceMesh init lifecycle (HEAD a9fd512).
+"""Bounded model of the DeviceMesh init lifecycle.
 
-MemoryPool defragmentation is modelled with real high_water/shrunk-size state in
-``formal/pool_lifecycle.py``; the former raw arithmetic defrag rows here were
-removed by the AUDIT_3 remediation. This module now covers only
-``device_mesh.cu:78-112`` initialize: CAS idempotence, device-count fallback and
-the one-time peer-matrix build. No stream/event creation API exists in
-device_mesh, so that is not modelled.
-Arithmetic/flags only.
+Covers CAS idempotence, device-count fallback and one-time peer-matrix build;
+MemoryPool defragmentation is modelled in pool_lifecycle.py. Stream/event
+creation is not modelled. Source: device_mesh.cu.
 """
 
 from __future__ import annotations
@@ -86,8 +82,6 @@ def display(s: State) -> dict[str, Any]:
 
 def defrag_checks() -> list[Check]:
     r: list[Check] = []
-    # Defragmentation is modelled as a real high_water/shrunk-size transition in
-    # pool_lifecycle.py; the former raw arithmetic rows here were removed.
     zero = concrete_path(build_mesh(), [("initialize", {})])
     r.append(
         run_check(

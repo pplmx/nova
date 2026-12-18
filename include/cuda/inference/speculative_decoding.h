@@ -16,20 +16,14 @@ namespace cuda::inference {
     struct SpeculativeDecodingConfig {
         int draft_depth = 4;
         float acceptance_threshold = 0.8f;
-        /** Tree-masked draft attention — NOT IMPLEMENTED: draft generation is
-         *  chain-only, so apply_tree_attention_mask is the identity. Keep false
-         *  (the default); requesting it fails fast in the runner (constructor /
-         *  configure) instead of silently decoding without the advertised tree
-         *  mask. */
+        /** Tree-masked draft attention — not implemented; must be false (throws in
+         *  constructor/configure). Drafting is chain-only. */
         bool enable_tree_attention = false;
-        /** Asynchronous draft generation — NOT IMPLEMENTED: drafts are generated
-         *  inline. Keep false (the default); requesting it fails fast. */
+        /** Asynchronous draft generation — not implemented; must be false. */
         bool enable_async_draft = false;
-        /** EAGLE-3 draft heads — NOT IMPLEMENTED. Keep false; requesting it fails
-         *  fast rather than silently running plain drafting. */
+        /** EAGLE-3 draft heads — not implemented; must be false. */
         bool enable_eagle3 = false;
-        /** xgrammar grammar constraints — NOT IMPLEMENTED. Keep false; requesting
-         *  it fails fast. */
+        /** xgrammar grammar constraints — not implemented; must be false. */
         bool enable_xgrammar = false;
         int max_draft_depth = 8;
         int vocab_size = 0;

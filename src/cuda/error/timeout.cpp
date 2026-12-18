@@ -55,13 +55,7 @@ namespace nova::error {
     }
 
     void timeout_manager::cancel_operation(operation_id id) {
-        // Invoke the callback OUTSIDE the lock. A callback describing a timeout
-        // naturally asks the manager about the operation it was given
-        // (is_cancelled, get_remaining, ...), and every one of those takes mutex_.
-        // Calling into user code while holding a lock that user code re-enters is a
-        // deadlock: measured on the old code, a callback that called is_cancelled()
-        // hung the process (exit 124 on a 12s timeout). Copy what is needed, release,
-        // then call.
+        // Invoke the callback outside mutex_: user code may re-enter the manager.
         timeout_callback callback;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -124,12 +118,7 @@ namespace nova::error {
     }
 
     void timeout_manager::set_config(const timeout_config& config) {
-        // Move the watchdog handles out under the state lock, then join them after
-        // releasing it. Clearing the vector in place joins each jthread while mutex_ is
-        // held; a watchdog that has already passed the loop condition can be blocked in
-        // check_timeouts() waiting for that same mutex, so the join waits on a thread
-        // that waits on the joiner. The deadlock is reachable by toggling
-        // watchdog_enabled repeatedly and was observed in the regression probe.
+        // Join watchdog threads after releasing mutex_; check_timeouts() needs that lock.
         std::vector<std::jthread> threads_to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -149,10 +138,6 @@ namespace nova::error {
     }
 
     timeout_config timeout_manager::get_config() const {
-        // By value, not a reference to a function-local static. The static made every call return
-        // the same object, so a caller holding the reference it took first saw the values a later
-        // call wrote into it -- and with a mutex guarding the write but not the object, two threads
-        // could interleave on it.
         std::lock_guard<std::mutex> lock(mutex_);
         timeout_config config;
         config.default_timeout = default_timeout_;
@@ -172,9 +157,7 @@ namespace nova::error {
             operations_.clear();
             callback_ = nullptr;
         }
-        // Joining the watchdog threads (cleared from the vector) ensures a
-        // previously-started thread observes watchdog_running_ == false and
-        // exits before reset() returns.
+        // Join watchdog threads so any running thread observes watchdog_running_ == false and exits.
         watchdog_threads_.clear();
     }
 
@@ -190,9 +173,7 @@ namespace nova::error {
     }
 
     void timeout_manager::check_timeouts() {
-        // Same rule as cancel_operation: collect what expired under the lock, then
-        // release it before calling back. The callback is user code and may look up
-        // the very operation it is being told about.
+        // Collect expired operations under the lock, then call back without it.
         std::vector<operation_id> expired;
         timeout_callback callback;
         {
@@ -204,7 +185,7 @@ namespace nova::error {
                     expired.push_back(id);
                 }
             }
-            // Mark before releasing: a second watchdog pass must not re-collect them.
+            // Mark before releasing so later passes do not re-report these operations.
             for (const auto& id : expired) {
                 operations_.at(id).notified = true;
             }

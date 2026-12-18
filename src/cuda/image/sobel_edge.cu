@@ -9,13 +9,7 @@ namespace cuda::image {
         size_t x = blockIdx.x * blockDim.x + threadIdx.x;
         size_t y = blockIdx.y * blockDim.y + threadIdx.y;
 
-        // The launch grid rounds width and height up to whole 16x16 blocks, so threads
-        // outside the image exist. The boundary branch below writes through an index
-        // computed from x and y; without this early return those threads wrote past the
-        // end of the output buffer. Measured on a 10x10 image with a 300-byte buffer:
-        // compute-sanitizer reports "Invalid __global__ write of size 1 bytes ... out of
-        // bounds", which cudaGetLastError does not surface because the overrun lands in
-        // the allocator's padding.
+        // The grid rounds up to whole 16x16 blocks; ignore out-of-image threads.
         if (x >= width || y >= height) {
             return;
         }
@@ -29,21 +23,7 @@ namespace cuda::image {
         }
 
         auto getGray = [&](int row, int col) -> float {
-            // The index has to stay in size_t. It used to be
-            //
-            //     size_t idx = (row * static_cast<int>(width) + col) * 3;
-            //
-            // so the product ran in int even though width and height arrive as size_t and the
-            // destination is a size_t. A big enough image therefore wrapped the index negative and the
-            // reads below it landed outside the buffer.
-            //
-            // Measured on 30000 x 30000 (2.7e9 bytes per buffer, 5.4 GB for input plus output, which
-            // an 80 GB card can hold): the first row whose index wraps is 23861, where the true index
-            // 2147490015 becomes -2147477281. The kernel's own bound check passes -- x and y are inside
-            // the image -- so nothing rejects it and compute-sanitizer is what reports the invalid read.
-            //
-            // 26844 x 26667 stays just under the limit, so the break needs an image past ~716 MP; that
-            // is why nothing had hit it.
+            // Compute in size_t; int arithmetic overflows on large images.
             const size_t idx = (static_cast<size_t>(row) * width + static_cast<size_t>(col)) * 3;
             float r = static_cast<float>(input[idx]);
             float g = static_cast<float>(input[idx + 1]);

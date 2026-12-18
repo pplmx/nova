@@ -30,17 +30,9 @@ namespace nova {
          * @class GraphAttention
          * @ingroup gnn_attention
          *
-         * @warning This class is a single-head, weight-free attention layer. The
-         * constructor's @p num_heads argument and set_attention_weights() are accepted and
-         * stored but read by nothing: measured, num_heads 1, 2 and 4 produce bit-identical
-         * output, and calling set_attention_weights({5, 5, 5}) changes nothing. Both are
-         * rejected now rather than silently ignored, so a caller cannot believe it configured
-         * multi-head attention when it did not.
-         *
-         * The scoring here is a dot product between neighbouring features, so there is no
-         * learned weight matrix to set. A real multi-head GAT needs per-head projection
-         * weights and a concatenated (or averaged) output; when that is implemented the
-         * restrictions below come off.
+         * @warning Single-head, weight-free attention layer. Scoring is a dot product
+         * between neighbouring features, so @p num_heads must be 1 and
+         * set_attention_weights() throws; multi-head projections are not implemented.
          */
         class GraphAttention {
         public:
@@ -68,12 +60,8 @@ namespace nova {
              * @brief Forward pass
              *
              * @pre `node_features` holds `graph.num_rows() * in_features` floats and
-             *      `output` holds `graph.num_rows() * out_features` floats. There is no
-             *      length parameter to check against, so this cannot be validated here: a
-             *      buffer shorter than the layer's `in_features` is read out of bounds
-             *      (measured under ASan with in_features=2 and a three-float buffer, at
-             *      compute_attention). The column check below covers the other half of the
-             *      same problem, where the graph itself names a node that does not exist.
+             *      `output` holds `graph.num_rows() * out_features` floats. Buffer lengths
+             *      cannot be validated here; undersized buffers are accessed out of bounds.
              *
              * @param graph Adjacency matrix; column indices must lie in [0, num_rows()).
              *              A negative index, or one at or past num_rows(), throws
@@ -88,10 +76,8 @@ namespace nova {
             /**
              * @brief Set attention weight parameters
              *
-             * @warning Not implemented. The layer's attention score is a normalised dot
-             * product between neighbouring feature vectors and consumes no weight vector, so
-             * the stored value was never read. Throws rather than pretending the
-             * configuration took effect.
+             * @warning Not implemented: dot-product attention consumes no weight vector,
+             * so this always throws std::logic_error.
              *
              * @param weights Attention weight vector
              */
@@ -124,16 +110,8 @@ namespace nova {
 
             const int num_nodes = graph.num_rows();
 
-            // Column indices address node_features and the score matrix, both of which are
-            // sized by num_rows() here. A graph whose column indices reach past num_rows --
-            // which a square adjacency matrix would never contain, but any other CSR matrix
-            // can -- indexed outside both.
-            //
-            // Measured under ASan with a 2x3 matrix whose two entries point at column 2: a
-            // heap-buffer-overflow WRITE into attention_scores_ (the score of the write below
-            // is num_nodes * num_nodes for a 2-node graph, and the index was 0*2+2). Checking
-            // up front means the caller gets a diagnosable exception instead of corruption,
-            // and the loops below are bounds-safe for the rest of the function.
+            // Column indices index node_features and attention_scores_, both sized by
+            // num_rows(), so validate them up front.
             for (int node = 0; node < num_nodes; ++node) {
                 const int begin = graph.row_offsets()[node];
                 const int end = graph.row_offsets()[node + 1];

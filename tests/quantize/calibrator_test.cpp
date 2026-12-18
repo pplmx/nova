@@ -85,12 +85,8 @@ namespace nova {
             }
 
             TEST_F(CalibratorTest, HistogramFullCoverage_2048Bins) {
-                // Regression: build_histogram_kernel used a fixed 256-entry
-                // shared buffer but binned into up to num_bins-1 == 2047 — an out-of-bounds
-                // shared-memory write, and bins >= 256 were never flushed to the global
-                // histogram, so calibration over the DEFAULT 2048 bins silently under-
-                // counted (~7/8 of the values were lost and the percentile threshold was
-                // wrong). The kernel now sizes its shared histogram to num_bins.
+                // build_histogram_kernel must size its shared histogram to num_bins; a fixed
+                // 256-entry buffer overwrote shared memory and lost bins >= 256.
                 const size_t n = 4096;
                 const float lo = -50.0f, hi = 50.0f;
                 std::vector<float> data = create_test_data(lo, hi, n);
@@ -155,21 +151,8 @@ namespace nova {
                 EXPECT_TRUE(result.symmetric);
             }
 
-            // MSECalibrator searches candidate scales in a loop bounded by the data RANGE:
-            //
-            //     for (float candidate_scale = 0.001f;
-            //          candidate_scale <= (max_val_ - min_val_);
-            //          candidate_scale *= 2.0f)
-            //
-            // When every sample is identical the range is exactly 0, the loop body never runs, and
-            // best_scale keeps its initialiser of 1.0f -- a step size 127 times the data's own
-            // magnitude. Quantizing 3.0 with it gives 3, dequantizing gives 3, so the round trip
-            // happens to be exact here; what is wrong is the scale: it claims the representable
-            // span is [-127, 127] for data that occupies a single point, and the next batch through
-            // the same calibrator would be quantized against that fiction.
-            //
-            // The existing ZeroRangeHandling case covers MinMaxCalibrator only, which has its own
-            // degenerate-range branch; MSE has none.
+            // A constant input has zero range. MSECalibrator must still produce a data-derived
+            // scale, not the 1.0f search start.
             TEST_F(CalibratorTest, MSECalibratorHandlesAZeroRange) {
                 const size_t n = 64;
                 std::vector<float> data(n, 3.0f);
@@ -234,18 +217,12 @@ namespace nova {
                 EXPECT_NEAR(calibrator.get_percentile(), 99.9f, 0.01f);
             }
 
-            // Regression: neither constructor argument was validated, so the failures landed far
-            // from their cause. Measured before the fix:
-            //   num_bins = -5     -> std::length_error out of vector::_M_fill_insert
-            //   num_bins = 0      -> constructed fine, threw later from inside calibrate()
-            //   percentile = -10  -> accepted; calibrate() returned a scale as if nothing happened
-            //   percentile = 150  -> accepted; same
-            //   percentile = NaN  -> accepted; same
+            // Constructor must validate num_bins and percentile (negative, zero,
+            // out-of-range, NaN).
             TEST_F(CalibratorTest, HistogramCalibratorRejectsNonPositiveBinCount) {
                 EXPECT_THROW(HistogramCalibrator(0), std::invalid_argument);
                 EXPECT_THROW(HistogramCalibrator(-5), std::invalid_argument);
-                // A negative count used to surface as std::length_error from inside std::vector,
-                // which named neither the parameter nor this class.
+                // Reject invalid counts as invalid_argument, not std::length_error.
                 try {
                     HistogramCalibrator rejected(-5);
                     FAIL() << "a negative bin count must be rejected";
@@ -267,13 +244,7 @@ namespace nova {
                 EXPECT_NO_THROW(HistogramCalibrator(256, 0.1f));
             }
 
-            // Regression: every calibrate() accepted an empty sample set and turned compute_minmax's
-            // (0, 0) sentinel into a real-looking scale. Measured: calibrating on 0 samples and then
-            // quantizing data spanning [-2, 3] produced scale 0.00787 and a round-trip error of 2.0
-            // -- half the range clipped -- against 0.0236 and no clipping when calibrated properly.
-            // The four calibrators also disagreed with each other on the empty case (MinMax,
-            // Histogram and PerChannel returned 1/127-scale, MSE returned 1.0), which is the shape
-            // of undefined behaviour rather than a contract.
+            // Empty calibration data must be rejected consistently across all four calibrators.
             TEST_F(CalibratorTest, AllCalibratorsRejectAnEmptySampleSet) {
                 std::vector<float> data(64, 1.5f);
 
@@ -288,8 +259,7 @@ namespace nova {
                 EXPECT_THROW(per_channel.calibrate(data.data(), 0), std::invalid_argument);
             }
 
-            // A null buffer with a non-zero count used to reach the kernel and fail with a CUDA
-            // error naming int8_kernels.cu, which tells the caller nothing about their argument.
+            // A null buffer with a non-zero count must be rejected, not fail inside CUDA.
             TEST_F(CalibratorTest, AllCalibratorsRejectNullData) {
                 MinMaxCalibrator minmax;
                 HistogramCalibrator histogram;
@@ -329,14 +299,7 @@ namespace nova {
                 EXPECT_EQ(results.size(), 4u);
             }
 
-            // Regression: calibrate_per_channel read shape[channel_dim_] with no bounds check.
-            // Measured before the fix:
-            //   empty shape, any channel_dim  -> segfault (every case)
-            //   shape {2, 4}, channel_dim 2/5 -> zero results, no error
-            //   shape {2, 4}, channel_dim -1  -> zero results, no error
-            //   shape {2, -4}                 -> inner_size = -4, wrapped to a huge size_t count
-            //                                    and "worked" only because the kernels treat a
-            //                                    negative n as an empty range
+            // calibrate_per_channel must validate shape, channel_dim bounds, and extents.
             TEST_F(CalibratorTest, PerChannelCalibratorRejectsRankOutOfRange) {
                 std::vector<float> data(64, 1.5f);
 
@@ -363,16 +326,7 @@ namespace nova {
                 EXPECT_NO_THROW(calibrator.calibrate_per_channel(data.data(), {2, 4}, nullptr)) << "a well-formed shape must still work";
             }
 
-            // inner_size is accumulated in an int:
-            //
-            //     int inner_size = 1;
-            //     for (...) { if (i != channel_dim_) inner_size *= shape[i]; }
-            //
-            // The extent checks above reject a zero or negative dimension, but nothing bounds the
-            // PRODUCT. {2, 100000, 100000} passes every one of them and overflows int, so
-            // inner_size becomes a wrong -- possibly negative -- number that is then used as
-            // both the per-channel offset stride and the sample count handed to calibrate().
-            // A negative value reaches calibrate() as n and silently calibrates nothing.
+            // The inner_size product must not overflow int.
             TEST_F(CalibratorTest, PerChannelCalibratorRejectsAnInnerSizeThatOverflows) {
                 std::vector<float> data(64, 1.5f);
 
@@ -386,24 +340,12 @@ namespace nova {
                 EXPECT_NO_THROW(calibrator.calibrate_per_channel(data.data(), {2, 4, 4}, nullptr));
             }
 
-            // Regression: the non-symmetric branch derived zero_point from the RAW scale and
-            // only then clamped the scale, so a degenerate range divided by zero. Measured on
-            // 64 samples:
-            //
-            //     asymmetric, all zeros  -> zero_point = nan
-            //     asymmetric, constant 3 -> zero_point = -inf
-            //
-            // and the scale floor alone did not help: with scale pinned at 1e-6 the ratio
-            // (val - zero_point) / scale saturates at the int8 bound, so a quantize/dequantize
-            // round trip of a constant 3.0f returned 0 (max error 2.99987). The symmetric path
-            // was fine throughout, which is why only one half of the same test data broke.
+            // Asymmetric zero_point must be derived from the clamped scale to avoid NaN/-inf on
+            // constant data.
             TEST_F(CalibratorTest, DegenerateDataCalibratesToAFiniteUsableRange) {
                 const std::vector<float> zeros(64, 0.0f);
                 const std::vector<float> constant(64, 3.0f);
-                // A range that actually exercises asymmetric quantization. The two degenerate
-                // vectors above have min == max, which takes the calibrator's special-case branch
-                // and never tests the general formula -- which is how an asymmetric path that did
-                // not round trip survived this case.
+                // Use a non-degenerate range so the asymmetric formula is actually exercised.
                 std::vector<float> non_negative(64);
                 for (size_t i = 0; i < non_negative.size(); ++i) {
                     non_negative[i] = static_cast<float>(i) / 63.0f;
@@ -431,10 +373,8 @@ namespace nova {
                         cuda::QuantizationParams params;
                         params.scale = result.scale;
                         params.zero_point = result.zero_point;
-                        // result.symmetric has to be carried through: leaving it at its default
-                        // (true) means the kernels ignore zero_point entirely, so this block was
-                        // only ever exercising the symmetric path no matter which calibrator was
-                        // being tested.
+                        // Carry result.symmetric through; the default true makes kernels ignore
+                        // zero_point.
                         params.symmetric = result.symmetric;
 
                         float* d_src = nullptr;
@@ -451,12 +391,7 @@ namespace nova {
                         std::vector<float> round_trip(data->size());
                         ASSERT_EQ(cudaMemcpy(round_trip.data(), d_back, data->size() * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
 
-                        // The allowance follows the quantisation step, not a constant. A fixed
-                        // 1e-3 is below half a step for data spanning [0, 1] (step = 1/254 =
-                        // 3.9e-3), so it demands sub-step accuracy that a uniform int8 grid cannot
-                        // provide. Half a step plus slack is the tightest honest bound, and it is
-                        // still tight enough to catch a scale or zero point that is wrong: the
-                        // asymmetric bug this case now covers produced errors of the full range.
+                        // Tolerance follows the quantization step (half a step plus slack).
                         const float tolerance = std::max(1e-3f, std::fabs(result.scale) * 1.5f);
                         for (size_t i = 0; i < round_trip.size(); ++i) {
                             EXPECT_TRUE(std::isfinite(round_trip[i])) << label << " symmetric=" << symmetric << ": element " << i << " is not finite";

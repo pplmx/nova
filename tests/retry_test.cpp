@@ -22,12 +22,8 @@ TEST_F(RetryTest, BackoffRespectsMaxDelay) {
     EXPECT_EQ(delay.count(), 1000);
 }
 
-// attempt is documented as 1-indexed, and the formula is base * multiplier^(attempt-1). Nothing
-// enforces that: attempt 0 computes base / multiplier and attempt -1 computes base / multiplier^2,
-// so a caller passing 0 gets a SHORTER wait than the base -- the opposite of what backoff is for.
-// A retry loop that counted from zero would hammer a failing service the hardest.
-//
-// Measured before any guard: attempt 0 -> 50ms, attempt -1 -> 25ms with base 100ms, multiplier 2.
+// attempt is 1-indexed (base * multiplier^(attempt-1)); non-positive attempts must be rejected
+// rather than producing a shorter wait than the base.
 TEST_F(RetryTest, BackoffRejectsAnAttemptBelowOne) {
     EXPECT_THROW((void)calculate_backoff(0, std::chrono::milliseconds {100}, 2.0, std::chrono::seconds {30}), std::invalid_argument)
         << "the formula divides by the multiplier at attempt 0, shortening the wait instead of growing it";
@@ -37,8 +33,7 @@ TEST_F(RetryTest, BackoffRejectsAnAttemptBelowOne) {
     EXPECT_EQ(calculate_backoff(1, std::chrono::milliseconds {100}, 2.0, std::chrono::seconds {30}).count(), 100);
 }
 
-// The result is narrowed to int with a static_cast. A cap that does not fit would make that
-// conversion undefined rather than merely wrong.
+// A cap that does not fit int would make the narrowed cast undefined.
 TEST_F(RetryTest, BackoffRejectsACapThatDoesNotFitTheResultType) {
     const auto huge = std::chrono::milliseconds {static_cast<int64_t>(std::numeric_limits<int>::max()) + 1};
     EXPECT_THROW((void)calculate_backoff(1, std::chrono::milliseconds {100}, 2.0, huge), std::invalid_argument);
@@ -93,8 +88,7 @@ TEST_F(RetryTest, CircuitBreakerClosesAfterSuccessesInHalfOpen) {
 
     cb.record_failure();
     std::this_thread::sleep_for(std::chrono::milliseconds {15});
-    // allow_request() returns the decision; discarding it left the half-open probe
-    // unchecked (-Wunused-result on the [[nodiscard]] method).
+    // allow_request() returns the decision and is [[nodiscard]]; check the half-open probe.
     EXPECT_TRUE(cb.allow_request()) << "a half-open breaker must allow a probe request";
 
     EXPECT_EQ(cb.state(), circuit_state::half_open);
@@ -104,15 +98,8 @@ TEST_F(RetryTest, CircuitBreakerClosesAfterSuccessesInHalfOpen) {
     EXPECT_EQ(cb.state(), circuit_state::closed);
 }
 
-// half_open -> open on ANY failure. The probe that the timeout let through is the question "is
-// the dependency back?", and one failure answers no: the breaker must re-open rather than keep
-// letting requests through. The documented state machine says so --
-//
-//     - half_open -> open: On any failure
-//
-// -- and no case covered it. Measured by mutation: deleting that arm from
-// circuit_breaker::record_failure() left every circuit-breaker case green, which means a
-// half-open breaker could keep admitting failing requests indefinitely.
+// A failed probe must reopen the breaker (half_open -> open on any failure) so it does not
+// keep admitting failing requests.
 TEST_F(RetryTest, HalfOpenBreakerReopensOnTheFirstFailedProbe) {
     circuit_breaker_config config;
     config.failure_threshold = 1;
@@ -171,20 +158,7 @@ TEST_F(RetryTest, RetryExecutorRetriesOnFailure) {
     EXPECT_TRUE(executor.was_successful());
 }
 
-// execute() declared `std::invoke_result_t<Func>` but its body was
-//
-//     auto result = func();
-//     ...
-//     return result;
-//
-// which is ill-formed for a callable returning void. A void lambda -- an operation being retried
-// for its side effect, which is the ordinary shape for this helper -- did not compile:
-//
-//     error: deduced type 'void' for 'result' is incomplete
-//     error: return-statement with a value, in function returning 'void'
-//
-// Every case in this file returned 42, so nothing exercised it. The body now branches on
-// std::is_void_v so both shapes run through the same retry loop.
+// execute() must accept void callables as well as value-returning ones.
 TEST_F(RetryTest, ExecutesAVoidCallableAndStillRetries) {
     retry_config config;
     config.max_attempts = 3;

@@ -7,10 +7,7 @@
 
 namespace cuda::device {
 
-    // Uses the canonical (guarded) CUBLAS_CHECK from cuda/device/error.h,
-    // which throws cuda::device::CublasException (an std::runtime_error
-    // subtype), instead of a local redefinition whose winner depended on
-    // include order.
+    // Uses CUBLAS_CHECK from cuda/device/error.h, which throws CublasException.
     class CublasContext {
     public:
         CublasContext() { CUBLAS_CHECK(cublasCreate(&handle_)); }

@@ -4,18 +4,7 @@
  * @defgroup calibrator Scale Calibration
  * @ingroup quantize
  *
- * Determines optimal quantization scales by analyzing tensor value distributions.
- * Supports symmetric and asymmetric calibration modes.
- *
- * Example usage:
- * @code
- * MinMaxCalibrator calibrator;
- * calibrator.collect_data(tensor_data, size);
- * auto result = calibrator.compute();
- * std::cout << "Scale: " << result.scale << "\n";
- * @endcode
- *
- * @see quantize_tensor.hpp For quantization metadata
+ * Scale calibration for symmetric and asymmetric quantization.
  */
 
 #ifndef NOVA_CUDA_QUANTIZE_CALIBRATOR_HPP

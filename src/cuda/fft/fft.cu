@@ -50,10 +50,7 @@ namespace cuda::fft {
     }
 
     void FFTPlan::create_plan_1d(size_t size, TransformType type) {
-        // A zero-length transform has no meaning, and a size above INT_MAX
-        // truncates to an implementation-defined int — the plan was then created for
-        // a completely different length (or rejected by cuFFT for a reason that
-        // named neither the parameter nor the cause). Validate before narrowing.
+        // Validate before narrowing size_t to cufft's int length.
         if (size == 0) {
             throw std::invalid_argument("FFTPlan: transform size must be positive, got 0");
         }
@@ -223,10 +220,7 @@ namespace cuda::fft {
     }
 
     void magnitude(const cuComplex* input, float* output, size_t n, cudaStream_t stream) {
-        // Zero bins is an ordinary request and would make a zero-sized grid; the FFTPlan
-        // entry points above already reject n == 0. Both of these also lacked the launch
-        // check every other entry point in this file performs, so a failure here would have
-        // surfaced at whatever CUDA call ran next.
+        // Zero bins is a no-op; a zero-sized grid would be rejected by CUDA.
         if (n == 0) {
             return;
         }
@@ -251,15 +245,7 @@ namespace cuda::fft {
 
     template <typename T>
     FFTPlan make_fft_plan(size_t size, Direction dir) {
-        // The template parameter IS the precision of the transform: T=float means the
-        // single-precision real transform, T=double the double-precision one. This returned
-        // TransformType::RealToComplex for every T, so make_fft_plan<double> handed back a
-        // single-precision plan while type() reported it as such. A caller following the header --
-        // make_fft_plan<double>, then forward(const double*, cuDoubleComplex*) -- reached the
-        // double overload on a C2R plan.
-        //
-        // Measured before: make_fft_plan<double>(64).type() was RealToComplex (0x2a) where
-        // DoubleRealToComplex (0x6a) is the plan that was asked for.
+        // T selects the transform precision: float -> RealToComplex, double -> DoubleRealToComplex.
         if constexpr (std::is_same_v<T, double>) {
             return FFTPlan(size, dir, TransformType::DoubleRealToComplex);
         } else {

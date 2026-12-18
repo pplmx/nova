@@ -107,14 +107,8 @@ namespace cuda::testing::test {
         EXPECT_EQ(FPDeterminismControl::instance().level(), DeterminismLevel::NotGuaranteed);
     }
 
-    // The bounds checks in layer_error_injection.cpp used a literal 6 in eleven places, decoupled
-    // from LayerBoundary and from the injector array's size. Adding a seventh layer would have left
-    // them silently ignoring it -- a new layer whose injector could never fire, with no error to
-    // show for it. They are derived from the enum now, with a static_assert that fails the build if
-    // the two disagree.
-    //
-    // This case covers the runtime half that survives the change: every valid layer is addressable
-    // and an out-of-range value is refused rather than reading past the array.
+    // Layer bounds derive from LayerBoundary and the injector array size; every valid layer is
+    // addressable and out-of-range values are refused.
     TEST(LayerBoundaryRangeTest, EveryValidLayerWorksAndOutOfRangeIsRefused) {
         constexpr size_t kCount = static_cast<size_t>(LayerBoundary::Production) + 1;
         EXPECT_EQ(kCount, 6u) << "LayerBoundary gained a value: this case and the .cpp both need updating";
@@ -131,20 +125,8 @@ namespace cuda::testing::test {
         EXPECT_STREQ(layer_boundary_name(past_the_end), "Unknown");
     }
 
-    // parse_layer_boundary() mapped every unrecognised name to LayerBoundary::Memory:
-    //
-    //     for (...) { if (name == LAYER_NAMES[i]) return ...; }
-    //     return LayerBoundary::Memory;
-    //
-    // Memory is a real layer, so a caller that mistyped a layer name got a valid, wrong answer
-    // instead of being told the name is not a layer. An error injector aimed at "Inferrence" would
-    // arm the Memory layer and silently do nothing where the test meant it to fire.
-    //
-    // The module could not even round trip its own output: layer_boundary_name() returns "Unknown"
-    // for a value past the enum, and parsing that string back gave LayerBoundary::Memory.
-    //
-    // The existing round-trip case only feeds it names the table produced, so it could not see any
-    // of this. It now compares optionals, which is the same check with the new return type.
+    // parse_layer_boundary() must reject unrecognized names (including "Unknown"), not default
+    // to Memory.
     TEST(LayerBoundaryRangeTest, AnUnknownNameIsReportedRatherThanMappedToALayer) {
         // "Unknown" is what the sibling accessor returns for a value past the enum, so this is not
         // a hypothetical input: the module produces it.

@@ -21,10 +21,8 @@ namespace {
         }
     };
 
-    // Thin SVD must reconstruct A = U * diag(S) * Vt for a TALL (m > n) matrix.
-    // The old SVD requested the full 'A'/'A' decomposition into thin buffers
-    // (m*min_dim), so cuSOLVER wrote past the end of U and ldvt violated the
-    // jobvt='A' contract.
+    // Thin SVD must reconstruct A = U * diag(S) * Vt for a tall (m > n) matrix using a
+    // jobvt contract consistent with min_dim buffers.
     TEST_F(LinalgTest, SvdThinReconstructsTallMatrix) {
         const int m = 4, n = 3;
         std::vector<float> A = {
@@ -57,8 +55,7 @@ namespace {
         r.S.copy_to(hS.data(), hS.size());
         r.Vt.copy_to(hVt.data(), hVt.size());
 
-        // The decomposition is stored row-major: U is m×min_dim, Vt min_dim×n.
-        // A = U diag(S) Vt must reconstruct the input exactly.
+        // Row-major U is m×min_dim, Vt is min_dim×n; A = U diag(S) Vt must reconstruct input.
         for (int i = 0; i < m; ++i) {
             for (int j = 0; j < n; ++j) {
                 float recon = 0.0f;
@@ -71,8 +68,7 @@ namespace {
     }
 
     TEST_F(LinalgTest, SvdThinReconstructsWideMatrix) {
-        // m < n exercises the jobvt='A'-violating case that previously passed
-        // ldvt = min_dim < n.
+        // Wide case (m < n): thin layout with U m×min_dim, Vt min_dim×n.
         const int m = 2, n = 4;
         std::vector<float> A = {
             1,
@@ -109,9 +105,7 @@ namespace {
     }
 
     TEST_F(LinalgTest, EvdConditionNumberIsNotInverted) {
-        // Syevd returns eigenvalues in ASCENDING order {2, 4, 8}. The old shared
-        // helper assumed the DESCENDING SVD order and reported min/max = 0.25
-        // (1/κ) instead of κ = 8/2 = 4.
+        // Syevd returns eigenvalues ascending {2, 4, 8}; condition number is 8/2 = 4.
         std::vector<float> A = {8, 0, 0, 0, 4, 0, 0, 0, 2};
         Buffer<float> dA(A.size());
         dA.copy_from(A.data(), A.size());
@@ -131,18 +125,8 @@ namespace {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// QR and Cholesky had no tests at all, and both were wrong. They handed a
-// row-major buffer to column-major cuSOLVER routines and copied the factors back
-// without transposing.
-//
-// Measured on a 4x3 matrix, before the fix:
-//     Q*R reconstruction error  1.364e+01
-//     Q^T Q - I                 8.659e-01   (Q was not orthogonal)
-//     R strict lower triangle   7.892e-01   (R was not triangular)
-// and on a 3x3 SPD matrix, before the fix:
-//     L*L^T reconstruction error 2.016e+03
-// ---------------------------------------------------------------------------
+// QR and Cholesky must transpose column-major cuSOLVER outputs into row-major buffers:
+// Q*R = A with Q orthonormal and R upper-triangular; L*L^T = A with L lower-triangular.
 
 namespace {
 
@@ -230,8 +214,7 @@ TEST_F(LinalgTest, QrDecomposesATallMatrix) {
     check_qr({1, 2, 3, 4, 5, 6, 7, 8, 10, 1, 0, 1}, 4, 3);
 }
 
-// The wide case is the one whose ldvt/workspace contract differs; the old code got it wrong
-// in the same way, so it is covered separately rather than left to the tall case.
+// Wide case exercises the different ldvt/workspace contract.
 TEST_F(LinalgTest, QrDecomposesAWideMatrix) {
     check_qr({1, 0, 0, 2, 0, 3, 1, 0}, 2, 4);
 }
@@ -260,9 +243,7 @@ TEST_F(LinalgTest, CholeskyFactorsASpdMatrix) {
     EXPECT_NEAR(L[8], 3.0f, 1e-4f);
 }
 
-// A diagonal matrix makes the column-major/row-major confusion invisible (it is symmetric and
-// triangular at once), so the factorisation is checked on a matrix whose off-diagonals are all
-// non-zero.
+// Off-diagonal entries expose row-major/column-major confusion that a diagonal matrix hides.
 TEST_F(LinalgTest, CholeskyFactorsAMatrixWithNoZeroOffDiagonals) {
     // A = [[5,2,1],[2,4,1],[1,1,3]], SPD.
     std::vector<float> A = {5, 2, 1, 2, 4, 1, 1, 1, 3};
@@ -270,8 +251,7 @@ TEST_F(LinalgTest, CholeskyFactorsAMatrixWithNoZeroOffDiagonals) {
 }
 
 TEST_F(LinalgTest, CholeskyReportsAnIndefiniteMatrixWithoutThrowing) {
-    // Eigenvalues 3 and -1: not positive definite. spotrf reports the failing pivot through
-    // info rather than failing the call, so this is a reported answer, not an exception.
+    // Eigenvalues 3 and -1: spotrf reports the failing pivot via info rather than throwing.
     std::vector<float> A = {1, 2, 2, 1};
     Buffer<float> dA(A.size());
     dA.copy_from(A.data(), A.size());

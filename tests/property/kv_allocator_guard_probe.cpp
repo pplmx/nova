@@ -1,18 +1,5 @@
 // Observation point for PROP-KV-COMPACT-NO-OUT-OF-BOUNDS.
-//
-// 8498d33c6f fixed two out-of-bounds reads in KVCacheAllocator. The compact() one was
-// ASan-only in a normal build: the remap loop answered "where did block N move to?" by
-// reading back allocated_blocks after the move loop had rewritten its entries, so a block
-// that had moved made std::find return end(), and end() - begin() == size() indexed one
-// past the last element. The read returns the adjacent heap word and execution continues,
-// so a property running in property_fixes cannot observe it.
-//
-// This executable is the property's observation point. It performs the public sequence
-// from the fix commit's report -- allocate(1, 32), allocate(2, 32), free(1), compact() --
-// and is compiled with the libstdc++ debug containers, whose operator[] checks the
-// subscript and aborts on the one-past-the-end index. Exit status 0 means nothing fired.
-// It is a separate target because _GLIBCXX_DEBUG changes the container ABI and must not
-// leak into property_fixes.
+// Runs the compact sequence under libstdc++ debug containers so the out-of-bounds index aborts.
 #include <cuda/memory/kv_cache_allocator.h>
 
 int main() {

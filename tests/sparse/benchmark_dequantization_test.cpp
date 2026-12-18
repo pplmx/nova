@@ -1,20 +1,6 @@
 /**
  * @file benchmark_dequantization_test.cpp
- * @brief QuantizationBenchmark::benchmark_dequantization must exist
- *
- * The header declared six BenchmarkResult measurements and the .cpp defined five:
- * benchmark_dequantization was missing. Taking its address and linking produced
- *
- *   undefined reference to
- *   `nova::quantize::benchmark::QuantizationBenchmark::benchmark_dequantization(
- *        std::vector<signed char> const&, nova::quantize::Precision)'
- *
- * so the class advertised a measurement that could not be called at all. It is now
- * implemented alongside its siblings, using dequantize_int8_to_f32 with the same warmup /
- * timed-run structure and the same bytes-per-microsecond unit convention.
- *
- * Calling it from this translation unit is the regression check: the test binary would not
- * link if the definition disappeared again.
+ * @brief QuantizationBenchmark::benchmark_dequantization must be defined and linkable
  */
 
 #include <cuda/quantize/benchmark.hpp>

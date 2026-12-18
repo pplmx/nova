@@ -6,10 +6,8 @@ using namespace nova::error;
 class DegradationTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        // The manager is a process-wide singleton. Reset it before each
-        // test so callbacks (which may capture stack locals by reference),
-        // thresholds, and precision state from a previous test never leak
-        // into - and crash - the current one.
+        // Process-wide singleton: reset between tests so callbacks, thresholds, and precision
+        // state do not leak.
         degradation_manager::instance().reset();
     }
 };
@@ -25,10 +23,7 @@ TEST_F(DegradationTest, PrecisionLevelName) {
     EXPECT_STREQ(precision_level_name(precision_level::medium), "FP32");
     EXPECT_STREQ(precision_level_name(precision_level::low), "FP16");
 
-    // precision_level::count is a sentinel, not a level. It used to name itself "unknown" like a
-    // value outside the enum entirely, so a log line saying "unknown" could not distinguish
-    // "iterated one past the levels" from "bit pattern that is not a precision at all". Measured
-    // before: index 3 and index 4 both reported "unknown".
+    // precision_level::count is a sentinel, not a level; it names itself instead of "unknown".
     EXPECT_STREQ(precision_level_name(precision_level::count), "count") << "the sentinel must name itself, not hide among invalid values";
     EXPECT_STREQ(precision_level_name(static_cast<precision_level>(4)), "unknown") << "a genuinely out-of-range value still reports unknown";
 }
@@ -90,19 +85,8 @@ TEST_F(DegradationTest, ShouldDegradeWhenBelowMinAcceptable) {
     EXPECT_FALSE(manager.should_degrade("test"));
 }
 
-// should_degrade() compared precision_level values with `>`, but the enum counts down
-// in precision: high = 0, medium = 1, low = 2. So a larger value means LESS precision,
-// and the comparison asked "is the current precision worse than the minimum acceptable"
-// -- then answered it with the name "should degrade".
-//
-// Concretely, with min_acceptable_precision = medium:
-//
-//     current high   (0) -> 0 > 1 = false    "no degradation needed"   -- right
-//     current medium (1) -> 1 > 1 = false    "no degradation needed"   -- right
-//     current low    (2) -> 2 > 1 = TRUE     "should degrade"          -- but it is
-//                                            already at the lowest level
-//
-// Both existing cases stop at medium, which is why this went unnoticed.
+// precision_level counts down in precision (high=0, medium=1, low=2): a larger value
+// means less precision, so degradation applies when current > min_acceptable_precision.
 TEST_F(DegradationTest, DoesNotAskToDegradeWhenAlreadyAtTheLowestLevel) {
     auto& manager = degradation_manager::instance();
 
@@ -116,13 +100,7 @@ TEST_F(DegradationTest, DoesNotAskToDegradeWhenAlreadyAtTheLowestLevel) {
     EXPECT_FALSE(manager.should_degrade("lowest")) << "precision is already at the lowest level, so there is nothing left to degrade";
 }
 
-// record_quality() had no observable effect: it discarded a passing score, and for a failing
-// one it only registered the operation at high precision without keeping the score. So
-// should_degrade() -- which the header's own example calls immediately after this -- gave the
-// same answer for a quality of 0.0 and one of 0.99. Measured before the fix: both false.
-//
-// The case used to be `EXPECT_TRUE(should_degrade(x) || !should_degrade(x))`, true either way
-// and therefore asserting nothing.
+// A failing recorded score drives should_degrade; the latest score supersedes it.
 TEST_F(DegradationTest, RecordQualityDrivesShouldDegrade) {
     auto& manager = degradation_manager::instance();
     manager.reset();
@@ -148,9 +126,6 @@ TEST_F(DegradationTest, RecordQualityDrivesShouldDegrade) {
     manager.reset();
 }
 
-// This case asserted nothing after the second score: it set up exactly the situation where
-// should_degrade() should flip, and then stopped. The missing assertion is what let the
-// record_quality() defect survive.
 TEST_F(DegradationTest, ShouldDegradeConsidersQualityScore) {
     auto& manager = degradation_manager::instance();
     manager.reset();
@@ -169,8 +144,7 @@ TEST_F(DegradationTest, ShouldDegradeConsidersQualityScore) {
     manager.reset();
 }
 
-// The precision part of the answer must survive the score part being added: an operation that
-// was degraded past the acceptable level reports a degradation even with a passing score.
+// Precision below minimum still reports degradation despite a passing score.
 TEST_F(DegradationTest, PrecisionBelowMinimumStillOverridesAPassingScore) {
     auto& manager = degradation_manager::instance();
     manager.reset();

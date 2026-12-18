@@ -3,19 +3,6 @@
  * @brief CUDA error handling with descriptive messages and recovery hints
  * @defgroup error Error Handling
  * @ingroup device
- *
- * This module provides structured CUDA error handling with:
- * - Descriptive error messages including operation name, file, line, and device context
- * - Recovery hints for common CUDA errors
- * - std::error_code integration for idiomatic C++ error handling
- *
- * Example usage:
- * @code
- * nova::error::cuda_error_guard guard("cudaMalloc", -1, nullptr, __FILE__, __LINE__);
- * guard.check(cudaMalloc(&ptr, size));
- * @endcode
- *
- * @note Include this header to enable enhanced CUDA error reporting
  */
 
 #pragma once
@@ -33,13 +20,6 @@ namespace nova::error {
      * @brief Information about a CUDA error including context
      * @struct cuda_error_info
      * @ingroup error
-     *
-     * Contains all relevant information about a CUDA error for debugging:
-     * - Error code (cudaError_t)
-     * - Operation that failed (e.g., "cudaMalloc")
-     * - Source file and line number
-     * - Device ID where error occurred
-     * - Stream (if applicable)
      */
     struct cuda_error_info {
         /** @brief The CUDA error code */
@@ -63,17 +43,10 @@ namespace nova::error {
         /**
          * @brief Get formatted error message
          * @return Human-readable error message including operation, error string, file, and line
-         *
-         * Example output: "cudaMalloc failed: out of memory at memory.cu:42 (device 0)"
          */
         [[nodiscard]] std::string message() const noexcept;
 
-        /**
-         * @brief Get recovery hint for this error
-         * @return Actionable suggestion for resolving the error
-         *
-         * Example: For out-of-memory errors, returns "Try reducing batch size, freeing memory"
-         */
+        /// @return Actionable suggestion for resolving the error
         [[nodiscard]] std::string_view recovery_hint() const noexcept;
     };
 
@@ -81,11 +54,6 @@ namespace nova::error {
      * @brief CUDA error category for std::error_code integration
      * @class cuda_error_category
      * @ingroup error
-     *
-     * Implements std::error_category to provide CUDA-specific error messages
-     * and integrates with standard C++ error handling mechanisms.
-     *
-     * @note Use cuda_category() to get the singleton instance
      */
     class cuda_error_category : public std::error_category {
     public:
@@ -114,27 +82,14 @@ namespace nova::error {
      * @brief Get the CUDA error category instance
      * @return Reference to the singleton cuda_error_category
      * @ingroup error
-     *
-     * Use this to create std::error_code from cudaError_t:
-     * @code
-     * std::error_code ec = std::error_code(err, cuda_category());
-     * @endcode
      */
     const std::error_category& cuda_category() noexcept;
 
     /**
-     * @brief Create an error_code from a CUDA error with context
+     * @brief Create an error_code from a CUDA error
      * @param err CUDA error code
-     * @param operation Name of the operation (optional)
-     * @param file Source file name (optional)
-     * @param line Line number (optional)
-     * @param device Device ID (optional)
-     * @param stream Stream pointer (optional)
      * @return std::error_code for the CUDA error
      * @ingroup error
-     *
-     * @note This is a convenience function; the context parameters are
-     * primarily used by cuda_error_guard for detailed error reporting
      */
     inline std::error_code make_error_code(
         cudaError_t err, const char* operation = nullptr, const char* file = nullptr, int line = 0, int device = -1, void* stream = nullptr) noexcept {
@@ -145,23 +100,6 @@ namespace nova::error {
      * @brief Exception thrown when CUDA operations fail
      * @class cuda_exception
      * @ingroup error
-     *
-     * Extends std::system_error with CUDA-specific context including:
-     * - Operation name
-     * - Source location
-     * - Device ID
-     * - Stream
-     *
-     * Example catch block:
-     * @code
-     * try {
-     *     nova::error::cuda_error_guard guard("cudaMalloc", -1, nullptr, __FILE__, __LINE__);
-     *     guard.check(cudaMalloc(&ptr, size));
-     * } catch (const cuda_exception& e) {
-     *     std::cerr << e.info().message() << "\n";
-     *     std::cerr << "Hint: " << e.info().recovery_hint() << "\n";
-     * }
-     * @endcode
      */
     class cuda_exception : public std::system_error {
     public:
@@ -191,20 +129,7 @@ namespace nova::error {
      * @class cuda_error_guard
      * @ingroup error
      *
-     * Automatically captures operation context and throws cuda_exception on error.
-     * Use this in functions that call CUDA APIs to get detailed error reporting.
-     *
-     * Example:
-     * @code
-     * void myFunction() {
-     *     cuda_error_guard guard("myFunction", current_device);
-     *     guard.check(cudaMalloc(&ptr, size));
-     *     guard.check(cudaMemcpy(dst, src, size, cudaMemcpyDeviceToDevice));
-     *     // If we get here, no CUDA errors occurred
-     * }
-     * @endcode
-     *
-     * @note The guard automatically captures the current device ID if not provided
+     * Throws cuda_exception on error; captures the current device ID if not provided.
      */
     class cuda_error_guard {
     public:

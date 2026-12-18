@@ -18,24 +18,13 @@ namespace cuda::inference {
      * @struct BeamSearchConfig
      * @brief Beam search decoding parameters
      *
-     * @par The sampling contract
-     * `top_k == 1` is greedy: the highest-logit token, with no draw. Otherwise top-k keeps
-     * the k most likely tokens, `top_p` keeps the shortest prefix of those whose cumulative
-     * probability reaches p, and the emitted token is drawn from what remains. Both knobs are
-     * honoured together; neither replaces the other.
+     * `top_k == 1` is greedy with no draw. Otherwise top-k truncates to the k most likely
+     * tokens, `top_p` keeps the shortest prefix reaching cumulative probability p, and the
+     * emitted token is drawn from what remains.
      *
-     * @par These values are validated where they are set
-     * The constructor and configure() reject a config that cannot work, rather than letting
-     * it survive until the first decode step: max_beams and top_k must be at least 1, top_p
-     * must be in (0, 1], temperature must be positive, and length_penalty must be finite and
-     * non-negative. Every one of those previously produced a wrong answer instead of an
-     * error -- a non-positive max_beams returned an empty result or surfaced as
-     * "vector::reserve", and a NaN length_penalty made every score NaN.
-     *
-     * @par enable_reuse needs a BlockManager
-     * It defaults to true, and a BeamSearchManager may be constructed with a null
-     * BlockManager for callers that only want beam bookkeeping. Reuse is then skipped
-     * rather than dereferenced.
+     * Validated by the constructor and configure(): max_beams/top_k >= 1, top_p in (0, 1],
+     * temperature > 0, length_penalty finite and non-negative. enable_reuse is skipped when
+     * BlockManager is null.
      */
     struct BeamSearchConfig {
         int max_beams = 4;
@@ -198,11 +187,8 @@ namespace cuda::inference {
         std::vector<BeamSearchTraceEntry> trace_;
         int next_sequence_id_ = 1;
 
-        /// Seeded with a constant and never read. The draws are made from a local generator
-        /// seeded by sample_token()'s own argument, so this member carries no state into
-        /// them; it is kept rather than removed because it is part of the class layout and
-        /// nothing about the sampling contract depends on its absence. Do not read it as the
-        /// stream the search draws from -- it is not.
+        /// Seeded with a constant and unused: sampling draws from a local generator seeded
+        /// per call, not from this member.
         std::mt19937 rng_;
     };
 

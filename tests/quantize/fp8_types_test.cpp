@@ -86,9 +86,7 @@ namespace nova {
                 EXPECT_EQ(static_cast<float>(val), -0.0f);
             }
 
-            // This case used to assert only `EXPECT_GE(recovered, MIN_NORMAL)`, which an infinity
-            // satisfies -- so it passed for a value saturated to inf and could not have noticed a
-            // wrong answer. It now pins what saturating past the top of the range actually does.
+            // Values past the top of the range saturate to infinity; pin that boundary.
             TEST_F(FP8TypesTest, E4M3OverflowClamping) {
                 FP8E4M3 val(FP8E4M3::MAX_NORMAL * 2.0f);
                 float recovered = static_cast<float>(val);
@@ -96,15 +94,8 @@ namespace nova {
                 EXPECT_FALSE(std::signbit(recovered)) << "a positive overflow stays positive";
             }
 
-            // The exact boundary of this file's encoding, which is not OCP E4M3's.
-            //
-            // OCP E4M3 keeps exponent 15 for finite values and spends only the all-ones mantissa on
-            // NaN, so it reaches 448. This encoding spends 0x7C on infinity and 0x7D on NaN, which
-            // makes 240 the largest finite value; everything from 256 to 448 saturates to inf.
-            //
-            // Pinning both sides means the divergence is a checked fact rather than something a
-            // reader has to derive from the constants. Measured: 240 encodes as 0x77 and decodes
-            // back exactly, while 256, 288, 320, 352, 384, 416 and 448 all encode as POS_INF.
+            // This encoding's largest finite value is 240 (0x7C is inf, 0x7D is NaN); values
+            // from 256 to 448 saturate to inf, unlike OCP E4M3.
             TEST_F(FP8TypesTest, E4M3TopOfRangeIsTwoFortyNotTheOcpFourFortyEight) {
                 EXPECT_FLOAT_EQ(FP8E4M3::MAX_NORMAL, 240.0f);
 

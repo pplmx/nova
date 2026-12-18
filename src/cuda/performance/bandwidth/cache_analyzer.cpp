@@ -28,10 +28,7 @@ namespace cuda::performance::bandwidth {
             return metrics;
         }
 
-        // The hit rates that used to be set here (0.85, 0.95, 0.99) were literals, not
-        // measurements: no counter was read, and analyze_kernel() picked its numbers by
-        // substring-matching the kernel name. They were plausible enough to be mistaken for
-        // real results by anything that logged them, which is worse than reporting nothing.
+        // Cache hit rates require CUPTI; do not report fabricated literals as measurements.
         metrics.available = false;
         metrics.error_message = "cache hit rates require CUPTI, which this build does not use";
 
@@ -52,11 +49,7 @@ namespace cuda::performance::bandwidth {
             return metrics;
         }
 
-        // These numbers were chosen by substring-matching the kernel name against "shared"
-        // and "global" — a kernel called "shared_matmul" got 95% L1 and one called "matmul"
-        // got 85%, with nothing measured either way. Reporting a fabricated figure under a
-        // field named l1_hit_rate is the most damaging shape a stub can take, because the
-        // value looks like data.
+        // Per-kernel hit rates require CUPTI; do not derive fabricated values from the name.
         (void)kernel_name;
         (void)device_id;
         metrics.available = false;
@@ -76,10 +69,7 @@ namespace cuda::performance::bandwidth {
     }
 
     bool CacheAnalyzer::check_cupti_availability() {
-        // Nothing in this file links against CUPTI or calls into it, so the honest answer is
-        // that cache counters are not available. This used to return true unconditionally,
-        // which let analyze() and analyze_kernel() run to completion and hand back invented
-        // hit rates (see below).
+        // This build does not link against or call CUPTI.
         return false;
     }
 
@@ -90,14 +80,7 @@ namespace cuda::performance::bandwidth {
     BandwidthAnalysis::~BandwidthAnalysis() = default;
 
     void BandwidthAnalysis::set_roofline_peak_flops(double fp64, double fp32, double fp16) {
-        // Push the values into the model that actually produces the numbers. These two
-        // setters used to write peak_fp64_/peak_fp32_/peak_fp16_/peak_bandwidth_ members
-        // that nothing ever read: get_report() and generate_roofline_json() both go
-        // through roofline_->peaks(), which kept whatever DevicePeaks::query() returned
-        // at construction. Configuring a device peak therefore had no effect on any
-        // output, and nothing said so. The shadow members are gone rather than kept in
-        // sync: a field that looks like state but feeds nothing is how the bug was
-        // possible.
+        // Update the model that produces the reported peaks.
         if (roofline_) {
             DevicePeaks peaks = roofline_->peaks();
             peaks.fp64_gflops = fp64;
@@ -114,9 +97,7 @@ namespace cuda::performance::bandwidth {
             roofline_->set_peaks(peaks);
         }
         if (tracker_) {
-            // The tracker derives utilization from the peaks; leaving it at the 900 GB/s
-            // default while the model reported something else made the two halves of a
-            // single report describe different devices.
+            // Keep the tracker's peaks consistent with the model's.
             tracker_->set_peak_bandwidth(hbm_gbs, hbm_gbs, hbm_gbs);
         }
     }

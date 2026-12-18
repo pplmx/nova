@@ -1,28 +1,6 @@
 /**
  * @file fp8_gemm_test.cpp
- * @brief Contracts for the FP8 GEMM entry points
- *
- * src/cuda/quantize/fp8_gemm.cu implements the quantized matrix multiplications.
- * Three of its eight functions were referenced from any test, and the E5M2 path was
- * wrong.
- *
- * FP8E5M2GEMM::forward reinterpret_cast its FP8E5M2 inputs to FP8E4M3 before
- * launching the kernel:
- *
- *     detail::fp8_gemm_naive_kernel<BLOCK_SIZE><<<...>>>(
- *         reinterpret_cast<const FP8E4M3*>(a),
- *         reinterpret_cast<const FP8E4M3*>(b), ...);
- *
- * The two formats split their byte differently — E5M2 has a 5-bit exponent and a
- * 2-bit mantissa, E4M3 has 4 and 3 — so reinterpreting the bits decodes a different
- * number. Measured: 0.5 is 0x38 in E5M2 but 0x30 in E4M3, and a 1x1 product of 2 and
- * 3 returned 5.0 instead of 6.0. Some values happen to coincide (2.0 is 0x40 in
- * both), which is why this could go unnoticed.
- *
- * The naive kernel is now templated on the element type so each format is decoded by
- * its own conversion operator.
- *
- * The E4M3 path, the three scale factors, and the workspace query are covered here.
+ * @brief Contracts for the FP8 GEMM entry points (E4M3 and E5M2)
  */
 
 #include <cuda/quantize/fp8_gemm.hpp>
@@ -125,7 +103,7 @@ namespace nova::quantize::test {
 
     }  // namespace
 
-    // Regression: this decoded E5M2 bits as E4M3 and returned 5.0 for 2*3.
+    // E5M2 inputs must decode as E5M2; 2 * 3 must be 6, not 5.
     TEST(Fp8GemmTest, E5M2ProductsDecodeTheirOwnFormat) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -279,30 +257,15 @@ namespace nova::quantize::test {
         EXPECT_NEAR(ga[0], 1.0f, 0.3f);
         EXPECT_NEAR(ga[1], 1.0f, 0.3f);
 
-        // This case could not fail for the reason it names. B here is the IDENTITY, which is
-        // symmetric, so grad_a = G*B^T and G*B are the same matrix -- an implementation that
-        // forgot the transpose passes. grad_b was only checked for finiteness, never for value,
-        // so it could be (and was) transposed without a word. The full check lives in
-        // FP8GEMMTest.BackwardProducesBothGradientsForAnAsymmetricB (quantize/fp8_gemm_test.cpp),
-        // which uses non-square shapes and an asymmetric B; that case reports 8 failures against
-        // the implementation this one was passing.
-        //
-        // What is still worth asserting here is the value of grad_b for this concrete input, so
-        // the case is not merely a finite-value check: with B = I and G = ones, A^T * G sums each
-        // column of A. grad_b[i][j] = sum_p A[p][i] * 1.
+        // With B = I and G = ones, grad_b[i][j] = sum_p A[p][i]; pin those values.
         EXPECT_NEAR(gb[0], 4.0f, 0.3f) << "grad_b[0][0] = A[0][0] + A[1][0]";
         EXPECT_NEAR(gb[1], 4.0f, 0.3f) << "grad_b[0][1] = A[0][0] + A[1][0]";
         EXPECT_NEAR(gb[2], 6.0f, 0.3f) << "grad_b[1][0] = A[0][1] + A[1][1]";
         EXPECT_NEAR(gb[3], 6.0f, 0.3f) << "grad_b[1][1] = A[0][1] + A[1][1]";
     }
 
-    // `EXPECT_GE(bytes, 0u)` was always true: get_workspace_size() returns size_t, so the case
-    // named "IsPositiveForAUsableShape" never checked that the answer was positive, and could not
-    // have caught a query that returned 0 for a shape the forward pass accepts.
-    //
-    // The figure is computable from the shape, so pin it. A 16x16x16 problem holds a (16*16)
-    // FP8 operand, a (16*16) FP8 operand and a (16*16) FP32 result, each rounded up to a 256-byte
-    // alignment boundary: 256 + 256 + 1024 = 1536.
+    // get_workspace_size() must be positive and matches the aligned buffers:
+    // 16x16x16 needs 256 (A) + 256 (B) + 1024 (C fp32) = 1536 bytes.
     TEST(Fp8GemmTest, WorkspaceSizeCoversTheThreeBuffersForAUsableShape) {
         // The workspace query takes the same shape the forward pass accepts. The
         // workspace query must still answer

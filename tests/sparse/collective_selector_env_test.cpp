@@ -1,24 +1,6 @@
 /**
  * @file collective_selector_env_test.cpp
  * @brief Contracts for NCCL algorithm selection and its environment bridge
- *
- * src/cuda/topology/topology_map.cpp picks a collective algorithm and can publish
- * it to the process environment. Two defects were found.
- *
- * - set_nccl_env wrote the selection into the wrong variable:
- *
- *       env << "NCCL_ALGO=" << algorithm_to_string(...);
- *       setenv("NCCL_TUNING", env.str().c_str(), 1);
- *
- *   NCCL reads the algorithm from NCCL_ALGO, so the choice never reached it.
- *   Measured: NCCL_ALGO was (unset) while NCCL_TUNING held
- *   "NCCL_ALGO=CollNet" — a function whose whole purpose is to configure NCCL had
- *   no effect on NCCL.
- *
- * - select_for_allgather returned Ring unconditionally, discarding both of its
- *   arguments, while select_for_allreduce and select_for_broadcast applied the
- *   same 32 MiB threshold and 8-rank rule. Measured with a 128 MiB message and 64
- *   workers: allgather said Ring while broadcast said Tree.
  */
 
 #include <cuda/topology/topology_map.h>
@@ -68,7 +50,7 @@ namespace cuda::topology::test {
 
     }  // namespace
 
-    // Regression: this wrote NCCL_TUNING and left NCCL_ALGO unset.
+    // set_nccl_env() must write NCCL_ALGO, not NCCL_TUNING.
     TEST(CollectiveSelectorEnvTest, SetNcclEnvPublishesTheAlgorithmToNcclAlgo) {
         ScopedEnv algo("NCCL_ALGO");
         ScopedEnv tuning("NCCL_TUNING");
@@ -117,7 +99,7 @@ namespace cuda::topology::test {
         EXPECT_NE(published.find("LL128"), std::string::npos) << "the tuning fragment must survive: " << published;
     }
 
-    // Regression: this ignored both arguments.
+    // select_for_allgather() must apply the same heuristic as the other selectors.
     TEST(CollectiveSelectorEnvTest, AllgatherUsesTheSameThresholdAsBroadcast) {
         // A large message across many workers: both entry points should agree that a
         // tree beats a ring, because they share the same heuristic inputs.
@@ -183,11 +165,7 @@ namespace cuda::topology::test {
         EXPECT_EQ(restored.algorithm, original.algorithm) << "what set_nccl_env publishes must be what from_env reads back";
     }
 
-    // The round-trip above passes only because it leaves nccl_tuning_env empty. With a tuning
-    // fragment set, set_nccl_env publishes "Tree,LL128" -- the comma-separated form NCCL accepts
-    // -- and from_env compares the whole string against "Tree", so it matched nothing and fell
-    // through to the default. Measured before the fix: published=[Tree,LL128] read back Ring,
-    // i.e. an algorithm that had just been published was read back as a different one.
+    // from_env() must parse comma-separated published values such as "Tree,LL128".
     TEST(CollectiveSelectorEnvTest, RoundTripSurvivesATuningFragment) {
         ScopedEnv algo("NCCL_ALGO");
 
@@ -204,9 +182,7 @@ namespace cuda::topology::test {
         EXPECT_EQ(restored.nccl_tuning_env, "LL128") << "the rest of the list is the tuning fragment and must survive the round trip";
     }
 
-    // NCCL_ALGO is a comma-separated list, and the algorithm is not always first: a value the
-    // user set by hand, "Ring,Tree", names two. Answering "Ring" is right; the point is that the
-    // parser finds a name in the list rather than requiring the whole string to equal it.
+    // NCCL_ALGO may be a comma-separated list; the parser finds a named algorithm in it.
     TEST(CollectiveSelectorEnvTest, FromEnvFindsTheAlgorithmInAList) {
         ScopedEnv algo("NCCL_ALGO");
 

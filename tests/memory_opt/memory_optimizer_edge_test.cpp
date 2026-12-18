@@ -7,9 +7,8 @@ namespace cuda::memory_opt::test {
     class MemoryOptimizerEdgeCaseTest : public ::testing::Test {
     protected:
         void SetUp() override {
-            // The manager and tuner are process-wide singletons. Reset their
-            // counters between tests so cumulative stats from a previous test
-            // never leak into (and break) the exact expectations of the next.
+            // Process-wide singletons: reset counters between tests so cumulative stats do not
+            // leak.
             MemoryOptimizationManager::instance().reset_stats();
             AdaptiveMemoryPoolTuner::instance().reset_stats();
         }

@@ -1,23 +1,6 @@
 /**
  * @file timeline_export_test.cpp
- * @brief Contracts for the Chrome-trace exporter
- *
- * src/cuda/observability/timeline.cpp writes a Chrome trace JSON file. Two of its
- * seven functions had any test reference, and two defects made the output wrong:
- *
- * - The metadata key was written as " exporter" with a leading space. JSON
- *   accepts that as a key, so the file stayed parseable and the mistake went
- *   unnoticed, but a consumer looking up "exporter" finds nothing. Measured on the
- *   pre-fix output: metadata keys were [' exporter', 'version'].
- *
- * - pid_ defaulted to 0 and nothing in production ever called set_process_id, so
- *   every exported event advertised pid 0. Chrome's trace viewer groups events by
- *   pid, so traces from concurrent processes could not be told apart. Measured:
- *   pids were {0}. The singleton now seeds pid_ from getpid().
- *
- * The escaping and the event stack were checked and are correct: quotes,
- * backslashes, control characters and the duration bookkeeping all survive a
- * round trip through a JSON parser.
+ * @brief Contracts for the Chrome-trace exporter and its JSON output
  */
 
 #include <cuda/observability/timeline.h>
@@ -59,7 +42,7 @@ namespace cuda::observability::test {
 
     }  // namespace
 
-    // Regression: the key was written with a leading space.
+    // Metadata key must be exactly "exporter", with no leading space.
     TEST(TimelineExporterTest, MetadataKeyHasNoLeadingSpace) {
         auto& exporter = TimelineExporter::instance();
         exporter.clear();
@@ -75,7 +58,7 @@ namespace cuda::observability::test {
         EXPECT_FALSE(contains(json, "\" exporter\":")) << "the key starts with a space:\n" << json;
     }
 
-    // Regression: every event carried pid 0.
+    // Exported events must carry a nonzero pid.
     TEST(TimelineExporterTest, EventsCarryTheRealProcessId) {
         auto& exporter = TimelineExporter::instance();
         exporter.clear();
@@ -152,8 +135,6 @@ namespace cuda::observability::test {
         ASSERT_FALSE(json.empty());
         EXPECT_TRUE(contains(json, "quote\\\"inside")) << "the embedded quote is not escaped:\n" << json;
         EXPECT_TRUE(contains(json, "cat\\\\backslash")) << "the backslash is not escaped:\n" << json;
-        // A raw unescaped quote would end the string early and leave the object
-        // unbalanced; the exporter writes one closing quote per value.
         EXPECT_FALSE(contains(json, "\"name\": \"quote\"inside\"")) << json;
     }
 
@@ -171,11 +152,7 @@ namespace cuda::observability::test {
 
         ASSERT_FALSE(json.empty());
         EXPECT_TRUE(contains(json, "\"name\": \"span\"")) << json;
-        // What this case is named for: the pair yields a MEASURED duration. It used to assert
-        // phase 'E' instead, which is the implementation detail the old body produced -- one record
-        // whose 'B' had been overwritten by 'E', leaving a trace that Chrome could not pair. The
-        // phase is now 'X' (a complete event carrying its own duration), so assert the duration
-        // rather than the letter, which is what "ProducesMeasuredDuration" claims.
+        // A begin/end pair produces a complete "X" event carrying its measured duration.
         EXPECT_TRUE(contains(json, "\"ph\": \"X\"")) << json;
         EXPECT_TRUE(contains(json, "\"dur\": ")) << json;
     }

@@ -1,16 +1,6 @@
 /**
  * @file csr_adjacency_validation_test.cpp
  * @brief create_csr_from_adjacency must reject a neighbour index outside the vertex range
- *
- * The builder validated the weights shape and the row lengths, then copied neighbours straight
- * into graph->columns with no bound:
- *
- *     graph->columns[offset + i] = adjacency[v][i];
- *
- * A neighbour outside [0, num_vertices) therefore produced a graph whose column indices are
- * invalid. validate_csr reports that after the fact, but the constructor had already handed
- * back a malformed result. create_csr_from_edges validates the same thing for its edge list;
- * this matches it now.
  */
 
 #include <cuda/graph/csr_graph.h>
@@ -60,8 +50,7 @@ namespace csr_adjacency_validation_test {
     }
 
     TEST(CsrAdjacencyValidationTest, TheMismatchedWeightsCheckStillFires) {
-        // The check that was already there, kept next to the new one so a change to either is
-        // visible alongside the other.
+        // Existing shape validation, next to the neighbour-index check.
         std::vector<std::vector<int>> adjacency(2);
         adjacency[0] = {1};
         adjacency[1] = {0};

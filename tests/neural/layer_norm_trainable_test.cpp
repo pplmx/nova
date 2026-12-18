@@ -1,19 +1,9 @@
 /**
  * @file layer_norm_trainable_test.cpp
- * @brief Single-GPU tests for the v2.28 trainable LayerNorm class
+ * @brief Single-GPU tests for the trainable LayerNorm class
  *
- * Milestone v2.28: the legacy layer_norm module was
- * forward-only (no backward, so untrainable) and its kernels were never
- * validated against a reference. This file pins the NEW trainable LayerNorm
- * (class cuda::neural::LayerNorm) contracts: device forward must equal a
- * host-fp64 per-row reference and device backward (d_input, d_gamma, d_beta)
- * must equal the analytic host-fp64 reference. The analytic backward reference
- * itself is self-checked against central finite differences on a tiny case, so
- * "parity" cannot silently bless a wrong formula.
- *
- * P1-RED: LayerNorm::forward/backward are provisional throw-stubs in this
- * milestone's P1, so these tests fail here and turn GREEN with the P2 device
- * kernels.
+ * Device forward/backward must match host fp64 references; the analytic
+ * backward reference is self-checked against finite differences.
  */
 
 #include <gtest/gtest.h>
@@ -261,20 +251,8 @@ TEST_F(LayerNormTrainableTest, BackwardMatchesHostReference) {
     EXPECT_TRUE(arrays_near(ref_db.data(), db.data(), db.size(), 2e-4f)) << "device d_beta differs from host fp64 reference";
 }
 
-// LayerNorm::backward hands `batch` straight to a grid dimension:
-//
-//     void LayerNorm::backward(..., int batch, cudaStream_t stream) {
-//         ensure_stats(batch);
-//         ln_backward_stats_kernel<<<batch, kLnBlock, 0, stream>>>(...);
-//
-// Nothing rejects a non-positive value. ensure_stats() makes it worse rather than better: its
-// `d_stats_ && stats_batch_ >= batch` early return is true for any negative batch (0 >= -1), so it
-// skips the allocation and the launch below is asked for a negative grid.
-//
-// The two free functions in the same file -- layer_norm_forward_trainable and
-// layer_norm_backward_trainable -- both throw invalid_argument for m <= 0. The class method was the
-// one entry point that did not, which is the shape this file has produced before: a guard added to
-// the functions and not to the method that wraps them.
+// LayerNorm::backward must reject a non-positive batch before computing a grid or
+// relying on ensure_stats().
 TEST_F(LayerNormTrainableTest, BackwardRejectsANonPositiveBatch) {
     const int h = 8;
     const float eps = 1e-5f;
@@ -306,10 +284,8 @@ TEST_F(LayerNormTrainableTest, CopyWeightsRoundTrips) {
     EXPECT_EQ(ln.hidden(), h);
 }
 
-// The legacy layer_norm_inference used to launch a kernel that dereferenced
-// null mean/variance (a guaranteed device fault on any call). It now routes
-// through layer_norm() with internal stats — must match the host fp64 forward
-// without crashing.
+// layer_norm_inference routes through layer_norm() with internal stats and must
+// match the host fp64 forward without crashing.
 TEST_F(LayerNormTrainableTest, LegacyInferenceMatchesHostReference) {
     const int m = 8, h = 8;
     const float eps = 1e-5f;
@@ -322,8 +298,7 @@ TEST_F(LayerNormTrainableTest, LegacyInferenceMatchesHostReference) {
     std::vector<float> ref(static_cast<size_t>(m) * h);
     host_ln_forward(x.data(), g.data(), b.data(), ref.data(), m, h, eps);
 
-    // LayerNorm kernels take device gamma/beta (the legacy free functions do
-    // not upload host weights — the caller must).
+    // LayerNorm kernels take device gamma/beta; callers must upload host weights.
     cuda::memory::Buffer<float> d_x(m * h), d_y(m * h), d_g(h), d_b(h);
     d_x.copy_from(x.data(), x.size());
     d_g.copy_from(g.data(), g.size());
@@ -335,16 +310,8 @@ TEST_F(LayerNormTrainableTest, LegacyInferenceMatchesHostReference) {
     EXPECT_TRUE(arrays_near(ref.data(), y.data(), y.size(), 2e-4f)) << "layer_norm_inference differs from the host fp64 reference";
 }
 
-// layer_norm_inference sizes two scratch buffers from batch_size BEFORE it calls layer_norm(),
-// and those buffers take a size_t:
-//
-//     cuda::memory::Buffer<float> mean(batch_size);
-//     cuda::memory::Buffer<float> var(batch_size);
-//     layer_norm(...);           // <- the guard lives in here, after the allocation
-//
-// layer_norm()'s own comment names this exact hazard -- "-1 became a 2^64-1 request" -- but the
-// check was added to layer_norm() only, where it runs too late to prevent the allocation that
-// already happened one frame up.
+// layer_norm_inference must reject non-positive batch_size before allocating scratch
+// Buffers or calling layer_norm().
 TEST_F(LayerNormTrainableTest, LegacyInferenceRejectsANonPositiveBatchBeforeAllocating) {
     const int h = 8;
     const float eps = 1e-5f;
@@ -368,7 +335,7 @@ TEST_F(LayerNormTrainableTest, StepMovesGammaBeta) {
     optimizers::OptimizerConfig cfg;
     cfg.learning_rate = 0.1f;
     optimizers::AdamWOptimizer og(cfg), ob(cfg);
-    // Grads must be device buffers (the v2.27 fused kernel runs on device).
+    // Grads must be device buffers; the fused kernel runs on device.
     cuda::memory::Buffer<float> d_dg(h), d_db(h);
     d_dg.copy_from(dg.data(), h);
     d_db.copy_from(db.data(), h);
@@ -380,11 +347,8 @@ TEST_F(LayerNormTrainableTest, StepMovesGammaBeta) {
     EXPECT_NE(b2[0], 0.0f) << "beta must move under AdamW";
 }
 
-// v2.29 parallelized trainable LayerNorm forward: the
-// block/warp-reduction kernels replace the one-thread-per-row path (fine at
-// hidden<=64, a per-row serialization bottleneck at scale). Pin them at
-// hidden=512 with rows>1 against the host fp64 reference; hidden well above a
-// warp/block is what exercises the reduction path.
+// Parallelized trainable LayerNorm forward at hidden=512 must match the host fp64
+// reference and exercise the reduction path.
 TEST_F(LayerNormTrainableTest, ParallelForwardMatchesHostFp64LargeHidden) {
     const int m = 8, h = 512;
     const float eps = 1e-5f;
@@ -408,11 +372,8 @@ TEST_F(LayerNormTrainableTest, ParallelForwardMatchesHostFp64LargeHidden) {
     EXPECT_TRUE(arrays_near(ref.data(), y.data(), y.size(), 3e-4f)) << "parallel LayerNorm forward differs from the host fp64 reference";
 }
 
-// Parallelized trainable LayerNorm backward at hidden=1024 (d_input, d_gamma,
-// d_beta) — exercises the block-reduction stats pass at scale. The 1e-4 affine
-// tolerance is loosened to 2e-4 for dgamma/dbeta: at h=1024 the fp32
-// block-reduced row contribution sums differ from the fp64 serial reference at
-// the ~ulp*rows level.
+// Parallelized trainable LayerNorm backward at hidden=1024; affine tolerance is
+// 2e-4 for d_gamma/d_beta to absorb fp32 reduction-order drift.
 TEST_F(LayerNormTrainableTest, ParallelBackwardMatchesHostFp64LargeHidden) {
     const int m = 6, h = 1024;
     const float eps = 1e-5f;
@@ -442,10 +403,8 @@ TEST_F(LayerNormTrainableTest, ParallelBackwardMatchesHostFp64LargeHidden) {
     EXPECT_TRUE(arrays_near(ref_db.data(), db.data(), h, 2e-4f)) << "parallel LayerNorm d_beta differs from the host fp64 reference";
 }
 
-// layer_norm launches with grid_size = batch_size, so a non-positive batch reads as an invalid grid
-// dimension; and layer_norm_inference sizes its scratch Buffer(batch_size), whose argument is size_t,
-// so a negative batch becomes a huge allocation request instead of a message about the argument.
-// Neither entry point checked.
+// layer_norm and layer_norm_inference must reject non-positive batch sizes before
+// launching a grid or allocating scratch.
 TEST(LayerNormBoundsTest, ANonPositiveBatchSizeIsRejected) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -472,13 +431,8 @@ TEST(LayerNormBoundsTest, ANonPositiveNormalizedShapeIsRejected) {
     EXPECT_THROW(cuda::neural::layer_norm(in.data(), g.data(), b.data(), out.data(), nullptr, nullptr, 1, -4, 1e-5f, nullptr), std::invalid_argument);
 }
 
-// LayerNormResult's constructor makes six allocations: three host arrays with new[] and three device
-// buffers with cudaMalloc. A constructor that throws does not run its destructor, so everything taken
-// before the failure used to have no owner.
-//
-// Note what this took to get right: the members are only null-initialised by the default constructor,
-// so calling clear() from the catch of the sized one read uninitialised pointers and crashed with
-// "free(): invalid pointer". The initialiser list now sets all six, which the guard depends on.
+// LayerNormResult allocates six buffers; a throw must release earlier ones. All six
+// members are null-initialised before the guard calls clear().
 TEST(LayerNormResultExceptionSafetyTest, AFailedHostAllocationReleasesWhatWasAlreadyTaken) {
     cuda_test::reset_live_host_allocation_count();
 

@@ -1,9 +1,4 @@
-# =============================================================================
-# Nova Examples (re-integration)
-# =============================================================================
-# The examples demonstrate the library's public API as standalone executables.
-# Each target exists only for a ported example; `cmake --build build --target <ex>`
-# builds one, and the default build builds every example.
+# Standalone examples of the public API.
 
 add_executable(neural_net neural_net.cpp)
 target_link_libraries(neural_net PRIVATE cuda_impl CUDA::cublasLt)
@@ -21,22 +16,15 @@ add_executable(distributed_training distributed_training.cpp)
 target_link_libraries(distributed_training PRIVATE cuda_impl)
 target_include_directories(distributed_training PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
-# Register the examples as tests. Nothing ran them before: they were built by the
-# default build and then never executed, so a change that broke one (an API rename,
-# a wrong kernel argument) showed up only when a human tried the demo. The image
-# example needs an input file, so it is driven through its own --generate first;
-# the distributed one needs NCCL and is registered only where the library has it.
+# Run the examples under ctest; image tests use --generate for input, and the
+# distributed test is registered only when NCCL is enabled.
 add_test(NAME example_neural_net COMMAND neural_net --batch 8 --seq_len 4 --hidden 16)
 add_test(NAME example_graph_algorithms COMMAND graph_algorithms --algorithm bfs --nodes 256 --edges 1024)
 
-# The image example is three kernels over a generated pattern, one test each, in a
-# scratch directory so parallel runs cannot collide.
+# One test per image kernel in a scratch directory.
 set(NOVA_EXAMPLE_IMAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/example_image")
 file(MAKE_DIRECTORY "${NOVA_EXAMPLE_IMAGE_DIR}")
-# Each kernel is checked for a second thing beyond its exit status: that the output
-# is not byte-identical to the input. A kernel that returns success without writing
-# a pixel used to pass, which is the failure mode an example is supposed to make
-# visible.
+# Also verify the output differs from the input.
 find_program(NOVA_EXAMPLE_PYTHON NAMES python3 python)
 foreach(example_kernel sobel blur morphology)
     add_test(NAME example_image_${example_kernel}
@@ -65,8 +53,7 @@ add_test(NAME example_image_generate
          COMMAND image_processing --generate 64x48 --input ${NOVA_EXAMPLE_IMAGE_DIR}/in.pgm)
 set_tests_properties(example_image_generate PROPERTIES FIXTURES_SETUP example_image_input)
 
-# NCCL is what the example actually exercises; without it the all-reduce fails with
-# "NCCL not enabled" (exit 1), which is correct behaviour but not a test of the demo.
+# Only register the distributed example when NCCL is available.
 if(NOVA_ENABLE_NCCL AND TARGET cuda_nccl)
     get_target_property(_example_nccl_defs cuda_nccl INTERFACE_COMPILE_DEFINITIONS)
     if(_example_nccl_defs MATCHES "NOVA_NCCL_ENABLED=1")

@@ -76,11 +76,7 @@ namespace {
         return out.good();
     }
 
-    // Write a synthetic test image. The README documented `--generate` but no such
-    // option existed, so the quick-start command failed with "cannot open input.pgm"
-    // and the example could not be tried end to end without hand-writing a PGM.
-    // A checks-and-gradients pattern is used because it produces strong edges, which
-    // makes a Sobel output visibly different from the input.
+    // Write a synthetic checks-and-gradients image, which gives Sobel strong edges.
     bool write_test_pattern(const std::string& path, size_t width, size_t height) {
         PGMImage img;
         img.width = width;
@@ -157,8 +153,7 @@ namespace {
                 return -1;
             }
         }
-        // Validate the kernel up front: the old example silently no-op'ed on an
-        // unknown --kernel and saved an uninitialized output image.
+        // Validate the kernel up front.
         if (kernel != "sobel" && kernel != "blur" && kernel != "morphology") {
             fprintf(stderr,
                     "Error: unknown kernel '%s' (choose sobel | blur | "
@@ -187,8 +182,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Writing the pattern is the whole job when --generate is given; processing it
-    // in the same invocation would hide which half failed.
+    // Writing the pattern is the whole job when --generate is given.
     if (gen_width > 0 && gen_height > 0) {
         return write_test_pattern(input, static_cast<size_t>(gen_width), static_cast<size_t>(gen_height)) ? 0 : 1;
     }

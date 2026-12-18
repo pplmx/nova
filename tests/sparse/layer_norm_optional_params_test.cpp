@@ -2,18 +2,7 @@
  * @file layer_norm_optional_params_test.cpp
  * @brief Two of layer_norm's pointers may be null and two may not
  *
- * The signature takes input, gamma, beta, output, mean, variance. Two of those are optional
- * and two are not, and neither the header nor the kernel made that visible:
- *
- *   gamma / beta      guarded by `if (gamma && beta)` in the kernel, so null is fine — but
- *                     only together. Passing one without the other silently skips the
- *                     affine step instead of applying half of it.
- *   mean / variance   written unconditionally, so null faults inside the kernel. Measured:
- *                     passing nullptr raises "an illegal memory access was encountered".
- *
- * The header now says so at each parameter. These cases pin the working half of that
- * contract; the null-buffer half would fault the process rather than fail an assertion, so it
- * is described in the header and not executed here.
+ * gamma/beta may be null together; mean/variance are written unconditionally.
  */
 
 #include <cuda/neural/layer_norm.h>
@@ -133,9 +122,8 @@ namespace layer_norm_optional_params_test {
         }
 
         // 1024 elements per row makes every thread visit the row several times
-        // (kLnBlock == 256), so this exercises the block-reduction path that the
-        // legacy one-thread-per-row kernel did not have. The affine weights vary
-        // per column so a gamma/beta mix-up cannot pass.
+        // (kLnBlock == 256), exercising the block-reduction path. Affine weights
+        // vary per column so a gamma/beta mix-up cannot pass.
         constexpr int kRows = 3;
         constexpr int kCols = 1024;
         constexpr float kEps = 1e-5F;

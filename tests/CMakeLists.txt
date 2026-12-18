@@ -285,8 +285,7 @@ set(CUDA_QUANTIZE_DIR ${CMAKE_SOURCE_DIR}/include/cuda/quantize)
 set(CUDA_GNN_DIR ${CMAKE_SOURCE_DIR}/include/cuda/gnn)
 set(DISTRIBUTED_TESTS_DIR ${CMAKE_SOURCE_DIR}/tests/distributed)
 
-# cuda_alloc_injection.cpp defines __wrap_cudaMalloc, which the --wrap flags below route every
-# cudaMalloc in the library through. Without the flags the wrapper is simply never called.
+# cuda_alloc_injection.cpp defines __wrap_* functions routed by the --wrap flags below.
 target_sources(nova-tests PRIVATE cuda_alloc_injection.cpp wrap_selfcheck_test.cpp)
 
 target_link_libraries(nova-tests
@@ -298,13 +297,8 @@ target_link_libraries(nova-tests
     cuda_impl
 )
 
-# Lets a test make the next allocation fail. A few library error paths only run when cudaMalloc
-# returns cudaErrorMemoryAllocation and cannot be reached through any public API otherwise; see
-# tests/cuda_alloc_injection.h. This affects the test binary only -- the shipped libraries are built
-# without it -- and is inert unless a case calls one of its fail_* functions. The device-count
-# query and current-device query are wrapped here only because cuda_alloc_injection.cpp defines
-# their wrappers for this binary too; no case in nova-tests arms them, but __real_cudaGetDeviceCount
-# and __real_cudaGetDevice exist only where --wrap names the symbol.
+# Test-only injection to force CUDA failures (see tests/cuda_alloc_injection.h).
+# Shipped libraries are built without these flags.
 target_link_options(nova-tests PRIVATE
     "LINKER:--wrap=cudaMalloc"
     "LINKER:--wrap=cudaEventCreate"
@@ -374,12 +368,6 @@ target_include_directories(krylov-standalone-tests PRIVATE
 )
 add_test(NAME krylov_standalone COMMAND krylov-standalone-tests)
 
-# The three generic property suites are built and registered by CMakeProperty.txt, which is
-# included at the bottom of this file. A second foreach here built the same three sources as
-# property-*-tests and registered them again under different names (property_algorithmic next
-# to property.algorithmic), so every generic property ran twice and the tree carried six
-# binaries for three programmes. Removed rather than kept as a convenience: two registrations
-# cannot disagree without making the matrix of what ran ambiguous.
 # reduce_kernels.h is nvcc-only (it names threadIdx/__syncthreads at namespace
 # scope), so its test is a .cu file built into its own executable. Registering it
 # with gtest_discover_tests would run a CUDA binary during discovery of the host
@@ -406,20 +394,9 @@ target_include_directories(reduce_kernels-tests PRIVATE
 add_test(NAME reduce_kernels COMMAND reduce_kernels-tests)
 
 include(GoogleTest)
-# The leak measurement reads device-wide free memory, so it cannot share the
-# device with another test process. Exclude it from the parallel discovery set and
-# register it separately as a serial test.
-# Suites whose assertions compare device-wide memory snapshots: they cannot share the
-# device with another test process, so they are excluded from the parallel discovery
-# set and registered separately with RUN_SERIAL.
-# The multi-GPU tests gate themselves on the NCCL_TESTS_AVAILABLE environment variable, while
-# the library decides at compile time whether NCCL is linked (NOVA_NCCL_ENABLED). Nothing
-# connected the two, so on a machine with NCCL the tests still reported SKIPPED — and gtest
-# counts a skipped test as passed, so ctest showed the group green while none of it ran.
-# Measured before this: ctest reported 49 passed; their verbose output held 132 SKIPPED lines;
-# no assertion in them executed.
-#
-# Derived from the same condition the library used, so the two cannot disagree.
+# Suites comparing device-wide free memory are excluded from parallel discovery
+# and registered with RUN_SERIAL.
+# Derive NCCL_TESTS_AVAILABLE from the same condition the library uses.
 set(NOVA_NCCL_TESTS_ENV "")
 if(TARGET cuda_nccl)
     get_target_property(_nova_nccl_defs cuda_nccl INTERFACE_COMPILE_DEFINITIONS)
@@ -441,21 +418,12 @@ add_test(NAME tensor_parallel_serial
          COMMAND nova-tests --gtest_filter=TensorParallelSerialTest.*)
 set_tests_properties(tensor_parallel_serial PROPERTIES RUN_SERIAL TRUE)
 
-# GraphMemoryManagerExceptionSafetyTest compares cudaMemGetInfo() across 64 failing allocations.
-# A concurrent test's allocation is indistinguishable from a leaked buffer, so it joins the serial
-# group above for the same reason: the case measures the device, not this process.
+# Compares cudaMemGetInfo() across failing allocations; runs serially.
 add_test(NAME graph_memory_exception_safety_serial
          COMMAND nova-tests --gtest_filter=GraphMemoryManagerExceptionSafetyTest.*)
 set_tests_properties(graph_memory_exception_safety_serial PROPERTIES RUN_SERIAL TRUE)
 
-# Three more suites that compare device-wide free-memory snapshots, for the same
-# reason as RobustnessProfileSerialTest above: cudaMemGetInfo aggregates every process
-# on the device, so a concurrent test's allocation is indistinguishable from the leak
-# or disagreement the case is looking for. They now fail deterministically in a
-# parallel run -- BufferTest.DestructorFrees reported 80764141568 vs 81396432896 under
-# -j32 and passed alone, and MemoryMetricsSerialTest reported used() inconsistent with
-# itself under -j4 -- which is a green-or-red signal that depends on scheduling rather
-# than on the code. RUN_SERIAL runs each with no other test in flight.
+# Device-wide memory snapshot suites; run serially.
 foreach(device_memory_suite BufferSerialTest UniquePtrSerialTest MemoryMetricsSerialTest DistributedMemoryPoolSerialTest HealthMonitorSerialTest)
     string(TOLOWER "${device_memory_suite}" _suite_lower)
     add_test(NAME ${_suite_lower}

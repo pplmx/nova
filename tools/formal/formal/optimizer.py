@@ -1,27 +1,9 @@
 """Bounded models of AdamW step/bias-correction and momentum checkpoint state.
 
-Source of truth (line numbers from the tree at verification time, HEAD 812efc9):
-
-* ``include/cuda/neural/optimizers/optimizers.h:19-84`` -- optimizer config and
-  AdamW API: step is 1-based; moment capacity is 0 for a fresh optimizer.
-* ``src/cuda/neural/optimizers/optimizers.cpp:32-91`` -- step 0/negative
-  rejection, fresh/grow moment allocation, bias correction passed to the device
-  kernel; commit ``d8a6e29`` (step 0 made parameters NaN) and ``a56a31d``
-  (host applied the correction twice).
-* ``src/cuda/neural/optimizers/optimizers.cpp:101-147`` -- zero_momentum,
-  momentum_capacity, copy_moments_to (n must equal capacity) and
-  copy_moments_from (n == 0 resets, n > capacity grows, n < capacity rejects a
-  stale tail).
-* ``include/cuda/neural/training.h:120-150`` and ``training.cpp:185-270`` --
-  NSCK checkpoint stores weights and moments but NOT the step counter; the
-  caller must resume step_no at K+1.  Two-phase load validates all records
-  before applying.
-
-The model tracks moment capacity, initialization, zero/nonzero moment state and
-the optimizer step counter.  `copy_moments_from` is a guarded transition:
-zero-size resets, larger sizes grow, smaller non-zero sizes are disabled (the
-real call throws).  Bias correction is checked for bounded steps 1..5 with
-symbolic `beta1 in [0,1)`; this avoids a symbolic real exponent.
+AdamW step is 1-based; moments move only through guarded copy/reset/grow
+transitions, and NSCK checkpoints omit the step counter. Bias correction is
+checked for steps 1..5 with beta1 in [0,1). Source: optimizers.{h,cpp},
+training.{h,cpp}.
 """
 
 from __future__ import annotations
@@ -217,8 +199,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Historical d8a6e29: step 0 made every parameter NaN.
-    # Bias correction for bounded steps 1..5, beta1 in [0,1).
+    # Pre-fix variant: step 0 produced NaN. Bias correction checked for steps 1..5.
     beta = z3.Real("beta1")
     step = z3.Int("adam_step")
     power = beta

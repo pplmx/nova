@@ -26,22 +26,7 @@ namespace cuda::graph {
         CSRGraph(int num_vertices, int num_edges);
         ~CSRGraph();
 
-        // Copy is deleted, move transfers ownership.
-        //
-        // The struct owns six raw pointers and its destructor cudaFree()s the device trio, but it
-        // declared none of the special members, so the compiler generated all of them: a copy shared
-        // every pointer, so whichever object was destroyed second freed memory that was already gone.
-        // Before this change std::is_copy_constructible_v<CSRGraph> was true for a type with a
-        // cudaFree in its destructor.
-        //
-        // Copy stays deleted -- giving it deep-copy semantics would mean a cudaMalloc and a
-        // device-to-device copy that no caller asked for, and silent ownership duplication is the bug
-        // being fixed.
-        //
-        // Move is implemented rather than deleted, because returning a graph from a factory is how
-        // every test in tests/graph/ builds one, and with the implicit move that path shared pointers
-        // between the local and the returned object. The move nulls the source so its destructor has
-        // nothing to free.
+        // Owns raw host+device pointers: move-only, with the source nulled.
         CSRGraph(const CSRGraph&) = delete;
         CSRGraph& operator=(const CSRGraph&) = delete;
         CSRGraph(CSRGraph&& other) noexcept;
@@ -58,10 +43,8 @@ namespace cuda::graph {
         /**
          * @brief Out-degree of vertex v
          *
-         * @throws std::out_of_range if v is outside [0, num_vertices), or if the graph holds no
-         *         host arrays. Every other accessor here reads a count; this one indexes
-         *         row_offsets, and an out-of-range v read past the array without saying so. A
-         *         default-constructed graph dereferenced null on any call.
+         * @throws std::out_of_range if v is outside [0, num_vertices), or if row_offsets is
+         *         null
          */
         int degree(int v) const {
             if (row_offsets == nullptr) {
@@ -95,10 +78,8 @@ namespace cuda::graph {
     /**
      * @brief Compute per-vertex in/out degrees on the device
      *
-     * @warning Requires upload() to have been called on the graph. The kernels read d_row_offsets
-     * and d_columns, which are null until then, and nothing here checks: a caller that forgets gets
-     * a launch reading through null device pointers, which corrupts the CUDA context rather than
-     * failing an assertion. Every device-side operation in this header carries that requirement.
+     * @warning Requires upload() to have been called on the graph; the kernels read the device
+     * arrays, which are null until then.
      *
      * @param graph       the CSR graph; must have been uploaded
      * @param out_degrees device array of graph.num_vertices elements

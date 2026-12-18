@@ -44,10 +44,7 @@ namespace nova {
                     EXPECT_NE(output.find("25.30"), std::string::npos);
                 }
 
-                // save_json() streams the benchmark's name between JSON quotes with no escaping.
-                // The name is a public field the caller sets, so a quote in it ends the value early
-                // and the document stops being JSON. The case below uses "Test", which holds no
-                // hazard.
+                // save_json() must escape quotes in the benchmark name.
                 TEST_F(BenchmarkResultTest, SaveJsonEscapesANameWithAQuote) {
                     BenchmarkResult result;
                     result.name = "matmul\"quoted";
@@ -134,11 +131,7 @@ namespace nova {
                     EXPECT_GT(kl, 0.0f);
                 }
 
-                // Regression: the reported accuracy divided the L2 norm by the element COUNT, so the
-                // number shrank as the batch grew -- a uniform 100% error read 0.5 at n=4 and 0.25
-                // at n=16. A benchmark exists to compare configurations, and this one could not
-                // compare two batch sizes. Dividing by sqrt(n) makes it the RMSE, which is
-                // size-invariant.
+                // Accuracy must be RMSE (divide by sqrt(n)), not normalized by element count.
                 TEST_F(ComputeErrorTest, L2AccuracyDoesNotDependOnTheBatchSize) {
                     QuantizationBenchmark bench;
 
@@ -155,10 +148,8 @@ namespace nova {
                     EXPECT_NEAR(small.relative_error, 1.0f, 1e-5f) << "root-mean-square error of a 100% uniform error is 1.0";
                 }
 
-                // Regression: the mean relative error accumulated only over elements above the
-                // 1e-6 magnitude guard but divided by the FULL element count, so padding a batch
-                // with near-zero elements divided the answer by the padding factor: one
-                // measurable element of ten reported a tenth of that element's error.
+                // Mean relative error must divide by the count of elements above the magnitude
+                // guard, not the full element count.
                 TEST_F(ComputeErrorTest, MeanRelativeErrorIgnoresPaddingZeros) {
                     std::vector<float> padded {0.7f, 0, 0, 0, 0, 0, 0, 0, 0, 0};
                     std::vector<float> alone {0.7f};
@@ -179,8 +170,7 @@ namespace nova {
                     QuantizationBenchmark bench;
                     float kl = bench.compute_kl_divergence(a, b);
 
-                    // EXPECT_GE(kl, 0.0f) was tautological for a sum of non-negative terms. For
-                    // this input every measured term is log(1/1) = 0, so the exact answer is 0.
+                    // KL divergence is non-negative; for this input the exact answer is 0.
                     EXPECT_NEAR(kl, 0.0f, 1e-6f) << "a == b wherever a is non-zero, so the divergence is exactly zero";
                 }
 
@@ -226,8 +216,7 @@ namespace nova {
                 }
 
                 TEST_F(QuantizationBenchmarkConfigTest, SetStreamRoundtrips) {
-                    // The old test called set_stream(0) and asserted nothing (construct-only).
-                    // set_stream must actually store the caller's stream.
+                    // set_stream must store the caller's stream.
                     QuantizationBenchmark bench;
                     EXPECT_EQ(bench.get_stream(), (cudaStream_t) nullptr);
 
@@ -267,11 +256,7 @@ namespace nova {
                     QuantizationBenchmark bench;
                     auto result = bench.benchmark_accuracy_comparison(original, quantized, "kl");
 
-                    // The metric string selects the formula, and an unrecognised one fell through
-                    // both branches with relative_error left at its 0.0 initialiser -- which reads
-                    // as "the quantized tensor is identical to the original". A caller that
-                    // misspells the metric, or that reaches this with a name from another API,
-                    // is told the quantization was perfect.
+                    // An unrecognized metric name must be rejected, not leave relative_error at 0.
                     EXPECT_THROW(bench.benchmark_accuracy_comparison(original, quantized, "l1"), std::invalid_argument)
                         << "an unknown metric must be reported, not answered with zero error";
                     EXPECT_THROW(bench.benchmark_accuracy_comparison(original, quantized, ""), std::invalid_argument);
@@ -342,11 +327,7 @@ namespace nova {
                     EXPECT_GT(result.latency_us, 0.0f);
                 }
 
-                // Three entry points in this file took their device buffers with cudaMalloc and released
-                // them with CUDA_CHECK(cudaFree(...)) after the work. Everything the work does -- the
-                // copies, both kernel loops, both synchronizes -- can throw, so a failure anywhere in
-                // between leaked whatever had already been allocated. These cases fail the allocation
-                // after the first buffer is in hand.
+                // Device buffers must be freed if a later allocation or work call throws.
                 TEST_F(QuantizationBenchmarkIntegrationTest, FailedAllocationInInt8QuantizationReleasesTheFirstBuffer) {
                     QuantizationBenchmark bench(QuantizationBenchmark::Config {1, 1, 256, false, false});
                     auto data = bench.generate_random_data(256);
@@ -395,13 +376,7 @@ namespace nova {
                     EXPECT_GT(result.batch_size, 0);
                 }
 
-                // The element counts were int products widened afterwards, so they wrapped before
-                // the widening. With m = k = 65536, `m * k` is exactly 0: cudaMalloc was asked for
-                // zero bytes while the kernel ran over the full extent, and the failure surfaced as
-                // "CUDA error: an illegal memory access was encountered" from a later, unrelated
-                // line. Measured before the fix: benchmark_fp8_gemm(65536, 65536, 8) terminated with
-                // that CUDA error; after it, the call is refused up front with the element total in
-                // the message.
+                // Reject shapes whose element total overflows int (65536 * 65536 wraps to 0).
                 TEST_F(QuantizationBenchmarkIntegrationTest, Fp8GemmRejectsShapesThatOverflowTheElementCount) {
                     QuantizationBenchmark bench(QuantizationBenchmark::Config {1, 0, 1, false, false});
 
@@ -410,20 +385,8 @@ namespace nova {
                     EXPECT_THROW(bench.benchmark_fp8_gemm(-4, 8, 8), std::invalid_argument) << "a negative dimension must be refused";
                 }
 
-                // benchmark_fp8_gemm_throughput had no validation at all and repeated the same int
-                // products, so it wrapped identically: measured before the fix, (65536, 65536, 8, 1)
-                // threw "CUDA error: an illegal memory access was encountered" from inside the
-                // kernel. Two limits remain and are what this pins:
-                //
-                //  - a non-positive dimension has no meaning;
-                //  - batch_size is an int on the result, so a shape whose element total does not
-                //    fit it cannot be reported and is refused rather than narrowed.
-                //
-                // The earlier version of this case also required 65536 x 65536 x 8 to be refused
-                // because FP8GEMM::forward indexed with int. That limitation is fixed -- the kernel
-                // addresses in size_t now -- so requiring the refusal would pin behaviour that no
-                // longer holds, and it did start failing (after allocating 16 GiB) once the kernel
-                // was corrected.
+                // Reject non-positive dimensions and shapes whose element total does not fit
+                // batch_size (int).
                 TEST_F(QuantizationBenchmarkIntegrationTest, Fp8GemmThroughputRejectsInvalidShapes) {
                     EXPECT_THROW(benchmark_fp8_gemm_throughput(0, 8, 8, 1), std::invalid_argument) << "a zero dimension must be refused";
                     EXPECT_THROW(benchmark_fp8_gemm_throughput(-4, 8, 8, 1), std::invalid_argument) << "a negative dimension must be refused";
@@ -461,10 +424,7 @@ namespace nova {
                     EXPECT_GE(result.relative_error, 0.0f);
                 }
 
-                // benchmark_fp8_gemm_throughput takes three device buffers, then two events, and only
-                // then does the work; all five releases sit at the bottom behind that work. Any throw
-                // in between leaks what came before, and this is the one site in the tree where both
-                // injection arms stack: the device buffers and the events are taken in one sequence.
+                // Device buffers and events must all be released if a later allocation throws.
                 TEST_F(StandaloneBenchmarkTest, AFailedDeviceAllocationReleasesTheBuffersAlreadyTaken) {
                     cuda_test::reset_allocation_count();
 

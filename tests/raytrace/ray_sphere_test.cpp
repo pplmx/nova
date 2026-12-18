@@ -96,12 +96,8 @@ TEST_F(RaySphereTest, RayBehindSphere) {
     EXPECT_FALSE(hit.inside);
 }
 
-// ---------------------------------------------------------------------------
-// A ray that starts outside a sphere and points AWAY from it reported hit = true
-// with t_enter = -4 on a unit sphere at the origin. Both roots are behind the
-// origin, and the code only checked the far root against t_max, never against
-// t_min -- so a renderer received a hit behind the camera.
-// ---------------------------------------------------------------------------
+// A ray starting outside a sphere and pointing away must not report a hit; any
+// reported t must lie within the ray's [t_min, t_max] range.
 
 TEST_F(RaySphereTest, RayPointingAwayFromTheSphereMisses) {
     const Sphere sphere(Vec3(0, 0, 0), 1.0f);

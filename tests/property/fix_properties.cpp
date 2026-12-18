@@ -1,12 +1,4 @@
-// Property tests derived from defects this tree has fixed.
-//
-// Each property below is tied to a commit that fixed the corresponding defect, and is
-// written so that the pre-fix implementation fails it. The manifest beside this file
-// (fix_manifest.tsv) records that mapping; main() refuses to pass when a row names a
-// property that is not registered here.
-//
-// These are properties rather than one-case regression tests: the generator varies the
-// inputs, so a future change that only handles the recorded example still fails.
+// Property tests for fixed defects; fix_manifest.tsv maps each property to its defect.
 
 #include "cuda_alloc_injection.h"
 #include "property_test.hpp"
@@ -185,9 +177,7 @@ namespace {
     using nova::property::RandomGenerator;
     using nova::property::TestResult;
 
-    // 915a3d6: analyze_bank_conflicts() returned elements_per_bank rounded down to a
-    // multiple of stride, which answered the same for the conflict-free stride 1 and the
-    // worst-case stride 32. The contract is now the conflict degree gcd(stride, 32).
+    // Conflict degree is gcd(stride, 32); padding and report agree with the result.
     bool BankConflictDegreeIsGcd(RandomGenerator& gen) {
         cuda::tools::BankConflictConfig config;
         config.block_size = static_cast<int>(gen.Uniform<int>(1, 1024));
@@ -220,9 +210,7 @@ namespace {
         return result.analysis.find(std::to_string(result.potential_conflicts)) != std::string::npos;
     }
 
-    // 8ac7ef0: compute_average_kl_divergence() divided by history_.size(), but
-    // compute_total_kl_divergence() skips entries whose probability underflows to zero.
-    // The average must divide by the entries that actually contributed.
+    // Average KL divides by the entries that actually contribute.
     bool KlAverageDividesByContributingEntries(RandomGenerator& gen) {
         cuda::inference::LogProbTracker tracker;
         const int count = gen.Uniform<int>(0, 12);
@@ -262,9 +250,7 @@ namespace {
         return std::abs(static_cast<double>(average) - expected_average) <= tolerance;
     }
 
-    // 9ae219a: CSRGraph cast its int dimensions straight to size_t, so -1 vertices
-    // allocated zero ints and -1 edges asked for 2^64-1. Negative dimensions must be
-    // refused as arguments; zero stays a legal empty graph.
+    // Negative dimensions are refused; zero remains a valid empty graph.
     bool CsrGraphRejectsNegativeDimensions(RandomGenerator& gen) {
         const int vertices = (gen.Uniform<int>(0, 1) == 0) ? -static_cast<int>(gen.Uniform<int>(1, 1000)) : static_cast<int>(gen.Uniform<int>(0, 1000));
         const int edges = (gen.Uniform<int>(0, 1) == 0) ? -static_cast<int>(gen.Uniform<int>(1, 1000)) : static_cast<int>(gen.Uniform<int>(0, 1000));
@@ -286,9 +272,7 @@ namespace {
         return graph.vertices() == vertices && graph.edges() == edges;
     }
 
-    // 505e79f9e5: record_copy() divided by time_ms without a guard, so one zero-duration
-    // sample left the accumulated average infinite forever. A non-positive duration must
-    // contribute nothing.
+    // Non-positive durations contribute nothing to the average bandwidth.
     bool BandwidthTrackerIgnoresNonPositiveDurations(RandomGenerator& gen) {
         cuda::performance::MemoryBandwidthTracker tracker;
         const int count = gen.Uniform<int>(1, 20);
@@ -312,9 +296,7 @@ namespace {
         return std::abs(static_cast<double>(average) - expected) <= 1e-4 * std::max(1.0, expected);
     }
 
-    // 11c65c2f13 and 63857d689d: the global utilization accessor divided by a zero peak
-    // and returned infinity, and each per-direction accessor divided the mean of ALL
-    // directions by its own peak. Both are checked over random samples and peaks.
+    // Utilization uses its own peak and stays finite for random samples and peaks.
     bool RooflineUtilizationUsesItsOwnPeakAndStaysFinite(RandomGenerator& gen) {
         cuda::performance::bandwidth::BandwidthUtilizationTracker tracker;
         const double h2d_peak = gen.Uniform<int>(0, 1) ? 0.0 : gen.UniformFloat<double>(0.0, 100.0);
@@ -364,23 +346,8 @@ namespace {
                && close(tracker.d2d_utilization_percent(), direction(d2d_sum, d2d_count, d2d_peak));
     }
 
-    // Not from a fix commit: found by the Z3 model of the block counter and reproduced
-    // against this class on 2026-12-12. Two defects shared one root cause, the release
-    // path:
-    //
-    //   - free() erased sequence_blocks_[id] only through merge_prefix_blocks(), which
-    //     it called only when prefix caching was enabled, so a second free corrupted
-    //     the counters (allocated=-2, free=6 on a 4-block pool).
-    //   - a forked block was freed while the source still listed it, so freeing the
-    //     source double-freed it.
-    //   - merge_prefix_blocks() cleared shared_by when a used reference reached 1,
-    //     losing the last fork's ownership of a block after the source had been freed.
-    //     The seed sweep below found it; the first two were found by the Z3 model.
-    //
-    // The property drives random allocate/free/fork/merge/evict sequences and checks
-    // the accounting identities after every operation: allocated + free == total,
-    // free-count accessor agreement, allocated == distinct in-use blocks, every listed
-    // block in use, and ref_count == the number of sequences listing the block.
+    // Random allocate/free/fork/merge/evict sequences preserve the accounting identities:
+    // allocated + free == total, accessor counts, listed in-use blocks, and ref counts.
     bool KvCacheAccountingInvariantsHold(RandomGenerator& gen) {
         cuda::memory::KVCacheAllocatorConfig config;
         config.num_heads = 1;
@@ -459,13 +426,7 @@ namespace {
         return invariants_hold() && allocator.get_stats().allocated_blocks == 0;
     }
 
-    // Not from a fix commit: found by tools/formal/formal/pool_lifecycle.py on
-    // 2026-12-12. MemoryPool::defragment() tested `block.offset > 0`, but
-    // deallocate() rewinds offset to zero when the block empties and defragment()
-    // refuses while any allocation is live. Every reachable state therefore had
-    // offset == 0 and the loop body never ran: a documented memory-reclaiming
-    // operation was a no-op. Block::high_water records the largest offset reached,
-    // which is what the operation needs.
+    // defragment() reclaims unused tail space via high_water and never moves live allocations.
     bool MemoryPoolDefragmentReclaimsTail(RandomGenerator& gen) {
         cuda::memory::MemoryPool::Config config;
         config.block_size = 4096;
@@ -529,13 +490,7 @@ namespace {
         return true;
     }
 
-    // Not from a fix commit: found by tools/formal/formal/fp8.py and reproduced against
-    // this header on 2026-12-13. E5M2 had two subnormal defects: the decoder had no
-    // exp_bits == 0 branch, so 0x01 decoded to 3.8147e-05 instead of 2^-16 = 1.5259e-05;
-    // the encoder folded the exponent into the top bits, so 2^-16 encoded as 0x10 and
-    // decoded 32x too large. The property walks every subnormal code, round-trips the
-    // corresponding value, and checks arbitrary values below MIN_NORMAL against the
-    // half-step rounding bound.
+    // E5M2 subnormals round-trip and follow the IEEE half-step rounding bound below MIN_NORMAL.
     bool Fp8E5M2SubnormalsMatchIeeeLayout(RandomGenerator& gen) {
         constexpr float kStep = 1.0f / 65536.0f;  // 2^(1-15-2)
         for (int mantissa = 1; mantissa < 4; ++mantissa) {
@@ -663,9 +618,7 @@ namespace {
         return !in_string;
     }
 
-    // 5669671a6b: JSON writers emitted caller-supplied names unescaped. Both host-reachable
-    // writers are exercised here: Profiler::export_json() (kernel name, collective name and
-    // op_type) and BenchmarkResult::save_json() (benchmark name).
+    // Profiler::export_json() and BenchmarkResult::save_json() escape caller-supplied names.
     bool ProfilerAndBenchmarkJsonEscapeCallerNames(RandomGenerator& gen) {
         const JsonHazardName hazard = MakeJsonHazardName(gen);
         const JsonHazardName op_hazard = MakeJsonHazardName(gen);
@@ -705,8 +658,7 @@ namespace {
         return ContainsQuotedJsonValue(benchmark_document, "name", hazard.escaped) && JsonStringContentsAreWellFormed(benchmark_document);
     }
 
-    // 86bcd72d75: NVBloxMetricsCollector::to_json() streamed the kernel name between quotes
-    // unescaped, so a name with a quote produced a document no JSON reader can parse.
+    // NVBloxMetricsCollector::to_json() escapes the kernel name.
     bool NvBloxJsonEscapesKernelName(RandomGenerator& gen) {
         const JsonHazardName hazard = MakeJsonHazardName(gen);
         cuda::performance::KernelMetrics metrics;
@@ -721,10 +673,7 @@ namespace {
         return ContainsQuotedJsonValue(document, "name", hazard.escaped) && JsonStringContentsAreWellFormed(document);
     }
 
-    // 8e0d035f8d: the same collector's CSV writer wrapped the kernel name in quotes but did not
-    // double a literal quote inside it (RFC 4180), which closed the field early and shifted every
-    // later column by one. The name is the first CSV field, so it must be wrapped, with any quote
-    // doubled, and followed by the column separator.
+    // NVBloxMetricsCollector CSV wraps the kernel name and doubles embedded quotes (RFC 4180).
     bool NvBloxCsvQuotesKernelName(RandomGenerator& gen) {
         static const char* const raw_hazards[] = {"\"", ",", "\n"};
         const int pick = gen.Uniform<int>(0, 2);
@@ -748,8 +697,7 @@ namespace {
         return csv.find(expected_field + ",") != std::string::npos;
     }
 
-    // b22c35cfc0: FusionRecommendation::to_json() streamed the caller-supplied pattern name,
-    // description and suggestion between quotes unescaped.
+    // FusionRecommendation JSON escapes pattern name, description, and suggestion.
     bool FusionJsonEscapesCallerStrings(RandomGenerator& gen) {
         const JsonHazardName pattern_hazard = MakeJsonHazardName(gen);
         const JsonHazardName description_hazard = MakeJsonHazardName(gen);
@@ -786,9 +734,7 @@ namespace {
                && ContainsQuotedJsonValue(document, "suggestion", suggestion_hazard.escaped) && JsonStringContentsAreWellFormed(document);
     }
 
-    // 4db72c856c: TimelineVisualizer's chrome-trace and JSON exporters wrote event names
-    // unescaped. The event name is caller-supplied, so a quote, backslash or newline in it made
-    // the emitted document unparseable. Both exporters duplicated the mistake.
+    // Timeline chrome-trace and JSON exporters escape caller-supplied event names.
     bool TimelineExportersEscapeEventNames(RandomGenerator& gen) {
         const JsonHazardName hazard = MakeJsonHazardName(gen);
         cuda::tools::TimelineVisualizer& timeline = cuda::tools::TimelineVisualizer::instance();
@@ -811,10 +757,7 @@ namespace {
                && ContainsQuotedJsonValue(summary_document, "name", hazard.escaped) && JsonStringContentsAreWellFormed(summary_document);
     }
 
-    // 10dc8c9be4: parse_op_type() tested Pooling's "max" keyword before Reduction's, so every name
-    // holding both a reduction keyword and "max" classified as Pooling, and "softmax" was only
-    // classified correctly because its test happened to run first. The distinguishing keyword must
-    // decide, and softmax must be recognised as its own family.
+    // parse_op_type() classifies by the distinguishing keyword and recognizes softmax separately.
     bool ParseOpTypeUsesDistinguishingKeywords(RandomGenerator& gen) {
         using cuda::performance::fusion::OpType;
         struct OpNameCase {
@@ -844,10 +787,7 @@ namespace {
         return cuda::performance::fusion::parse_op_type(name) == chosen.expected;
     }
 
-    // 90624e7cd6: precision_level_name() answered "unknown" both for the enum's own sentinel and
-    // for a value outside the enum, so a diagnostic could not tell a loop bound bug from corrupt
-    // input. The sentinel must name itself, the three real levels must keep their names, and a
-    // genuinely out-of-range value must stay unknown.
+    // The sentinel names itself, real levels keep their names, and out-of-range stays unknown.
     bool PrecisionSentinelIsNamedDistinctly(RandomGenerator& gen) {
         const std::string high = nova::error::precision_level_name(nova::error::precision_level::high);
         const std::string medium = nova::error::precision_level_name(nova::error::precision_level::medium);
@@ -866,9 +806,7 @@ namespace {
         return sentinel != out_of_range && sentinel != high && sentinel != medium && sentinel != low;
     }
 
-    // 7366e40651: nccl_type_size() labelled the nine dtypes with names that did not match their
-    // numeric values, so five widths were wrong; the null-comms fallback then copied too few or
-    // too many bytes. A dtype this function does not know must be refused, not guessed.
+    // nccl_type_size() reports each dtype's width and refuses unknown dtypes.
     bool NcclTypeSizeCopiesEachWidth(RandomGenerator& gen) {
         struct WidthCase {
             int dtype;
@@ -918,9 +856,7 @@ namespace {
         return false;
     }
 
-    // 729129b029: get_stats() returned a default-constructed KernelStats for a name the collector
-    // never saw, leaking the min_time_us = DBL_MAX sentinel beside max_time_us = 0 and invocations
-    // = 0. Nothing was measured for that name, so nothing is minimal either.
+    // Unknown kernel names expose no timing sentinel; invocations remain zero.
     bool KernelStatsSentinelNeverReachesCallers(RandomGenerator& gen) {
         cuda::observability::KernelStatsCollector collector;
         const std::string measured = "kernel_" + std::to_string(gen.Uniform<int>(0, 9999));
@@ -950,10 +886,7 @@ namespace {
                && missing.min_time_us <= missing.max_time_us;
     }
 
-    // aafb284791: three checkpoint schedule setters accepted values that silently destroyed the
-    // history. A retention count of zero or below deletes every checkpoint; a checkpoint interval
-    // of zero or below makes every training step a checkpoint, the opposite of an interval. All
-    // three must refuse a non-positive value instead of storing it.
+    // Checkpoint schedule setters reject non-positive retention counts and intervals.
     bool CheckpointSettersRejectNonPositiveValues(RandomGenerator& gen) {
         nova::checkpoint::CheckpointManager& manager = nova::checkpoint::CheckpointManager::instance();
         const auto rejects = [](const auto& action) {
@@ -989,10 +922,7 @@ namespace {
         return true;
     }
 
-    // f41524dde5: the health monitor's thresholds, its check interval and the tensor-parallel
-    // degree each accepted a value that disabled or inverted the feature they configure. The
-    // threshold pair must keep warning strictly below critical and both inside [0, 1]; the
-    // interval and the degree must be positive.
+    // Health thresholds stay ordered within [0, 1]; interval and TP degree stay positive.
     bool MemorySettingsRejectFeatureDisablingValues(RandomGenerator& gen) {
         nova::memory::DeviceHealthMonitor& monitor = nova::memory::DeviceHealthMonitor::instance();
         const auto rejects = [](const auto& action) {
@@ -1040,10 +970,7 @@ namespace {
         return handler.get_recommended_tp_degree() >= 1;
     }
 
-    // eab4189a821b: add_gradient() marked the accumulator as holding data only inside the
-    // step-changed branch, so the very first microbatch -- the ordinary step-0 call on a fresh
-    // accumulator -- left has_gradients_ false. is_ready_to_apply() then said "nothing to apply"
-    // and get_accumulated_gradient() did not write the values it had just summed.
+    // Gradient accumulation marks has_gradients_ from the first microbatch onward.
     bool GradientAccumulatorMarksFirstMicrobatch(RandomGenerator& gen) {
         const int max_steps = 1;
         cuda::memory_opt::GradientAccumulator accumulator(max_steps);
@@ -1067,9 +994,7 @@ namespace {
         return accumulated == gradient;
     }
 
-    // 7cf4cfe4c7ae: PoolTuningConfig::max_pool_size defaulted to `2 * 1024 * 1024 * 1024`,
-    // which is 2^31 and overflows signed int to -2147483648. The intended 2 GiB cap became a
-    // near-2^64 size_t, so the tuner's documented cap was effectively unbounded.
+    // max_pool_size stays within the intended 2 GiB cap without signed overflow.
     bool DefaultPoolCapIsFiniteAndEnforced(RandomGenerator& gen) {
         cuda::memory_opt::AdaptiveMemoryPoolTuner& tuner = cuda::memory_opt::AdaptiveMemoryPoolTuner::instance();
         tuner.reset_stats();
@@ -1095,10 +1020,7 @@ namespace {
         return suggested >= config.initial_pool_size && suggested <= kIntendedCap;
     }
 
-    // df1913838a4a: MemoryOptimizationManager::get_stats() guarded the compression ratio on
-    // total_original_bytes_ but divided by total_compressed_bytes_, so recording originals
-    // before anything was compressed produced +inf. The two enable_* flags were stored but
-    // reported nowhere, so a caller could not tell "compression off" from "nothing recorded".
+    // get_stats() reports a finite ratio and reflects the enable_* flags.
     bool MemoryOptimizationStatsGuardCompression(RandomGenerator& gen) {
         cuda::memory_opt::MemoryOptimizationManager& manager = cuda::memory_opt::MemoryOptimizationManager::instance();
         const bool compression = gen.Uniform<int>(0, 1) != 0;
@@ -1133,9 +1055,7 @@ namespace {
         return quotient_ok;
     }
 
-    // 05a2a05601d6: NVBloxMetricsCollector::reset() cleared samples and kernel metrics but left
-    // the registered-metric registry populated, so registered_metric_count() kept reporting
-    // process-lifetime totals instead of the state a fresh collector would have.
+    // reset() clears samples, kernel metrics, and the registered-metric registry.
     bool NvBloxResetClearsRegisteredMetrics(RandomGenerator& gen) {
         cuda::performance::NVBloxMetricsCollector collector;
         const int count = gen.Uniform<int>(1, 5);
@@ -1155,9 +1075,7 @@ namespace {
         return collector.registered_metric_count() == 0 && collector.total_kernel_count() == 0 && collector.get_kernel_metrics().empty();
     }
 
-    // 499a39ad0a6: scoped_timeout started two operations -- once through its timeout_context
-    // member and again in its constructor body -- while its destructor ended only the member's,
-    // leaking one tracked operation in the process-wide singleton on every scope exit.
+    // scoped_timeout tracks exactly one operation per scope.
     bool ScopedTimeoutRegistersExactlyOneOperation(RandomGenerator& gen) {
         nova::error::timeout_manager& manager = nova::error::timeout_manager::instance();
         manager.reset();
@@ -1177,11 +1095,7 @@ namespace {
         return registered_once && released;
     }
 
-    // ae74dad2da26: the watchdog held mutex_ while invoking the timeout callback, so a callback
-    // that asked the manager about the operation it was handed (is_cancelled, get_remaining)
-    // deadlocked. The same pass also re-reported an expired operation on every tick instead of
-    // notifying once. The reentrant phase runs only after the single-notification phase passes,
-    // because a reentrant probe hangs against the pre-fix code.
+    // Watchdog callbacks are reentrant and each expired operation is reported once.
     bool ExpiredOperationIsNotifiedOnceAndCallbackMayReenter(RandomGenerator& gen) {
         nova::error::timeout_manager& manager = nova::error::timeout_manager::instance();
         const auto wait_for_callback = [](const std::atomic<size_t>& counter) {
@@ -1228,10 +1142,7 @@ namespace {
         return reentrant_calls == 1;
     }
 
-    // 353c1ecf6e11: the Chrome-trace exporter wrote its metadata key as " exporter" with a
-    // leading space, so a consumer looking up "exporter" found nothing, and it advertised pid 0
-    // for every event because nothing seeded the process id. The metadata assertion carries the
-    // reverse mutation; the pid assertion pins the second half of the same commit.
+    // Chrome-trace metadata uses the "exporter" key and a nonzero pid.
     bool TraceExportMetadataAndPid(RandomGenerator& gen) {
         cuda::observability::TimelineExporter& exporter = cuda::observability::TimelineExporter::instance();
         exporter.clear();
@@ -1263,10 +1174,7 @@ namespace {
         return document.find("\"name\": \"" + name + "\"") != std::string::npos;
     }
 
-    // 4ec9177aee7e: all four calc_grid_* helpers returned a zero-block grid for zero-size input,
-    // which CUDA rejects as "invalid configuration argument"; a caller with an empty batch or a
-    // graph with no vertices wanted a launch that does nothing. The clamp must still compute the
-    // ordinary ceildiv for non-zero sizes, not return 1 everywhere.
+    // calc_grid_* clamps zero size to one block and uses ordinary ceildiv otherwise.
     bool CalcGridClampsZeroSizedInput(RandomGenerator& gen) {
         const auto expected_blocks = [](size_t n, unsigned int block) { return static_cast<unsigned int>(n == 0 ? 1 : (n + block - 1) / block); };
         const dim3 block1d {static_cast<unsigned int>(gen.Uniform<int>(1, 1024)), 1, 1};
@@ -1306,11 +1214,7 @@ namespace {
                && three_dimensional_sized.z == expected_blocks(nonzero3, block3d.z);
     }
 
-    // 8ae64c772f23: StageBalanceValidator treated unprofiled gaps as zero-cost stages, so two
-    // equal profiled times around a gap reported a mean divided by the gap slots and a bogus
-    // variance; fastest_stage() then returned a gap index that held no profile at all. Negative
-    // indices and non-finite times were also accepted: the first wrote before the vector, the
-    // second made variance NaN and is_balanced() confidently false.
+    // Stage balance counts profiled stages only; non-finite times and negative indices are refused.
     bool StageBalanceCountsOnlyProfiledStages(RandomGenerator& gen) {
         cuda::pipeline::StageBalanceValidator validator;
         const int first_stage = gen.Uniform<int>(0, 2);
@@ -1338,8 +1242,7 @@ namespace {
             return false;
         }
 
-        // The value checks are last: against the pre-fix code the statistics above already fail,
-        // and the negative index would then write before the vector instead of throwing.
+        // Check statistics first; the negative index must throw rather than write before the vector.
         const int invalid_stage = -gen.Uniform<int>(1, 10);
         try {
             validator.profile_stage(invalid_stage, 1.0f);
@@ -1357,11 +1260,7 @@ namespace {
         return close(validator.average_time_ms(), mean);
     }
 
-    // 7a525022ebe2: both recovery-hint tables were keyed on numeric literals that had drifted
-    // from the enums, so hints were attached to the wrong error or unreachable: cudaErrorNotReady
-    // is 600 but its hint sat on case 500, 201 is cudaErrorDeviceUninitialized but carried
-    // InvalidContext advice, shared-object failure is 302 not 303, and cuBLAS statuses 11/13/14
-    // carried the wrong hints while two status names were missing entirely.
+    // Recovery-hint tables use enum values and cover all CUDA and cuBLAS statuses.
     bool ErrorRecoveryHintsMatchTheirEnumerators(RandomGenerator& gen) {
         const nova::error::cuda_error_category cuda_category;
         if (std::string(cuda_category.recovery_hint(static_cast<int>(cudaErrorNotReady))).find("not yet complete") == std::string::npos) {
@@ -1374,7 +1273,7 @@ namespace {
         if (std::string(cuda_category.recovery_hint(static_cast<int>(cudaErrorSharedObjectSymbolNotFound))).find("Shared library") == std::string::npos) {
             return false;
         }
-        // 3 is not a CUDA error enumerator; the old table answered it with cudaInit advice.
+        // 3 is not a CUDA error enumerator and must not receive cudaInit advice.
         if (std::string(cuda_category.recovery_hint(3)).find("Consult CUDA documentation") == std::string::npos) {
             return false;
         }
@@ -1408,11 +1307,7 @@ namespace {
         return std::string(cublas_category.recovery_hint(static_cast<int>(CUBLAS_STATUS_EXECUTION_FAILED))).find("Kernel execution failed") != std::string::npos;
     }
 
-    // 232d0ebe99a3: neither sampler validated the inputs it reads unconditionally. temperature
-    // divides the logits, so 0 made every probability NaN; vocab_size was used to size vectors
-    // and to read logits[0] before any check, so 0 aborted and a negative size surfaced as a
-    // container error. The invalid-temperature probe runs before the invalid-vocabulary probe:
-    // removal of the guard is detected by the missing exception, not by a crash.
+    // Samplers reject zero temperature and non-positive vocab_size.
     bool SamplerInputValidation(RandomGenerator& gen) {
         const int vocabulary = gen.Uniform<int>(1, 32);
         std::vector<float> logits(vocabulary);
@@ -1468,10 +1363,7 @@ namespace {
         return true;
     }
 
-    // c377b9034e51: BandwidthAnalysis stored the configured roofline peaks in four members that
-    // nothing read. Every reported number came from RooflineModel::peaks() (queried at
-    // construction) or from BandwidthUtilizationTracker (whose peaks stayed at their defaults),
-    // so configuring a device had no effect on either half of the report.
+    // Configured roofline peaks reach both the RooflineModel and BandwidthUtilizationTracker reports.
     bool BandwidthPeaksReachReportedNumbers(RandomGenerator& gen) {
         cuda::performance::bandwidth::BandwidthAnalysis analysis;
         const double fp64 = gen.UniformFloat<double>(100.0, 5000.0);
@@ -1521,9 +1413,7 @@ namespace {
         return x * x;
     }
 
-    // 07bb1e6bbd86: both integrators computed h = (b - a) / n, so n == 0 produced inf and every
-    // field came back NaN. linear_interpolation sized its coefficients as (n - 1) * 2, which
-    // underflows for n == 0 and asked the allocator for roughly 32 exabytes.
+    // Zero intervals yield finite results without underflowing coefficient allocation.
     bool IntegrationHandlesZeroIntervals(RandomGenerator& gen) {
         const float a = static_cast<float>(gen.UniformFloat<double>(-10.0, 10.0));
         const float b = a + static_cast<float>(gen.UniformFloat<double>(0.5, 10.0));
@@ -1555,9 +1445,7 @@ namespace {
         return std::isfinite(coefficients[0]) && std::isfinite(coefficients[1]);
     }
 
-    // 0a621d497827: cubic_spline_interpolation wrote the linear form into the coefficient buffer
-    // and left the cubic and quadratic slots at zero, so every segment was a straight line. It
-    // also accepted repeated or decreasing knots, which divide by a zero-width segment.
+    // Cubic spline uses true cubic coefficients and rejects repeated or decreasing knots.
     bool CubicSplineIsActuallyNaturalCubic(RandomGenerator& gen) {
         const size_t n = gen.Uniform<size_t>(3, 8);
         std::vector<float> x(n);
@@ -1603,7 +1491,7 @@ namespace {
                 }
             }
         }
-        // The old implementation satisfied every knot and end condition by being linear.
+        // A linear spline has no curvature; the natural cubic must bend.
         if (!curved) {
             return false;
         }
@@ -1624,8 +1512,7 @@ namespace {
         return true;
     }
 
-    // 3de974025459: cubic_spline_interpolation had no n < 2 guard; `i < n - 1` with n == 0 ran
-    // i < SIZE_MAX, reading past the caller's arrays and writing past a zero-sized allocation.
+    // Fewer than two points yields an empty spline without out-of-bounds access.
     bool CubicSplineAcceptsFewerThanTwoPoints(RandomGenerator& gen) {
         const float x0 = static_cast<float>(gen.UniformFloat<double>(-2.0, 2.0));
         const float y0 = static_cast<float>(gen.UniformFloat<double>(-2.0, 2.0));
@@ -1657,10 +1544,7 @@ namespace {
                && std::abs(coefficients[3] - y0) <= 1e-4f * std::max(1.0f, std::abs(y0));
     }
 
-    // ddc3c8770875: the degradation manager is a process-wide singleton and had no way to clear
-    // its state: the installed callback, the quality threshold and every operation's precision
-    // and score survived across scopes, so one test's callback could outlive the objects it
-    // captured. reset() must restore all of it to defaults.
+    // reset() restores the degradation manager's callback, threshold, and operation state.
     bool DegradationResetClearsInstalledState(RandomGenerator& gen) {
         nova::error::degradation_manager& manager = nova::error::degradation_manager::instance();
         manager.reset();
@@ -1695,10 +1579,7 @@ namespace {
         return callback_cleared;
     }
 
-    // 89c5f2db8e: is_power_of_two(0) reported true (`0 & (0 - 1)` wraps to zero), and
-    // Result::NotSupported carried CUFFT_UNALIGNED_DATA's value instead of
-    // CUFFT_NOT_SUPPORTED's. The predicate sizes plans and the enum reports failures, so both
-    // must agree with the values they name.
+    // FFT helpers agree with their names: is_power_of_two(0) is false and NotSupported has its own value.
     bool FftHelpersMatchTheirNames(RandomGenerator& gen) {
         const int bit = gen.Uniform<int>(2, 40);
         const size_t power = size_t {1} << bit;
@@ -1737,10 +1618,7 @@ namespace {
         return static_cast<int>(cuda::fft::Result::NotSupported) != static_cast<int>(cuda::fft::Result::UnalignedData);
     }
 
-    // 786b97837c: float_to_fp8() masked the rounded mantissa to its field width, so a
-    // mantissa that rounded up to the first value of the NEXT binade silently wrapped to
-    // zero and kept the old exponent (1.9545 encoded as 1.0 instead of 2.0). The contract
-    // of a cast is the nearest representable value, which the bit pattern must reach.
+    // float_to_fp8() rounds to the nearest representable FP8 value across binades.
     template <typename Fp8>
     bool Fp8EncodesNearestRepresentable(float value) {
         const bool negative = value < 0.0f;
@@ -1795,10 +1673,7 @@ namespace {
         return Fp8EncodesNearestRepresentable<nova::quantize::FP8E5M2>(random5);
     }
 
-    // 4b48a03115: reorder() published the inverse of the permutation apply_permutation()
-    // consumes, so P*A*P^T was scrambled; apply_permutation() then also read a still-zero
-    // offset table, writing every row at offset 0. The reordered matrix must contain exactly
-    // the original entries at their permuted positions.
+    // reorder() and apply_permutation() use one permutation and preserve every entry.
     bool RcmReorderPublishesThePermutationApplyUses(RandomGenerator& gen) {
         const int n = gen.Uniform<int>(3, 16);
         std::set<std::pair<int, int>> edges;
@@ -1924,9 +1799,7 @@ namespace {
         return empty_result.permutation.empty() && empty_result.original_bandwidth == 0;
     }
 
-    // 2d73275c5f: ILUPreconditioner advertised an ILU(0) factorization while setup() only
-    // recorded the shape and both apply() overloads returned the output untouched. Every
-    // operation must fail fast instead of silently doing nothing.
+    // ILUPreconditioner fails fast instead of returning the output unchanged.
     bool IluPreconditionerFailsFast(RandomGenerator& gen) {
         nova::sparse::ILUPreconditioner<float> ilu;
         nova::sparse::SparseMatrix<float> empty;
@@ -1966,10 +1839,7 @@ namespace {
         return true;
     }
 
-    // d30293de78: SpeculativeDecodingConfig advertised tree attention, async drafting,
-    // EAGLE-3 and xgrammar with no implementation behind any of them; every decode silently
-    // ran the chain-only path. Requesting a flag must fail fast at both configuration
-    // boundaries, and the defaults must describe only what is implemented.
+    // SpeculativeDecodingConfig refuses unimplemented feature flags; defaults describe supported behavior.
     bool SpeculativeDecodingRejectsUnimplementedFeatures(RandomGenerator& gen) {
         using cuda::inference::SpeculativeDecodingConfig;
         using cuda::inference::SpeculativeDecodingRunner;
@@ -2024,10 +1894,7 @@ namespace {
         return runner.get_config().draft_depth == supported.draft_depth;
     }
 
-    // 61affab77f: decode() appended (k-1) + k = 2k-1 tokens to the verify sequence, which
-    // throws "exceeds max_tokens" once max_draft_depth is smaller than 2k-1, and scored every
-    // draft against one logits pair. The replay must append exactly the k drafted tokens,
-    // score one position each, and release every scratch sequence.
+    // Speculative decode appends exactly k drafted tokens, scores one position each, and releases scratch sequences.
     bool SpeculativeDecodeDoesNotOverAppendTokens(RandomGenerator& gen) {
         using namespace cuda::inference;
         using cuda::memory::Buffer;
@@ -2087,9 +1954,7 @@ namespace {
         return tracker.num_accepted() + tracker.num_rejected() == draft_depth;
     }
 
-    // f613cd2380: build_bvh() accepted max_nodes and then wrote past it (`(void)max_nodes`).
-    // A caller whose declared capacity is smaller than the tree must get overflow_error, not a
-    // silently overwritten neighbour array.
+    // build_bvh() rejects a node capacity smaller than the tree with overflow_error.
     bool BvhBuildRespectsItsDeclaredNodeCapacity(RandomGenerator& gen) {
         const size_t prim_count = gen.Uniform<size_t>(2, 24);
         std::vector<cuda::raytrace::AABB> bounds(prim_count);
@@ -2136,8 +2001,7 @@ namespace {
         return true;
     }
 
-    // 62cc9b970a: compute_degrees() documented its in_degrees parameter as an output and then
-    // ended in `(void)in_degrees`, leaving a caller's buffer uninitialized.
+    // compute_degrees() fills the requested in-degree buffer.
     bool ComputeDegreesFillsTheRequestedInDegreeBuffer(RandomGenerator& gen) {
         const int n = gen.Uniform<int>(1, 48);
         std::vector<std::vector<int>> adjacency(static_cast<size_t>(n));
@@ -2174,9 +2038,7 @@ namespace {
         return host_out == expected_out && host_in == expected_in;
     }
 
-    // 9d3ea44375: create_csr_from_adjacency() accepted a `weighted` flag and wrote 1.0f on
-    // both branches, so weighted adjacency silently became unweighted. Per-edge weights must
-    // reach the graph, absent weights mean unit weight, and a shape mismatch must be refused.
+    // CSR adjacency weights reach the graph; absent weights are unit and shape mismatches are refused.
     bool CsrAdjacencyWeightsReachTheGraph(RandomGenerator& gen) {
         const int n = gen.Uniform<int>(1, 16);
         std::vector<std::vector<int>> adjacency(static_cast<size_t>(n));
@@ -2342,10 +2204,7 @@ namespace {
         std::filesystem::path path;
     };
 
-    // 2fd5ee4976: save_checkpoint() wrote the tensor payload with no length prefix while
-    // load_checkpoint() expected one, and resolve_path() allowed absolute paths and "..".
-    // A saved checkpoint must round-trip through any StorageBackend, and no path may escape
-    // the backend's base directory.
+    // Saved checkpoints round-trip through any StorageBackend and no path escapes its base directory.
     bool CheckpointBlobsRoundTripAndPathsStayContained(RandomGenerator& gen) {
         auto backend = std::make_shared<InMemoryBackend>();
         nova::checkpoint::CheckpointManager& manager = nova::checkpoint::CheckpointManager::instance();
@@ -2405,10 +2264,7 @@ namespace {
         return true;
     }
 
-    // 8f9d6b3ad6: the manager built "/ckpt_<step>" (absolute) while FileStorageBackend
-    // rejects absolute paths, so every save threw; get_checkpoint_info() returned a struct
-    // with indeterminate timestamp/size_bytes. Saving through the backend must work, publish
-    // a relative directory, and report a fully initialized info record.
+    // CheckpointManager saves relative directories through its backend and reports initialized info.
     bool CheckpointManagerPersistsThroughItsBackend(RandomGenerator& gen) {
         const ScopedTempDir temp;
         auto backend = std::make_shared<nova::checkpoint::FileStorageBackend>(temp.path.string());
@@ -2449,17 +2305,7 @@ namespace {
         return loaded_model == model && loaded_optimizer == optimizer;
     }
 
-    // 35555f0be3: save_checkpoint() serialises each section as [size_t length][tensor stream], and
-    // an empty model or optimizer map leaves the stream empty. The code then called
-    //
-    //     std::memcpy(model_blob.data() + sizeof(size_t), model_file.data(), model_file.size());
-    //
-    // with a zero count and model_file.data() == nullptr, which an empty vector is allowed to
-    // return. memcpy's pointer parameters are declared nonnull even for a zero count, so that copy
-    // copies nothing and is still undefined behaviour: no crash, no wrong byte, and only UBSan
-    // reported it. The property saves an empty manifest through the manager and requires the
-    // null-memcpy counter to stay at zero; the pre-fix code, which had no empty guards, raises it.
-    // The in-memory backend keeps the save off the filesystem and does not dereference the blob.
+    // Saving an empty manifest performs no null memcpy and keeps the null-memcpy counter zero.
     bool EmptyManifestSaveNeverCopiesFromNull(RandomGenerator& gen) {
         auto backend = std::make_shared<InMemoryBackend>();
         nova::checkpoint::CheckpointManager& manager = nova::checkpoint::CheckpointManager::instance();
@@ -2482,10 +2328,7 @@ namespace {
         return null_copies == 0;
     }
 
-    // 52878cb316: checkpoint_coordinated() printed "Saving checkpoint before shutdown" and
-    // saved nothing. It now reports the misconfiguration instead of claiming success: false
-    // when checkpointing is requested without a callback or the callback fails, true when it
-    // ran and succeeded (or was not requested).
+    // checkpoint_coordinated() reports failure or success accurately instead of claiming a save.
     bool ShutdownCheckpointingNeverPretendsToSave(RandomGenerator& gen) {
         using namespace nova::preemption;
 
@@ -2522,10 +2365,7 @@ namespace {
         return calls == 1 && result == callback_result;
     }
 
-    // 0f23210117: fft_convolution() sized its output as signal_len + kernel_len - 1 even when
-    // an input was empty (and hung for two empty inputs), and ignored the BoundaryMode
-    // parameter. An empty input has an empty convolution, and an unimplemented boundary mode
-    // must be refused rather than silently returning a zero-padded result.
+    // fft_convolution() returns empty for empty inputs and refuses unimplemented boundary modes.
     bool ConvolutionRefusesEmptyInputsAndUnimplementedModes(RandomGenerator& gen) {
         using namespace cuda::signal;
 
@@ -2602,12 +2442,7 @@ namespace {
         return cuda::graph::create_csr_from_adjacency(adjacency);
     }
 
-    // 312d0c23d6: BFSResult's constructor acquired two host arrays and two device buffers before
-    // any of them had an owner, and a throwing constructor does not run its destructor, so a
-    // failure on the second allocation lost everything taken before it. The body now calls
-    // clear() and rethrows. The trigger is the second device allocation (the first is already
-    // live) or the second host allocation. The device arm sees the call because the constructor
-    // is compiled into src/cuda/graph/bfs.cu, not into this translation unit.
+    // BFSResult construction releases acquired resources when a later allocation fails.
     bool BfsResultCtorReleasesWhenALaterAllocationFails(RandomGenerator& gen) {
         const int num_vertices = gen.Uniform<int>(1, 64);
         const bool fail_host = gen.Uniform<int>(0, 1) != 0;
@@ -2639,11 +2474,7 @@ namespace {
         return threw && live_device == 0 && live_host == 0;
     }
 
-    // 5922223d78: bfs() took five working buffers with raw cudaMalloc and released them after the
-    // whole traversal loop, past a dozen CUDA_CHECKs, so a failure left every buffer already taken
-    // with no owner. unique_ptr owns them now. The first two allocations are BFSResult's
-    // d_distances and d_visited; failing an allocation after at least one working buffer was taken
-    // leaks that buffer in the old body, while the current body releases all of them on unwind.
+    // bfs() releases working buffers when a later allocation fails.
     bool BfsWorkingBuffersAreReleasedWhenALaterAllocationFails(RandomGenerator& gen) {
         int num_vertices = 0;
         std::unique_ptr<cuda::graph::CSRGraph> graph = MakeRandomCsrGraph(gen, &num_vertices);
@@ -2664,13 +2495,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // d4382b21c2: pagerank() freed d_prev/d_next only after the iteration loop,
-    // pagerank_iteration() freed d_out_degrees after its kernel sequence, and PageRankResult's
-    // constructor allocated its host array before the checked cudaMalloc. The first three
-    // allocations of pagerank() are PageRankResult::d_ranks, d_prev and d_next; failing the
-    // second or third leaks the buffers already taken in the old body. The fourth probe fails the
-    // first cudaMemsetAsync inside pagerank_iteration(), which leaves its d_out_degrees behind in
-    // the old body. All three are unique_ptr now.
+    // pagerank() and pagerank_iteration() release buffers on throwing paths.
     bool PagerankThrowingPathsReleaseTheirBuffers(RandomGenerator& gen) {
         int num_vertices = 0;
         std::unique_ptr<cuda::graph::CSRGraph> graph = MakeRandomCsrGraph(gen, &num_vertices);
@@ -2716,10 +2541,7 @@ namespace {
         return pagerank_threw && live_after_pagerank == 0 && iteration_threw && live_after_iteration == 0;
     }
 
-    // 976fd6765b: binary_search() took two scratch buffers and freed them after the kernel and both
-    // cudaMemcpyAsync calls, all of which can throw, so a failing copy leaked both buffers. Both
-    // are unique_ptr now. Failing either host copy happens after both allocations, so the old body
-    // leaves two allocations behind and the current body releases them.
+    // binary_search() releases scratch buffers when a copy fails.
     bool BinarySearchCopyFailureReleasesItsScratch(RandomGenerator& gen) {
         const size_t count = gen.Uniform<size_t>(1, 64);
         std::vector<float> host(count);
@@ -2746,12 +2568,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // f08a0f0cbe89: MemoryPool::allocate_block() recorded the block with push_back after taking
-    // the cudaMalloc. push_back can only fail by throwing bad_alloc when the vector grows, and in
-    // that case the device block had no owner and was never freed. The current code frees it and
-    // rethrows. The host arm fails the vector's growth allocation, which is the first host
-    // allocation in the call, after the cudaMalloc has succeeded; the device count therefore shows
-    // whether the block was released.
+    // MemoryPool::allocate_block() frees the device block if recording it throws.
     bool MemoryPoolBlockIsReleasedWhenRecordingItThrows(RandomGenerator& gen) {
         cuda::memory::MemoryPool::Config config;
         config.block_size = gen.Uniform<size_t>(1024, 8192);
@@ -2775,13 +2592,7 @@ namespace {
         return threw && live == 0 && pool.num_blocks() == 0 && pool.total_available() == 0;
     }
 
-    // 15811504ac6: HistogramCalibrator::calibrate() allocated d_hist with cudaMalloc and freed it
-    // after cudaMemset, build_histogram and the host copy, each of which can throw; build_histogram
-    // itself copied host samples into a device buffer whose allocation could fail. The histogram is
-    // the fourth allocation of a host-input calibration and build_histogram's copy is the fifth.
-    // Walking every trigger instead of pinning that arithmetic keeps the property independent of
-    // the callee's allocation count: any failure must leave no device allocation behind, and a
-    // trigger past the last allocation simply lets the call succeed.
+    // Calibrator releases device allocations on any throwing calibration step.
     bool CalibratorReleasesItsHistogramWhenALaterAllocationFails(RandomGenerator& gen) {
         const int num_bins = gen.Uniform<int>(8, 64);
         const size_t count = gen.Uniform<size_t>(4, 64);
@@ -2808,12 +2619,7 @@ namespace {
         return true;
     }
 
-    // 58ec3b400b: SyncBatchNorm's constructor allocated nine device buffers with raw cudaMalloc and
-    // uploaded the initialisers with raw cudaMemcpy, so a failure left a member null and the next
-    // copy or launch crashed somewhere in the driver. Every call is checked now, and the one guard
-    // releases the buffers taken before the throw. A failure on any of the nine allocations must
-    // surface as an exception and leave no allocation behind; the old body returned a constructed
-    // object with null members.
+    // SyncBatchNorm surfaces allocation failure and leaks no device buffers.
     bool SyncBatchNormReportsAllocationFailure(RandomGenerator& gen) {
         const int num_features = gen.Uniform<int>(1, 16);
         const int trigger = gen.Uniform<int>(0, 8);
@@ -2833,11 +2639,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 6549e629cd: ActivationBuffer's constructor called cudaSetDevice and two cudaMalloc without
-    // checking them, so a failed allocation returned a "working" buffer whose active_buffer() was
-    // null and whose first copy failed later. The current constructor reports the failure. The
-    // second allocation must also release the first, which the later guard in the constructor
-    // does; both arms leave the device count at zero.
+    // ActivationBuffer surfaces allocation failure and releases the first allocation if the second fails.
     bool ActivationBufferReportsAllocationFailure(RandomGenerator& gen) {
         const size_t capacity = gen.Uniform<size_t>(64, 4096);
         const int trigger = gen.Uniform<int>(0, 1);
@@ -2857,11 +2659,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 60144bfd45: PipelineScheduler's constructor created its completion event with an unchecked
-    // cudaEventCreate, so a failure produced a scheduler whose every run()/wait() used an invalid
-    // handle and reported nothing. The create is checked now. The wrapper sets the handle to null
-    // on failure, so the old body completed construction with a null event and the property's
-    // "must throw" assertion is what distinguishes it.
+    // PipelineScheduler throws when completion event creation fails.
     bool PipelineSchedulerReportsEventCreationFailure(RandomGenerator& gen) {
         const int num_stages = gen.Uniform<int>(1, 4);
         const int num_microbatches = gen.Uniform<int>(1, 8);
@@ -2879,11 +2677,7 @@ namespace {
         return threw;
     }
 
-    // 266bcf1a72: measure_transfer() created its two timing events with unchecked
-    // cudaEventCreate calls (and left the copies and synchronisations unchecked as well), so an
-    // event failure produced a bandwidth number from an invalid event. Both creates are checked
-    // now, and the resource guard added with them releases the buffers and the first event on the
-    // way out. Failing either create must throw and leave no device allocation or event behind.
+    // measure_transfer() throws on event creation failure and releases buffers and events.
     bool BandwidthTrackerReportsEventCreationFailure(RandomGenerator& gen) {
         const uint64_t bytes = gen.Uniform<uint64_t>(256, 65536);
         const int trigger = gen.Uniform<int>(0, 1);
@@ -2906,10 +2700,7 @@ namespace {
         return threw && live_allocations == 0 && live_events == 0;
     }
 
-    // 26b849bf07: TimelineVisualizer::begin_event() created and recorded two events with unchecked
-    // calls, so a failure recorded an event that end_event() could never close. The calls are
-    // checked now, and the guard added for them destroys whichever event was taken before a later
-    // call failed. Failing either create must throw and leave no event alive.
+    // TimelineVisualizer::begin_event() throws on event creation failure and leaves no event alive.
     bool TimelineVisualizerReportsEventCreationFailure(RandomGenerator& gen) {
         cuda::tools::TimelineVisualizer& timeline = cuda::tools::TimelineVisualizer::instance();
         timeline.clear();
@@ -2932,11 +2723,7 @@ namespace {
         return threw && live_events == 0;
     }
 
-    // 888c37fb1f: CollectiveProfiler::profile_allreduce() created its two timing events with
-    // unchecked calls and destroyed them after the timed collective, so a failure produced a
-    // benchmark result from an invalid event. The calls are checked now and the guard releases the
-    // first event when the second create fails. Failing either create must throw and leave no event
-    // alive; the NCCL collective itself is compiled out in this build.
+    // CollectiveProfiler::profile_allreduce() throws on event creation failure and leaves no event alive.
     bool CollectiveProfilerReportsEventCreationFailure(RandomGenerator& gen) {
         const int trigger = gen.Uniform<int>(0, 1);
         cuda::memory::Buffer<float> send(4);
@@ -2957,11 +2744,7 @@ namespace {
         return threw && live_events == 0;
     }
 
-    // d3ec1ee414: build_histogram() sized its dynamic shared memory as num_bins * 4 bytes without
-    // checking it against the 48 KiB per-block limit. Past that limit the launch was rejected, the
-    // error was only printed to stderr, and the function returned success with the destination
-    // histogram unwritten -- a silent no-op. An oversized bin count must now be refused with
-    // invalid_argument, while exactly 48 KiB still works and accounts for every sample.
+    // build_histogram() rejects bin counts above the 48 KiB shared-memory limit; exactly 48 KiB works.
     bool HistogramRefusesMoreBinsThanSharedMemoryHolds(RandomGenerator& gen) {
         const size_t count = gen.Uniform<size_t>(32, 256);
         const size_t max_bins = 48u * 1024u / sizeof(uint32_t);
@@ -2991,12 +2774,7 @@ namespace {
         return refused;
     }
 
-    // e302deda96: validate_prerequisites() returned the version failure before running the shared
-    // memory check, so a caller was not told about the second, actionable problem -- the /dev/shm
-    // hints for a container were dropped exactly when they were needed. Both checks must always
-    // run and both sets of warnings must survive; the message still names the first failure. On
-    // this host /dev/shm is 64 MiB (below the 512 MiB minimum) and NCCL is compiled out, so the
-    // two checks disagree with each other and the old early return loses the two warnings.
+    // validate_prerequisites() runs both checks and keeps both sets of warnings.
     bool NcclPrerequisitesKeepBothChecksWarnings(RandomGenerator& gen) {
         const cuda::nccl::ValidationResult version = cuda::nccl::validate_version();
         const cuda::nccl::ValidationResult shared_memory = cuda::nccl::validate_shared_memory();
@@ -3016,11 +2794,7 @@ namespace {
         return combined.message == expected_message;
     }
 
-    // 44bace63fb: RetryHandler::State::get_retry_delay_ms() clamped the exponential delay first and
-    // then added jitter on top, so the returned delay could reach 1.5x max_delay. The jitter is now
-    // spread downward from the clamped value: every draw stays within the ceiling and the delay still
-    // varies. The probe builds a State directly (public nested type) and samples 400 draws at one
-    // attempt whose unclamped delay is above the ceiling, which is where the old order exceeded it.
+    // Retry jitter stays within max_delay and still varies.
     bool CommRetryJitterStaysWithinConfiguredCeiling(RandomGenerator& gen) {
         nova::comm::RetryHandler::State state;
         const int initial_ms = gen.Uniform<int>(50, 500);
@@ -3043,11 +2817,7 @@ namespace {
         return observed.size() >= 2;
     }
 
-    // cb14f9b00d: calculate_backoff() is documented as 1-indexed, but nothing enforced it: attempt 0
-    // returned base / multiplier and -1 returned base / multiplier^2, i.e. LESS than the base delay,
-    // the opposite of exponential backoff. It also narrowed a max_delay above INT_MAX with a
-    // static_cast, which is undefined. Both are rejected with invalid_argument now; valid attempts
-    // still follow base * multiplier^(attempt-1), capped at max_delay.
+    // calculate_backoff() accepts attempts >= 1 only and caps the delay at max_delay.
     bool RetryBackoffRejectsAttemptsBelowOne(RandomGenerator& gen) {
         const int attempt = -gen.Uniform<int>(0, 5);
         const std::chrono::milliseconds base(gen.Uniform<int>(1, 500));
@@ -3080,12 +2850,7 @@ namespace {
         return oversized_cap_rejected;
     }
 
-    // 79a8bb20ac: get_stream_priority_range() forwarded cudaDeviceGetStreamPriorityRange()'s out
-    // parameters straight into a struct whose field names assert the opposite order. The driver
-    // reports the LEAST priority -- numerically larger -- first, so this device produced
-    // min_priority = 0 and max_priority = -5: std::clamp(v, 0, -5) violates its lo <= hi precondition
-    // and every request collapsed to a bound. The accessor now swaps the driver outputs; the probe
-    // checks the ordering, the driver values, and that std::clamp over the returned range stays inside.
+    // get_stream_priority_range() returns lo <= hi matching the driver and usable with std::clamp.
     bool StreamPriorityRangeKeepsClampPrecondition(RandomGenerator& gen) {
         const cuda::async::PriorityRange range = cuda::async::get_stream_priority_range();
         if (range.min_priority > range.max_priority) {
@@ -3109,10 +2874,7 @@ namespace {
         return true;
     }
 
-    // 54b2289cbb: KVCacheAllocator validated only block_size_tokens; num_layers, num_heads, head_dim
-    // and num_blocks were cast to size_t and multiplied into the allocation size, so a negative value
-    // became a request on the order of 2^64 bytes and surfaced as an out-of-memory from buffer-inl.h.
-    // Each of the four must be refused by name, before it reaches the arithmetic.
+    // KVCacheAllocator refuses non-positive geometry parameters by name.
     bool KvAllocatorRejectsBadGeometry(RandomGenerator& gen) {
         cuda::memory::KVCacheAllocatorConfig config;
         config.num_layers = 1;
@@ -3146,10 +2908,7 @@ namespace {
         }
     }
 
-    // 60b0e203c0: analyze_fragmentation() set largest_free_block_size with max() of the same constant
-    // on every free block, so the field always equalled config_.block_size_tokens. A caller sizing a
-    // request from it was told every request fits. It now reports the longest run of consecutive free
-    // blocks; the probe tracks which block ids it holds and recomputes that run independently.
+    // analyze_fragmentation() reports the longest run of consecutive free blocks.
     bool KvLargestFreeBlockIsTheLongestRun(RandomGenerator& gen) {
         cuda::memory::KVCacheAllocatorConfig config;
         config.num_layers = 1;
@@ -3230,11 +2989,7 @@ namespace {
         return true;
     }
 
-    // 1482b8a78d: Buffer::resize() freed the old allocation first, then published the new size, then
-    // allocated. A failed cudaMalloc therefore left data_ dangling or null and size_ describing storage
-    // the object did not own -- and the new_size == size_ early return made that unrepairable.
-    // resize() now allocates first and publishes only after success: a failed resize must leave the
-    // pointer, the reported size and the contents untouched, and the object must still be usable.
+    // Failed Buffer::resize() leaves pointer, size, and contents untouched and the object usable.
     bool BufferResizeFailureLeavesTheObjectIntact(RandomGenerator& gen) {
         const size_t count = gen.Uniform<size_t>(8, 64);
         cuda::memory::Buffer<int> buffer(count);
@@ -3268,11 +3023,7 @@ namespace {
         return buffer.size() == count * 2 && buffer.data() != nullptr;
     }
 
-    // 095b7a4c80: deallocate() used the caller's byte count to restore the block offset and running
-    // totals, so releasing with a wrong size corrupted the accounting: an overstated release wrapped
-    // the bump offset into a huge size_t and the next allocate() handed out memory before the block
-    // start. The caller-supplied size is gone; deallocate() releases the size recorded by allocate(),
-    // restores the accounting to zero and leaves the block reusable from its start.
+    // deallocate() uses the size recorded by allocate(), restoring accounting and block reuse.
     bool PoolDeallocateUsesTheRecordedSize(RandomGenerator& gen) {
         cuda::memory::MemoryPool::Config config;
         config.block_size = gen.Uniform<size_t>(512, 8192);
@@ -3297,10 +3048,7 @@ namespace {
         return pool.total_allocated() == 0 && pool.total_available() == config.block_size;
     }
 
-    // 12f8a8af1c: the constructor preallocated blocks by calling allocate_block() and incremented
-    // misses_ each time. misses_ counts requests that found no block with room, and at construction no
-    // request has been made: a fresh pool must report zero hits and zero misses, and the first request
-    // served from a preallocated block must be a hit with misses still zero.
+    // A fresh pool reports zero hits/misses; the first request served from preallocation is a hit.
     bool PoolPreallocationIsNotAMiss(RandomGenerator& gen) {
         cuda::memory::MemoryPool::Config config;
         config.block_size = gen.Uniform<size_t>(1024, 8192);
@@ -3322,10 +3070,7 @@ namespace {
         return after.hits == 1 && after.misses == 0;
     }
 
-    // 6682c71380: get_metrics() derived num_active_streams from Block::stream_id, which only remembers
-    // the stream of the most recent allocate() into that block. A block holding allocations from three
-    // streams therefore reported one. The metric must count the distinct stream ids in the allocation
-    // map and agree with get_allocations_by_stream().
+    // num_active_streams counts distinct allocation streams and agrees with get_allocations_by_stream().
     bool PoolActiveStreamsMatchTheAllocationBreakdown(RandomGenerator& gen) {
         cuda::memory::MemoryPool::Config config;
         config.block_size = 4096;
@@ -3382,11 +3127,7 @@ namespace {
         return matches();
     }
 
-    // 1cdb36cb7f: the fragmentation accessors seeded their walk with prev_end = 0 and accumulated
-    // block_start - prev_end for every block, so the first block's own virtual address counted as free
-    // space -- roughly 94 TB on this host. Only the gaps BETWEEN registered blocks are fragmentation.
-    // The probe registers random host blocks, computes the gaps independently and requires both
-    // accessors to report exactly that.
+    // Fragmentation accessors count only gaps between registered blocks.
     bool DefragFragmentationCountsOnlyGaps(RandomGenerator& gen) {
         cuda::memory_opt::MemoryDefragmenter defragmenter(0);
         const int block_count = gen.Uniform<int>(2, 8);
@@ -3419,10 +3160,7 @@ namespace {
         return defragmenter.get_largest_free_block() == expected_largest;
     }
 
-    // 732fbcff3f: GradientAccumulator's constructor took max_accumulation_steps without checking it.
-    // is_ready_to_apply() compares current_step_ >= max - 1, so max 0 makes the bound -1 and every
-    // step is "ready" -- accumulation silently disabled. Non-positive counts must be rejected, and a
-    // valid count must still wait for its last microbatch.
+    // GradientAccumulator rejects non-positive step counts and waits for the last microbatch.
     bool AccumulatorRejectsNonPositiveSteps(RandomGenerator& gen) {
         const int invalid = -gen.Uniform<int>(0, 5);
         try {
@@ -3457,10 +3195,7 @@ namespace {
         return !accumulator.is_ready_to_apply();
     }
 
-    // fd7d570635: should_degrade() used `precision > min_acceptable`, and precision counts DOWN
-    // (high = 0, medium = 1, low = 2). At the lowest level it therefore returned true when the minimum
-    // was high or medium -- telling the caller to degrade past a level with nothing left to give up.
-    // The floor must always refuse, while the two higher levels keep their mapping.
+    // Degradation floor always refuses; higher levels keep their mapping.
     bool DegradeFloorRefusesFurtherDegradation(RandomGenerator& gen) {
         auto& manager = nova::error::degradation_manager::instance();
         manager.reset();
@@ -3479,11 +3214,7 @@ namespace {
         return actual == expected;
     }
 
-    // 11d89752d1: record_quality() discarded every score (and registered a failing one at high
-    // precision), so should_degrade() -- documented as reading quality scores and called right after
-    // record_quality() in the header's own example -- reported the same answer for a score of 0.0 and
-    // one of 0.99. The last score must drive the signal, a later passing score must clear it, and the
-    // lowest precision level still refuses regardless of the score.
+    // Last quality score drives should_degrade(); a passing score clears it, and the floor still refuses.
     bool DegradeQualityScoreDrivesShouldDegrade(RandomGenerator& gen) {
         auto& manager = nova::error::degradation_manager::instance();
         manager.reset();
@@ -3508,10 +3239,7 @@ namespace {
         return !clean && flagged && !cleared && !at_floor;
     }
 
-    // 6f161edea5: equalizeHistogram() derived its grid from width * height * 3, so an empty extent
-    // produced a zero-block grid, which CUDA rejects as "invalid configuration argument". Every
-    // sibling in the file and the image layer treat a zero extent as a no-op; it must return without
-    // launching and leave no error pending, while a non-empty image still works.
+    // equalizeHistogram() treats zero extent as a no-op and leaves no CUDA error pending.
     bool HistogramEqualizeEmptyImageIsANoop(RandomGenerator& gen) {
         (void)cudaGetLastError();
         const bool empty_width = gen.Uniform<int>(0, 1) != 0;
@@ -3546,11 +3274,7 @@ namespace {
         return true;
     }
 
-    // 25fefc46f1: gaussianBlur() built its kernel without validating either numeric argument. sigma 0
-    // divides by zero in the exponent, every weight becomes 0, and the normalisation produces NaN
-    // weights that are applied silently; an even kernel size puts the centre one past the true middle;
-    // a negative size reaches std::vector's length_error instead of naming the argument. All three
-    // must be refused with invalid_argument, and a valid blur must still run.
+    // gaussianBlur() rejects non-positive sigma, even kernel size, and negative size with invalid_argument.
     bool GaussianBlurRejectsInvalidKernelArguments(RandomGenerator& gen) {
         const size_t width = gen.Uniform<size_t>(1, 16);
         const size_t height = gen.Uniform<size_t>(1, 16);
@@ -3585,10 +3309,7 @@ namespace {
         return cudaDeviceSynchronize() == cudaSuccess;
     }
 
-    // 5a2fbf48e8: the four morphology entry points computed half = kernel_size / 2 without validating
-    // it: a negative size made the window loop never run (erosion wrote all-white, dilation all-black),
-    // and an even size silently did 3x3 work. They must refuse a non-positive or even kernel with
-    // invalid_argument, while an odd positive kernel still processes the image.
+    // Morphology entry points reject non-positive or even kernels; valid odd kernels process the image.
     bool MorphologyRejectsInvalidKernelSize(RandomGenerator& gen) {
         const size_t width = gen.Uniform<size_t>(2, 16);
         const size_t height = gen.Uniform<size_t>(2, 16);
@@ -3643,9 +3364,7 @@ namespace {
         return true;
     }
 
-    // 38f1a6771b: make_fft_plan<T>() ignored T: it always returned a single-precision RealToComplex
-    // plan. T is the transform's precision, so the plan type must be RealToComplex for float and
-    // DoubleRealToComplex for double, and the reported size must be the one that was asked for.
+    // make_fft_plan<T>() returns the precision-matching plan type and requested size.
     bool FftPlanTypeMatchesTemplatePrecision(RandomGenerator& gen) {
         const size_t size = static_cast<size_t>(1) << gen.Uniform<int>(4, 10);
         try {
@@ -3658,10 +3377,7 @@ namespace {
         }
     }
 
-    // 1f69cef21090: every Krylov solver short-circuited when ||b|| was below epsilon and
-    // reported convergence with zero iterations without writing x. A converged result is the
-    // caller's licence to read x, so the pre-fix code handed back whatever its buffer held.
-    // The zero solution is written now, with zero residuals.
+    // Krylov zero right-hand side writes the zero solution with zero residuals.
     bool KrylovZeroRightHandSideWritesZeroSolution(RandomGenerator& gen) {
         const int n = gen.Uniform<int>(1, 12);
         const float diagonal = gen.UniformFloat<float>(0.5f, 4.0f);
@@ -3679,8 +3395,7 @@ namespace {
         config.max_iterations = gen.Uniform<int>(4, 16);
         const std::vector<float> rhs(static_cast<size_t>(n), 0.0f);
 
-        // Each solver starts from a sentinel solution: the old early return left it untouched,
-        // and the documented answer for A x = 0 is x = 0.
+        // Each solver writes the documented zero solution for A x = 0.
         const auto holds_zero_solution = [&](nova::sparse::KrylovSolver<float>& solver) {
             std::vector<float> x(static_cast<size_t>(n), 123.5f);
             const nova::sparse::SolverResult<float> result = solver.solve(matrix, rhs.data(), x.data());
@@ -3693,10 +3408,7 @@ namespace {
         return holds_zero_solution(conjugate_gradient) && holds_zero_solution(gmres) && holds_zero_solution(bicgstab);
     }
 
-    // 1ca9c0050764: record_launch() created an entry that carried the struct's DBL_MAX
-    // min_time_us initialiser, so a kernel announced but never timed reported the largest
-    // finite double as its minimum. A launch-only entry starts at zero now, and the first real
-    // timing seeds the minimum instead of being clamped by that zero.
+    // Untimed kernel launch starts at zero and the first real timing seeds the minimum.
     bool KernelStatsUntimedEntryHasNoSentinel(RandomGenerator& gen) {
         cuda::observability::KernelStatsCollector collector;
         const std::string name = "property_launch_" + std::to_string(gen.Uniform<int>(0, 1000000));
@@ -3741,9 +3453,7 @@ namespace {
         return measured.invocations == 1 && measured.min_time_us > 0.0 && measured.max_time_us >= measured.min_time_us;
     }
 
-    // 5fafb7bae37b: enable_padding_hints(false) stored a flag that suggest_padding() never read,
-    // so a caller who turned hints off kept receiving a padding figure. The switch gates the
-    // suggestion now: disabled returns 0, enabled returns the figure for the same request.
+    // Padding hints gate suggest_padding(): disabled returns 0, enabled returns the figure.
     bool PaddingHintSwitchGatesSuggestion(RandomGenerator& gen) {
         cuda::tools::SharedMemoryAnalyzer& analyzer = cuda::tools::SharedMemoryAnalyzer::instance();
         const bool previous = analyzer.is_padding_hints_enabled();
@@ -3760,9 +3470,7 @@ namespace {
         return enabled > 0 && disabled == 0 && enabled % type_size == 0;
     }
 
-    // 7797fe2d7cc8: the Chrome-trace entry points accepted their input and returned nothing.
-    // from_chrome_trace() was a stub, and the NVTraceParser methods never looked at the text.
-    // A trace written by to_chrome_trace() must come back as the same events.
+    // Chrome-trace export/import round-trips events, and NVTraceParser reads the trace text.
     bool ChromeTraceParsersRoundTripEvents(RandomGenerator& gen) {
         using cuda::performance::dashboard::ChromeTraceEvent;
         using cuda::performance::dashboard::FlameGraphGenerator;
@@ -3810,9 +3518,7 @@ namespace {
         return FlameGraphGenerator::from_chrome_trace(json).event_count() == expected.size();
     }
 
-    // bc63bda69ec3: GraphExecutor::update_param() grew its parameter vector to whatever index
-    // the caller passed, ignoring the MAX_PARAMS bound the class advertises. A slot past that
-    // bound is now reported rather than created.
+    // GraphExecutor::update_param() rejects indices beyond MAX_PARAMS.
     bool GraphExecutorRejectsParameterBeyondBound(RandomGenerator& gen) {
         cuda::production::GraphExecutor executor;
         const size_t index = cuda::production::GraphExecutor::MAX_PARAMS + gen.Uniform<size_t>(0, 4);
@@ -3829,10 +3535,7 @@ namespace {
     bool CudaDeviceIsPresent();
     bool PropertyPassesInAChildProcess(const char* property_id, const char* probe_env = nullptr);
 
-    // found-2026-12-13-audit: end_capture() released the graph executable but left instantiated_
-    // true, so is_instantiated() reported a live executable that did not exist and launch() skipped
-    // its explicit not-instantiated guard and called cudaGraphLaunch(nullptr). Recapturing must
-    // clear the flag, and launch() must then refuse through its own guard.
+    // GraphExecutor::end_capture() clears instantiated_; launch() refuses when not instantiated.
     bool GraphExecutorRecaptureClearsInstantiated(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -3863,13 +3566,7 @@ namespace {
         return false;
     }
 
-    // 43e730de08: end_capture() overwrote graph_ with the newly captured graph without destroying
-    // the graph it replaced, so every capture after the first leaked the previous one. The old
-    // code differed from the current one only in that it omitted cleanup_graph(); no public API
-    // reports a graph handle's liveness, and a graph is a driver object, so the dropped handle is
-    // invisible to ASan and LSan except as a process-exit leak report. The property therefore
-    // counts cudaGraphDestroy through the injection seam and requires the second capture on one
-    // executor to destroy the graph the first end_capture() handed out.
+    // Recapturing a graph destroys the graph handle returned by the previous end_capture().
     bool GraphExecutorRecaptureDestroysTheReplacedGraph(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -3893,15 +3590,11 @@ namespace {
         if (first == second) {
             return false;
         }
-        // The current code releases the replaced graph inside end_capture(); the pre-fix code
-        // dropped the handle there, which leaves the count at zero.
+        // Graph destroy count proves end_capture() releases the replaced graph.
         return cuda_test::graph_destroy_attempts() >= 1;
     }
 
-    // dd1ab8b2a26b: the autotuner kept its FLT_MAX sentinel as the answer when the search space
-    // was empty or measure_iterations was zero (0/0 = NaN compares false against the sentinel).
-    // Both are refused with invalid_argument now, and the cache is pointed at a temporary path
-    // so a property iteration cannot rewrite the tracked autotune_config.json.
+    // Autotuner rejects an empty search space and zero measure_iterations with invalid_argument.
     bool AutotunerRejectsEmptySearchSpace(RandomGenerator& gen) {
         const int kind = gen.Uniform<int>(0, 2);
         const std::filesystem::path path = std::filesystem::temp_directory_path() / ("nova_property_autotune_" + std::to_string(gen.Uniform<int>(0, 1000000)) + ".json");
@@ -3929,10 +3622,7 @@ namespace {
         return threw;
     }
 
-    // c6f8929fce9e: compare_to_baseline() divided by a baseline mean of zero, producing inf or
-    // NaN, and "NaN <= tolerance" is false -- so a comparison it could not make used to report a
-    // regression and the report printed an infinite delta. A baseline holding no measurement is
-    // not comparable now.
+    // A baseline with no measurement is not comparable and is not reported as a regression.
     bool BenchmarkEmptyBaselineIsNotARegression(RandomGenerator& gen) {
         cuda::benchmark::BenchmarkOptions options;
         options.tolerance_percent = gen.UniformFloat<double>(1.0, 20.0);
@@ -3954,10 +3644,7 @@ namespace {
         return report.find("not comparable") != std::string::npos && report.find("inf") == std::string::npos;
     }
 
-    // 7e5c7eef2edf: BandwidthAggregator's default device-to-device peak was written as
-    // 90.0 * 1024^3 / 1e9, a bytes-to-GiB conversion applied to a 90 GB/s literal, which
-    // evaluates to 96.64. A sample at exactly the intended 90 GB/s reported 93.13% instead of
-    // 100%. The default is the literal 90 now.
+    // BandwidthAggregator default D2D peak is 90 GB/s, so a 90 GB/s sample reports 100%.
     bool BandwidthDefaultD2DPeakIsNinety(RandomGenerator& gen) {
         cuda::performance::BandwidthAggregator aggregator;
         const uint64_t elapsed_ns = gen.Uniform<uint64_t>(1000, 1000000);
@@ -3967,9 +3654,7 @@ namespace {
         return std::fabs(utilization - 100.0) <= 1e-9;
     }
 
-    // 4bae3e2c46b8: DeviceHealthMonitor answered "healthy" for a device it had never measured:
-    // is_device_healthy() returned true for every unknown id while get_health() reported the
-    // same id as "Unknown". "Not measured" is not "healthy", so both accessors agree now.
+    // Unmeasured devices are not reported healthy; both accessors agree on "Unknown".
     bool UnmeasuredDeviceIsNotReportedHealthy(RandomGenerator& gen) {
         nova::memory::DeviceHealthMonitor& monitor = nova::memory::DeviceHealthMonitor::instance();
         monitor.stop_monitoring();
@@ -3984,9 +3669,7 @@ namespace {
         return !healthy && !health.is_healthy && health.device_id == device_id && health.status_message == "Unknown" && health.memory_used == 0 && health.memory_total == 0;
     }
 
-    // d53cdcd1f4c0: CSRGraph::degree() indexed row_offsets without checking the vertex, so a
-    // negative or past-the-end id read outside the array and returned garbage. Each accessor
-    // that indexes must report an invalid id.
+    // CSRGraph::degree() rejects negative and past-the-end vertices.
     bool CsrDegreeRejectsBadVertex(RandomGenerator& gen) {
         const int n = gen.Uniform<int>(2, 10);
         std::vector<std::vector<int>> adjacency(static_cast<size_t>(n));
@@ -4017,9 +3700,7 @@ namespace {
         return true;
     }
 
-    // f7fc2690f6e9: create_csr_from_adjacency() stored every neighbour index it was given, with
-    // no bound check, so an adjacency list naming a vertex outside the graph produced a malformed
-    // CSR that spmv then read past x through. An out-of-range neighbour is reported now.
+    // create_csr_from_adjacency() rejects out-of-range neighbor indices.
     bool CsrAdjacencyRejectsBadNeighbor(RandomGenerator& gen) {
         const int n = gen.Uniform<int>(2, 10);
         std::vector<std::vector<int>> adjacency(static_cast<size_t>(n));
@@ -4041,10 +3722,7 @@ namespace {
         return threw;
     }
 
-    // 42877f106e2c: MemoryPool::allocate() created a fresh block for a request larger than the
-    // block size and handed out a pointer into it without comparing the request to the block.
-    // The caller held a pointer to memory that did not exist, and total_available() wrapped.
-    // An oversized request is refused before any block is created.
+    // MemoryPool::allocate() rejects requests larger than the block size.
     bool MemoryPoolRejectsOversizedRequest(RandomGenerator& gen) {
         cuda::memory::MemoryPool::Config config;
         config.block_size = gen.Uniform<size_t>(256, 8192);
@@ -4061,9 +3739,7 @@ namespace {
         return threw && pool.num_blocks() == 0 && pool.total_allocated() == 0 && pool.total_available() == 0;
     }
 
-    // 2f07ae694538: PerChannelCalibrator::calibrate_per_channel() read shape[channel_dim] with
-    // no check on the rank or the value, so a zero channel count returned an empty vector as if
-    // that were a legitimate calibration. A shape that cannot describe channels is reported.
+    // PerChannelCalibrator rejects shapes that cannot describe channels.
     bool CalibratorRejectsBadChannelShape(RandomGenerator& gen) {
         const int channels = gen.Uniform<int>(1, 8);
         const int inner = gen.Uniform<int>(1, 4);
@@ -4085,9 +3761,7 @@ namespace {
         return threw;
     }
 
-    // 9de63af952f7: SparseMatrix::copy_to_host() copied num_rows+1 offsets and nnz values
-    // unconditionally, so a default-constructed matrix asked CUDA to copy past its zero-length
-    // buffers and reading an empty matrix threw. The all-empty case reports an empty shape now.
+    // SparseMatrix::copy_to_host() handles an empty matrix as an empty shape.
     bool SparseEmptyCopyIsANoop(RandomGenerator& gen) {
         (void)gen;
         nova::sparse::SparseMatrix<float> empty;
@@ -4102,9 +3776,7 @@ namespace {
         return values.empty() && row_offsets.empty() && col_indices.empty() && empty.rows() == 0 && empty.cols() == 0 && empty.nnz() == 0;
     }
 
-    // 992c1205d77f: linear_interpolation() wrote the global intercept y[i] - slope * x[i] while
-    // the advertised layout is the LOCAL variable t = xv - x[i], so the documented formula was
-    // wrong for every segment whose left knot was not zero. The constant term is y[i] now.
+    // linear_interpolation() stores the local constant term y[i] for t = xv - x[i].
     bool LinearInterpolationUsesLocalTerm(RandomGenerator& gen) {
         const int n = gen.Uniform<int>(2, 6);
         const float width = gen.UniformFloat<float>(1.0f, 5.0f);
@@ -4145,10 +3817,7 @@ namespace {
         return true;
     }
 
-    // b73bc2c0a223: computeHistogram() used its bins argument only for the memset while the
-    // kernel wrote all 256 uint8_t buckets, so a smaller request got a partly cleared, partly
-    // accumulated buffer. The kernel can only produce 256 buckets, so any other request is
-    // refused rather than answered incorrectly.
+    // computeHistogram() accepts only 256 bins.
     bool HistogramRejectsNon256Bins(RandomGenerator& gen) {
         const size_t width = gen.Uniform<size_t>(1, 64);
         const size_t height = gen.Uniform<size_t>(1, 64);
@@ -4184,9 +3853,7 @@ namespace {
         return true;
     }
 
-    // 3f78e9a852ee: cuda_check_impl() threw on a failed allocation without clearing CUDA's
-    // per-thread last-error, so the next caller inherited this failure (Thrust/CUB read it in
-    // cub::CurrentDevice()). The error is consumed before the throw; the device stays usable.
+    // Failed allocation clears CUDA's pending last-error before throwing; the device stays usable.
     bool BufferAllocationFailureClearsPendingError(RandomGenerator& gen) {
         (void)cudaGetLastError();
         const size_t absurd = static_cast<size_t>(1) << gen.Uniform<int>(40, 55);
@@ -4210,9 +3877,7 @@ namespace {
         return true;
     }
 
-    // a689212fb15c: cuda_error_guard::check() overwrote the recorded failure on every call, and
-    // its destructor consumed the caller's sticky CUDA error with cudaGetLastError(). The first
-    // failure wins now, and the destructor leaves the caller's error state alone.
+    // cuda_error_guard keeps the first failure and leaves the caller's sticky error untouched.
     bool ErrorGuardKeepsFirstFailureAndStickyError(RandomGenerator& gen) {
         (void)cudaGetLastError();
         void* probe = nullptr;
@@ -4276,10 +3941,7 @@ namespace {
         bool had_previous_ {false};
     };
 
-    // 2032309d: ShutdownCoordinator::extend_timeout() added whatever it was given and returned
-    // true unconditionally, so a negative argument -- exactly what the natural
-    // extend_timeout(needed - remaining) call produces once enough time is left -- SHRANK the
-    // shutdown budget. A non-positive argument must be refused and leave the budget alone.
+    // ShutdownCoordinator::extend_timeout() refuses non-positive values and leaves the budget unchanged.
     bool ShutdownExtendRefusesNonPositive(RandomGenerator& gen) {
         using namespace nova::preemption;
 
@@ -4302,8 +3964,7 @@ namespace {
         const int refunded = gen.Uniform<int>(1, static_cast<int>(config.shutdown_timeout.count()));
         const bool applied = coordinator.extend_timeout(std::chrono::seconds(-refunded));
         const int64_t after = coordinator.get_remaining_timeout().count();
-        // The countdown has whole-second resolution, so allow one second of clock movement; the
-        // old code nonetheless loses several seconds here and reports success.
+        // Allow one second of clock movement for the whole-second countdown.
         if (applied || std::llabs(after - before) > 1) {
             coordinator.shutdown();
             return false;
@@ -4316,10 +3977,7 @@ namespace {
         return extended && after_extension >= after + extension - 1;
     }
 
-    // a56a31dc: AdamW computed lr_t = lr * sqrt(1 - beta2^t) / (1 - beta1^t) and the step kernel
-    // then divided m and v by the same bias corrections AGAIN, so the step moved by a fraction of
-    // the learning rate. With a constant gradient of 1 the textbook update moves each parameter
-    // by exactly lr per step.
+    // AdamW moves each parameter by the learning rate for constant unit gradients.
     bool AdamWMovesEachParameterByItsLearningRate(RandomGenerator& gen) {
         using namespace cuda::neural::optimizers;
 
@@ -4359,9 +4017,7 @@ namespace {
         return true;
     }
 
-    // d8a6e294: step 0 makes the bias-correction denominator 1 - beta1^0 zero, so the update scale
-    // was NaN and every parameter became NaN while cudaDeviceSynchronize still reported success.
-    // A non-positive step is refused before the parameter buffer is touched.
+    // AdamW rejects non-positive steps before touching parameters.
     bool AdamWRejectsNonPositiveStep(RandomGenerator& gen) {
         using namespace cuda::neural::optimizers;
 
@@ -4411,9 +4067,7 @@ namespace {
         return true;
     }
 
-    // 248f4c72: OccupancyCalculator::calculate_theoretical_occupancy() divided by the caller's
-    // block size without a guard. A negative size slipped through std::min's clamp and produced a
-    // nonsense occupancy instead of refusing the request.
+    // OccupancyCalculator rejects non-positive block sizes.
     bool OccupancyCalculatorRejectsNonPositiveBlockSize(RandomGenerator& gen) {
         const int invalid_block = -gen.Uniform<int>(1, 4096);
         try {
@@ -4429,9 +4083,7 @@ namespace {
         return occupancy >= 0.0f && occupancy <= 1.0f;
     }
 
-    // f8720886: linear_interpolation() divided by every segment width without checking that the
-    // knots increase, so a repeated or decreasing knot wrote inf and NaN coefficients and returned
-    // normally. The documented precondition is strictly increasing x.
+    // linear_interpolation() requires strictly increasing knots.
     bool LinearInterpolationRejectsNonIncreasingKnots(RandomGenerator& gen) {
         using namespace cuda::numeric;
 
@@ -4469,9 +4121,7 @@ namespace {
         return result.n == n && result.coeffs.size() == (n - 1) * 2;
     }
 
-    // 268ee649: cross_entropy_loss() used targets[b] as an index without validating it and divided
-    // by batch_size, so an empty batch returned NaN. A mean over no samples is zero by convention,
-    // and a negative batch is not a batch at all.
+    // cross_entropy_loss() returns zero for an empty batch and refuses negative batches.
     bool CrossEntropyEmptyBatchAndNegativeBatch(RandomGenerator& gen) {
         using namespace cuda::neural::loss;
 
@@ -4521,9 +4171,7 @@ namespace {
         return std::isfinite(mean) && std::fabs(static_cast<double>(mean) - expected_mean) <= 1e-4 * std::max(1.0, std::fabs(expected_mean)) && std::isfinite(per_sample[0]);
     }
 
-    // 7c9070b3: focal_loss() divided each probability by the RUNNING partial sum while still
-    // accumulating it, so probs[class 0] was exp(0)/exp(0) == 1.0 for every row and only the last
-    // class saw the full denominator. Every probability must come from the full softmax.
+    // focal_loss() computes probabilities from the full softmax denominator.
     bool FocalLossUsesTheFullSoftmaxDenominator(RandomGenerator& gen) {
         using namespace cuda::neural::loss;
 
@@ -4567,9 +4215,7 @@ namespace {
         return std::isfinite(mean) && std::fabs(static_cast<double>(mean) - expected_mean) <= 1e-4 * std::max(1.0, std::fabs(expected_mean));
     }
 
-    // e591e797: focal_loss() was the one loss entry that validated nothing. A negative batch
-    // surfaced as std::length_error naming the container and an empty batch divided by zero; the
-    // two siblings in the same file return zero for an empty batch and refuse a negative one.
+    // focal_loss() returns zero for an empty batch and refuses negative batches.
     bool FocalLossValidatesItsBatch(RandomGenerator& gen) {
         using namespace cuda::neural::loss;
 
@@ -4612,9 +4258,7 @@ namespace {
         return true;
     }
 
-    // de81cce5: contrastive_loss() skipped both loops for an empty batch and returned 0/0 as the
-    // loss; a negative batch reached std::vector's size parameter. The mean over no pairs is zero,
-    // and a negative batch is refused.
+    // contrastive_loss() returns zero for an empty batch and refuses negative batches.
     bool ContrastiveLossHandlesEmptyAndNegativeBatches(RandomGenerator& gen) {
         using namespace cuda::neural::loss;
 
@@ -4635,9 +4279,7 @@ namespace {
         return true;
     }
 
-    // e24d93af: contrastive_loss() divided a cosine similarity by config.temperature twice, so a
-    // zero temperature produced inf and then a NaN loss and a negative one inverted every pair
-    // weight. The divisor must be positive or the call is refused.
+    // contrastive_loss() requires positive temperature and refuses non-positive values.
     bool ContrastiveLossRejectsNonPositiveTemperature(RandomGenerator& gen) {
         using namespace cuda::neural::loss;
 
@@ -4666,9 +4308,7 @@ namespace {
         return std::isfinite(contrastive_loss(first.data(), second.data(), output.data(), batch, embedding_dim, config));
     }
 
-    // 0ebfffd7: the in-place Haar layout halves the region at each level, so a length that is not
-    // a power of two silently loses samples: the detail write overwrites the odd sample the level
-    // never transformed. Such lengths must be refused instead of corrupting the data.
+    // Haar rejects lengths that are not powers of two.
     bool HaarRejectsNonPowerOfTwoLengths(RandomGenerator& gen) {
         using namespace cuda::signal;
 
@@ -4713,9 +4353,7 @@ namespace {
         return true;
     }
 
-    // 4d933b05: find_by_op_type() tested only p.ops[0], so a query for an operation that appears
-    // anywhere but first came back empty. The answer must be exactly the patterns whose whole op
-    // sequence contains the type -- the same set all() makes visible.
+    // find_by_op_type() finds patterns where the type appears anywhere in the op sequence.
     bool FusionFindsAnOperationAnywhereInItsPattern(RandomGenerator& gen) {
         using namespace cuda::performance::fusion;
 
@@ -4752,9 +4390,7 @@ namespace {
         return true;
     }
 
-    // b2fdf50e: parse_op_type() was built from four activation keywords, so tanh and leakyrelu
-    // were Unknown, while the ElementWise keywords were bare substrings, so "accumulate" and
-    // "simulate" classified as element-wise through "mul". Names are matched by whole words.
+    // parse_op_type() matches whole words and recognizes tanh and leakyrelu.
     bool FusionClassificationUsesWholeWordMatches(RandomGenerator& gen) {
         using namespace cuda::performance::fusion;
 
@@ -4777,9 +4413,7 @@ namespace {
         return true;
     }
 
-    // e86c0805: benchmark_accuracy_comparison() accepted any metric string and answered an
-    // unrecognised one with the 0.0 initialiser, which reads as "the quantized tensor is identical
-    // to the original". Only "l2" and "kl" have a formula; everything else is refused.
+    // benchmark_accuracy_comparison() accepts only "l2" and "kl" metrics.
     bool BenchmarkAccuracyRejectsUnknownMetrics(RandomGenerator& gen) {
         using nova::quantize::benchmark::QuantizationBenchmark;
 
@@ -4809,9 +4443,7 @@ namespace {
         return true;
     }
 
-    // 94af9355: from_env() compared the WHOLE NCCL_ALGO string against each algorithm name, so
-    // the comma-separated value set_nccl_env() publishes ("Tree,LL128") matched nothing and read
-    // back as the Ring default. What the library publishes must be what it reads back.
+    // NCCL_ALGO environment round-trips comma-separated algorithm lists.
     bool TopologyAlgoRoundTripsThroughACommaList(RandomGenerator& gen) {
         using namespace cuda::topology;
 
@@ -4831,9 +4463,7 @@ namespace {
         return restored.algorithm == published.algorithm && restored.nccl_tuning_env == published.nccl_tuning_env;
     }
 
-    // d9077b8b: HealthMonitor::to_csv() emitted nine bare numbers with no header row and no
-    // trailing newline, so the fields could not be mapped back to their columns and two records
-    // ran together. Every other to_csv() in the tree starts with its header.
+    // HealthMonitor::to_csv() emits a header row and trailing newline.
     bool HealthMonitorCsvNamesItsColumns(RandomGenerator& gen) {
         (void)gen;
         static const std::string header =
@@ -4853,9 +4483,7 @@ namespace {
         return fields(header) == 9 && fields(csv.substr(header.size() + 1)) == fields(header);
     }
 
-    // 1a01e812: get_health_snapshot() assigned memory_used_mb three times and the last assignment
-    // was total - used, i.e. the FREE figure. A field named used must agree with the driver's used
-    // reading and with get_memory_snapshot()'s allocated_bytes, not with its free reading.
+    // Health snapshot's used memory agrees with the driver and memory snapshot.
     bool HealthMonitorReportsUsedMemoryNotFree(RandomGenerator& gen) {
         size_t free_bytes = 0;
         size_t total_bytes = 0;
@@ -4887,8 +4515,7 @@ namespace {
         const double used_mb = static_cast<double>(total_after - free_after) / (1024.0 * 1024.0);
         const double free_mb = static_cast<double>(free_after) / (1024.0 * 1024.0);
         const double reported = static_cast<double>(metrics.memory_used_mb);
-        // The old code reported free; require the reported value to be the used one, and let a
-        // few gigabytes of unrelated allocation noise through on a shared device.
+        // Reported used memory must match used, not free; allow a few GiB of shared-device noise.
         if (std::fabs(reported - used_mb) >= std::fabs(reported - free_mb) || std::fabs(reported - used_mb) > 4096.0) {
             return false;
         }
@@ -4896,10 +4523,7 @@ namespace {
         return std::fabs(allocated_mb - reported) <= 64.0;
     }
 
-    // 0d01b7f4: three of the four benchmark throughputs divided a byte count by a duration in
-    // MICROSECONDS, which is MB/s placed in a field named and printed as GB/s -- up to 1000x too
-    // high. Throughput in GB/s must be bytes / seconds / 1e9, consistent with the latency it
-    // reports from the same measurement.
+    // Quantization benchmark throughput in GB/s agrees with its reported latency.
     bool QuantizationBenchmarkThroughputMatchesItsLatency(RandomGenerator& gen) {
         using nova::quantize::benchmark::BenchmarkResult;
         using nova::quantize::benchmark::QuantizationBenchmark;
@@ -4938,9 +4562,7 @@ namespace {
         return std::fabs(static_cast<double>(gemm.throughput_gbps) - expected_gemm) <= expected_gemm * 0.05;
     }
 
-    // cb4b7d12: DeviceMemoryBandwidth::query() derived peak bandwidth as clock * bus_width bytes
-    // and left out the DDR factor of two, so every reported figure was exactly half. The hardware
-    // attributes the struct publishes must reproduce peak = clock * bus / 8 * 2.
+    // DeviceMemoryBandwidth::query() reproduces peak = clock * bus / 8 * 2.
     bool BandwidthTrackerAppliesTheDdrFactor(RandomGenerator& gen) {
         (void)gen;
         const cuda::observability::DeviceMemoryBandwidth bandwidth = cuda::observability::DeviceMemoryBandwidth::query(0);
@@ -4957,9 +4579,7 @@ namespace {
         return bandwidth.d2d_gbps <= peak && bandwidth.h2d_gbps <= peak && bandwidth.d2h_gbps <= peak;
     }
 
-    // aa8956bd: DevicePeaks::query() stored FLOP/s in fields named *_gflops and used core counts
-    // that did not match the hardware (8 FP64 cores for Ampere, no FMA factor of two), reporting
-    // an A100's FP64 peak 8x too low. The peaks are GFLOPS derived from this device.
+    // DevicePeaks::query() reports GFLOPS derived from this device.
     bool RooflinePeaksAreGflopsOfThisDevice(RandomGenerator& gen) {
         (void)gen;
         cudaDeviceProp prop {};
@@ -4991,9 +4611,7 @@ namespace {
         return peaks.fp64_gflops / peaks.hbm_bandwidth_gbs < 1e4;
     }
 
-    // 0a02dcf8: estimate_memory_per_gpu() is a constexpr inline in a public header and divided by
-    // tp_degree without a guard, so a non-positive geometry either divided by zero or wrapped a
-    // negative dimension through size_t into a plausible-looking 44 bytes. It answers 0 now.
+    // estimate_memory_per_gpu() returns 0 for non-positive geometry.
     bool TensorParallelProfileRejectsNonPositiveGeometry(RandomGenerator& gen) {
         using cuda::neural::TensorParallelProfiler;
 
@@ -5009,9 +4627,7 @@ namespace {
         return one_gpu > 0 && four_gpus > 0 && four_gpus * 4 == one_gpu;
     }
 
-    // 7f300e6d: with continuous batching disabled, get_batch() and step() called nothing at all,
-    // so requests stayed queued forever and the batch stayed empty. Static batching forms a cohort
-    // from the pending queue and refills only once that cohort has drained.
+    // Static batching forms a cohort from pending requests and refills only after it drains.
     bool SchedulerStaticBatchingFormsACohort(RandomGenerator& gen) {
         using namespace cuda::inference;
 
@@ -5081,9 +4697,7 @@ namespace {
         return true;
     }
 
-    // 66ee84e8: DashboardExporter::get_data() built its result from a fresh DashboardData that
-    // never incorporated data_, so a count add_kernel_count() stored reached nothing and the
-    // exported report always said 0. A caller's count must reach the data and the JSON.
+    // DashboardExporter reports recorded kernel counts in exported data and JSON.
     bool DashboardExporterReportsTheRecordedKernelCount(RandomGenerator& gen) {
         using namespace cuda::performance::dashboard;
 
@@ -5101,9 +4715,7 @@ namespace {
         return !data.header.version.empty() && !data.header.timestamp.empty();
     }
 
-    // d3eb4cd1: timeout_manager::get_config() returned a reference to one function-local static
-    // that every call overwrote, so a caller holding the reference it took first saw a later
-    // set_config()'s values. The getter is a snapshot by value.
+    // timeout_manager::get_config() returns a by-value snapshot.
     bool TimeoutConfigGetterReturnsASnapshot(RandomGenerator& gen) {
         using namespace nova::error;
 
@@ -5119,9 +4731,7 @@ namespace {
         manager.set_config(first);
         const timeout_config& snapshot = manager.get_config();
         manager.set_config(second);
-        // The old getter returned the same function-local static on every call; reading it once
-        // more after set_config() is what overwrote the object the first reference pointed at.
-        // A by-value snapshot cannot be reached by this call.
+        // Snapshot must not change when get_config() is called again after set_config().
         (void)manager.get_config();
         const bool stable = snapshot.default_timeout == first.default_timeout && snapshot.max_concurrent_operations == first.max_concurrent_operations;
         manager.set_config(original);
@@ -5141,11 +4751,7 @@ namespace {
         return std::abs(actual - expected) <= tolerance * std::max(1.0, std::abs(expected));
     }
 
-    // 1d552d7af0ab: select_top_k took the CUB temporary storage and three host arrays with raw
-    // pointers and released all four on its last lines. A throwing copy in between unwound past
-    // the releases, so whatever had already been taken stayed allocated. The owners release on
-    // every exit now. The second cudaMemcpyAsync is the copy of the top-k keys, which runs after
-    // the temporary storage exists; failing the first one would fail before anything was taken.
+    // select_top_k() releases temporary storage and host arrays when a copy fails.
     bool SelectTopKReleasesItsScratchWhenACopyFails(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5179,11 +4785,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 39a5137fa0fe: cross_entropy_loss_device took its flag scratch with cudaMallocAsync and freed
-    // it on the last line, with the kernel launch, its check, the copy and the synchronisation in
-    // between, all throwing. Failing the memset of the flag (index 1; index 0 is the loss output,
-    // which runs before the allocation) exercised that unwind: the old body left the
-    // stream-ordered allocation behind.
+    // cross_entropy_loss_device releases its flag scratch when a later step fails.
     bool CrossEntropyLossDeviceReleasesItsScratchOnFailure(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5216,11 +4818,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 3194909724c1: FusedLayerNormSoftmax::forward allocated its row-sum scratch before
-    // validating anything and freed it only on its last line. A non-positive extent gave a
-    // zero-sized grid, the launch was refused, and the throwing path never reached the free. The
-    // method now rejects non-positive extents by name and owns the scratch. The old body either
-    // returned without an exception or threw a generic CUDA error and left the allocation live.
+    // FusedLayerNormSoftmax::forward rejects non-positive extents by name and owns its scratch.
     bool FusedLayerNormSoftmaxRefusesZeroExtent(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5250,10 +4848,7 @@ namespace {
         return refused && live == 0;
     }
 
-    // 522ec7da6f82: benchmark_fp8_gemm_throughput acquired three device buffers and two events,
-    // did all the work in between, and released the five at the bottom. A failed second allocation
-    // or second event create left the acquisitions before it with no owner. The guard now releases
-    // whatever exists on every exit; the failure point is randomised between the two arms.
+    // benchmark_fp8_gemm_throughput releases acquired buffers and events when a later step fails.
     bool Fp8GemmThroughputReleasesItsResourcesOnFailure(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5289,10 +4884,7 @@ namespace {
         return threw && live_allocations == 0 && live_events == 0;
     }
 
-    // 687f7a9e5aa3: NVBloxMetricsCollector::add_sample created its two events through a
-    // short-circuiting condition. When the second create failed the body was skipped, including
-    // the destroy of the first event, so the successful create leaked. The local guard releases
-    // whatever exists on every exit, and a failed create still records a zero timestamp.
+    // NVBloxMetricsCollector::add_sample releases the first event if the second create fails.
     bool NvBloxAddSampleReleasesTheFirstEvent(RandomGenerator& gen) {
         using cuda::performance::NVBloxMetricsCollector;
 
@@ -5314,10 +4906,7 @@ namespace {
         return !threw && live == 0;
     }
 
-    // 7bce5489c827: ScopedTimer created its two events with throwing calls and only marked itself
-    // valid after both existed and the first was recorded. Its destructor returns early when the
-    // construction failed, so the first event stayed owned by nobody. Creation is guarded now:
-    // a failure releases what exists and rethrows the real error.
+    // ScopedTimer releases created events when the second create fails and rethrows the error.
     bool ScopedTimerReleasesTheFirstEventWhenTheSecondFails(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5342,10 +4931,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 0ce9b5a8e290: ScopedKernelTiming's constructor created two events and recorded the first; a
-    // throwing constructor does not run its destructor, so a failure on the second create left the
-    // first with no owner (and the members were uninitialised). Both handles start null and the
-    // constructor releases what it created before rethrowing.
+    // ScopedKernelTiming releases created events when the second create fails.
     bool ScopedKernelTimingReleasesTheFirstEventWhenTheSecondFails(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5368,10 +4954,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 637c020e3d90: MemoryPool's move constructor and move assignment transferred the blocks and
-    // the two byte totals but not the hit/miss counters, the peak or throw_on_failure_. A moved-to
-    // pool therefore reported zero activity for blocks it had just taken over, and a caller that
-    // had turned exceptions off got them back across the move.
+    // MemoryPool moves transfer blocks, byte totals, hit/miss counters, peak, and throw_on_failure_.
     bool MemoryPoolMoveCarriesItsCountersAndPolicy(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5410,11 +4993,7 @@ namespace {
                && !moved.get_throw_on_failure() && source.total_allocated() == 0 && source.get_metrics().hits == 0 && source.get_metrics().misses == 0;
     }
 
-    // 29c3a90040d9: benchmark_int8_quantization (like benchmark_dequantization and
-    // benchmark_fp8_gemm) took its device buffers at the top and freed them only on the success
-    // path, with copies, kernel loops and synchronisations in between that all throw. A failed
-    // second allocation therefore left the first buffer with no owner. Each buffer is held by a
-    // guard now, and the pointers start null so the guard knows what actually exists.
+    // Int8, dequantization, and FP8 GEMM benchmarks release device buffers when a later step fails.
     bool Int8QuantizationBenchmarkReleasesItsBuffers(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5446,10 +5025,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 4aa14cbf1648: BFSResult::clear() released its two buffers but left num_vertices and
-    // visited_count describing them, and CSRGraph::clear() left both counts set (its
-    // memory_usage() also claimed memory for a graph that never allocated anything). The counts
-    // describe the buffers, so they reset together with them.
+    // Graph container clear() resets counts with buffers; empty CSRGraph memory_usage() is zero.
     bool GraphContainersResetTheirCountsOnClear(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5475,10 +5051,7 @@ namespace {
         return result.num_vertices == 0 && result.visited_count == 0 && result.memory_usage() == 0;
     }
 
-    // 187648161742: PageRankResult::clear() released the host and device rank arrays but left
-    // num_vertices at the old size, so the object claimed vertices whose buffers no longer
-    // existed. memory_usage() is computed from that count, which makes the stale state
-    // observable without touching a released pointer.
+    // PageRankResult::clear() resets num_vertices with its rank buffers.
     bool PageRankResultResetsItsCountOnClear(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5492,10 +5065,7 @@ namespace {
         return result.num_vertices == 0 && result.memory_usage() == 0;
     }
 
-    // 5ff1c13a9ca6: CSRGraph's constructor took its three host arrays with consecutive new[]
-    // calls and no owner, so a bad_alloc from the second or third left the arrays before it with
-    // no owner (a throwing constructor does not run its destructor). The guard releases all three
-    // before rethrowing; failing the second host allocation exercises exactly that window.
+    // CSRGraph constructor releases acquired host arrays when a later allocation fails.
     bool CsrGraphConstructorReleasesItsHostArrays(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5518,10 +5088,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 4b7959807470: create_csr_from_edges held its two scratch arrays in raw pointers and released
-    // them only after both loops, so a bad_alloc from the second new[] unwound past both delete[]
-    // calls and leaked the first array. The measured allocation index for that window is five: the
-    // four allocations of the CSRGraph/factory prefix succeed and current_offset fails.
+    // create_csr_from_edges releases scratch arrays when a later allocation fails.
     bool CsrFromEdgesReleasesItsScratchOnFailure(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5553,12 +5120,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 7b36d3ee1d47: PinnedMemory::reset freed the current buffer, updated the size, and only then
-    // tried the new allocation, so a failed reallocation left the handle naming released memory
-    // and the size naming a buffer the object did not hold. The new allocation is taken first and
-    // swapped in only on success, so a failure keeps the previous buffer intact. The allocation is
-    // a template body compiled into this translation unit, so --wrap cannot see it; the failure
-    // comes from a size the driver cannot satisfy.
+    // PinnedMemory::reset() keeps the previous buffer and size when reallocation fails.
     bool PinnedMemoryResetKeepsTheOldBufferOnFailure(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5584,8 +5146,7 @@ namespace {
         if (!threw) {
             return false;
         }
-        // Check the size first: the old body did report the size it failed to allocate, and
-        // reading its stale handle would be a use-after-free.
+        // Check size first: the failed resize reported the requested size and a null or stale handle.
         if (buffer.size() != count || buffer.get() == nullptr) {
             return false;
         }
@@ -5598,9 +5159,7 @@ namespace {
         return !buffer && buffer.size() == 0;
     }
 
-    // 095407a9b026: L2PersistenceManager's move constructor and move assignment transferred the
-    // saved cache config and active_ but left persistence_size_ behind, so a moved-to manager
-    // reported active with a zero size. The size travels with the active state now.
+    // L2PersistenceManager moves carry persistence_size_ with the active state.
     bool L2PersistenceMoveCarriesTheSize(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5634,11 +5193,7 @@ namespace {
         return constructed && assigned && applied_assignment > 0;
     }
 
-    // 53b5ee287b4f: CheckpointCompressor::compress()'s copy fallback memcpy'd
-    // min(input_size, output_capacity) bytes and returned that count, so a buffer smaller than the
-    // input reported a plausible-looking success while holding a truncated checkpoint. It now
-    // returns 0 when the input cannot fit, like the other paths; a large enough buffer still
-    // round-trips byte for byte.
+    // CheckpointCompressor returns 0 when the input cannot fit and round-trips when it fits.
     bool CompressorRefusesToTruncate(RandomGenerator& gen) {
         using cuda::memory_opt::CheckpointCompressor;
         using cuda::memory_opt::CompressionConfig;
@@ -5674,10 +5229,7 @@ namespace {
         return back == input_size && std::memcmp(recovered.data(), input.data(), input_size) == 0;
     }
 
-    // c04aceae1fb3: FlashAttention::forward_bf16() and backward() returned silently when a
-    // caller-provided buffer was smaller than the configured geometry needs. A silent return is
-    // indistinguishable from a computed result, and for backward the gradients keep whatever the
-    // caller left in them. Both now name the buffer, its size and the requirement.
+    // FlashAttention BF16 forward/backward name undersized caller buffers, their size, and the requirement.
     bool FlashAttentionRejectsUndersizedBuffers(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5730,11 +5282,7 @@ namespace {
         }
     }
 
-    // 4da3608a69f0: svd() accepted an SVDMode and read nothing -- every mode returned the thin
-    // factorization, so a caller who asked for Full got U sized m*min_dim instead of m*m, and
-    // Randomized was answered with the thin result. Thin and Full are implemented now, Full
-    // completes the left basis, and Randomized is refused by name rather than answered with a
-    // different factorization.
+    // svd() implements Thin and Full modes and refuses Randomized by name.
     bool SvdHonoursItsModeArgument(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5774,11 +5322,7 @@ namespace {
         return true;
     }
 
-    // b15f46aa08f3: matches_pattern() special-cased Matmul and Conv with a rule that ignored the
-    // pattern, so a two-operation [Matmul, ElementWise] pair matched all four matmul-family
-    // patterns although three of them need an activation the input does not contain, and a
-    // [Conv, ElementWise] pair matched two conv patterns that need a third operation. A pattern is
-    // a sequence and is now matched op for op.
+    // matches_pattern() matches the whole operation sequence op for op.
     bool FusionAnalyzerMatchesTheWholePattern(RandomGenerator& gen) {
         using namespace cuda::performance::fusion;
 
@@ -5802,9 +5346,7 @@ namespace {
         return conv_pair.detect_opportunities().empty();
     }
 
-    // 899bd6f30330: to_json() writes each metric name as a JSON KEY, and the name comes from
-    // add_sample(). It was streamed between quotes without escaping, so a quote in the name broke
-    // the key and the whole document. It now goes through the same escape helper as the values.
+    // NVBlox JSON escapes metric names in keys as well as values.
     bool NvBloxEscapesMetricNamesInJsonKeys(RandomGenerator& gen) {
         using cuda::performance::NVBloxMetricsCollector;
 
@@ -5822,10 +5364,7 @@ namespace {
         return json.find("\"" + name + "\"") == std::string::npos;
     }
 
-    // ca9edb40fe0f: FromEdgeList() wrote edges.size() into every row offset, so each row claimed
-    // the whole edge array and no edge was bucketed by its source. The CSR is rebuilt with a
-    // counting sort. The property derives the expected structure from the input itself: row v
-    // holds v's out-edges in input order, with their own weights.
+    // FromEdgeList() builds per-row CSR buckets preserving input edge order and weights.
     bool SparseFromEdgeListBuildsPerRowCsr(RandomGenerator& gen) {
         const int num_vertices = gen.Uniform<int>(1, 8);
         const int num_edges = gen.Uniform<int>(0, 16);
@@ -5882,10 +5421,7 @@ namespace {
         return true;
     }
 
-    // 3a7a7bbdb708: the flame-graph writers emitted kernel names straight between the quotes of a
-    // JSON value while the parser on the other side unescaped them, so a name with a quote
-    // produced a document the parser could only read back as an empty name. Both writers now
-    // escape name, cat and ph through the same helper the values use.
+    // Flame-graph writers escape caller-supplied name, cat, and ph strings.
     bool FlameGraphEscapesCallerSuppliedNames(RandomGenerator& gen) {
         using namespace cuda::performance::dashboard;
 
@@ -5942,10 +5478,7 @@ namespace {
         return json.find(escaped_name) != std::string::npos;
     }
 
-    // ebf4d1e9d702: validate_sdpa_dims() rejected non-positive dimensions but not a head_dim whose
-    // dynamic shared-memory requirement exceeds the device limit. The launch then failed with a
-    // generic "invalid argument" naming neither the parameter nor the limit. The check now
-    // computes the requirement and reports both numbers; the old body threw a generic CUDA error.
+    // validate_sdpa_dims() reports head_dim shared-memory limit and requirement.
     bool SdpaHeadDimNamesTheSharedMemoryLimit(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -5969,11 +5502,7 @@ namespace {
         }
     }
 
-    // b19d57544419: NVBloxMetricsCollector's move assignment took its own mutex and then the
-    // other's with two lock_guards. Two threads moving into each other therefore acquired the same
-    // two mutexes in opposite orders and hung; std::scoped_lock orders the acquisitions. The case
-    // runs the two moves on worker threads under a deadline, because a regression hangs rather
-    // than fails and a plain call would take the whole suite with it.
+    // NVBloxMetricsCollector move assignment avoids mutex-order deadlock.
     bool NvBloxMoveAssignmentDoesNotDeadlock(RandomGenerator& gen) {
         using cuda::performance::NVBloxMetricsCollector;
 
@@ -6027,11 +5556,7 @@ namespace {
         return done.load();
     }
 
-    // 0a5e195a2d: run_concurrent_stream_test() allocated one buffer per stream in a loop and freed
-    // them in a second loop after every stream had been synchronized. A cudaMalloc that failed part
-    // way through -- or a synchronize() that threw -- left every buffer taken before it with no
-    // owner, because the free loop was never reached. Each buffer now has a unique_ptr owner, which
-    // releases it on every way out. The failing allocation index is randomized.
+    // run_concurrent_stream_test() releases all acquired buffers when a later allocation or sync fails.
     bool ConcurrentStreamTestReleasesTheBuffersItAlreadyTook(RandomGenerator& gen) {
         cuda::production::StressTestConfig config;
         config.max_concurrent_streams = gen.Uniform<size_t>(3, 8);
@@ -6053,9 +5578,7 @@ namespace {
         return threw && live_allocations == 0;
     }
 
-    // c8eb35cd74: Profiler::start_timer() created two events and only then inserted the timer into
-    // a map, and stop_timer() was the only place that destroyed them. Failing the second create
-    // leaked the first. The events are carried by a guard until the map insert has taken over.
+    // Profiler::start_timer() releases created events if the second create fails.
     bool ProfilerStartTimerReleasesItsEventsWhenACreateFails(RandomGenerator& gen) {
         cuda::performance::Profiler& profiler = cuda::performance::Profiler::instance();
         profiler.enable();
@@ -6077,10 +5600,7 @@ namespace {
         return threw && live_events == 0;
     }
 
-    // 427550b03b: SyncBatchNorm declared defaulted moves while owning nine cudaMalloc'd buffers
-    // that its destructor frees. A defaulted move copies the pointers and leaves the source
-    // untouched, so both objects owned the same device memory and both destructors freed it. The
-    // moves are deleted rather than hand-written; a layer still constructs and destroys normally.
+    // SyncBatchNorm deletes copies and moves while owning its device buffers.
     bool SyncBatchNormOwnsItsDeviceBuffersExclusively(RandomGenerator& gen) {
         using cuda::neural::SyncBatchNorm;
 
@@ -6102,10 +5622,7 @@ namespace {
         return live_allocations == 0;
     }
 
-    // 6b99435a48: initialize() created two streams and only then set initialized_, while shutdown()
-    // begins with `if (!initialized_) return;`. A failure between the creations therefore left the
-    // global stream alive with no way to reach it. The acquisitions now release what they took
-    // before re-raising. The failing create is randomized.
+    // MultiNode initialize() releases created streams when initialization fails.
     bool MultiNodeInitializeReleasesTheStreamItAlreadyCreated(RandomGenerator& gen) {
         cuda::multinode::MultiNodeContext& context = cuda::multinode::MultiNodeContext::instance();
         if (context.is_initialized()) {
@@ -6132,11 +5649,7 @@ namespace {
         return threw && !initialized && live_streams == 0;
     }
 
-    // 1e8dfc9d26: ShutdownCoordinator::shutdown() reset phase and the two completion flags but
-    // left checkpoint_callback and stage_callback in place. Those are caller-supplied and usually
-    // capture something that dies with the caller's scope, so a later shutdown round invoked a
-    // dangling std::function (ASan reports stack-use-after-return). shutdown() drops both, so a
-    // fresh round has no callbacks.
+    // ShutdownCoordinator::shutdown() drops both caller-supplied callbacks.
     bool ShutdownCoordinatorDropsItsCallbacksOnShutdown(RandomGenerator& gen) {
         using nova::preemption::ShutdownConfig;
         using nova::preemption::ShutdownCoordinator;
@@ -6167,10 +5680,7 @@ namespace {
         return !checkpoint_claimed && checkpoint_invocations == 0 && stages_after == 0;
     }
 
-    // 02a9f6ef92: benchmark_fp8_quantization() allocated d_data, then d_quantized, then a host
-    // vector, each step checked, and freed the two device buffers only at the end. A failure after
-    // the first cudaMalloc stranded it, because the free was never reached -- and this benchmark
-    // exists to run on a busy device. Both buffers are owned by a guard now.
+    // benchmark_fp8_quantization() releases device buffers when a later allocation fails.
     bool QuantizationBenchmarkReleasesItsBuffersWhenALaterAllocationFails(RandomGenerator& gen) {
         using nova::quantize::benchmark::QuantizationBenchmark;
 
@@ -6188,8 +5698,7 @@ namespace {
         bool threw = false;
         cuda_test::reset_allocation_count();
         {
-            // The first cudaMalloc is d_data; the second is d_quantized. Failing the second is the
-            // case whose old body stranded d_data.
+            // Fail the second cudaMalloc (d_quantized); the guard must also release d_data.
             FailAllocations arm(1);
             try {
                 (void)benchmark.benchmark_fp8_quantization(data);
@@ -6202,9 +5711,7 @@ namespace {
         return threw && live_allocations == 0;
     }
 
-    // 23f059a98c: LayerNormResult's constructor made three host arrays with new[] and three device
-    // buffers with cudaMalloc, without a guard. A throwing constructor does not run its destructor,
-    // so everything taken before the failure had no owner. The body now calls clear() and rethrows.
+    // LayerNormResult constructor calls clear() when a later allocation fails.
     bool LayerNormResultConstructorReleasesHostArraysWhenALaterOneFails(RandomGenerator& gen) {
         const int size = gen.Uniform<int>(1, 256);
         const int failing_allocation = gen.Uniform<int>(0, 1);
@@ -6228,10 +5735,7 @@ namespace {
         return threw && live_host == 0 && live_device == 0;
     }
 
-    // 3df6416476: MemoryPool's constructor filled the pool with max_blocks cudaMalloc'd blocks in a
-    // loop. If a later allocation failed, CUDA_CHECK threw out of the constructor -- which does not
-    // run the destructor -- so every block already taken leaked. The loop now releases what it took
-    // and rethrows.
+    // MemoryPool constructor releases preallocated blocks when a later allocation fails.
     bool MemoryPoolConstructorReleasesBlocksWhenAPreallocationFails(RandomGenerator& gen) {
         cuda::memory::MemoryPool::Config config;
         config.block_size = static_cast<size_t>(gen.Uniform<int>(1 << 16, 1 << 19));
@@ -6255,10 +5759,7 @@ namespace {
         return threw && live_allocations == 0;
     }
 
-    // 8ad8d479c6: ScopedTimelineEvent closes an event in its destructor by calling end_event(), and
-    // it declared no special members, so the compiler generated a copy. Every copy pops the
-    // exporter's open-event stack once, closing records that belong to other scopes and leaving
-    // mismatched durations with no error anywhere. The copy operations are deleted now.
+    // ScopedTimelineEvent deletes copies so events close only in their owning scope.
     bool ScopedTimelineEventIsExclusiveToItsScope(RandomGenerator& gen) {
         using cuda::observability::ScopedTimelineEvent;
         using cuda::observability::TimelineExporter;
@@ -6279,10 +5780,7 @@ namespace {
         return recorded == static_cast<size_t>(scopes);
     }
 
-    // c9c6bbb063: ScopedKernelTiming owns two CUDA events and destroys both in its destructor, and
-    // it declared no copy or move operations. The generated copy made two objects own the same two
-    // handles, and both destructors destroyed them. Copy is deleted and moving is refused because
-    // the timing is recorded when the object dies.
+    // ScopedKernelTiming deletes copy and move so its event handles have one owner.
     bool ScopedKernelTimingIsExclusiveToItsScope(RandomGenerator& gen) {
         using cuda::observability::KernelStatsCollector;
         using cuda::observability::ScopedKernelTiming;
@@ -6303,9 +5801,7 @@ namespace {
         return live_events == 0;
     }
 
-    // 8966b2a067: FusedMatmulBiasAct owns the cuBLAS handles its destructor destroys and did not
-    // declare copy or move control, so a copy shared a handle that both destructors then released.
-    // It is move- and copy-deleted now.
+    // FusedMatmulBiasAct deletes copy and move while owning its cuBLAS handles.
     bool FusedMatmulBiasActOwnsItsHandlesExclusively(RandomGenerator& gen) {
         using cuda::neural::fusion::FusedMatmulBiasAct;
         (void)gen;
@@ -6313,12 +5809,7 @@ namespace {
                && !::std::is_move_assignable_v<FusedMatmulBiasAct>;
     }
 
-    // 79c6bc469a: async_copy_from_pinned() and async_copy_to_pinned() took an offset and a count
-    // and formed `pinned.data() + offset` for count elements, without checking the pair fits in the
-    // pinned buffer. Both were only ever called at offset 0 with count equal to the full buffer.
-    // An out-of-range span read or wrote host memory outside the allocation, and the copy itself
-    // succeeds, so nothing reported it. The bound is checked now; the in-range path still honours
-    // the offset.
+    // Pinned copy helpers reject out-of-range spans and honor in-range offsets.
     bool PinnedCopyHelpersRefuseOutOfRangeSpans(RandomGenerator& gen) {
         const size_t size = gen.Uniform<size_t>(8, 128);
         auto pinned = cuda::async::make_pinned<int>(size);
@@ -6339,9 +5830,7 @@ namespace {
         } catch (const ::std::invalid_argument&) {
             from_rejected = true;
         } catch (...) {
-            // A regression that drops the bound check copies out of range instead: the CUDA call
-            // then fails. The property fails either way, but the error state must not be left
-            // pending for the next property to read.
+            // A missing bound check fails the CUDA call; clear its pending error so later properties see none.
             (void)cudaGetLastError();
         }
         try {
@@ -6396,19 +5885,13 @@ namespace {
         return pinned.data()[in_range_offset] == static_cast<int>(in_range_offset * 3);
     }
 
-    // da764aedb9: both convolution kernel loops walk -half..+half, which covers (2*half+1)^2
-    // entries while the buffer holds size*size. Those agree for an odd size; for an even one the
-    // walk is one row and one column longer than the buffer, so a 4x4 kernel read past its end.
-    // A non-positive size was accepted too, and a zero sigma gave every Gaussian weight NaN. All
-    // three are refused now.
+    // Convolution rejects non-positive or even kernel sizes and non-positive sigma.
     bool ConvolutionRefusesAnEvenOrNonPositiveKernelSize(RandomGenerator& gen) {
         const size_t width = gen.Uniform<size_t>(4, 16);
         const size_t height = gen.Uniform<size_t>(4, 16);
         cuda::memory::Buffer<float> input(width * height);
         cuda::memory::Buffer<float> output(width * height);
-        // Large enough that an even kernel size, if it were accepted, would still read inside this
-        // buffer instead of faulting the mutation run: the property checks the refusal, not the
-        // fault the old implementation would have produced on a tight buffer.
+        // Large enough that an even kernel would stay in bounds, so the property checks refusal, not a fault.
         cuda::memory::Buffer<float> kernel(64);
 
         const int even_size = 2 * gen.Uniform<int>(1, 3);
@@ -6430,10 +5913,7 @@ namespace {
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // 49e145fc01: FP8E5M2GEMM::forward shared FP8GEMM::forward's geometry and was the entry left
-    // out when that one gained its dimension check: m or n at zero asked for a zero-sized grid,
-    // and the rejection was printed rather than raised. The FP8 entry refuses non-positive
-    // dimensions before launching.
+    // FP8E5M2GEMM::forward refuses non-positive dimensions before launching.
     bool Fp8E5M2RejectsEmptyDimensions(RandomGenerator& gen) {
         nova::quantize::FP8E5M2GEMM::Config config;
         config.scale_a = static_cast<float>(gen.UniformFloat<double>(0.5, 2.0));
@@ -6457,11 +5937,7 @@ namespace {
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // 277e0597a3: both grid dimensions of FP8GEMM::forward came from m and n, so either at zero
-    // asked for a zero-sized grid. CUDA rejects it and the only reaction was an fprintf, after
-    // which the function returned normally; backward() had the same two launches and no check at
-    // all. A negative dimension went into dim3's unsigned constructor. Both entries name all three
-    // dimensions now.
+    // FP8GEMM forward/backward reject non-positive dimensions with argument names.
     bool Fp8GemmRefusesNonPositiveDimensions(RandomGenerator& gen) {
         nova::quantize::FP8GEMM::Config config;
         config.scale_a = static_cast<float>(gen.UniformFloat<double>(0.5, 2.0));
@@ -6499,10 +5975,7 @@ namespace {
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // a59d00ddb3: the optimizer device kernels sized their grid as ceil(n / block) with no lower
-    // bound on n, so n == 0 asked for a zero-block launch, which CUDA rejects and CUDA_CHECK turned
-    // into an exception. Updating zero parameters is an ordinary request -- an empty tensor, a
-    // filtered parameter list -- and must do nothing.
+    // AdamW update over zero elements is a no-op.
     bool AdamWUpdateWithNoElementsIsANoOp(RandomGenerator& gen) {
         using namespace cuda::neural::optimizers;
 
@@ -6520,10 +5993,7 @@ namespace {
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // e2f8c055be: SyncBatchNorm::forward_inference computed its element count and both grids from
-    // batch_size and spatial_size with no validation, and neither launch was checked: a zero
-    // extent left a sticky rejection for some later, unrelated CUDA call to read. The sibling
-    // entries all refuse a non-positive extent; this one does now too, and reads its launch errors.
+    // SyncBatchNorm::forward_inference refuses non-positive extents and checks launch errors.
     bool SyncBatchNormForwardInferenceRefusesANonPositiveExtent(RandomGenerator& gen) {
         cuda::neural::SyncBatchNorm batch_norm(gen.Uniform<int>(1, 8));
         cuda::memory::Buffer<float> input(64);
@@ -6545,11 +6015,7 @@ namespace {
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // f1979d52: add_gradient() reset the accumulator whenever `step` differed from current_step_,
-    // so in the ordinary pattern -- one call per microbatch with an increasing step -- every call
-    // discarded everything accumulated so far and kept only its own gradient, while
-    // is_ready_to_apply() still reported readiness. The gradients are summed now; the failing
-    // observation is that the result equals the last microbatch instead of the sum.
+    // GradientAccumulator sums every microbatch instead of keeping only the last.
     bool GradientAccumulatorSumsEveryMicrobatch(RandomGenerator& gen) {
         const int microbatches = gen.Uniform<int>(2, 6);
         const size_t size = gen.Uniform<size_t>(1, 16);
@@ -6575,11 +6041,7 @@ namespace {
         return true;
     }
 
-    // f4ae5fb20: log_softmax() launched softmax_stable_kernel -- the softmax kernel -- so it
-    // returned exp(x - max) / sum rather than the logarithm of that (log_softmax of two equal
-    // classes came back as {0.5, 0.5} where {-0.693, -0.693} is the answer). It also passed zero
-    // dynamic shared memory to a kernel that writes shared_max[tid]. The dedicated kernel computes
-    // x - max - log(sum).
+    // log_softmax() returns x - max - log(sum) using its dedicated kernel.
     bool LogSoftmaxReturnsLogProbabilities(RandomGenerator& gen) {
         const int outer = gen.Uniform<int>(1, 4);
         const int inner = gen.Uniform<int>(2, 64);
@@ -6619,11 +6081,7 @@ namespace {
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // b3b80449: Scheduler's constructor built its KVCacheAllocatorConfig with a literal
-    // num_layers = 32, and SchedulerConfig had no such field. One block holds
-    // num_layers * num_kv_heads * head_dim floats per token, K and V, so a 12-layer model wasted
-    // 5 GiB and a 40-layer model was 2 GiB short -- the dangerous direction, because the model
-    // then writes past its blocks. num_layers is part of SchedulerConfig now and sizes the cache.
+    // Scheduler sizes KVCacheAllocator layers from SchedulerConfig::num_layers.
     bool SchedulerSizesTheKvCacheFromItsConfiguredLayerCount(RandomGenerator& gen) {
         cuda::inference::SchedulerConfig config;
         config.max_batch_size = gen.Uniform<int>(1, 4);
@@ -6648,10 +6106,7 @@ namespace {
         return kv_cache->get_gpu_memory_size() == blocks * block_bytes;
     }
 
-    // 65d60d0c0a: matmul_async() took a cudaStream_t and ignored it -- the parameter was commented
-    // out in the signature -- because no layer below could accept one: MatmulOptions had no stream
-    // field and cublasSetStream was called nowhere in the tree. The stream now reaches cuBLAS, so
-    // the work is visible on the stream the caller passed (queued, not on the null stream).
+    // matmul_async() queues work on the caller's stream.
     bool MatmulAsyncQueuesOnTheStreamItIsGiven(RandomGenerator& gen) {
         const int dim = gen.Uniform<int>(0, 1) == 0 ? 1024 : 2048;
         const size_t count = static_cast<size_t>(dim) * static_cast<size_t>(dim);
@@ -6688,10 +6143,7 @@ namespace {
         return ok;
     }
 
-    // a7b8c48a6d: ScopedTimer's constructor passed a local `err` to CUDA_CHECK, whose own parameter
-    // is also named `err`, so the macro expanded to `cudaError_t err = err;` and the exception
-    // carried an indeterminate value instead of the failure that got there. The constructor now
-    // throws cuda::device::CudaException(err, ...) directly, so the message names the real error.
+    // ScopedTimer reports the actual CUDA failure that stopped it.
     bool ScopedTimerReportsTheFailureThatStoppedIt(RandomGenerator& gen) {
         cuda::performance::Profiler& profiler = cuda::performance::Profiler::instance();
         profiler.enable();
@@ -6719,10 +6171,7 @@ namespace {
         return threw && live_events == 0 && message.find(expected) != std::string::npos;
     }
 
-    // 402b4dbbb3: handle_error() ran the registered callback while holding callback_mutex, and
-    // register_error_callback() takes the same non-recursive mutex. A callback that unregistered
-    // itself -- the natural next move after learning the device is failing -- deadlocked the
-    // calling thread. The callback is copied out and invoked after the lock is released.
+    // Memory error callbacks may unregister themselves without deadlock.
     bool MemoryErrorCallbackMayUnregisterItself(RandomGenerator& gen) {
         using nova::memory::MemoryError;
         using nova::memory::MemoryErrorCategory;
@@ -6761,9 +6210,7 @@ namespace {
         return callback_ran.load() && completed && finished.load();
     }
 
-    // a663926782: stop_timer() took mutex_ and then called record_kernel(), which takes the same
-    // non-recursive mutex again -- measured, start_timer() followed by stop_timer() never returned.
-    // The record is appended directly under the lock the frame already owns instead.
+    // Profiler::stop_timer() records kernel stats without re-locking mutex_.
     bool ProfilerStopTimerDoesNotDeadlock(RandomGenerator& gen) {
         cuda::performance::Profiler& profiler = cuda::performance::Profiler::instance();
         profiler.enable();
@@ -6819,10 +6266,7 @@ namespace {
         }
     }
 
-    // ea661b0e: deallocate() marked a fully released block reusable but also cleared block.ptr,
-    // and clear() and the destructor release blocks by testing block.ptr. The cudaMalloc therefore
-    // became unreachable while every counter still read correctly, so a pool with one block then
-    // failed the next request of the same size. The block must stay owned and be served again.
+    // MemoryPool keeps ownership of a fully released block and reuses it.
     bool MemoryPoolReusesAFullyReleasedBlock(RandomGenerator& gen) {
         cuda::memory::MemoryPool::Config config;
         config.block_size = static_cast<size_t>(gen.Uniform<int>(4096, 65536));
@@ -6855,9 +6299,7 @@ namespace {
         return reused && pool.num_blocks() == 1;
     }
 
-    // 4ee4dd65: clear() dropped the recorded events but kept a caller's set_process_id() override,
-    // so every later reader in the same process attributed its events to the wrong process. clear()
-    // restores the id the exporter would have seeded on its own.
+    // Timeline clear() restores the exporter's default process id.
     bool TimelineClearRestoresTheRealProcessId(RandomGenerator& gen) {
         cuda::observability::TimelineExporter& exporter = cuda::observability::TimelineExporter::instance();
         exporter.clear();
@@ -6897,9 +6339,7 @@ namespace {
         return after_read && after_document.find("\"pid\": " + std::to_string(real_pid)) != std::string::npos;
     }
 
-    // 6c80662f: on_step_complete() compared `step - last_checkpoint_step < interval`, which is true
-    // for every step after the counter goes backwards, so a restarted run wrote no checkpoint again
-    // until it climbed past the old high-water mark. A step below the last one now starts a new run.
+    // Checkpoint schedule starts a new run when step goes backwards.
     bool CheckpointScheduleResumesAfterABackwardsStep(RandomGenerator& gen) {
         const ScopedTempDir temp;
         auto backend = std::make_shared<nova::checkpoint::FileStorageBackend>(temp.path.string());
@@ -6939,8 +6379,7 @@ namespace {
         return std::find(after_inside.begin(), after_inside.end(), inside) == after_inside.end();
     }
 
-    // 7ec0ba07: populate_roofline() accumulated peak_fp32_gflops and to_json() never wrote it out,
-    // so an FP32 workload's report carried the FP64 ceiling and no FP32 one.
+    // Dashboard report includes the FP32 roofline peak.
     bool DashboardReportIncludesTheFp32RooflinePeak(RandomGenerator& gen) {
         using cuda::performance::bandwidth::DevicePeaks;
         using cuda::performance::bandwidth::RooflineModel;
@@ -6970,9 +6409,7 @@ namespace {
         return found && RelativeClose(fp64, peaks.fp64_gflops, 1e-4);
     }
 
-    // 4b75ac77: the trace writer emitted "dur" only for a positive duration, but every record it
-    // writes carries ph "X" -- Chrome's COMPLETE event, which by definition holds its own duration.
-    // A zero duration is a measurement, so the field must be present for it too.
+    // Timeline exports zero-duration complete events with "dur".
     bool TimelineExportsZeroDurationEvents(RandomGenerator& gen) {
         cuda::observability::TimelineExporter& exporter = cuda::observability::TimelineExporter::instance();
         exporter.clear();
@@ -7003,10 +6440,7 @@ namespace {
         return document.find("\"ph\": \"X\"") != std::string::npos;
     }
 
-    // 12216e49: FileStorageBackend::resolve_path() rejected any path containing the two characters
-    // "..", as a substring, rather than checking whether ".." was a path component. Version strings
-    // in tensor and directory names are exactly where that shape appears, so a legitimate name got
-    // a security error for a path that never left the base directory.
+    // FileStorageBackend::resolve_path() allows ".." inside names but rejects parent traversal.
     bool CheckpointBackendAllowsDottedPathComponents(RandomGenerator& gen) {
         const ScopedTempDir temp;
         nova::checkpoint::FileStorageBackend backend(temp.path.string());
@@ -7052,10 +6486,7 @@ namespace {
         return rejects("..") && rejects("../escape.bin") && rejects(traverse_up);
     }
 
-    // ef721b29: should_grow() and should_shrink() divided by config_.initial_pool_size, a public
-    // field a caller can set to zero. At zero the utilization is inf, so should_grow() always said
-    // yes and should_shrink() never did. A ratio against a pool that has no size is not a
-    // measurement, so both answer no, and a real size still drives them.
+    // Pool tuner treats zero initial_pool_size as no growth or shrink decision.
     bool PoolTunerRefusesAZeroConfiguredPoolSize(RandomGenerator& gen) {
         using cuda::memory_opt::AdaptiveMemoryPoolTuner;
         using cuda::memory_opt::PoolTuningConfig;
@@ -7099,9 +6530,7 @@ namespace {
         return grows_under_pressure && shrinks_under_low_usage;
     }
 
-    // 6c71561d: forward_training() divided by batch_size * spatial_size, so a zero extent produced
-    // inf that multiplied every mean and turned the statistics and the output into NaN with no
-    // error raised. The sibling forward_inference already refused the same input.
+    // SyncBatchNorm::forward_training refuses zero batch or spatial extents.
     bool SyncBatchNormForwardTrainingRefusesAZeroExtent(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7120,9 +6549,7 @@ namespace {
                 (void)cudaGetLastError();
                 return false;
             }
-            // A zero extent that reaches the launches leaves cudaErrorInvalidConfiguration
-            // pending in the pre-fix body; consume it so this case cannot poison a later property
-            // when the guard is mutated away.
+            // Consume cudaErrorInvalidConfiguration so a missing guard cannot poison later properties.
             (void)cudaGetLastError();
             return false;
         };
@@ -7142,10 +6569,7 @@ namespace {
         return cudaDeviceSynchronize() == cudaSuccess;
     }
 
-    // 05c5d925: backward() computed batch_size * num_features * spatial_size as an int. An overflow
-    // turns the element count negative, every kernel's `if (idx >= n) return;` fires immediately,
-    // and the launch succeeds while computing nothing. The product is computed in int64 and an
-    // overflow is refused before any launch.
+    // SyncBatchNorm::backward computes the element product in int64 and refuses overflow.
     bool SyncBatchNormBackwardRefusesAnIntElementOverflow(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7178,10 +6602,7 @@ namespace {
         return cudaDeviceSynchronize() == cudaSuccess;
     }
 
-    // 6b2c23b2: num_cpu_blocks sizes the GPU block table through a size_t multiplication and
-    // num_gpu_blocks is the hand-out pool, and neither was validated. A negative count asked for an
-    // enormous allocation (reported as out-of-memory from buffer-inl.h) and a non-positive pool was
-    // accepted silently. Both are refused by name before the multiplication.
+    // BlockManager refuses non-positive block counts by name.
     bool BlockManagerRefusesNonPositiveBlockCounts(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7245,9 +6666,7 @@ namespace {
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // a0b09d4d: LayerNorm::backward used batch as a grid dimension without rejecting a non-positive
-    // value, so a bad batch surfaced as "invalid configuration argument" from the launch line. The
-    // two free functions in the same file already name the argument.
+    // LayerNorm::backward rejects non-positive batches.
     bool LayerNormBackwardRefusesANonPositiveBatch(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7281,9 +6700,7 @@ namespace {
         return cudaDeviceSynchronize() == cudaSuccess;
     }
 
-    // e4c8d61c: layer_norm used batch_size as the grid dimension and normalized_shape as the
-    // reduction width and checked neither, so a zero batch launched <<<0, 256>>> and a non-positive
-    // shape left the row reduction with nothing to average. Both are refused before the launch.
+    // layer_norm rejects non-positive batch sizes and normalized shapes before launch.
     bool LayerNormRefusesANonPositiveGeometry(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7311,9 +6728,7 @@ namespace {
         return refuses(gen.Uniform<int>(1, 8), -gen.Uniform<int>(1, 8));
     }
 
-    // 26bb5b19: layer_norm_inference sized two scratch buffers with Buffer<float>(batch_size), whose
-    // parameter is size_t, before the guard one frame lower could run. A negative batch therefore
-    // surfaced as an out-of-memory error naming neither the parameter nor the call.
+    // layer_norm_inference rejects a negative batch before sizing scratch buffers.
     bool LayerNormInferenceRefusesANegativeBatch(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7330,10 +6745,7 @@ namespace {
         return true;
     }
 
-    // 8cba2e9d: a sequence's block table is sized from max_tokens and the GPU block table holds
-    // num_cpu_blocks slots of ceil(max_model_len / block_size) ints each, but nothing compared the
-    // two: a table longer than its slot copied into the next sequence's row, and for the last index
-    // past the buffer. Publishing such a table is refused now.
+    // BlockManager refuses publishing a block table longer than its slot.
     bool BlockManagerRefusesPublishingAnOverlongBlockTable(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7381,10 +6793,7 @@ namespace {
         return true;
     }
 
-    // 9f3506e2: ring_attn_init launched a zero-sized grid for an empty shard, so initialising one
-    // threw while the two siblings beside it returned quietly; and ring_attn_finalize divided by a
-    // running sum of zero when no key block had been streamed, turning the row into NaN. An empty
-    // shard is a no-op and a row with no keys has no weights to apply.
+    // Ring attention treats an empty shard as a no-op and rows with no keys as having no weights.
     bool RingAttentionAbsorbsAnEmptyShard(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7431,9 +6840,7 @@ namespace {
         return true;
     }
 
-    // 6a21c9d8: csr_mv and csr_mv_transpose derived their grid from num_vertices and num_edges, so
-    // an empty graph launched a zero-block grid and CUDA rejected it. The product over no rows is
-    // an empty result, and the transpose's memset has already written the zero the caller expects.
+    // csr_mv and csr_mv_transpose treat an empty graph as empty output.
     bool CsrMvAbsorbsAnEmptyGraph(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7482,10 +6889,7 @@ namespace {
         return true;
     }
 
-    // f332a84c: softmax_stable and log_softmax used the row count as the grid dimension with no
-    // guard, while softmax() beside them had returned early for a non-positive extent for some time.
-    // A caller passing an empty batch got cudaErrorInvalidConfiguration from a line naming neither
-    // the argument nor the cause.
+    // Softmax entry points treat zero rows as a no-op.
     bool SoftmaxEntryPointsAbsorbZeroRows(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7534,10 +6938,7 @@ namespace {
         return std::abs(sum - 1.0) <= 1e-3;
     }
 
-    // cf938115: NcclTopologyContext set intra_node_count_ and inter_node_count_ to 1 in the
-    // constructor and never assigned them again, so get_local_comm_size() and
-    // get_cross_node_comm_size() answered 1 for every topology. They describe the communicator
-    // split for this rank and are computed by classifying every node against the local hostname.
+    // NcclTopologyContext reports the computed communicator split.
     bool NcclTopologyContextReportsTheCommunicatorSplit(RandomGenerator& gen) {
         cuda::topology::TopologyMap local;
         local.node_id = 0;
@@ -7566,10 +6967,7 @@ namespace {
         return context.get_local_comm_size() == local_ranks && context.get_cross_node_comm_size() == remote_ranks;
     }
 
-    // 2d3a791f: nothing in cache_analyzer.cpp links against CUPTI, yet the availability probe
-    // returned true and analyze()/analyze_kernel() reported invented hit rates (0.85/0.95/0.99 and
-    // name-substring literals) as measurements. A field named l1_hit_rate must not carry a figure
-    // nothing measured: the analyzer reports unavailable with a message instead.
+    // CacheAnalyzer reports unavailable instead of inventing hit rates without CUPTI.
     bool CacheAnalyzerRefusesToInventHitRates(RandomGenerator& gen) {
         cuda::performance::bandwidth::CacheAnalyzer analyzer;
         if (analyzer.is_available()) {
@@ -7588,9 +6986,7 @@ namespace {
         return !per_kernel.available && !per_kernel.error_message.empty() && per_kernel.l1_hit_rate == 0.0 && per_kernel.l2_hit_rate == 0.0 && per_kernel.texture_hit_rate == 0.0;
     }
 
-    // b6e3ea76: FlashAttention::forward returned silently when a caller-provided buffer was smaller
-    // than the configured geometry, leaving the output whatever the caller had in it; a caller
-    // cannot tell that from a computed result. It names the buffer, what it has and what is needed.
+    // FlashAttention::forward names undersized caller buffers, their size, and the requirement.
     bool FlashAttentionRefusesUndersizedBuffers(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7644,20 +7040,13 @@ namespace {
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // 83449b96: analyze() and recommend() read the occupancy query's status but left the error in
-    // the thread's CUDA error state, so the next unrelated CUDA call in the process read it as its
-    // own failure. The functions report through their result fields and now consume the error.
+    // OccupancyAnalyzer analyze()/recommend() consume their query error.
     bool OccupancyAnalyzerConsumesItsQueryError(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
         }
         cuda::observability::OccupancyAnalyzer analyzer(0);
-        // A real kernel with a non-positive block size: the driver rejects the query and raises
-        // its error state, without dereferencing a stack address. The previous version passed
-        // &not_a_kernel, which the driver usually rejects but occasionally crashes on (measured
-        // 1/40 random seeds), intermittently reddening the unfiltered ctest entry. Zero and
-        // negative block sizes were measured to return cudaErrorInvalidValue and set the
-        // thread's last-error, so the property still exercises the consume-the-error contract.
+        // Non-positive block size makes the driver reject the query and set its error state.
         const void* kernel_pointer = reinterpret_cast<const void*>(&cuda::fft::magnitude_kernel);
         const int impossible_block_size = gen.Uniform<int>(-4, 0);
         (void)cudaGetLastError();
@@ -7686,10 +7075,7 @@ namespace {
         return true;
     }
 
-    /// Overwrites the stack region the next call's frame reuses with a recognisable nonzero
-    /// pattern. A property that proves the fixed code no longer reads a stack slot the pre-fix
-    /// code left uninitialised needs the slot to hold something the fixed code would not produce:
-    /// zero, or a stale small integer, could make an uninitialised read look correct.
+    // Fills the next call's stack frame with a nonzero pattern so uninitialized reads are visible.
     void PoisonReusableStackFrames() {
         volatile unsigned char poison[64 * 1024];
         for (size_t i = 0; i < sizeof(poison); ++i) {
@@ -7697,14 +7083,7 @@ namespace {
         }
     }
 
-    // b96b2ed1d9: OccupancyAnalyzer::recommend() called
-    // cudaOccupancyMaxActiveBlocksPerMultiprocessor() for its inner query and never checked the
-    // status; on failure active_blocks stayed uninitialised and was converted into
-    // expected_occupancy. The outer cudaOccupancyMaxPotentialBlockSize() query is a different entry
-    // point and still succeeds here, so this case reaches exactly the state the report describes.
-    // The slot the pre-fix body read is primed first with a successful query's real active-block
-    // count and then with a nonzero stack pattern, so an uninitialised read cannot come out
-    // looking like the fixed code's zero.
+    // OccupancyAnalyzer::recommend() handles a failed inner occupancy query without reading uninitialized state.
     bool OccupancyRecommendDoesNotUseAFailedInnerQuery(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7715,8 +7094,7 @@ namespace {
         const int preferred_block_size = gen.Uniform<int>(0, 512);
         (void)cudaGetLastError();
 
-        // An unarmed call proves the environment can answer both queries, and leaves the frame
-        // slot a pre-fix second call would read holding a real active-block value.
+        // Unarmed call answers both queries and primes the frame slot with a real active-block count.
         const cuda::observability::OccupancyRecommendation reference = analyzer.recommend(kernel, dynamic_smem, preferred_block_size);
         if (reference.recommended_grid_size <= 0 || !(reference.expected_occupancy > 0.0)) {
             (void)cudaGetLastError();
@@ -7742,9 +7120,7 @@ namespace {
         return attempts >= 1 && outer_query_succeeded && occupancy_is_the_default_ratio;
     }
 
-    // e0cf73ef: forward_bf16() passed ELEMENT counts to Buffer<void>::copy_to/copy_from, which take
-    // byte counts, so only the first half of every bf16 buffer was transferred. Buffer<void> is
-    // byte-sized on both sides now, and half an input is not an input.
+    // FlashAttention::forward_bf16() copies whole byte-sized buffers.
     bool FlashAttentionBf16CopiesWholeBuffers(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7812,9 +7188,7 @@ namespace {
         return true;
     }
 
-    // 3e57b323: create_plan_2d() and create_plan_3d() handled only the two real transform types,
-    // while create_plan_1d() handled all four and cuFFT supports all four at every rank. The three
-    // ranks now agree.
+    // create_plan_1d/2d/3d accept all four transform types at every rank.
     bool FftPlansAcceptComplexTypesAtEveryRank(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7851,9 +7225,7 @@ namespace {
         return true;
     }
 
-    // 5a94e545: the Sobel kernel wrote a single grayscale byte per pixel into an output buffer that
-    // is three bytes per pixel, so only the first channel of each pixel was written and an edge
-    // pixel was (255, 0, 0) instead of (255, 255, 255). Every channel must carry the same value.
+    // Sobel kernel writes every channel of each edge pixel with the gradient value.
     bool SobelEdgeDetectionWritesAllThreeChannels(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7897,9 +7269,7 @@ namespace {
         return saw_edge;
     }
 
-    // 7cb28e66: PageRankResult::rank_at(v) returned ranks[v] with no bounds check, so an
-    // out-of-range v read past the array and a result holding no ranks dereferenced null. It reports
-    // std::out_of_range now, naming the vertex and the range.
+    // PageRankResult::rank_at() reports std::out_of_range for invalid vertices.
     bool PageRankRankAtRefusesOutOfRange(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7926,10 +7296,7 @@ namespace {
         return refuses(num_vertices) && refuses(-1) && refuses(num_vertices + gen.Uniform<int>(0, 64));
     }
 
-    // c5b8e976: the host-vector overload of spmv copied A.cols() and A.rows() elements through the
-    // caller's vectors without looking at their sizes, so a short input was read past its end and
-    // returned a plausible wrong answer, and a default-constructed output made the copy fail with a
-    // CUDA error naming no parameter. The input is checked and the output is sized.
+    // Host spmv checks the input vector size and sizes the output vector.
     bool HostSpmvRefusesAVectorThatIsNotTheRightSize(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -7984,11 +7351,7 @@ namespace {
         return true;
     }
 
-    // Not from a fix commit: found by tools/formal/formal/production_async.py and
-    // reproduced against this class on 2026-12-13. inject_once() set probability to
-    // 1.0 and had no one-shot flag, so every later should_inject() fired too; and
-    // inject_random() accepted rates outside [0,1], silently treating them as
-    // always/never.
+    // inject_once() fires once; inject_random() rejects rates outside [0, 1].
     bool ErrorInjectionOnceIsOneShot(RandomGenerator& gen) {
         (void)gen;
         cuda::production::ErrorInjector injector;
@@ -8062,18 +7425,12 @@ namespace {
         return true;
     }
 
-    /// True when @p error's message contains @p needle.
-    ///
-    /// A guard that refuses an input must name the input or the limit it crossed; the properties
-    /// below use this to distinguish the intended rejection from an unrelated throw on the way.
+    // True when an exception message contains the expected rejection text.
     bool MessageContains(const std::exception& error, const char* needle) {
         return std::string(error.what()).find(needle) != std::string::npos;
     }
 
-    // 6d4f8bd76f6c: populate_roofline() aggregates the registered RooflineModels with max() for the
-    // three peaks and with assignment for the ridge point, so a report carried the LAST model's
-    // ridge beside the WIDEST model's peaks. The ridge is the FP64 peak over the bandwidth printed
-    // right next to it, so it has to be aggregated the same way.
+    // Dashboard ridge point uses the same widest model as its aggregated peaks.
     bool DashboardRidgePointIsTheWidestRegisteredModel(RandomGenerator& gen) {
         using cuda::performance::bandwidth::DevicePeaks;
         using cuda::performance::bandwidth::RooflineModel;
@@ -8114,9 +7471,7 @@ namespace {
         return RelativeClose(exporter.get_data().roofline.ridge_point, expected, 1e-12);
     }
 
-    // eb3502096c79: populate_header() left gpu_name at its initialiser, so every exported
-    // dashboard said "gpu": "" while its sections held this machine's measurements. The header
-    // must name the device the numbers came from.
+    // Dashboard header names the device its measurements came from.
     bool DashboardHeaderNamesTheDevice(RandomGenerator& gen) {
         using cuda::performance::dashboard::DashboardData;
         using cuda::performance::dashboard::DashboardExporter;
@@ -8144,10 +7499,7 @@ namespace {
         return data.header.gpu_name == std::string(properties.name);
     }
 
-    // 0c1ad488738d: FusionRecommendation computed after_latency_us_ by dividing before_latency_us_
-    // by estimated_speedup, which accepts caller-supplied values at or below 1. before - after then
-    // wrapped in uint64_t, and a speedup of 0 divided by zero. Such a value means the fusion does
-    // not help: it must save nothing and must not wrap.
+    // Fusion speedup at or below 1 saves no latency and does not wrap.
     bool FusionSpeedupAtOrBelowOneSavesNoLatency(RandomGenerator& gen) {
         using namespace cuda::performance::fusion;
 
@@ -8180,9 +7532,7 @@ namespace {
         return recommendation.after_latency_us() == before && recommendation.latency_saved_us() == 0 && recommendation.speedup_factor() == pattern.estimated_speedup;
     }
 
-    // 6208b2b7c3ea: get_device_properties() and DevicePeaks::query() divided bytes per second by
-    // 1024^3 while their fields are named *_gbps and every other bandwidth figure in the tree is
-    // decimal GB/s, so two accessors disagreed with the tracker about one device by 6.9%.
+    // Bandwidth accessors report decimal GB/s consistently.
     bool DeviceBandwidthAccessorsReportDecimalGigabytes(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -8221,10 +7571,7 @@ namespace {
         return RelativeClose(peaks.hbm_bandwidth_gbs, static_cast<double>(bytes_per_second) / 1e9, 1e-12);
     }
 
-    // 04ffea8eb0ce: the FFT plan constructors narrowed size_t to int with a static_cast, so a
-    // zero-length transform reached cuFFT as a bare result code and a transform above INT_MAX was
-    // silently created for whatever truncated value came out. Both must be refused before
-    // narrowing, naming the size and the limit; a legal size must still build a plan.
+    // FFT plan constructors refuse zero and sizes above INT_MAX before narrowing.
     bool FftPlanConstructionRefusesUnrepresentableSizes(RandomGenerator& gen) {
         using cuda::fft::FFTPlan;
 
@@ -8265,9 +7612,7 @@ namespace {
         return true;
     }
 
-    // 185ce216cfbf: end_event() overwrote the begin record's phase with 'E', so a begin/end pair
-    // appeared as one 'E' and no 'B'. The exported trace must hold one complete 'X' event with a
-    // duration, which is what its own writer emits for record_event().
+    // Timeline export emits one complete 'X' event with duration for begin/end pairs.
     bool TimelineExporterClosesWithACompleteEvent(RandomGenerator& gen) {
         using cuda::observability::TimelineExporter;
 
@@ -8310,10 +7655,7 @@ namespace {
         return std::stoll(document.substr(duration + 7)) >= 0;
     }
 
-    // e979a8676172: TimelineVisualizer::end_event() copied the pair's two CUDA events into the
-    // recorded KernelEvent and erased them from the maps without destroying them, so every
-    // completed pair leaked both for the life of the process. Completing a pair must leave no live
-    // event behind.
+    // TimelineVisualizer::end_event() destroys the completed event pair.
     bool TimelineVisualizerReleasesItsCompletedEventPair(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -8333,9 +7675,7 @@ namespace {
         return live_events == 0 && recorded_events == 1;
     }
 
-    // c09e98025d6b: get_checkpoint_info() returned a hard-coded 0 timestamp although
-    // save_checkpoint() writes the real one into the manifest. A caller sorting checkpoint
-    // directories by age saw every checkpoint dated to the epoch.
+    // Checkpoint info reports the manifest timestamp.
     bool CheckpointInfoReportsTheManifestTimestamp(RandomGenerator& gen) {
         using nova::checkpoint::CheckpointInfo;
         using nova::checkpoint::CheckpointManager;
@@ -8360,10 +7700,7 @@ namespace {
         return info->timestamp != 0 && info->timestamp >= before && info->timestamp <= after;
     }
 
-    // 91a4c763a566: save_checkpoint() computed per-tensor checksums into a local map and dropped
-    // them, so load_checkpoint() had nothing to verify and accepted a payload whose bits had
-    // rotted as long as its stream frame still decoded. A damaged checkpoint must be refused; the
-    // intact one must still load, and the damage must be one byte of float payload.
+    // Checkpoint load refuses a payload whose checksum no longer matches.
     bool CheckpointLoadRefusesADamagedPayload(RandomGenerator& gen) {
         using nova::checkpoint::CheckpointManager;
 
@@ -8408,10 +7745,7 @@ namespace {
         return !manager.load_checkpoint(directory, loaded_model, loaded_optimizer);
     }
 
-    // d8740c4bce1d: load_cache() parsed every field with std::stoi/std::stof, so one truncated
-    // field threw out of the Autotuner constructor and made the whole cache unusable. A cache is
-    // untrusted input: a damaged field must cost its own value, and a non-finite timing is not a
-    // measurement.
+    // Autotuner load_cache() tolerates damaged fields and rejects non-finite timings individually.
     bool AutotunerToleratesADamagedCache(RandomGenerator& gen) {
         using cuda::performance::AutotuneConfig;
         using cuda::performance::Autotuner;
@@ -8459,10 +7793,7 @@ namespace {
                && bad->optimal_grid_size == 32 && nan_value->best_time_ms == 0.0f && huge->optimal_block_size == 256;
     }
 
-    // 88416d2f5b52: MSECalibrator searched candidate scales up to (max - min), so a zero-range
-    // input -- every sample identical, which the guard permits -- never entered the search and
-    // kept the 1.0f initialiser: a step 127 times the data's magnitude. The search bound is the
-    // range OR the magnitude, so a zero-range calibration still sizes its step from the data.
+    // MSECalibrator sizes its scale from range or magnitude so zero-range input calibrates.
     bool MseCalibrationSizesItsScaleFromAZeroRange(RandomGenerator& gen) {
         using nova::quantize::MSECalibrator;
 
@@ -8485,9 +7816,7 @@ namespace {
         return std::abs(round_trip - data[0]) <= result.scale;
     }
 
-    // afb9c34b4a0f: PerChannelCalibrator accumulated the non-channel extents in int with no bound,
-    // so a shape whose product overflowed int became a wrong -- possibly zero or negative -- stride
-    // and sample count. The product must be refused before narrowing; a legal layout keeps working.
+    // PerChannelCalibrator refuses inner extents whose product overflows int.
     bool PerChannelCalibrationRefusesAnOverflowingInnerExtent(RandomGenerator& gen) {
         using nova::quantize::PerChannelCalibrator;
 
@@ -8508,10 +7837,7 @@ namespace {
         return results.size() == 2 && results[0].scale > 0.0f && results[1].scale > 0.0f;
     }
 
-    // 30dac2ed23a1: Scheduler::on_token_generated() read the sequence's CURRENT token count,
-    // wrote that plus one into the SequenceManager and compared the stale count against
-    // max_tokens, so a sequence asked for N tokens stayed Running forever. The call must advance
-    // the BlockManager's count and finish the sequence on its last token.
+    // Scheduler::on_token_generated() advances counts and finishes the sequence on its last token.
     bool SchedulerOnTokenGeneratedAdvancesTheCount(RandomGenerator& gen) {
         using namespace cuda::inference;
 
@@ -8550,9 +7876,7 @@ namespace {
         return sequence->num_tokens == max_tokens && scheduler->get_sequence_manager().get_num_finished_sequences() == 1;
     }
 
-    // 623aea9bf6fe: the prefix cache stored the first block index alone, so a lookup reported the
-    // block's CAPACITY as the matched length -- a 32-token prefix spanning two 16-token blocks
-    // reported 16 -- and a caller would skip a prompt it had never stored.
+    // Prefix cache lookup reports the registered prefix length, not block capacity.
     bool KvPrefixMatchReportsTheRegisteredPrefixLength(RandomGenerator& gen) {
         using cuda::memory::KVCacheAllocator;
         using cuda::memory::KVCacheAllocatorConfig;
@@ -8592,10 +7916,7 @@ namespace {
         return match->sequence_id == sequence_id && match->num_matching_tokens == prefix_tokens;
     }
 
-    // 828b0df7c38f: verify_draft_tokens() recorded into the runner's LogProbTracker without
-    // clearing it, and the average divides by the whole history, so each verification reported a
-    // figure diluted by every earlier one. Two identical calls must report the same divergence and
-    // leave one call's records.
+    // verify_draft_tokens() clears prior KL records so each verification reports its own divergence.
     bool EachVerificationReportsOnlyItsOwnKlDivergence(RandomGenerator& gen) {
         using namespace cuda::inference;
 
@@ -8648,9 +7969,7 @@ namespace {
         return std::abs(first.kl_divergence - second.kl_divergence) <= 1e-6f * std::max(1.0f, std::abs(second.kl_divergence));
     }
 
-    // f612efa865d5: BlockManager divided by block_size and sized its block budget from
-    // max_model_len without validating either. A negative max_model_len is not a shape the manager
-    // can honour, so it must be refused as an argument instead of silently sizing from it.
+    // BlockManager refuses negative max_model_len.
     bool BlockManagerRefusesANegativeModelLength(RandomGenerator& gen) {
         using cuda::inference::BlockManager;
         using cuda::inference::BlockManagerConfig;
@@ -8678,10 +7997,7 @@ namespace {
         return false;
     }
 
-    // 695f84b1b0b3: GMRESGPU divided its outer-loop bound by restart_, so a restart of 0 was a
-    // division by zero and a negative one made the loop never run while the result claimed the
-    // iteration budget was exhausted. A non-positive restart must be reported as an invalid
-    // configuration; a positive one stays legal.
+    // GMRESGPU rejects non-positive restart values.
     bool GmresGpuRefusesANonPositiveRestart(RandomGenerator& gen) {
         using nova::sparse::GMRESGPU;
         using nova::sparse::SolverConfig;
@@ -8717,9 +8033,7 @@ namespace {
         return accepted.error_code != SolverError::INVALID_MATRIX;
     }
 
-    // 79c5001abd53: softmax() launched one block per ROW while its kernel writes one OUTPUT
-    // ELEMENT per thread, so a row larger than 256 elements had three quarters of the output
-    // never written. Every element must be the documented softmax of its row.
+    // softmax() writes every output element.
     bool SoftmaxWritesEveryOutputElement(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -8766,10 +8080,7 @@ namespace {
         return true;
     }
 
-    // f97189ce0fef: both reduction kernels initialised their accumulator to T{}, which is the
-    // identity only for SUM. The padding slots of the last block therefore won: MAX over an
-    // all-negative array returned 0 and MIN over an all-positive one returned 0. The identity must
-    // belong to the operation.
+    // Device reduce max/min use the operation's own identity value.
     bool DeviceReduceMaxAndMinReturnTheRealExtreme(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -8791,9 +8102,7 @@ namespace {
         return cuda::algo::reduce_max(device_negative.data(), size) == expected_max && cuda::algo::reduce_min(device_positive.data(), size) == expected_min;
     }
 
-    // ec5f35ae866e: DevicePeaks::query() omitted the double-data-rate factor of two from the HBM
-    // peak (reporting 1019.5 GB/s for a 2039 GB/s A100), and assigned the FP32 rate to the FP16
-    // field. The peak must be twice clock*bus/8, and FP16 must be four times FP32.
+    // DevicePeaks reports doubled HBM bandwidth and FP16 at four times FP32.
     bool DevicePeaksReportTheDoubledHbmAndWideFp16(RandomGenerator& gen) {
         using cuda::performance::bandwidth::DevicePeaks;
 
@@ -8826,10 +8135,7 @@ namespace {
         return RelativeClose(peaks.fp16_gflops, 4.0 * peaks.fp32_gflops, 1e-12);
     }
 
-    // fcf3aa54d7a6: the three fused matmul+bias entries computed their element count as an int
-    // product with no bound, so batch 65536 x features 65536 wrapped to zero and the launch failed
-    // with a message naming neither argument. The product must be refused before the launch, and a
-    // legal shape must still compute matmul_out + bias.
+    // Fused matmul+bias entries refuse overflowing int element counts.
     bool FusedMatmulBiasEntriesRefuseAnOverflowingElementCount(RandomGenerator& gen) {
         using cuda::neural::fusion::fused_matmul_bias;
         using cuda::neural::fusion::fused_matmul_bias_relu;
@@ -8889,9 +8195,7 @@ namespace {
         return true;
     }
 
-    // 70bb8c14e03c: forward_inference() computed batch*features*spatial in int with no bound, so a
-    // product that wrapped to zero made every kernel's bound unreachable and launched invalid
-    // configurations whose errors were never checked. The product must be refused up front.
+    // SyncBatchNorm::forward_inference refuses overflowing element counts.
     bool SyncBatchNormForwardInferenceRefusesAnOverflowingElementCount(RandomGenerator& gen) {
         using cuda::neural::SyncBatchNorm;
 
@@ -8915,9 +8219,7 @@ namespace {
         return false;
     }
 
-    // fef7de5c404e: cross_entropy_logits_backward() checked the two dimensions positive but not
-    // their product, which sizes both the grid and the kernel's own bound. 65536 x 65536 wraps to
-    // zero, the launch is rejected and the message names neither argument.
+    // cross_entropy_logits_backward() refuses overflowing dimension products.
     bool CrossEntropyLogitsBackwardRefusesAnOverflowingProduct(RandomGenerator& gen) {
         (void)gen;
         const int huge = 65536;
@@ -8933,10 +8235,7 @@ namespace {
         return false;
     }
 
-    // 9621dcadae08: FusedLayerNormSoftmax::forward() built dim3(batch_size, seq_len) and
-    // batch_size*seq_len*hidden_size with no bound, so a row count past gridDim.y's 65535 reached
-    // the launch and failed with a message naming neither argument. The row product must be
-    // refused before the launch.
+    // FusedLayerNormSoftmax::forward() refuses row counts beyond gridDim.y.
     bool FusedLayerNormSoftmaxRefusesARowCountPastGridDimY(RandomGenerator& gen) {
         using cuda::neural::fusion::FusedLayerNormSoftmax;
 
@@ -8956,9 +8255,7 @@ namespace {
         return false;
     }
 
-    // 6943e56d49ce: P2PSendRecv created its send event without a guard, so a failure on the
-    // receive event (created after switching devices) left the send event owned by nobody -- a
-    // throwing constructor does not run its destructor. The constructor must release what it took.
+    // P2PSendRecv releases its send event if receive event creation fails.
     bool P2PSendRecvReleasesTheSendEventOnConstructionFailure(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -8980,9 +8277,7 @@ namespace {
         return threw && live_events == 0;
     }
 
-    // a3a75f15f326: SyncBatchNorm's constructor allocated its host scratch between its two
-    // exception guards, so a failure of that allocation left all nine device buffers with no
-    // owner. A throwing constructor must release everything it took, whatever the failure was.
+    // SyncBatchNorm constructor releases device buffers if host scratch allocation fails.
     bool SyncBatchNormReleasesItsDeviceBuffersWhenHostScratchFails(RandomGenerator& gen) {
         using cuda::neural::SyncBatchNorm;
 
@@ -9003,14 +8298,7 @@ namespace {
         return threw && live_allocations == 0;
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Thirteenth batch: one property per historical fix commit.
-    // ---------------------------------------------------------------------------------------------
-
-    // 278facad10dd: matrixMultiply() passed the row-major operands to cuBLAS in column-major
-    // order. For a non-square product the result was a different matrix, and whenever m > n the
-    // leading dimension ldc = n < m made cuBLAS reject the call. A row-major reference product is
-    // compared here for random non-square shapes, in both precisions.
+    // matrixMultiply() computes the row-major product for non-square shapes in both precisions.
     bool GemmRowMajorProductMatchesHostReference(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9098,8 +8386,7 @@ namespace {
         return true;
     }
 
-    // 02e99bb37c39: csr_mv_transpose accumulated weights[edge] * x[edge], but y = A^T x needs x at
-    // the edge's SOURCE row. The property checks the correct reference on random directed graphs.
+    // csr_mv_transpose uses x at each edge's source row against a reference on random directed graphs.
     bool CsrTransposeUsesTheEdgeSource(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9148,10 +8435,7 @@ namespace {
         return true;
     }
 
-    // 90c1aa2e7612: the condition number reported 0 for a singular matrix (a perfect score) and
-    // actual_rank was min_dim regardless of the spectrum. A singular matrix must report infinity
-    // and its numerical rank, a well-conditioned one must report the ratio, and an empty spectrum
-    // must report NaN rather than a number that reads as well conditioned.
+    // SVD condition number and rank reflect the spectrum; empty spectrum reports NaN.
     bool SvdConditionAndRankReflectTheSpectrum(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9180,9 +8464,7 @@ namespace {
         return empty.S.size() == 0 && std::isnan(empty.condition_number);
     }
 
-    // 117032a5ba7a: the fused layernorm+softmax divided by sum(exp(raw input)) while the numerator
-    // was exp(layernormed), so a row did not sum to one (measured 0.588). Every row of the fused
-    // output must be a probability distribution.
+    // Fused layernorm+softmax rows sum to one.
     bool FusedLayernormSoftmaxRowsSumToOne(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9236,9 +8518,7 @@ namespace {
         return true;
     }
 
-    // 6a8bc0e8220f: select_top_k() sorted only the first K input elements and left the pair indices
-    // uninitialised, so it did not select the top K of the whole input. The property compares the
-    // chosen keys and their paired values against a host sort of the full input.
+    // select_top_k() selects from the whole input and pairs each key with its original index.
     bool TopKSelectsFromTheWholeInput(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9274,9 +8554,7 @@ namespace {
         return true;
     }
 
-    // 5efcdb90a1a7: fft_convolution() never multiplied the two spectra (it ran one R2C plan and
-    // then C2R on the same plan), so it could not produce any result. The output must equal the
-    // direct linear convolution for random lengths.
+    // fft_convolution() matches direct linear convolution for random lengths.
     bool FftConvolutionMatchesDirectConvolution(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9317,9 +8595,7 @@ namespace {
         return true;
     }
 
-    // 30a8cac4c364: SSSPResult carried a hard-coded converged=true and iterations=0, and
-    // Bellman-Ford had no negative-cycle detection, so a graph whose distances are unbounded below
-    // was reported as a successful run. The solver must report what it did.
+    // SSSP reports actual convergence and iteration counts and detects negative cycles.
     bool SsspReportsRealRunStatistics(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9354,9 +8630,7 @@ namespace {
         return cycle_result.negative_cycle && !cycle_result.converged;
     }
 
-    // 3d8c13113dd8: QR and Cholesky handed row-major matrices to cuSOLVER's column-major entry
-    // points, so the factors described the transpose. The property checks A = Q*R, Q^T Q = I and
-    // A = L*L^T on random row-major inputs.
+    // QR and Cholesky factors satisfy A = Q*R, Q^T Q = I, and A = L*L^T for row-major input.
     bool LinalgFactorsUseTheRowMajorInput(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9442,8 +8716,7 @@ namespace {
         return true;
     }
 
-    // 96a206b95383: sharpenKernel only writes interior pixels, and sharpenImage never seeded the
-    // output, so the border held whatever the allocation contained. The border must be the input.
+    // Sharpen preserves border pixels from the input.
     bool SharpenPreservesBorderPixels(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9484,9 +8757,7 @@ namespace {
         return true;
     }
 
-    // 1aee1fffc72b: matmul_batch passed the address of the single A/B/C pointers to
-    // cublasSgemmBatched, which reads them as arrays of device pointers; for batch > 1 the slices
-    // were garbage. Every slice must equal the single matmul of that slice.
+    // matmul_batch() matches per-slice matmul for batch sizes above one.
     bool MatmulBatchMatchesPerSliceMatmul(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9534,9 +8805,7 @@ namespace {
         return true;
     }
 
-    // ee93c3bda24a: the samplers accepted configurations they could not honour -- TopKSampler(0)
-    // returned an empty list from a successful sample(), and TopPSampler accepted 0, 1.5 and NaN
-    // and returned token 0 as if it had sampled. Impossible configurations must be refused.
+    // Beam samplers reject impossible configurations.
     bool BeamSamplersRejectImpossibleConfigs(RandomGenerator& gen) {
         const auto rejects_top_k = [](int k) {
             try {
@@ -9584,9 +8853,7 @@ namespace {
         return total <= 1.0 + 1e-3 && total > 0.0;
     }
 
-    // ecbcf713cd35: cross_entropy_loss_device() used the target as a direct index with no range
-    // check, so an out-of-range target returned a plausible loss from beyond the row. The device
-    // entry point must reject the same inputs the host entry point rejects.
+    // cross_entropy_loss_device() rejects out-of-range targets.
     bool DeviceLossRejectsOutOfRangeTargets(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9621,10 +8888,7 @@ namespace {
         return false;
     }
 
-    // 152157f4da19: the Sobel kernel's grid rounds the image up to whole 16x16 blocks, and its
-    // boundary branch wrote through an index built from x and y without rejecting threads outside
-    // the image. The overrun lands in the allocation's padding, where cudaGetLastError cannot see
-    // it, so this property gives the output a canary tail and checks that it stays untouched.
+    // Sobel kernel stays inside its output dimensions, verified with a canary tail.
     bool SobelStaysInsideItsOutput(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9668,9 +8932,7 @@ namespace {
         return true;
     }
 
-    // 5d664aec1d8c: FileStorageBackend::remove() called fs::remove() on a checkpoint DIRECTORY,
-    // which throws "Directory not empty"; saving past max_checkpoints_to_keep therefore threw and
-    // left every checkpoint on disk. Rotation must delete the oldest directory and keep the newest.
+    // Checkpoint rotation deletes the oldest directory and keeps the newest.
     bool CheckpointRotationDeletesOldDirectories(RandomGenerator& gen) {
         const ScopedTempDir temp;
         auto backend = std::make_shared<nova::checkpoint::FileStorageBackend>(temp.path.string());
@@ -9707,9 +8969,7 @@ namespace {
         return !std::filesystem::exists(temp.path / ("ckpt_" + std::to_string(base)));
     }
 
-    // 14daf8ce83c5: MessagePassing indexed node_features with the graph's column index without
-    // checking it, so a graph whose entry points past num_rows() read past the caller's buffer. A
-    // column that names no node must be rejected instead.
+    // MessagePassing rejects column indices past the graph's nodes.
     bool MessagePassingRejectsColumnsPastTheNodes(RandomGenerator& gen) {
         using nova::gnn::Graph;
         using nova::gnn::MessagePassing;
@@ -9740,9 +9000,7 @@ namespace {
         return false;
     }
 
-    // ff845c47078b: a child timeout_context ignored its parent unless its own timeout was zero, so
-    // a child asking for longer than the parent had left outlived the operation it belonged to.
-    // The effective deadline must be min(parent's remaining, child's own timeout).
+    // Child timeout is min(parent remaining, child timeout).
     bool TimeoutChildIsCappedByItsParent(RandomGenerator& gen) {
         using namespace nova::error;
         const auto parent_timeout = std::chrono::milliseconds(gen.Uniform<int>(40, 120));
@@ -9768,8 +9026,7 @@ namespace {
         return shorter.is_tracked() && shorter.remaining() <= short_timeout + std::chrono::milliseconds(10);
     }
 
-    // 7062a7de1df1: record_kernel() ignored cudaEventElapsedTime's failure and recorded 0 ms,
-    // hiding a measurement that never happened. An invalid event handle must be reported.
+    // KernelStats::record_kernel() reports elapsed-time failures.
     bool KernelStatsReportsElapsedFailure(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -9800,9 +9057,7 @@ namespace {
         return 5.0f;
     }
 
-    // 8638fcc28a24: monte_carlo_integration() never called func -- it filled its sample buffer with
-    // uniforms in [0,1) and every integrand "integrated" to ~(b-a)/2. A constant integrand has a
-    // closed-form answer that does not depend on the sampling, which discriminates the two bodies.
+    // monte_carlo_integration() evaluates its integrand and matches a closed-form constant.
     bool MonteCarloEvaluatesItsIntegrand(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9831,9 +9086,7 @@ namespace {
         return std::isfinite(result.mean) && std::abs(static_cast<double>(result.mean) - expected) <= 0.02 * std::max(1.0, std::abs(expected));
     }
 
-    // 9cb64aee3ff1: MemoryPool::clear() threw on the first failing cudaFree and left every later
-    // block counted while unreleased. It must walk the whole list, clear the bookkeeping, and then
-    // report the first error.
+    // MemoryPool::clear() releases every block and reports the first error.
     bool PoolClearReleasesEveryBlockOnFailure(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9865,9 +9118,7 @@ namespace {
         return threw && released;
     }
 
-    // 72516f5fcc17: SoftmaxResult's constructor allocated its host array with new[] and then its
-    // device buffer with cudaMalloc, with no owner for either when the second failed. The host
-    // array must be released when the device allocation throws.
+    // SoftmaxResult constructor releases its host array if device allocation fails.
     bool SoftmaxResultCtorReleasesItsHostArray(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9891,8 +9142,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 2befaba08018: bfs() ran exactly one level, so nodes at depth 2 or more stayed unreachable.
-    // The distances must equal a host breadth-first traversal from the same source.
+    // bfs() reaches every depth and matches a host breadth-first traversal.
     bool BfsReachesEveryDepth(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -9947,9 +9197,7 @@ namespace {
         return result.visited_count == expected_visited && result.max_distance == expected_max;
     }
 
-    // 2e137154c550: BiCGSTAB deviated from van der Vorst's iteration in three places -- alpha
-    // divided by <p, A p>, the x update dropped the alpha * p term, and the p update used A s in
-    // place of A p. The solver must converge on an SPD system to the true solution.
+    // BiCGSTAB follows van der Vorst's iteration and converges on an SPD system.
     bool BicgstabUsesTheReferenceIteration(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10014,8 +9262,7 @@ namespace {
         return true;
     }
 
-    // c57854422982: float_to_fp8() returned positive zero for every zero, dropping the sign
-    // bit of -0.0. The conversion must keep it for both FP8 formats.
+    // float_to_fp8() preserves the sign bit of -0.0 in both FP8 formats.
     bool Fp8NegativeZeroKeepsItsSign(RandomGenerator& gen) {
         const auto negative_zero = std::copysign(0.0f, -1.0f);
         if (gen.Uniform<int>(0, 1) == 0) {
@@ -10028,10 +9275,7 @@ namespace {
         return encoded.to_bits() == 0x80 && nova::quantize::FP8E5M2(0.0f).to_bits() == 0x00 && decoded == 0.0f && std::signbit(decoded);
     }
 
-    // c4497e2ec8b5: BVHNode::is_leaf() read a union word that is a child index on every internal
-    // node, so every internal node claimed to be a leaf and the tree was never descended past its
-    // root; a ray that hit box 0 reported another primitive after a single test. The nearest hit
-    // must match a brute-force walk of the primitive bounds.
+    // BVH descends past the root and finds the brute-force nearest primitive.
     bool BvhDescendsPastItsRoot(RandomGenerator& gen) {
         using namespace cuda::raytrace;
         const size_t num_boxes = gen.Uniform<size_t>(3, 8);
@@ -10060,10 +9304,6 @@ namespace {
         const BVHTraversalResult missed = traverse_bvh(miss, nodes.data(), num_nodes, bounds.data(), indices.data());
         return !missed.hit;
     }
-
-    // ---------------------------------------------------------------------------------------------
-    // Fourteenth batch: one property per historical fix commit.
-    // ---------------------------------------------------------------------------------------------
 
     // Some entry points report a launch failure by printing to stderr and then READING the error to
     // clear it, so a caller's later cudaGetLastError() is success either way. For those the printed
@@ -10121,10 +9361,7 @@ namespace {
         std::string text_;
     };
 
-    // 3587ca5f6c44: all ten host activation entry points computed a grid from the element count and
-    // launched it unconditionally, so a zero-element tensor produced a zero-sized grid, which CUDA
-    // rejects with "invalid configuration argument"; measured on the pre-fix code, every one of them
-    // threw. transpose additionally computed rows*cols in int, which wraps for a large matrix.
+    // Host activations accept empty tensors; transpose refuses row*col overflow.
     bool ActivationsAcceptAnEmptyTensor(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10163,11 +9400,7 @@ namespace {
         return refused;
     }
 
-    // d0636ae62940: the four FP8 activation wrappers launched grid_for(0) == 0 blocks for an empty
-    // tensor and report_launch_error() consumed the resulting error, so an empty tensor silently
-    // failed to launch and the caller saw success. The pre-fix code printed "CUDA error in relu:
-    // invalid configuration argument" and left cudaGetLastError() clean; the fix returns before the
-    // launch, so no diagnostic is produced.
+    // FP8 activations return before launch on an empty tensor without producing diagnostics.
     bool Fp8ActivationsLaunchNothingForAnEmptyTensor(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10212,10 +9445,7 @@ namespace {
         return static_cast<float>(output[0]) == 0.0f && static_cast<float>(output[1]) == 0.0f && static_cast<float>(output[2]) == 0.25f && static_cast<float>(output[3]) == 1.0f;
     }
 
-    // 309f798df34b: three INT8 entry points derived a grid straight from n, so an empty input made a
-    // zero-sized grid whose error was only printed; build_histogram fell through to cudaMalloc(0)
-    // and reported a bare "invalid argument" for a zero bin count. The three now return early for
-    // n == 0 and build_histogram names the rejected parameter.
+    // INT8 entry points accept empty input; build_histogram names a zero bin count.
     bool Int8EntryPointsAcceptAnEmptyInputAndNameZeroBins(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10283,10 +9513,7 @@ namespace {
         return true;
     }
 
-    // f1f4c025b574: adjustBrightnessContrast derived its grid from the caller's dimensions and
-    // launched it unconditionally, so a zero width or height made a zero-sized grid, which CUDA
-    // rejects with "invalid configuration argument"; every sibling in src/cuda/image/ already returned
-    // early. Adjusting nothing is an ordinary request.
+    // adjustBrightnessContrast treats zero width or height as a no-op.
     bool BrightnessAdjustmentAcceptsAnEmptyExtent(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10326,11 +9553,7 @@ namespace {
         return true;
     }
 
-    // 0e6e9221714f: the sharpen kernel summed all eight neighbours with a centre coefficient of 5,
-    // so a uniform region of value c came out as 2c (measured 100 -> 200): flat areas were
-    // brightened and nothing was sharpened. The 4-neighbour Laplacian sums to zero, so a flat
-    // region is unchanged. The same commit made the four morphology entry points accept a zero
-    // extent, which used to be a zero-sized grid.
+    // Sharpen uses a zero-sum Laplacian so flat regions stay flat; morphology accepts empty extents.
     bool SharpenLeavesAFlatRegionFlatAndAcceptsEmptyExtents(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10352,7 +9575,7 @@ namespace {
         }
         std::vector<uint8_t> output(bytes);
         d_output.copy_to(output.data(), output.size());
-        // A uniform region must stay uniform and keep its level; the old stencil brightened it.
+        // A uniform region stays uniform and keeps its level.
         for (size_t i = 0; i < bytes; ++i) {
             if (output[i] != level) {
                 return false;
@@ -10374,9 +9597,7 @@ namespace {
         return true;
     }
 
-    // fd8c58321cff: a zero-vertex graph launched zero-sized grids (CUDA rejects those) and the
-    // initial rank fill divides by n. An empty graph has no ranks, and the public degree computation
-    // must also absorb a zero-vertex graph rather than relying on every caller to remember.
+    // pagerank and degree computation absorb a zero-vertex graph.
     bool PagerankAcceptsAGraphWithNoVertices(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10414,10 +9635,7 @@ namespace {
         return true;
     }
 
-    // 59ee1afba5d9: with zero primitives the batch entry points returned before writing any result,
-    // leaving the caller's buffer holding whatever it held before -- measured, a poisoned entry read
-    // back as hit == true with the poison's t_near. The header promises one hit record per ray and
-    // that a ray that hits nothing gets hit == false, which for zero primitives is every ray.
+    // Raytrace batch writes a miss record for every ray when there are no primitives.
     bool RaytraceBatchWritesMissesWhenThereAreNoPrimitives(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10460,11 +9678,7 @@ namespace {
         return true;
     }
 
-    // 544ec8dfba42: CSRGraph owns six raw pointers and its destructor cudaFree()s the device trio,
-    // but it declared none of the special members, so the compiler generated a copy that shared
-    // every pointer, and a returned-by-value graph shared pointers between the local and the result.
-    // Copy is deleted and move transfers ownership; the factory path this tree uses still builds a
-    // graph normally.
+    // CSRGraph is move-only, transferring ownership of its buffers.
     bool CsrGraphOwnsItsPointersExclusively(RandomGenerator& gen) {
         using cuda::graph::CSRGraph;
         if (::std::is_copy_constructible_v<CSRGraph> || ::std::is_copy_assignable_v<CSRGraph>) {
@@ -10485,9 +9699,7 @@ namespace {
         return true;
     }
 
-    // 1cc7ff852d5a: LayerNormResult and SoftmaxResult own six and two buffers but shipped without
-    // special members, so the generated copy was shallow and the two destructors released the same
-    // pointers. Copy is deleted, move transfers ownership, and the constructors still allocate.
+    // LayerNormResult and SoftmaxResult are move-only and own their buffers.
     bool NormResultsOwnTheirBuffersExclusively(RandomGenerator& gen) {
         using cuda::neural::LayerNormResult;
         using cuda::neural::SoftmaxResult;
@@ -10513,10 +9725,7 @@ namespace {
         return softmax.outer_dim == outer && softmax.inner_dim == inner;
     }
 
-    // cd07dc778b3c: BFSResult and PageRankResult own host+device pointers and released them in
-    // their destructors, but the compiler generated the copy and move operations. A move shared the
-    // pointers between the returned object and the local, so both destructors freed the same memory.
-    // Both are move-only now; the constructors still allocate.
+    // BFSResult and PageRankResult are move-only and own their buffers.
     bool GraphResultsOwnTheirBuffersExclusively(RandomGenerator& gen) {
         using cuda::graph::BFSResult;
         using cuda::graph::PageRankResult;
@@ -10537,11 +9746,7 @@ namespace {
         return bfs.num_vertices == num_vertices && ranks.num_vertices == num_vertices && bfs.distances != nullptr && ranks.ranks != nullptr;
     }
 
-    // 410385f2ae57: damping drove the teleport term ((1 - damping) / n), tolerance was the
-    // convergence threshold and max_iterations bounded the loop, and pagerank() checked none of
-    // them: damping >= 1 has no fixed point, a non-positive tolerance never converges and a
-    // non-positive iteration count returns the uniform initial ranks as though converged. Each is
-    // rejected with the field named.
+    // pagerank() rejects invalid damping, tolerance, and iteration limits by field name.
     bool PagerankRejectsInvalidOptions(RandomGenerator& gen) {
         using namespace cuda::graph;
         const int num_vertices = gen.Uniform<int>(2, 6);
@@ -10581,10 +9786,7 @@ namespace {
         return false;
     }
 
-    // 6ef128520f4c: HistogramCalibrator stored num_bins and percentile without checking either. A
-    // negative count failed inside std::vector with a message naming nothing, zero bins got as far
-    // as calibrate(), and a percentile outside (0, 100] -- including NaN -- silently produced a
-    // threshold from an out-of-range target. Both are rejected at construction now.
+    // HistogramCalibrator rejects invalid num_bins and percentile at construction.
     bool HistogramCalibratorRejectsUnusableConfiguration(RandomGenerator& gen) {
         using nova::quantize::HistogramCalibrator;
         const int bad_bins = gen.Uniform<int>(0, 1) != 0 ? 0 : -gen.Uniform<int>(1, 64);
@@ -10633,11 +9835,7 @@ namespace {
         }
     }
 
-    // 9b78f6d32f31: compute_minmax reports (0, 0) for n == 0, and all four calibrators treated that
-    // sentinel as a measured range and returned a plausible scale -- measured, MinMax on zero
-    // samples gave scale 1/127 and quantizing data spanning [-2, 3] clipped away half of it, while
-    // the four disagreed with each other on the empty input. A calibration with nothing to measure
-    // now throws naming n, before any device work.
+    // Calibrators reject an empty sample set by naming n.
     bool CalibratorsRejectAnEmptySampleSet(RandomGenerator& gen) {
         using namespace nova::quantize;
         const bool symmetric = gen.Uniform<int>(0, 1) != 0;
@@ -10664,10 +9862,7 @@ namespace {
         return true;
     }
 
-    // dd3a72b44832: peak_memory_usage() called cudaMemGetInfo(nullptr, &total_mem) and returned the
-    // second out-parameter, which is the device CAPACITY, so it reported 100% usage whatever was
-    // allocated. It reports total - free now, which is always smaller than the capacity in a live
-    // context.
+    // peak_memory_usage() reports total - free rather than device capacity.
     bool PeakMemoryUsageReportsUsageNotCapacity(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10690,9 +9885,7 @@ namespace {
         return usage + slack >= expected;
     }
 
-    // 95cfe31e6769: SyncBatchNorm's constructor validated nothing. eps exists to keep
-    // sqrt(variance + eps) away from zero, and eps <= 0 with a constant input produced NaN in every
-    // output element; num_features <= 0 allocated nothing and launched zero-sized grids.
+    // SyncBatchNorm rejects non-positive eps and num_features.
     bool SyncBatchNormRejectsUnusableConstruction(RandomGenerator& gen) {
         using cuda::neural::SyncBatchNorm;
         const int features = gen.Uniform<int>(1, 16);
@@ -10731,9 +9924,7 @@ namespace {
         return norm.num_features() == features && norm.eps() == eps;
     }
 
-    // 1c82384c33cf: deallocate() rewound the block's bump offset unconditionally, so releasing an
-    // allocation that was not the most recent one made the next allocate() hand out the address a
-    // live allocation still owned. The offset now moves only when the release empties the block.
+    // deallocate() moves the bump offset only when the block empties, keeping live allocations valid.
     bool DeallocateNeverHandsOutMemoryThatIsStillLive(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10799,10 +9990,7 @@ namespace {
         return true;
     }
 
-    // c37dbdd5e6c4: evict_importance_weighted() built its candidates from importance_weights_, the
-    // map only update_importance() writes, so a sequence holding blocks but never scored was
-    // invisible and with no weights at all the call freed nothing while returning success. The
-    // candidates are the sequences that hold blocks now, unweighted ones at the default 1.0.
+    // evict_importance_weighted() considers unscored sequences holding blocks at default weight 1.0.
     bool ImportanceWeightedEvictionSeesUnscoredSequences(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10836,8 +10024,7 @@ namespace {
         streaming_config.enable_async_eviction = true;
         streaming_config.eviction_policy = 1;
         StreamingCacheManager manager(&allocator, streaming_config);
-        // Score at most one sequence, and sometimes none: the unscored holders are the ones the
-        // old candidate snapshot could not see.
+        // Score at most one sequence, leaving unscored holders visible to eviction.
         if (gen.Uniform<int>(0, 1) != 0) {
             manager.update_importance(sequences.front(), gen.UniformFloat<float>(0.1f, 2.0f));
         }
@@ -10846,10 +10033,7 @@ namespace {
         return allocator.get_num_free_blocks() >= std::min(needed, total_blocks);
     }
 
-    // 4be6dc6fc80d: prefill_chunk() computed the blocks a chunk needed from chunk.length alone,
-    // ignoring what the sequence already held, so a second chunk of the same size never grew the
-    // sequence -- measured, two 16-token chunks into a 16-token block size left one block. The
-    // block list was also assembled new-blocks-first, which overwrote the KV already stored.
+    // prefill_chunk() grows the sequence and preserves block order across chunks.
     bool PrefillChunksGrowTheSequenceAndKeepTheirOrder(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10936,10 +10120,7 @@ namespace {
         return config;
     }
 
-    // db6f44781366: sequence_to_index_ came from an ever-increasing counter that never reused freed
-    // slots, so after num_cpu_blocks cumulative create_sequence calls the next index landed past the
-    // num_cpu_blocks-sized GPU table and every forward_batch threw out_of_range forever. Freed slots
-    // go into a pool and are recycled, so churn past the table size still leaves a runnable sequence.
+    // Block table slots are recycled after free, allowing churn beyond table size.
     bool BlockTableSlotsAreReusedAfterFree(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -10977,10 +10158,7 @@ namespace {
         return synchronized;
     }
 
-    // f181b862bb28: backend failures reported bare status numbers. CublasException threw
-    // "cuBLAS error: 3" and now reports "CUBLAS_STATUS_ALLOC_FAILED (3)"; the independent name
-    // lookup in the error layer must spell the same code the same way, so a log line and an
-    // exception never disagree.
+    // cuBLAS failures include the status enum name and numeric code.
     bool CublasFailuresNameTheirStatus(RandomGenerator& gen) {
         struct Entry {
             cublasStatus_t status;
@@ -11010,10 +10188,7 @@ namespace {
         return std::string(nova::error::cublas_status_name(entry.status)) == entry.name;
     }
 
-    // befbfe325bb5: add_device_allocation, add_host_allocation and add_managed_allocation allocated
-    // first and registered afterwards, so a throw from cudaGraphAddEmptyNode -- ordinary on a graph
-    // that is already instantiated -- or from push_back left the buffers with no owner. Each is
-    // released under a guard now, which released_count() records.
+    // add_*_allocation() releases buffers if graph node creation or registration throws.
     bool GraphAllocationsAreReleasedWhenTheNodeCannotBeAdded(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -11040,10 +10215,7 @@ namespace {
         return manager.released_count() == 4 && manager.total_allocated() == 0 && manager.allocation_count() == 0;
     }
 
-    // aa8e174ee412: the non-NCCL stub constants in nccl_types.h did not match nccl.h. SystemError
-    // and InProgress were wrong, Max and Min were swapped, and the ten data-type values were in an
-    // unrelated order, so a non-NCCL build sent the wrong type tag and computed a minimum where a
-    // maximum was asked for. Each stub must equal the value the real header defines.
+    // Non-NCCL stub constants match the real nccl.h values.
     bool NcclStubConstantsMatchTheRealHeader(RandomGenerator& gen) {
 #if !NOVA_NCCL_ENABLED
         (void)gen;
@@ -11068,9 +10240,7 @@ namespace {
 #endif
     }
 
-    // 8a8001394942: in a build without NCCL the three mapping functions were split by
-    // `#if NOVA_NCCL_ENABLED` and their fallback branches ignored the argument: every CUDA dtype
-    // became 0 (ncclInt8), every reduction became 0 (ncclSum) and dtype_name said "unknown".
+    // NCCL mapping fallbacks honor their dtype, reduction, and name arguments.
     bool NcclMappingsHonourTheirArguments(RandomGenerator& gen) {
         using namespace cuda::nccl;
         const cudaDataType_t dtypes[] = {CUDA_R_8I, CUDA_R_8U, CUDA_R_16F, CUDA_R_16BF, CUDA_R_32F, CUDA_R_32U, CUDA_R_64F, CUDA_R_32I, CUDA_R_64I, CUDA_R_64U};
@@ -11095,10 +10265,7 @@ namespace {
         return float_name != int8_name && float_name.find("float") != std::string::npos && int8_name == "int8";
     }
 
-    // 6d842481a312: SolverWorkspace::resize assigned size_ BEFORE resizing the seven vectors, so a
-    // throwing resize left size_ reporting the new length while the containers still held the old
-    // one, and the size == size_ early return meant no later call repaired it. A negative size also
-    // converted to a huge size_t instead of being refused.
+    // SolverWorkspace::resize() validates size and publishes size_ only after containers resize.
     bool SolverWorkspaceResizeKeepsItsStateConsistent(RandomGenerator& gen) {
         using nova::sparse::SolverWorkspace;
         const int old_size = gen.Uniform<int>(1, 8);
@@ -11133,9 +10300,7 @@ namespace {
             return false;
         }
 
-        // A resize that throws part-way through must not publish the new size: size_ used to be
-        // assigned before any container was touched, so it reported the requested length while
-        // the containers still held the old one (and the early return then prevented repair).
+        // A throwing resize must not publish the new size before containers are updated.
         SolverWorkspace<double> throwing(old_size);
         const int larger = old_size + gen.Uniform<int>(1, 16);
         {
@@ -11150,10 +10315,7 @@ namespace {
         return throwing.size() == larger;
     }
 
-    // Runs one probe in a forked child so a pre-fix crash is observable as a failed property
-    // instead of terminating the suite. The child calls no CUDA function: it only runs the
-    // host-side check it is handed, then leaves through _exit so no static destructor touches
-    // the driver.
+    // Runs one host-side probe in a forked child without CUDA calls or static destructors.
     bool ChildExitsCleanly(const std::function<void()>& probe) {
         std::fflush(nullptr);
         const pid_t child = fork();
@@ -11206,10 +10368,7 @@ namespace {
         output << contents;
     }
 
-    // bcc83e7f62: validate_version() answered a build with NCCL compiled out with "Could not
-    // detect NCCL version", which reads as a broken installation and sends an operator after a
-    // reinstall. The failure has to name the build configuration instead, because rebuilding
-    // with NCCL enabled is the actual remedy.
+    // validate_version() names the build configuration when NCCL is compiled out.
     bool NcclVersionNamesTheBuildWithoutNccl(RandomGenerator& gen) {
         (void)gen;
         const cuda::nccl::ValidationResult result = cuda::nccl::validate_version();
@@ -11222,11 +10381,7 @@ namespace {
         return result.message.find("not enabled in this build") != std::string::npos;
     }
 
-    // fcae6b2662: the no-NCCL branch of create_streams_and_comms() created one stream per device
-    // in a plain loop, so a failure on device i left devices 0..i-1's handles in the vector with
-    // nothing to release them -- the destructor only runs on a fully constructed object. Asking
-    // for a device that is not visible fails part-way through the loop, which is the reachable
-    // shape of that unwind.
+    // NcclContext releases streams created before failed initialization.
     bool NcclContextReleasesPartialStreamsOnFailedInitialisation(RandomGenerator& gen) {
 #if NOVA_NCCL_ENABLED
         // This property exercises the branch that compiles NCCL out. An NCCL build takes the
@@ -11263,10 +10418,7 @@ namespace {
 #endif
     }
 
-    // 6e88988074: FusedMatmulBiasAct::forward_fallback() called cublasSgemm without checking
-    // its status, so a failed GEMM fell through to the bias and activation kernels operating on
-    // whatever the output buffer held. A dimension cuBLAS refuses must reach the caller as a
-    // CublasException instead of a silently wrong activation.
+    // FusedMatmul forward_fallback() propagates cuBLAS failures as CublasException.
     bool FusedMatmulReportsCublasFailure(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -11295,9 +10447,7 @@ namespace {
         return reported;
     }
 
-    // 7da1ca675a: backward() acquired its five scratch buffers with raw cudaMalloc/cudaFree, so
-    // a failure on any of the later CUDA_CHECKs unwound past the frees and leaked everything
-    // already taken. Randomising which allocation fails covers both "the second" and "the last".
+    // SyncBatchNorm::backward releases acquired scratch buffers when a later allocation fails.
     bool SyncBatchNormBackwardReleasesFailedAllocations(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -11340,11 +10490,7 @@ namespace {
         return threw && live == 0;
     }
 
-    // 1ffe5696a3: release() pushed a handle into the pool without checking whether the pool
-    // already held it, so releasing the same PriorityStream twice stored two copies and the
-    // destructor destroyed one handle twice. The duplicate is observable in the count before
-    // the crash, which is what this checks; the pool is leaked on the pre-fix branch so the
-    // double destroy is not triggered by the test itself.
+    // PriorityStream::release() ignores a handle already present in the pool.
     bool PriorityStreamDoubleReleaseDoesNotDuplicate(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -11362,25 +10508,14 @@ namespace {
         pool->release(stream);
         pool->release(stream);
         if (pool->available_count(StreamPriority::Normal) != 1) {
-            // Pre-fix state: a second copy of the handle is in the pool. Deleting it would call
-            // cudaStreamDestroy on that handle twice, which is the crash this guards, so the
-            // pool is deliberately abandoned.
+            // A second copy of the handle would be destroyed twice; abandon the pool instead.
             return false;
         }
         delete pool;
         return true;
     }
 
-    // Audit invariant, not a historical row: release() must return a stream to its priority's pool
-    // with the handle still valid and the count consistent. Releasing one stream into a size-1 pool
-    // therefore has to leave it pooled and usable: the priority's count stays at one, CUDA still
-    // accepts the handle, and the pool can hand it out again. The real pre-fix source for row 021
-    // (74cab1746c^) already passes this, so it discriminates only a synthetic
-    // destroy-after-push_back mutation and is not mapped to that row;
-    // PROP-PRIORITY-STREAM-ACQUIRE-REPORTS-CREATE-FAILURE is the property that covers 74cab1746c.
-    //
-    // The pool is leaked if the invariant is broken: deleting it would destroy a dead handle a
-    // second time, which is the defect this property reports rather than a crash to add to it.
+    // release() keeps the stream pooled and usable with consistent counts; the pool is leaked if broken.
     bool PriorityStreamReleaseProbe(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -11413,11 +10548,7 @@ namespace {
         return true;
     }
 
-    // A destroyed stream handle does not come back as cudaErrorInvalidResourceHandle on this
-    // driver: every stream call on it faults instead (measured: SIGSEGV inside cudaStreamQuery).
-    // The probe therefore runs in a fresh exec'd copy of this binary, so a mutation that leaves a
-    // dead handle behind is reported as this property's FAIL instead of taking the rest of the
-    // suite down with it.
+    // PriorityStream probe runs in an exec'd child so a dead handle fails without crashing the suite.
     bool PriorityStreamReleaseKeepsTheHandleValid(RandomGenerator& gen) {
         if (std::getenv("NOVA_PRIORITY_STREAM_PROBE") != nullptr) {
             return PriorityStreamReleaseProbe(gen);
@@ -11425,14 +10556,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-PRIORITY-STREAM-RELEASE-KEEPS-VALID", "NOVA_PRIORITY_STREAM_PROBE");
     }
 
-    // 74cab1746c: acquire() created a stream through cudaStreamCreateWithPriority and did not check
-    // the status, so a refused creation handed the caller a PriorityStream with a null handle
-    // instead of reporting the failure; later stream calls on it were undefined behaviour. The
-    // property arms exactly that entry point and then builds a size-1 pool: the constructor's own
-    // creates are refused and skipped (create_streams checks the status itself), so acquire(High)
-    // reaches the create branch. The checked implementation throws CudaException there, the pre-fix
-    // implementation returned the empty handle. The arm is disarmed afterwards and a normal
-    // acquire/release/cleanup must still work, so a permanently broken pool cannot pass this.
+    // PriorityStream::acquire() throws CudaException when stream creation fails.
     bool PriorityStreamAcquireReportsCreateFailure(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -11448,8 +10572,7 @@ namespace {
             try {
                 PriorityStreamPool pool(1);
                 const auto stream = pool.acquire(StreamPriority::High);
-                // Pre-fix: no exception, and this handle is null. It is deliberately not released:
-                // release() ignores an empty handle, and the pool's vectors are empty anyway.
+                // No exception and a null handle: release ignores empty handles and the pool is empty.
                 (void)stream;
             } catch (const CudaException&) {
                 threw = true;
@@ -11477,10 +10600,7 @@ namespace {
         return true;
     }
 
-    // fad96128ce: snapshot_kv_state() copied every ACTIVE sequence -- not just the runner's own
-    // scratch id -- and rollback_kv_state() freed each one. A partially rejected draft therefore
-    // deleted the caller's live requests. Two unrelated caller sequences must survive a decode
-    // whose drafts are rejected.
+    // Speculative decode preserves unrelated caller sequences when drafts are rejected.
     bool SpeculativeDecodeKeepsCallerSequences(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -11533,10 +10653,7 @@ namespace {
         return block_manager.get_sequence(701) == first_caller && block_manager.get_sequence(702) == second_caller;
     }
 
-    // 6c2c673af2: detect_bank_conflicts() walks the array with `i += stride`, so a stride of 0
-    // never advances and the loop never terminates; a negative stride walks backwards off the
-    // start. Both come straight from the caller's int argument, so they must be refused rather
-    // than turned into a hang or an out-of-bounds read.
+    // detect_bank_conflicts() rejects zero and negative strides.
     bool BankConflictZeroStrideIsRefused(RandomGenerator& gen) {
         using cuda::tools::detect_bank_conflicts;
 
@@ -11556,16 +10673,13 @@ namespace {
         if (completed) {
             worker.join();
         } else {
-            // The pre-fix loop cannot be joined; leave it detached so the rest of the suite runs.
+            // The loop cannot be joined on the broken path; detach so the suite continues.
             worker.detach();
         }
         return completed && refused.load();
     }
 
-    // e3068430d3: register_error_callback() pushed every non-empty callback onto a list that
-    // only grew, so re-registering did not replace the previous listener and a destroyed
-    // listener's captured state stayed reachable. One callback at a time: the second
-    // registration must be the only one invoked.
+    // register_error_callback() replaces the previous callback.
     bool MemoryErrorRegistrationReplacesThePreviousCallback(RandomGenerator& gen) {
         using nova::memory::MemoryError;
         using nova::memory::MemoryErrorCategory;
@@ -11597,10 +10711,7 @@ namespace {
         return replaced && !threw;
     }
 
-    // c3dfe1ba03: create_csr_from_edges() indexed a host counts array with the caller's source
-    // vertices and stored the caller's destinations without bounding either, and checked no
-    // dimensions. A destination outside the vertex range produced a graph that validate_csr
-    // would only reject after the fact; it must be refused while it is being built.
+    // create_csr_from_edges() rejects sources and destinations outside the vertex range.
     bool CsrFromEdgesRefusesDestinationsOutsideTheGraph(RandomGenerator& gen) {
         const int vertices = gen.Uniform<int>(2, 8);
         const int outside = vertices + gen.Uniform<int>(1, 4);
@@ -11630,10 +10741,7 @@ namespace {
         return false;
     }
 
-    // 1bf33b70bb: validate_csr() read row_offsets[0] before checking the pointer, so a graph
-    // constructed but never filled in -- exactly what the default constructor and clear()
-    // produce -- crashed the function whose job is to report that the graph is invalid. A
-    // crash is only observable out of process, so the probe runs in a forked child.
+    // validate_csr() rejects a graph with no arrays instead of dereferencing row_offsets.
     bool ValidateCsrRejectsAGraphWithNoArrays(RandomGenerator& gen) {
         (void)gen;
         return ChildExitsCleanly([] {
@@ -11644,9 +10752,7 @@ namespace {
         });
     }
 
-    // 5f6154dbe1: upload() asked the driver to read an int through a null host pointer for an
-    // unfilled graph. The driver happens to refuse, but that is its behaviour rather than this
-    // function's contract. The precondition must be stated by the function and name row_offsets.
+    // upload() reports its null row_offsets precondition by name.
     bool CsrUploadNamesItsNullPrecondition(RandomGenerator& gen) {
         (void)gen;
         cuda::graph::CSRGraph graph;
@@ -11662,9 +10768,7 @@ namespace {
         return false;
     }
 
-    // db3cfb6827: KernelMetrics carries the launch geometry and timestamp, record_kernel()
-    // stores the whole struct, and neither exporter wrote those fields. Both formats must carry
-    // every field, under its own key.
+    // Kernel metrics exporters include launch geometry and timestamp fields.
     bool KernelMetricsExportersCarryLaunchGeometry(RandomGenerator& gen) {
         using cuda::performance::KernelMetrics;
         using cuda::performance::NVBloxMetricsCollector;
@@ -11699,10 +10803,7 @@ namespace {
         return csv.find(",123456,7,8,9,11,12,13") != std::string::npos;
     }
 
-    // 0b5ee090e8: load_state() applied each weight tensor as it read it, so a truncated stream
-    // left the trainer half-restored even though it threw. The whole stream must be validated
-    // before any state is written, or a rejected checkpoint silently changes the weights it
-    // promised to leave alone.
+    // Trainer load_state() validates the whole checkpoint before modifying weights.
     bool TrainerCheckpointLoadIsTransactional(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -11772,10 +10873,7 @@ namespace {
         return threw && after_gate == before_gate && after_up == before_up && after_down == before_down;
     }
 
-    // ce6a3e3edb: the top-k tie breaker did one pass of adjacent swaps. With three tied
-    // candidates the third can never reach the front, so a caller reading the first entry as
-    // the drawn token could not draw it at all. Across seeds every tied candidate must appear
-    // first.
+    // Top-k tie shuffling can place any tied candidate first across seeds.
     bool TopKTieShuffleCanPutEveryTiedCandidateFirst(RandomGenerator& gen) {
         using cuda::inference::TopKSampler;
 
@@ -11797,9 +10895,7 @@ namespace {
         return seen[0] && seen[1] && seen[2];
     }
 
-    // 9c3324f462: FP8E5M2GEMM::forward() reinterpret_cast its E5M2 inputs to E4M3, so the
-    // exponent/mantissa split used to decode them was the wrong one. 2.0 encodes identically in
-    // both formats but 3.0 does not, which is why a 1x1 product separates them: 6.0 is correct.
+    // FP8E5M2GEMM::forward() decodes E5M2 inputs with the E5M2 format.
     bool Fp8E5M2GemmDecodesItsOwnFormat(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -11831,9 +10927,7 @@ namespace {
         return std::abs(result - 6.0f) < 0.01f;
     }
 
-    // 797aeac53a: ResumeValidator::validate_checkpoint() parsed the manifest's step line with a
-    // bare std::stoi, so the shapes it exists to reject (no step line, non-numeric step, a value
-    // outside int) threw out of a function returning ValidationResult. Parsing must be total.
+    // ResumeValidator reports malformed manifest steps instead of throwing.
     bool ResumeValidatorReportsAMalformedManifest(RandomGenerator& gen) {
         using nova::preemption::ResumeValidator;
 
@@ -11855,10 +10949,7 @@ namespace {
         return true;
     }
 
-    // 3f59cf0844: circuit_breaker_config::reset_timeout was std::chrono::seconds, so a
-    // sub-second window -- the natural way to make the state machine transition without
-    // wall-clock waits -- truncated to zero and the breaker went half-open immediately. A
-    // 120 ms window must stay open for a fraction of that time.
+    // circuit_breaker_config::reset_timeout has millisecond resolution.
     bool CircuitBreakerResetTimeoutHasMillisecondResolution(RandomGenerator& gen) {
         using nova::error::circuit_breaker;
         using nova::error::circuit_breaker_config;
@@ -11879,9 +10970,7 @@ namespace {
         return breaker.allow_request();
     }
 
-    // 095a5044bc: gcn_propagate() treated every hop count <= 1 as one full aggregation, so a
-    // caller asking for zero rounds got one and a count that went negative from a loop got one
-    // instead of an error. Zero hops means a copy-through.
+    // gcn_propagate() with zero hops copies features through.
     bool GcnPropagateZeroHopsCopiesThrough(RandomGenerator& gen) {
         using nova::gnn::Graph;
         using nova::gnn::MessagePassing;
@@ -11918,10 +11007,7 @@ namespace {
         return false;
     }
 
-    // 9226b08cf0: NCCL reads its algorithm from NCCL_ALGO, and set_nccl_env() wrote
-    // "NCCL_ALGO=..." into NCCL_TUNING instead, so the selection reached nothing. The three
-    // selectors must also agree: select_for_allgather() returned Ring unconditionally while
-    // allreduce and broadcast applied the same large-message threshold.
+    // set_nccl_env() writes NCCL_ALGO and the three algorithm selectors agree.
     bool NcclAlgorithmPublishesToTheVariableNcclReads(RandomGenerator& gen) {
         using namespace cuda::topology;
 
@@ -11952,9 +11038,7 @@ namespace {
         return gather.algorithm == broadcast.algorithm;
     }
 
-    // ad7f748b74: create_streams_and_comms() resizes communicators_ to the device count before
-    // either branch runs and only the NCCL branch fills it, so in a build that compiles NCCL
-    // out the readiness gate answered true for a context whose collectives can only fail.
+    // NcclContext::initialized() is false when NCCL is compiled out.
     bool NcclContextIsNeverReadyWithoutNccl(RandomGenerator& gen) {
         (void)gen;
 #if NOVA_NCCL_ENABLED
@@ -11971,10 +11055,7 @@ namespace {
 #endif
     }
 
-    // feb025b111: benchmark_fp8_quantization() and benchmark_accuracy_comparison() divided the
-    // L2 NORM by the element count, so a uniform 100% error read as 0.5 at n=4 and 0.25 at
-    // n=16 -- accuracy that shrinks as the batch grows cannot compare two configurations. The
-    // per-element figure is the RMSE, identical at every size.
+    // Benchmark accuracy uses per-element RMSE and is independent of batch size.
     bool BenchmarkAccuracyIsIndependentOfBatchSize(RandomGenerator& gen) {
         using nova::quantize::benchmark::QuantizationBenchmark;
 
@@ -11989,11 +11070,7 @@ namespace {
         return std::abs(small.relative_error - 1.0f) < 1e-4f && std::abs(large.relative_error - 1.0f) < 1e-4f;
     }
 
-    // 74614e8725: the naive FP8 GEMM kernel took its row from blockIdx.x and its column from
-    // blockIdx.y while the grid was launched as (ceil(n/16), ceil(m/16)). For either dimension
-    // above one 16-wide block the rows or columns past the block boundary were never computed,
-    // so the output kept whatever the caller's buffer held. A row-major 17x2 product must fill
-    // every element.
+    // FP8 GEMM fills row-major output for shapes spanning multiple 16-wide blocks.
     bool Fp8GemmUsesTheLaunchedRowMajorGeometry(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12050,10 +11127,7 @@ namespace {
         return true;
     }
 
-    // 684f4179e1: NSCK v3 stores the writer's rank id so a same-topology checkpoint written by
-    // another rank is rejected instead of silently restoring the wrong shard. The field sits
-    // after magic, version, kind and TP degree; corrupting it to another rank must be reported
-    // by name, not left to a later size check.
+    // Trainer checkpoint load rejects a checkpoint written by another rank.
     bool TrainerCheckpointRejectsAnotherRanksFile(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12115,10 +11189,7 @@ namespace {
         return false;
     }
 
-    // db002142cb: forward_fallback() fell back to cuda::neural's process-global cuBLAS handle
-    // when the caller injected none, and called cublasSetStream on it -- a permanent rebind.
-    // Once the caller's stream died the global handle dangled and every later matmul through it
-    // failed. The instance must own its private handle and leave the global one unbound.
+    // FusedMatmul owns its cuBLAS handle and leaves the global handle unbound.
     bool FusedMatmulKeepsTheGlobalCublasHandleUnbound(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12170,10 +11241,7 @@ namespace {
         return read_back && after == nullptr;
     }
 
-    // An NcclContext that was never initialised reports 0 devices and no NCCL; the layers
-    // under test then take their single-shard path, which is what the multi-GPU-only shape
-    // checks below need. Deliberately leaked: its destructor tears down NCCL state that never
-    // existed.
+    // Uninitialized NcclContext reports no NCCL and zero devices; leaked deliberately.
     cuda::nccl::NcclContext& UninitialisedNcclContext() {
         static cuda::nccl::NcclContext* context = new cuda::nccl::NcclContext();
         return *context;
@@ -12186,10 +11254,7 @@ namespace {
         return reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(1));
     }
 
-    // ad0f53a129: magnitude() and power_spectrum() launched their kernels without the launch check
-    // every other entry point in fft.cu performs, so a launch CUDA refused surfaced at whatever
-    // call ran next. A transform size whose grid wraps to zero is refused by CUDA as an invalid
-    // launch configuration; the checked entry point must throw instead of returning.
+    // FFT magnitude/power_spectrum check launch errors and throw.
     bool FftMagnitudeReportsLaunchFailure(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12210,9 +11275,7 @@ namespace {
         }
     }
 
-    // 326ec13ea8: available_memory() used to throw when the device could not be queried, although
-    // the answer it promises is a size and "unavailable" has a natural value. It reports 0 for a
-    // device this process cannot see instead of throwing or returning the current device's figure.
+    // TensorParallelProfiler::available_memory() reports 0 for an unavailable device.
     bool TensorParallelProfilerReportsUnavailableDevice(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12234,10 +11297,7 @@ namespace {
         return !threw && available == 0;
     }
 
-    // 241bcbdc6c: TensorParallelMatmul::matmul() created its private stream with an unchecked
-    // cudaStreamCreate, then synchronised and destroyed whatever the uninitialised handle happened
-    // to be. The three calls are checked now, so a refused creation must throw instead of running
-    // the matmul on a garbage stream.
+    // TensorParallelMatmul checks stream create/sync/destroy and throws on failure.
     bool TensorParallelMatmulReportsStreamFailure(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12272,10 +11332,7 @@ namespace {
         return threw;
     }
 
-    // 6ebb177025: the EVD condition number was taken from the SVD helper, which assumes cuSOLVER's
-    // DESCENDING singular-value order. Jacobi (like syevd) returns eigenvalues ASCENDING, so the
-    // helper reported min/max = 1/kappa instead of kappa. max/min over the spectrum must equal the
-    // reported value.
+    // EVD condition number reports max/min over the spectrum.
     bool EvdConditionNumberIsNotInverted(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12305,10 +11362,7 @@ namespace {
         return std::abs(result.condition_number - expected) <= 1e-3f * expected;
     }
 
-    // d1770bef04: the BlockManager's hand-out pool (num_gpu_blocks) and the KV allocator's block
-    // pool (kv_cache_config.num_blocks) are independent knobs, and an earlier "fix" forced them to
-    // be equal. The allocator pool the manager built must keep the configured size instead of
-    // collapsing to the scheduling count.
+    // BlockManager's hand-out pool and KV allocator block pool remain independent.
     bool BlockManagerKeepsItsTwoBlockCountsIndependent(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12340,10 +11394,7 @@ namespace {
         return stats.total_blocks == config.kv_cache_config.num_blocks;
     }
 
-    // 2bdcbb81d9: MemoryPressureTest::allocate() read used_bytes_ and then added unconditionally,
-    // so concurrent callers all saw the same headroom and over-committed the limit (measured: 56
-    // grants against a 1000-byte limit with 100-byte requests). The check and the reservation must
-    // be one atomic step.
+    // MemoryPressureTest::allocate() checks and reserves atomically to avoid over-committing.
     bool MemoryPressureAllocateNeverOverCommits(RandomGenerator& gen) {
         (void)gen;
         using cuda::production::MemoryPressureTest;
@@ -12381,10 +11432,7 @@ namespace {
         return true;
     }
 
-    // de431e90ef: MeshStreams::initialize() resized its per-device arrays and then filled them with
-    // CUDA_CHECKed stream/event creations, with no owner for the handles a later failure left
-    // behind. A failed call must release the events it already created and leave the singleton
-    // uninitialised, so the next initialize() starts from a clean slate.
+    // MeshStreams::initialize() releases created events on failure and leaves the singleton uninitialized.
     bool MeshStreamsReleasesEventsOnFailedInitialisation(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12410,9 +11458,7 @@ namespace {
         return threw && live_events == 0 && state_clean;
     }
 
-    // 7f76540bce: PipelineCommunicators accepted non-positive tp/dp degrees, reported
-    // supports_split() true with empty vectors and let a negative degree escape as a raw
-    // std::length_error from vector::resize. Both degrees are validated by name now.
+    // PipelineCommunicators validates tp/dp degrees by name.
     bool PipelineLatticeRejectsNonPositiveDegrees(RandomGenerator& gen) {
         using cuda::pipeline::PipelineCommunicators;
         cuda::nccl::NcclContext& context = cuda::nccl::NcclContext::instance();
@@ -12440,9 +11486,7 @@ namespace {
         return true;
     }
 
-    // 6b5528cff7: ring_attention() trusted config.world_size and config.sequence_parallel_size to
-    // agree; a config where they differ walked only a prefix of the sequence and returned a
-    // silently partial result. The mismatch is refused by name now.
+    // ring_attention() refuses mismatched world_size and sequence_parallel_size.
     bool RingAttentionRejectsAMismatchedSplit(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12482,10 +11526,7 @@ namespace {
         }
     }
 
-    // 00a836968e: calibrating on a constant range divided the zero point by a zero-width scale and
-    // then floored only the scale, so a constant input came back as 0 (round-trip error 2.99987 on
-    // constant 3.0). A degenerate range must still size its step from the data's magnitude and
-    // round-trip the input.
+    // MinMax calibration round-trips a constant range using its magnitude.
     bool MinMaxCalibrationRoundTripsADegenerateRange(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12513,10 +11554,7 @@ namespace {
         return true;
     }
 
-    // 7a6fef28c2: TensorParallelMLP computed batch * seq in int and only rejected the wrapped
-    // product when it came back <= 0, so 65537 * 65537 (131073 as an int) slipped through and the
-    // call ran on into cuBLAS with a row count unrelated to the inputs. The product is checked in
-    // 64 bits and refused by name now.
+    // TensorParallelMLP checks batch*seq in 64 bits and refuses overflow by name.
     bool TensorParallelMLPRefusesAnOverflowingRowCount(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12544,14 +11582,7 @@ namespace {
         }
     }
 
-    // Runs one property in a fresh exec'd copy of this binary, selected by
-    // NOVA_PROPERTY_FILTER. Used by properties whose pre-fix body faults in the
-    // CUDA driver: the child dies or reports FAIL, the parent observes a non-zero
-    // status, and the rest of this suite keeps a clean context. The child runs the
-    // same property function; the NOVA_PROPERTY_FILTER check inside each wrapper
-    // makes it run the probe rather than fork again. A wrapper that must isolate even
-    // an outer filtered run names an extra environment variable in probe_env; the
-    // child then branches on that instead, so it does not fork again.
+    // Runs one property in an exec'd child selected by NOVA_PROPERTY_FILTER.
     bool PropertyPassesInAChildProcess(const char* property_id, const char* probe_env) {
         std::fflush(nullptr);
         const pid_t child = fork();
@@ -12589,9 +11620,7 @@ namespace {
         return false;
     }
 
-    // 8186be6e2c: TransformerBlock::forward() opened with `const int m = batch * seq` and validated
-    // nothing, so an overflowing or zero product reached the kernels as a row count. The shape is
-    // checked in 64 bits and refused by name now.
+    // TransformerBlock::forward() checks batch*seq in 64 bits and refuses invalid shapes by name.
     bool TransformerBlockOverflowProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12623,10 +11652,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-TRANSFORMERBLOCK-REJECTS-OVERFLOWING-ROWS");
     }
 
-    // 4d90c6def5: MultiNodeContext::initialize() divided world_size by local_size with no guard, so
-    // local_size 0 aborted the process with SIGFPE before the caller could react. It is refused by
-    // name now. The probe runs in a forked child so a pre-fix SIGFPE is observable as a failed
-    // property instead of terminating the suite.
+    // MultiNodeContext::initialize() refuses local_size 0 by name.
     bool MultiNodeContextRefusesALocalSizeOfZero(RandomGenerator& gen) {
         (void)gen;
         auto& context = cuda::multinode::MultiNodeContext::instance();
@@ -12645,10 +11671,7 @@ namespace {
         });
     }
 
-    // f64b8bc53d: the quantize kernel computed q = round((v - zero_point)/scale) while the
-    // dequantize kernel computed (q + zero_point)*scale, and the calibrator emitted the integer
-    // zero point of a third scheme. None of the conventions agreed, so asymmetric quantization
-    // destroyed the data. A calibrated asymmetric round trip must return the input.
+    // Asymmetric quantization and calibration use one convention and round-trip input.
     bool AsymmetricInt8CalibrationRoundTrips(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12688,10 +11711,7 @@ namespace {
         return true;
     }
 
-    // 32d95e927a: measure_occupancy() supported a negative device as "the caller's current device"
-    // for the set/restore part but passed the raw negative value to cudaGetDeviceProperties, failed,
-    // and skipped the whole theoretical-occupancy branch -- reporting 0.0 for a kernel that had
-    // active blocks. The query must describe the resolved device.
+    // measure_occupancy() queries the resolved current device.
     bool MeasureOccupancyHandlesTheCurrentDevice(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12703,11 +11723,7 @@ namespace {
         return std::isfinite(metrics.theoretical_occupancy) && metrics.theoretical_occupancy > 0.0 && metrics.active_blocks_per_sm > 0;
     }
 
-    // 795c2c17a2: select_best_nic() was `is_rdma_capable && bandwidth > best`, which reduced to
-    // "RDMA and a POSITIVE bandwidth". An InfiniBand port has no /sys speed attribute, so its
-    // bandwidth is 0 and it could never be selected, even though it is the fabric the caller is
-    // looking for. An RDMA-capable port must outrank a nominally faster Ethernet one, and within a
-    // class more bandwidth still wins.
+    // select_best_nic() prefers RDMA ports, then bandwidth within a class.
     bool TopologyPicksAnRdmaPort(RandomGenerator& gen) {
         using cuda::topology::NicInfo;
         using cuda::topology::NicType;
@@ -12742,10 +11758,7 @@ namespace {
         return map.select_best_nic().name == fast.name;
     }
 
-    // 4b6c2c1c6f: backward_dinput_kernel derived its denominator from the variance GRADIENT,
-    // sqrtf(d_var + eps). That gradient is negative whenever the input correlates with the output
-    // gradient (all-positive values over a positive mean), so every d_input came back NaN. The
-    // denominator must be the batch standard deviation, and every gradient must stay finite.
+    // SyncBatchNorm backward denominator uses batch standard deviation and stays finite.
     bool SyncBatchNormBackwardKeepsFiniteDenominator(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12803,9 +11816,7 @@ namespace {
         return true;
     }
 
-    // 1de32b91c7: binary_search() computed its final status as
-    // `sorted_data[h_index] == target` on the HOST, although sorted_data is a device pointer --
-    // a host read of device memory (a segfault). The found value is copied back now.
+    // binary_search() copies the found device value to the host for comparison.
     bool BinarySearchFindsADeviceValueProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12830,9 +11841,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-BINARY-SEARCH-DEVICE-STATUS");
     }
 
-    // 2cc202ac9b: SyncBatchNorm::backward launched its kernels on whatever pointers it was given,
-    // including null, and an illegal device access is a STICKY error that poisons the context for
-    // every later caller. A null buffer is caller error and must be refused before any launch.
+    // SyncBatchNorm::backward refuses null buffers before launching.
     bool SyncBatchNormBackwardRejectsNullBuffersProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12859,9 +11868,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-SYNCBN-BACKWARD-REJECTS-NULL");
     }
 
-    // 81edd9d5db: layer_norm_inference launched a dedicated kernel that dereferenced its mean and
-    // variance pointers unconditionally, and the only callers passed nullptr for both -- a latent
-    // device fault. It normalizes with internally computed per-row statistics now.
+    // layer_norm_inference computes per-row mean and variance internally.
     bool LayerNormInferenceComputesItsOwnStatsProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12930,9 +11937,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-LAYERNORM-INFERENCE-INTERNAL-STATS");
     }
 
-    // dcfc055210: BeamSearchManager::search() ran a host-side softmax over
-    // `static_cast<const float*>(logits.data())`, which is DEVICE memory -- a host read of a device
-    // pointer (a segfault). The logits are staged into a host vector before the softmax now.
+    // BeamSearchManager::search() stages device logits on the host before softmax.
     bool BeamSearchStagesHostLogitsProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -12971,11 +11976,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-BEAM-SEARCH-STAGES-HOST-LOGITS");
     }
 
-    // 55ec084cc923: verify_draft_tokens() scored the drafted token with softmax_prob(), which had no
-    // temperature parameter, while generate_draft_tokens() sampled with the configured one. At any
-    // temperature other than 1 the reported draft_prob belonged to a distribution the token was
-    // never drawn from, so the acceptance ratio compared two different distributions. The expected
-    // probability below is computed independently on the host at the configured temperature.
+    // verify_draft_tokens() scores drafts at the configured temperature.
     bool VerificationScoresTheDraftAtTheConfiguredTemperature(RandomGenerator& gen) {
         using namespace cuda::inference;
         if (!CudaDeviceIsPresent()) {
@@ -13035,9 +12036,7 @@ namespace {
         return std::isfinite(actual) && std::abs(actual - expected) <= 1e-3 * expected;
     }
 
-    // 2678e9f77f3f: benchmark_fp8_gemm() sized its buffers from int products widened afterwards, so
-    // 65536 x 65536 wrapped to zero: cudaMalloc was asked for zero bytes and the kernel then ran over
-    // the full extent, dying with an illegal memory access. The shape must be refused by name instead.
+    // benchmark_fp8_gemm() refuses wrapping element counts by name.
     bool Fp8GemmBenchmarkRefusesWrappingShapesProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -13065,8 +12064,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-FP8-GEMM-BENCH-SHAPE-GUARD");
     }
 
-    // f9c7636c51d2: the same int wrap in benchmark_fp8_gemm_throughput(), which had no validation at
-    // all. Its first count also has to be refused before the kernel walks past a zero-byte operand.
+    // benchmark_fp8_gemm_throughput() refuses wrapping element counts by name.
     bool Fp8GemmThroughputBenchmarkRefusesWrappingShapes(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -13090,10 +12088,7 @@ namespace {
         return false;
     }
 
-    // 6ed2f25d7aea: compact() moved each block's data into a lower slot but did not move its
-    // sequence_id / in_use / ref_count, so after compaction a sequence's block list pointed at
-    // blocks still labelled with the sequence that used to own the slot. Ownership metadata must
-    // travel with the data.
+    // compact() moves block ownership metadata with block data.
     bool KvCompactionKeepsBlockOwnership(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -13109,8 +12104,7 @@ namespace {
         config.enable_dynamic_block_sizing = false;
         cuda::memory::KVCacheAllocator allocator(config);
 
-        // Sequence 1 fills the low slots, then is freed, so compaction has a hole to close and must
-        // move sequence 2's blocks down into sequence 1's old slots.
+        // Sequence 1 fills low slots then frees, so compaction moves sequence 2's blocks down.
         if (allocator.allocate(1, 32).size() != 2) {
             return false;
         }
@@ -13138,9 +12132,7 @@ namespace {
         return true;
     }
 
-    // 38629d917c64: AdamW allocated m/v only on the first step. A later, larger num_elements fed the
-    // fused kernel a smaller moment pair -- out-of-bounds access plus uninitialised state for the new
-    // range. The moment capacity must track the new size and the grown range must resume cold.
+    // AdamW grows its moment capacity when num_elements grows and resumes cold.
     bool AdamWGrowsItsMomentCapacityProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -13190,11 +12182,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-ADAMW-GROWS-MOMENTS");
     }
 
-    // d021c9aa520e: FP8GEMM::backward() routed both gradients through forward(), which cannot
-    // express either transpose, and left scale_out at its 1.0 default. For C = A(m x k) * B(k x n)
-    // and upstream G(m x n) the gradients are grad_a = scale_out * G * B^T and
-    // grad_b = scale_out * A^T * G; the expected values below are computed from the decoded FP8
-    // inputs on the host.
+    // FP8GEMM::backward() computes grad_a = scale_out * G * B^T and grad_b = scale_out * A^T * G.
     bool Fp8GemmBackwardComputesBothGradientsProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -13284,9 +12272,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-FP8-GEMM-BACKWARD-GRADIENTS");
     }
 
-    // 6e57d93aa822: CG's breakdown guard compared p_Ap against an absolute epsilon(). p_Ap shrinks
-    // with the converging residual, so a healthy solve near 1e-5 tripped the guard and stopped above
-    // the requested tolerance. Only a genuinely zero denominator is a breakdown.
+    // CG treats only a zero denominator as breakdown, not a small p_Ap.
     bool ConjugateGradientConvergesWithoutSpuriousBreakdown(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -13346,9 +12332,7 @@ namespace {
         return true;
     }
 
-    // 3d3bcb70d089: the null-comms all_reduce() fallback used std::memcpy, a host function, on
-    // buffers that are allowed to be device pointers -- the single-rank device case is exactly the
-    // situation the fallback describes. The copy must choose its arm by asking the driver.
+    // Null-comms all_reduce() copies device buffers through a driver-aware path.
     bool NullCommsAllReduceCopiesDeviceBuffersProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -13383,10 +12367,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-NULL-COMMS-DEVICE-COPY");
     }
 
-    // d11276b9c489: GMRES's Arnoldi inner products overwrote H[j][j] in the i-loop, a later loop
-    // rebuilt H[k][j] from a formula that was not the inner product, and the converged solution
-    // update was thrown away -- the caller got a zero solution. A small non-symmetric system with a
-    // known solution must come back solved.
+    // GMRES solves a small non-symmetric system to its known solution.
     bool GmresSolvesASmallSystem(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -13446,9 +12427,7 @@ namespace {
         return true;
     }
 
-    // c7dc74f2754e: float16 encoded frexp's exponent as exp + 15, but IEEE half stores
-    // 1.<frac> * 2^(field - 15) while frexp returns [0.5, 1) * 2^exp, so the field is (exp - 1) +
-    // 15. Every value came out one binade high and a round trip doubled the data.
+    // float16 round-trips values with the correct IEEE exponent bias.
     bool Float16RoundTripsPowersOfTwo(RandomGenerator& gen) {
         const int binade = gen.Uniform<int>(-8, 8);
         const float magnitude = std::ldexp(1.0f, binade);
@@ -13457,9 +12436,7 @@ namespace {
         return static_cast<float>(half) == value;
     }
 
-    // de1d61bdde28: PipelineCommunicators::get_tp_comm() bounded its rank by tp_degree_ rather than
-    // by the vector it indexes. On the no-NCCL build the vectors are empty, so get_tp_comm(0)
-    // indexed an empty vector and the accessor crashed. The bound must be what the vectors hold.
+    // PipelineCommunicators bounds handle ranks by vector size.
     bool PipelineCommsBoundsHandlesByTheirVectorsProbe(RandomGenerator& gen) {
         using cuda::pipeline::PipelineCommunicators;
 
@@ -13486,9 +12463,7 @@ namespace {
 
     bool PipelineCommsBoundsHandlesByTheirVectors(RandomGenerator& gen) {
 #if NOVA_NCCL_ENABLED
-        // The defect was an empty handle vector in the build that compiles NCCL out. An NCCL
-        // build allocates real communicators and rejects a geometry the visible devices cannot
-        // hold, so the no-NCCL assertion does not apply there.
+        // No-NCCL builds have empty handle vectors; NCCL builds validate geometry against visible devices.
         (void)gen;
         return true;
 #else
@@ -13499,14 +12474,7 @@ namespace {
 #endif
     }
 
-    // 4ab02f39bd: PipelineCommunicators' constructor called cudaGetDeviceCount into an
-    // uninitialised device_count and ignored the status, so a failed query decided the split from
-    // whatever the stack held. The count is initialised and the call is checked now, so the failure
-    // is a CudaException instead of a split based on stale memory. The wrapper writes 0 on failure;
-    // the old code compared that against tp*dp and reported "0 available devices", which is why the
-    // property accepts only the checked CudaException. The query lives in the NCCL branch, so a
-    // build without NCCL never reaches it and this property returns true without exercising
-    // anything.
+    // PipelineCommunicators checks cudaGetDeviceCount failure and throws CudaException.
     bool PipelineCommunicatorsReportsAFailedDeviceCount(RandomGenerator& gen) {
         (void)gen;
 #if NOVA_NCCL_ENABLED
@@ -13521,8 +12489,7 @@ namespace {
             } catch (const cuda::device::CudaException&) {
                 reported = true;
             } catch (...) {
-                // Another exception type means the failed query was reported as something else,
-                // which is the old behaviour this property exists to catch.
+                // Any other exception type is the wrong failure for the failed query.
             }
             attempts = cuda_test::get_device_count_attempts();
         }
@@ -13535,17 +12502,8 @@ namespace {
 #endif
     }
 
-    // aa890ea44f: gather_kv / scatter_output / all_reduce_sequence used config.comm without
-    // consulting the owning NcclContext, so a config still pointing at a communicator a prior
-    // collective had aborted went straight into a raw NCCL call on the dead handle — undefined,
-    // observed as a SEGV in the ring-abort multi-GPU test. The context's health is now checked
-    // before the first NCCL call and the documented recovery (re-initialize) is named.
-    //
-    // The broken state is modelled with a never-initialised NcclContext (has_nccl() false), which
-    // is exactly what the owning context reports after an aborted collective, and a non-null fake
-    // comm, because touching that fake inside NCCL is what the guard must prevent. The probe runs
-    // in a forked child: without the guard the body calls NCCL with the fake handle and dies in
-    // the driver, which must be observable as a failed property instead of terminating the suite.
+    // Broken comm guard: a never-initialized NcclContext with a fake non-null comm is rejected before NCCL.
+    // The probe runs in a forked child so a missing guard fails as a property instead of killing the suite.
 #if NOVA_NCCL_ENABLED
 
     bool SequenceParallelRejectsABrokenCommProbe(RandomGenerator& gen) {
@@ -13583,8 +12541,7 @@ namespace {
             (void)cudaGetLastError();
             return MessageContains(error, "broken") && MessageContains(error, "re-initialize");
         } catch (...) {
-            // Another exception type (or an NCCL argument error from the fake handle) means the
-            // broken context was not rejected before the collective, which is the defect.
+            // Any other exception (or NCCL argument error from the fake handle) means the context was not rejected.
             (void)cudaGetLastError();
             return false;
         }
@@ -13608,27 +12565,9 @@ namespace {
 #endif
     }
 
-    // 729208bb48: the raw NCCL collectives in sequence_parallel.h discarded their ncclResult_t
-    // (the ring's send_recv_kv P2P exchange included), so a collective that failed on a broken
-    // communicator could return normally and leave the caller scanning garbage or hanging on the
-    // next collective. The ring now reports a rejected send/recv and a failed group end as
-    // exceptions. The probe aborts every rank's communicator through the same comm-recovery seam
-    // the async-error layer uses and then runs the real ring path: every rank must surface NCCL's
-    // rejection instead of silently succeeding.
-    //
-    // The owning context is deliberately not wired into the config. After the seam flags it
-    // broken, check_comm_healthy (the fail-fast gate covered by
-    // PROP-SEQUENCE-PARALLEL-REJECTS-BROKEN-COMM) throws before the first NCCL call, and this
-    // property would then pass even if the ring exchange discarded the error again — which is
-    // exactly the pre-fix behavior. The handles saved before poisoning are the ones the owner
-    // used, so the exchange still talks to an aborted communicator and the throw must come from
-    // its own result checks.
-    //
-    // The seam call aborts the comm AND flags the owner broken, so the context nulls the aborted
-    // handles out and destroy() never double-aborts one (ncclCommAbort on an already aborted
-    // communicator is undefined). NCCL communicator initialization is itself a collective that
-    // can block, so the default path runs the probe in a forked child; the filtered ctest entry
-    // runs it in-process and fails when any rank returns without reporting the dead comm.
+    // Raw NCCL collectives in sequence_parallel.h report failed send/recv and group end as exceptions.
+    // The probe poisons each rank's communicator while leaving the context unwired so the ring's own
+    // error checks are exercised; it runs in a forked child because NCCL initialization can block.
 #if NOVA_NCCL_ENABLED
 
     bool RingAttentionThrowsOnAnAbortedCommProbe(RandomGenerator& gen) {
@@ -13739,13 +12678,8 @@ namespace {
 #endif
     }
 
-    // bfb9e80fcb: the mesh path of NcclContext::initialize() filled device_count_ and device_ids_
-    // and then never created the per-device streams or communicators, so a context reporting
-    // initialized() and device_count() had nothing to issue a collective on. The mesh path must
-    // create one communicator per visible device and report itself usable. NCCL communicator
-    // initialization is itself a collective that can block, so the probe runs in a forked child:
-    // a hang or a fault in the driver is observable as a failed property instead of taking the
-    // suite down.
+    // NcclContext::initialize() mesh path creates one stream and communicator per visible device.
+    // The probe runs in a forked child because NCCL initialization can block or fault the driver.
 #if NOVA_NCCL_ENABLED
 
     bool NcclContextMeshInitializesCommsProbe(RandomGenerator& gen) {
@@ -13785,25 +12719,8 @@ namespace {
 #endif
     }
 
-    // 6cd71f53fc: NcclGroupHandle issued ncclGroupStart() in its constructor and ncclGroupEnd() in
-    // execute_internal(), pairing the two across the object's lifetime instead of one call. Two
-    // handles alive at the same time then share NCCL's per-thread group depth: executing the first
-    // handle ends the group the second handle's constructor opened, and NCCL keeps the first
-    // handle's collective queued until the outermost group ends. execute() still reports success
-    // and synchronizes its stream, so its contract -- the collectives it queued have been issued
-    // and completed when it returns -- is broken even though nothing reports an error; the
-    // reduction only lands when the other handle executes later.
-    //
-    // Each handle's buffer is therefore read as soon as that handle's execute() returns. Checking
-    // both buffers only after both executes cannot see this defect: the two constructor starts
-    // pair with the two execute ends and the final values are correct. Reading the first buffer at
-    // the first execute() is what observes the still-queued collective (the sentinel is still
-    // there). Rank d contributes d + 1 to a 64-element all-reduce, so every element must equal
-    // 1 + 2 + ... + device_count.
-    //
-    // NCCL group state is per thread, and the pre-fix interleaving can hang instead of returning a
-    // wrong value, so the default path runs the probe in a forked child where a hang or a fault is
-    // a failed property rather than a stuck suite.
+    // NcclGroupHandle scopes one group start/end pair per execute; two live handles must not share group depth.
+    // Each handle's buffer is read immediately after its execute() and must hold the full all-reduce; child run.
 #if NOVA_NCCL_ENABLED
 
     bool NcclGroupHandlesExecuteIndependentlyProbe(RandomGenerator& gen) {
@@ -13843,8 +12760,7 @@ namespace {
             first_recv.copy_from(sentinel.data(), kCount);
             second_recv.copy_from(sentinel.data(), kCount);
 
-            // Both handles are alive at the same time, which is the shape the constructor's group
-            // start used to leak into the other handle's execute.
+            // Two handles alive at once must not leak group state into each other's execute.
             cuda::nccl::NcclGroupHandle first(context, stream);
             cuda::nccl::NcclGroupHandle second(context, stream);
             first.add_all_reduce(send.data(), first_recv.data(), kCount, ncclFloat32, ncclSum);
@@ -13892,23 +12808,8 @@ namespace {
 #endif
     }
 
-    // 9af463774a: execute_internal() called ncclGroupEnd() BEFORE the loop that issues the queued
-    // collectives, so the group was already closed when each all-reduce was launched and the batch
-    // degenerated into a sequence of independent calls. The order is invisible in the results: a
-    // collective issued outside a group still succeeds and still produces the reduced values, so
-    // neither execute()'s status nor a buffer comparison can tell the two orders apart (the unit
-    // test next to the class says as much). The observation therefore has to be at the API
-    // boundary: property_fixes is linked with --wrap for ncclGroupStart/ncclGroupEnd/ncclAllReduce,
-    // the two group calls maintain a per-thread depth counter, and the wrapper counts every
-    // all-reduce it sees at depth <= 0. The pre-fix order produces at least one such call; the
-    // fixed order keeps all of them between the start and end calls.
-    //
-    // The probe runs one rank per visible device and pins the rest of the contract too: execute()
-    // has to report success and the stream has to synchronize, so a failure caused by a broken
-    // communicator cannot masquerade as an ordering defect. NCCL group state is per thread, and
-    // the pre-fix enumeration can hand a collective to a group that another rank closes, so the
-    // default path runs the probe in a forked child where a hang or a fault is a failed property
-    // instead of a stuck suite.
+    // execute_internal() issues all collectives between ncclGroupStart and ncclGroupEnd.
+    // Wrapped group calls count all-reduces outside a group; execute must succeed and synchronize; child run.
 #if NOVA_NCCL_ENABLED
 
     bool NcclGroupCollectivesIssuedInsideGroupProbe(RandomGenerator& gen) {
@@ -13992,20 +12893,8 @@ namespace {
 
 #endif
 
-    // 6c5cf3d601: DistributedMatmul cached one cuBLAS handle per device and never released them,
-    // so the multi-GPU path leaked the handles until process exit. Nothing in the API reports a
-    // handle's liveness, and a cuBLAS handle is not a heap allocation: ASan says nothing, and
-    // LeakSanitizer only speaks at exit ("136096 byte(s) leaked in 32 allocation(s)"). The cache
-    // now registers release() with the reset registry, whose resetters run before the CUDA context
-    // is torn down. The property counts cublasCreate/cublasDestroy through the injection seam:
-    // driving the real multi-GPU matmul has to create at least one handle, then
-    // reset_all_singletons() has to destroy at least one. The pre-fix cache registered nothing, so
-    // the destroy count stayed zero and only LSan failed.
-    //
-    // The reset also tears down the process-wide mesh NcclContext and every other registered
-    // singleton, which is not safe to do in the middle of the shared suite, so the default path
-    // runs the probe in a forked child; the filtered ctest entry runs it in-process where the
-    // process ends right after.
+    // DistributedMatmul caches one cuBLAS handle per device and releases it on singleton reset.
+    // Probe counts cublasCreate/cublasDestroy and runs in a child because reset tears down other singletons.
 #if NOVA_NCCL_ENABLED
 
     bool CublasCacheReleasedOnResetProbe(RandomGenerator& gen) {
@@ -14057,10 +12946,7 @@ namespace {
         if (!every_rank_computed.load(std::memory_order_acquire)) {
             return false;
         }
-        // Every rank's first GEMM asks DistributedMatmul's cache for its device's handle, and the
-        // cache creates one on miss. The pre-fix code reached exactly the same cublasCreate calls;
-        // it is the release that was missing, so this count is the control that the probe really
-        // populated the cache before the reset is asked about.
+        // Each rank creates a cached cuBLAS handle; the reset must release it.
         const int created = cuda_test::cublas_create_attempts();
         if (created < 1) {
             std::cout << "[PROP-CUBLAS-CACHE-RELEASED-ON-RESET] matmul_multi_gpu created no cuBLAS handle\n";
@@ -14091,20 +12977,8 @@ namespace {
 #endif
     }
 
-    // 5f228c3abf: NcclContext owned per-device streams and NCCL communicators but was not in the
-    // reset registry. execute_isolated() runs the resetters and then cudaDeviceReset(), so the
-    // singleton kept its handles across the reset and every query about them kept answering:
-    // measured on this host after such a reset, has_nccl() was true, device_count() was 2 and
-    // get_stream(0) returned the same pointer. The first collective issued on that stream then
-    // came from a destroyed context. The fix registers destroy() with the registry.
-    //
-    // The probe initialises the process-wide singleton and only then asks the registry to reset:
-    // the registration under test belongs to the singleton, so a local NcclContext would never be
-    // reached by reset_all_singletons(). After the reset the context must report itself
-    // uninitialised and unusable instead of handing out streams from a destroyed context. The
-    // reset also tears down the mesh NcclContext and every other registered singleton, so the
-    // default path runs the probe in a forked child; the filtered ctest entry runs it in-process
-    // where the process ends right after.
+    // NcclContext registers destroy() with the reset registry, leaving it uninitialized and unusable after reset.
+    // Probe initializes the singleton and runs the reset in a forked child because reset tears down other singletons.
 #if NOVA_NCCL_ENABLED
 
     bool NcclContextResetReportsUninitialisedProbe(RandomGenerator& gen) {
@@ -14150,23 +13024,8 @@ namespace {
 #endif
     }
 
-    // 9ad34dd65f: NcclContext owns one CUDA stream and one NCCL communicator per device. Its
-    // singleton used to be a function-local static, so ~NcclContext() ran during static teardown,
-    // after anything that had already destroyed the CUDA context -- execute_isolated()'s
-    // cudaDeviceReset(), or a driver error -- left only dead handles. cudaStreamDestroy and
-    // ncclCommDestroy on those handles faulted inside the driver: an end-of-run SIGSEGV with no
-    // failing test nearby, discarding a 1GB core. The singleton is heap-allocated and never
-    // destroyed now, so teardown has no CUDA work left to do.
-    //
-    // The probe is a child process that performs the pre-fix sequence and then returns from main():
-    // initialise the singleton, call cudaDeviceReset() without reset_all_singletons(), return 0,
-    // and let the static destructors run. Only an exit status can observe that final window -- by
-    // the time teardown faults the process is no longer running test code -- so the parent forks
-    // and execs this binary's hidden --nccl-static-exit-probe mode instead of running a probe
-    // in-process. It requires a normal exit with status 0 and no terminating signal.
-    //
-    // A build without NCCL has no communicator whose post-reset destruction could fault, so the
-    // guard skips there.
+    // NcclContext's singleton is heap-allocated and never destroyed, so static teardown runs no CUDA calls.
+    // The probe resets the device in a child, returns from main(), and requires exit status 0.
     bool NcclStaticExitAfterDeviceReset(RandomGenerator& gen) {
         (void)gen;
 #if NOVA_NCCL_ENABLED && defined(__linux__)
@@ -14214,27 +13073,8 @@ namespace {
 #endif
     }
 
-    // 5ff1e457ef: HierarchicalAllReduce::all_reduce issued the intra-node collective, waited for it
-    // with an unchecked cudaStreamSynchronize, and went straight on to the inter-node all-reduce. A
-    // failed wait therefore returned normally: the caller read the receive buffer and assumed the
-    // hierarchy had completed, while the first collective's failure stayed pending for the next
-    // caller. The wait is checked now and must surface as a CudaException.
-    //
-    // The probe drives the real collective path. A default mesh NcclContext gives every rank its
-    // own communicator and run_per_rank runs one host thread pinned to each visible device. The
-    // same communicator is passed as both local and global on purpose: with a null comm,
-    // all_reduce takes the identity-copy fallback and never reaches the synchronize under test.
-    //
-    // Each rank arms the synchronize failure immediately before its all-reduce and only disarms at
-    // the end of its lambda, after the barrier below. The arm is process-global, so a rank that
-    // disarmed on the way out once it had caught its exception would let a slower rank's
-    // synchronize forward to the driver and return success, making the property pass without
-    // exercising the failure on that rank. Holding every arm until all ranks have attempted their
-    // synchronize is what makes the failure deterministic.
-    //
-    // NCCL communicator initialization is itself a collective that can block, so the default path
-    // runs the probe in a forked child; the filtered ctest entry runs it in-process and fails on a
-    // missing exception or a crash.
+    // HierarchicalAllReduce::all_reduce surfaces a failed synchronize as CudaException.
+    // Probe passes the same communicator locally and globally and holds every injected failure until all ranks run.
 #if NOVA_NCCL_ENABLED
 
     bool HierarchicalAllReduceReportsAFailedSynchronizeProbe(RandomGenerator& gen) {
@@ -14275,8 +13115,7 @@ namespace {
             } catch (const cuda::device::CudaException&) {
                 reported = true;
             } catch (...) {
-                // An NcclException here means the collective failed before the checked wait, which
-                // is a different defect and not evidence that the failed synchronize was reported.
+                // NcclException here means failure before the checked wait, not the synchronization failure under test.
             }
             // The wait must run on every rank even when this rank did not report, otherwise the
             // other ranks block on a barrier partner that has already left the collective.
@@ -14308,20 +13147,8 @@ namespace {
 #endif
     }
 
-    // a8334d1b4d: SyncBatchNorm::forward_training's multi-GPU path all-reduced the per-rank
-    // local mean and variance but never divided the summed statistics by the rank count, so the
-    // normalization used R x the true mean and R x the true variance (the single-rank path
-    // subtracts the mean exactly once). The fix scales both stats buffers by 1/device_count after
-    // the collective.
-    //
-    // The probe drives the real path end to end: the process-wide mesh NcclContext (the one
-    // DistributedReduce reads), one host thread pinned to each visible device, one batch shard
-    // per rank, and gamma=1 / beta=0 from the constructor. The shards are drawn from one host
-    // generator before the rank threads start and the reference is computed on the host over the
-    // GLOBAL batch, so the comparison depends on no per-rank or shared RNG state. The pre-fix
-    // scaling makes every output element deviate from that reference; NCCL communicator
-    // initialization is itself a collective that can block, so the default path runs the probe
-    // in a forked child.
+    // Multi-GPU SyncBatchNorm scales all-reduced statistics by 1/device_count.
+    // Probe compares rank outputs to a host reference over the global batch; child run because NCCL init can block.
 #if NOVA_NCCL_ENABLED
 
     bool SyncBatchNormMultiGpuMatchesGlobalBatchProbe(RandomGenerator& gen) {
@@ -14465,19 +13292,8 @@ namespace {
 #endif
     }
 
-    // 837a96670d: TensorParallelMatmul's ColumnParallel path split B along n into contiguous
-    // blocks — it advanced B by rank*local_n*k and wrote each rank's m*local_n result at
-    // rank*m*local_n, which is wrong for the row-major k x n layout (a column block is strided by
-    // n, not packed) and left the all-reduce unable to reconstruct the full m x n output. The
-    // path now narrows each rank's strided column block with ldb = ldc = n, zero-pads the output
-    // and sums every block with one full-width AllReduce.
-    //
-    // The probe drives the real path: the process-wide mesh NcclContext (the one
-    // TensorParallelMatmul reads), one host thread pinned to each visible device, host-drawn A
-    // and B, a single-GPU reference on device 0, and every rank's full-width output compared
-    // against that reference at the multi-GPU suite's 1e-2 bound. NCCL communicator
-    // initialization is itself a collective that can block, so the default path runs the probe
-    // in a forked child.
+    // ColumnParallel TensorParallelMatmul narrows strided column blocks and sums them with a full-width AllReduce.
+    // Probe compares every rank's output against a single-GPU reference; child run because NCCL init can block.
 #if NOVA_NCCL_ENABLED
 
     bool TensorParallelColumnParallelMatchesReferenceProbe(RandomGenerator& gen) {
@@ -14596,23 +13412,8 @@ namespace {
 #endif
     }
 
-    // 2137cea963: TensorParallelMatmul derived its rank from the raw CUDA device index
-    // (cudaGetDevice), which coincides with the NCCL rank only for the default mesh group
-    // {0..n-1}. In a non-contiguous group (here {0,2}) device 2 is rank 1, so the old rank 2
-    // selected block 2 of a two-block split: the block GEMM read B past its own columns and
-    // wrote C one full row-width past where that rank's column block lives (past the end of
-    // the buffer for the last row), and the AllReduce then summed blocks that do not partition
-    // the output. The fix resolves the rank through ctx_.rank_of_device(device), which maps via
-    // the group's device_ids and validates membership.
-    //
-    // The probe builds an NcclContext over the explicit non-contiguous group {0,2}, computes a
-    // single-GPU reference on device 0, then runs rank 0 on device 0 and rank 1 on device 2
-    // (one host thread per rank) and compares every rank's full-width output against that
-    // reference at the multi-GPU suite's 1e-2 bound. The pre-fix rank for device 2 is 2, which
-    // is outside a two-rank split, so the old body reads/writes out of bounds or assembles the
-    // wrong columns and both outputs diverge from the reference. NCCL communicator
-    // initialization is itself a collective that can block, so the default path runs the probe
-    // in a forked child.
+    // TensorParallelMatmul resolves each rank through ctx_.rank_of_device(device), including non-contiguous groups.
+    // Probe uses group {0,2} and compares outputs against a device-0 reference; child run because NCCL init can block.
 #if NOVA_NCCL_ENABLED
 
     bool TensorParallelRankResolvesThroughTheGroupProbe(RandomGenerator& gen) {
@@ -14750,19 +13551,8 @@ namespace {
 #endif
     }
 
-    // 6c84803997: the collectives document "returns NcclResult, never throws", but they resolved
-    // their communicator with current_comm() inside the operation, and that call throws when the
-    // calling thread's device is not in the context's group. The throw therefore escaped a
-    // no-throw API; it is reachable from NcclGroupHandle::~NcclGroupHandle during unwinding,
-    // where it terminates. NcclAllReduce::all_reduce_async and NcclAllGather::all_gather_async
-    // resolve the communicator up front now and convert the throw into an error NcclResult that
-    // names the device/group condition; the collective is never issued.
-    //
-    // The probe builds an explicit two-device group {0,1} and then selects device 2, which is
-    // visible but outside that group. Buffers and stream are null on purpose: current_comm()
-    // must fail before any of them is touched, so an implementation that reached the collective
-    // would fault here instead of passing. It needs three visible devices, and a build without
-    // NCCL compiles the whole collective body out.
+    // NcclAllReduce/AllGather async resolve the communicator up front and return an error NcclResult instead of throwing.
+    // Probe selects device 2 outside group {0,1} with null buffers; needs three visible devices and NCCL enabled.
 #if NOVA_NCCL_ENABLED
 
     bool NcclCollectiveNeverThrowsProbe(RandomGenerator& gen) {
@@ -14804,7 +13594,7 @@ namespace {
             const bool all_reduce_rejected = rejects_the_outside_device("all_reduce_async", all_reduce);
             passed = all_reduce_rejected;
         } catch (const std::exception& error) {
-            // The old behaviour: the throw escaped the no-throw API.
+            // A throw here escapes a no-throw API.
             std::cout << "[PROP-NCCL-COLLECTIVE-NEVER-THROWS] all_reduce_async threw: " << error.what() << "\n";
             passed = false;
         }
@@ -14839,20 +13629,8 @@ namespace {
 #endif
     }
 
-    // e6ce72139b: TensorParallelMultiHeadAttention validated only its positive dims, and the QKV
-    // width (num_heads * head_dim) divides by the TP degree because the inner
-    // ColumnParallelLayer / RowParallelLayer ctors enforce that. The head count itself was never
-    // checked, so a topology like 3 heads of width 2 over two ranks passed: qkv = 6 divides by
-    // tp = 2, while 3 / 2 truncates the local head count and the block silently changes shape.
-    // On eight ranks 4 heads of width 2 truncate to zero local heads and the QKV projection
-    // becomes zero-sized. The ctor refuses a non-divisible head count by name now, so a wrong
-    // topology fails at construction instead of producing a truncated local head count.
-    //
-    // The probe builds the explicit two-device group {0,1}, requires (ctx, 3, 2, 16) to throw
-    // std::invalid_argument naming the head-count/TP-degree divisibility, and requires the
-    // divisible (ctx, 4, 2, 16) to construct with tp_degree() == 2 and num_heads() == 4. The
-    // odd topology is exactly the pre-fix gap: its QKV width divides, so the layers accept it.
-    // Neither object uploads a weight or runs a collective.
+    // TensorParallelMultiHeadAttention rejects head counts not divisible by TP degree and accepts divisible ones.
+    // Probe builds {0,1} and checks invalid_argument for (3,2,16) and construction of (4,2,16).
 #if NOVA_NCCL_ENABLED
 
     bool TensorParallelAttentionRequiresHeadDivisibilityProbe(RandomGenerator& gen) {
@@ -14897,7 +13675,7 @@ namespace {
         std::string odd_failure;
         try {
             TensorParallelMultiHeadAttention attention(context, 3, 2, 16);
-            // The pre-fix ctor accepted this topology: qkv = 3 * 2 = 6 divides by tp = 2.
+            // The constructor must reject a head count that does not divide by the TP degree.
             odd_failure = "constructed a head count that does not divide by the TP degree";
         } catch (const std::invalid_argument& error) {
             // The refusal must name the rule, not fail on some unrelated argument check.
@@ -14943,10 +13721,7 @@ namespace {
 #endif
     }
 
-    // bae242e2beec: SyncBatchNorm::backward() computed its element count from batch_size *
-    // num_features_ * spatial_size and its inverse count from batch_size * spatial_size. An empty
-    // batch or spatial extent therefore launched a zero-sized grid and divided by zero, which
-    // surfaced as an illegal memory access. Both extents must be refused by name.
+    // SyncBatchNorm::backward refuses zero batch or spatial extents by name.
     bool SyncBatchNormBackwardRejectsAnEmptyExtentProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -14986,9 +13761,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-SYNCBN-BACKWARD-EMPTY-EXTENT");
     }
 
-    // 99482079823f: reduce_sum/reduce_max/reduce_min rejected an empty input: the grid was derived
-    // from the size, a zero-element request launched a zero-sized grid, and the launch error was
-    // raised. An empty or zero-sized input is a valid request whose identity result is T{}.
+    // Device reduce returns T{} for an empty input.
     bool ReduceOfAnEmptyInputReturnsZero(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15002,9 +13775,7 @@ namespace {
         return clean && sum == 0.0f && maximum == 0.0f && minimum == 0.0f;
     }
 
-    // eeed43495bdd: format_timestamp() appended the millisecond field with std::to_string, so a
-    // timestamp at +7 ms read ".7" and one at +25 ms read ".25". The field is not fixed width, which
-    // breaks ISO 8601 and makes lexicographic ordering of log lines wrong. It is zero-padded now.
+    // format_timestamp() zero-pads milliseconds to fixed width.
     bool LogTimestampKeepsMillisecondsFixedWidth(RandomGenerator& gen) {
         // Wait for a moment whose millisecond field is a single digit: that is where the old
         // std::to_string form lost its two leading zeros (.7 instead of .007), so the check is
@@ -15034,10 +13805,7 @@ namespace {
         return true;
     }
 
-    // 799812ecadba: TransformerBlock sized LayerNorm, the residual adds and the scratch on `batch`
-    // rows while MHA/MLP consume [batch * seq x hidden]. With seq > 1 the block wrote only the first
-    // batch rows and left the rest of the caller's output untouched. Every one of the batch*seq rows
-    // must be written.
+    // TransformerBlock writes all batch*seq rows.
     bool TransformerBlockWritesEveryStepRowProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15105,10 +13873,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-TRANSFORMER-BLOCK-STEP-ROWS");
     }
 
-    // 8a342228c94c: the Sobel kernel indexed an RGB buffer as if it were one byte per pixel, so it
-    // never converted to grayscale and computed edges from whichever channel a single-index read
-    // happened to land on. Two images with the same luminance but different channel mixes describe
-    // the same gray image and must produce identical edges.
+    // Sobel edges derive from luminance, so equal-luminance images produce identical edges.
     bool SobelEdgesComeFromLuminance(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15161,11 +13926,7 @@ namespace {
         return gray_edges == color_edges;
     }
 
-    // c03ac34b4cff: every field of MemoryError was left without an initialiser, and
-    // handle_error() reads all of them unconditionally -- including cuda_error, which it hands to
-    // cudaGetErrorString(). A caller that fills the fields it cares about therefore read an
-    // indeterminate cudaError_t (UBSan: "load of value ... not a valid value for type cudaError").
-    // The documented defaults must be present in a default-constructed object.
+    // Default-constructed MemoryError initializes every field.
     bool MemoryErrorDefaultsCoverEveryField(RandomGenerator& gen) {
         using nova::memory::MemoryError;
         alignas(MemoryError) unsigned char storage[sizeof(MemoryError)];
@@ -15187,10 +13948,7 @@ namespace {
         }
     }
 
-    // 69907c22ae44: HealthMonitor::start() ran the user's error_callback while holding a shared
-    // lock on state_mutex. register_comm()/unregister_comm() take a unique lock on that same mutex,
-    // so a callback that re-registers self-deadlocked the monitor thread. The callback must run
-    // after the lock is released.
+    // HealthMonitor invokes error_callback after releasing state_mutex.
     bool HealthMonitorInvokesCallbackOutsideTheLockProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15242,11 +14000,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-HEALTH-MONITOR-CALLBACK-OUTSIDE-LOCK");
     }
 
-    // fa6dde49b3: exclusiveScan()/inclusiveScan()/exclusiveScanOptimized() launched a fixed
-    // 1024-thread block with whatever size they were handed, so a request above MAX_SCAN_SIZE
-    // silently scanned only the first MAX_SCAN_SIZE elements and reported success, while an empty
-    // request still launched. All three entry points now refuse an oversized request with
-    // ScanSizeException and return without launching for an empty one.
+    // Scan entry points reject sizes above MAX_SCAN_SIZE and no-op on empty input.
     bool ScanValidatesItsSizeBoundary(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15254,9 +14008,7 @@ namespace {
         using cuda::algo::exclusiveScan;
         using cuda::algo::exclusiveScanOptimized;
         using cuda::algo::inclusiveScan;
-        // Capacity for an oversized request too: the pre-fix kernels kept their 1024 threads but
-        // still read the buffers, so the probe must not rely on a mutant being out of bounds to
-        // observe the missing guard.
+        // Capacity for oversized requests lets the probe verify the guard without out-of-bounds reads.
         const size_t capacity = MAX_SCAN_SIZE + 4096;
         cuda::memory::Buffer<int> input(capacity);
         cuda::memory::Buffer<int> exclusive(capacity);
@@ -15326,11 +14078,7 @@ namespace {
         return true;
     }
 
-    // 8bdd0b07b2: free() took the allocator's non-recursive mutex and then called
-    // merge_prefix_blocks(), which takes the same mutex again, so releasing a sequence with
-    // prefix caching enabled self-deadlocked. The release path no longer re-enters the lock (and
-    // the mutex is recursive). The probe runs in a child process so a pre-fix hang is reported as
-    // a failed property instead of a suite that never returns.
+    // Freeing a sequence with prefix caching does not deadlock; the probe runs in a child.
     bool KvPrefixCachingFreeDoesNotDeadlockProbe(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15371,11 +14119,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-KV-PREFIX-FREE-NO-DEADLOCK");
     }
 
-    // 2015210e2d: compute_minmax() called cudaMalloc for its temporary device copy without
-    // checking the result and then copied into the null pointer without checking that either, so
-    // the refused allocation surfaced only as the pending cudaErrorInvalidValue of the copy. The
-    // allocation is checked now (and owned by a unique_ptr): the refusal must be reported as a
-    // CudaException, leave no pending error behind and release what it had taken.
+    // compute_minmax() reports a failed allocation as CudaException with no pending error or leak.
     bool MinMaxCalibrationReportsAFailedAllocation(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15411,11 +14155,7 @@ namespace {
         return threw && pending == cudaSuccess && live == 0;
     }
 
-    // ec1d4f1dbc: SyncBatchNorm::backward() allocated its centered/normalized working buffers and
-    // never filled them, reused saved_var_ as both the saved variance and the variance gradient,
-    // and evaluated the d_mean/d_input formulas with the wrong variance, so every gradient it
-    // produced was wrong. The three gradients are compared here against the batch-norm backward
-    // formulas evaluated on the host.
+    // SyncBatchNorm::backward matches host batch-norm gradients.
     bool SyncBatchNormBackwardMatchesHostReference(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15533,11 +14273,7 @@ namespace {
         return true;
     }
 
-    // a8334d1b4d: forward_training() mean-centred its activation with subtract_mean_kernel() and
-    // then normalize_kernel() subtracted the saved mean AGAIN, so the single-GPU output was
-    // (x - 2*mean)/std*gamma + beta instead of (x - mean)/std*gamma + beta. The multi-GPU half of
-    // that commit needs several ranks; the latent single-device half is checked here against a
-    // host reference built from the statistics the forward itself saved.
+    // SyncBatchNorm::forward_training matches the host reference using its saved statistics.
     bool SyncBatchNormForwardMatchesHostReference(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15599,11 +14335,7 @@ namespace {
         return true;
     }
 
-    // 35abd24eec: load_checkpoint() read an 8-byte length prefix out of model.bin and used it to
-    // size the allocation and the read before anything validated it, so a corrupted or hostile
-    // blob could claim more payload than it holds and drive a huge reservation. The prefix is
-    // checked against the backend-reported blob length now: a mismatch is refused, and the backend
-    // is never asked for more bytes than the blob actually contains.
+    // load_checkpoint() rejects a length prefix that disagrees with the blob length.
     bool CheckpointLoadRejectsAMismatchedLengthPrefix(RandomGenerator& gen) {
         using nova::checkpoint::CheckpointManager;
 
@@ -15628,10 +14360,7 @@ namespace {
             return false;
         }
 
-        // Rewrite only the 8-byte prefix of both blobs, leaving their payloads intact, and claim
-        // more payload bytes than either blob holds. The claim is bounded to 1 MiB on purpose:
-        // what is being detected is that the prefix sized the read at all, and a terabyte claim
-        // would only measure how long the pre-fix body spends zero-filling the reservation.
+        // Claim more payload bytes than the blob holds, bounded so the prefix check is observable.
         const std::string model_blob = directory + "/model.bin";
         const std::string optimizer_blob = directory + "/optimizer.bin";
         const size_t largest_blob = std::max(backend->size(model_blob), backend->size(optimizer_blob));
@@ -15656,10 +14385,7 @@ namespace {
         return !loaded && backend->largest_read() <= largest_blob;
     }
 
-    // eb4937c571: defragment() freed each used block and allocated a shrunk replacement, which
-    // moved the memory every pointer the pool had handed out refers to; allocation_map_ kept the
-    // old addresses, so the caller's pointer was dangling and deallocate() could not find it. The
-    // operation is defined only with no live allocation; while one is live it must change nothing.
+    // defragment() refuses while an allocation is live and changes nothing.
     bool DefragmentRefusesWhileAnAllocationIsLive(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15704,9 +14430,7 @@ namespace {
         return pool.num_allocations() == 0;
     }
 
-    // eecbea70f1: PipelineScheduler validated microbatch_size in its constructor and then stored it
-    // in a private field nothing could read, while its two siblings both had accessors. The three
-    // accessors must report the shape the object was built with.
+    // PipelineScheduler accessors report the configured microbatch and stage geometry.
     bool PipelineSchedulerReportsItsMicrobatchSize(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15720,11 +14444,7 @@ namespace {
         return scheduler.num_stages() == stages && scheduler.num_microbatches() == microbatches && scheduler.microbatch_size() == microbatch_size;
     }
 
-    // 5cef807229: TransformerBlock::forward() bounded batch * seq but then computed
-    // `m * hidden_` in int and handed it to elementwise_add() as the element count. A shape whose
-    // product wraps came back negative, the grid was skipped and the call reported success with
-    // the output never written. The count is checked in 64 bits before the scratch allocation and
-    // refused by name.
+    // TransformerBlock::forward() checks m*hidden in 64 bits and refuses overflow by name.
     bool TransformerBlockRefusesAnOverflowingElementCount(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15748,11 +14468,7 @@ namespace {
         }
     }
 
-    // 36884ce58a: ScopedErrorInjection's destructor threw a CudaException, and a destructor is
-    // implicitly noexcept, so an injected error became std::terminate. The error is surfaced
-    // eagerly from the constructor and stored for get_injected_error()/was_injected() instead.
-    // The probe runs in a child process: the pre-fix body terminates rather than failing an
-    // assertion, and only the exit status can report that.
+    // ScopedErrorInjection surfaces and stores injected errors without throwing from its destructor.
     bool ScopedErrorInjectionReportsWithoutThrowingProbe(RandomGenerator& gen) {
         using cuda::production::ErrorInjector;
         using cuda::production::ErrorTarget;
@@ -15789,14 +14505,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-ERROR-INJECTION-DTOR-NO-THROW");
     }
 
-    // 39158f7ead: the calibrators synchronized after compute_minmax with unchecked
-    // cudaStreamSynchronize calls, and HistogramCalibrator cleared its histogram with an unchecked
-    // cudaMemset. A failed call produced a calibration from whatever the failed call had left
-    // behind and returned it as success. All six sites are checked now: every calibrator must
-    // surface a failed synchronize, and HistogramCalibrator must surface both its memset and the
-    // synchronize after build_histogram. The trigger skips compute_minmax's own staged
-    // synchronize, which is the first wrapped call on this path, so the failure lands on the
-    // calibrator's call and not on a helper's.
+    // Calibrators check synchronize and memset failures.
     bool CalibratorsReportSyncAndMemsetFailures(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15884,11 +14593,7 @@ namespace {
         return threw && attempts == 1;
     }
 
-    // abcf498521: TimelineVisualizer::clear() destroyed the events begin_event() had left in its
-    // two maps with unchecked cudaEventDestroy calls, then cleared the maps. A failed destroy
-    // therefore dropped the handle: clear() reported success and the event leaked. The destroys are
-    // checked now, so the failure must surface and the remaining handles must stay in the maps where
-    // a later clear() can still release them.
+    // TimelineVisualizer::clear() reports event destroy failures and keeps remaining handles.
     bool TimelineClearReportsAFailedEventDestroy(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15918,10 +14623,7 @@ namespace {
         return threw && attempts >= 1 && live_events == 0 && timeline.get_event_count() == 0;
     }
 
-    // 20c37f92e0: bfs() waited for each level's kernels with an unchecked cudaStreamSynchronize
-    // before reading the changed flag back, so a failed wait consumed stale data and reported the
-    // traversal as complete. The synchronize is checked now and must surface a failure instead of
-    // returning a result computed from work that was never confirmed finished.
+    // bfs() reports failed stream synchronizations.
     bool BfsReportsAFailedSynchronize(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15951,11 +14653,7 @@ namespace {
         return threw && attempts >= 1;
     }
 
-    // 4303fb04b6: delta_stepping synchronized after each relaxation pass with an unchecked
-    // cudaStreamSynchronize; a failed wait let the loop advance on stale frontier state and report
-    // a run as finished. The current implementation delegates to bellman_ford, whose checked
-    // synchronize confirms the distance buffer was published; failing it must surface instead of
-    // handing the caller a buffer whose completion was never observed.
+    // sssp/delta stepping report failed stream synchronizations.
     bool SsspReportsAFailedSynchronize(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -15980,12 +14678,7 @@ namespace {
         return threw && attempts >= 1;
     }
 
-    // 61db97a777: DeviceHealthMonitor's sampling thread called cudaSetDevice and cudaMemGetInfo and
-    // ignored both statuses. A failed memory query left the device recorded from whatever the call
-    // had written -- a device that was never measured then reported "Healthy" -- instead of being
-    // skipped. Both calls are checked now. The query runs on the monitor's own thread, which is why
-    // this seam is process-global; the arm is armed before monitoring starts and the monitor is
-    // stopped before the arm is disarmed.
+    // DeviceHealthMonitor skips devices whose set-device or memory query failed.
     bool HealthMonitorSkipsADeviceWhoseQueryFailed(RandomGenerator& gen) {
         using nova::memory::DeviceHealthMonitor;
         if (!CudaDeviceIsPresent()) {
@@ -16025,12 +14718,7 @@ namespace {
         return attempts >= 3 && callbacks.load(std::memory_order_relaxed) == 0 && health.status_message == "Unknown" && health.memory_total == 0 && health.memory_used == 0;
     }
 
-    // 61db97a777 (set-device half): the sampling thread's cudaSetDevice(i) status was ignored, so a
-    // pass that could not switch to device i carried on and recorded whatever device the thread was
-    // still on, as if it had measured i. The switch is checked now and the device is skipped. The
-    // failure is injected on the monitor's own thread, and the probe runs in a child process: the
-    // singleton's health cache cannot be cleared, so a record another property left behind would
-    // hide the skip.
+    // Health monitor skips a device whose cudaSetDevice failed.
     bool HealthMonitorSkipsADeviceWhoseSetDeviceFailedProbe(RandomGenerator& gen) {
         using nova::memory::DeviceHealthMonitor;
         if (!CudaDeviceIsPresent()) {
@@ -16079,12 +14767,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-HEALTH-MONITOR-SKIPS-FAILED-SET-DEVICE");
     }
 
-    // 3b0036dcf4: get_local_device_id() called cudaGetDeviceCount into an uninitialised
-    // device_count and returned local_rank_ % device_count, so a failed query divided by whatever
-    // the stack held and aborted with SIGFPE once that was zero. The count is initialised to 0 and
-    // a failed or non-positive count now returns device 0. The probe clears CUDA_VISIBLE_DEVICES,
-    // because the early return on a visible device never reaches the query, and runs in a child
-    // process so the pre-fix SIGFPE is a failed property instead of a dead suite.
+    // MpiContext::get_local_device_id() returns device 0 when device count fails or is non-positive.
     bool MpiContextFallsBackToDeviceZeroWhenTheCountFailsProbe(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -16111,11 +14794,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-MPI-DEVICE-COUNT-FAILURE-FALLS-BACK");
     }
 
-    // 737f62285d: get_health_snapshot() and get_memory_snapshot() used the result of an unchecked
-    // cudaMemGetInfo, so a failed query became a reported memory reading instead of "unavailable".
-    // Both now fill their memory fields only when the query succeeded, leaving the zero-initialised
-    // defaults when it failed. The injected failure writes a recognisable pair first: code that
-    // ignores the status reports that pair as measurements.
+    // Health and memory snapshots leave zeroed defaults when cudaMemGetInfo fails.
     bool HealthSnapshotsIgnoreAFailedMemoryQuery(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -16155,9 +14834,7 @@ namespace {
         return failed_query_is_not_reported && query_works;
     }
 
-    // 207a2b083a: MeshStreams::initialize created one stream/event per device and left the
-    // calling thread on the last device it touched, so every later allocation or kernel from
-    // that thread landed there. The caller's device must be restored.
+    // MeshStreams::initialize restores the caller's device.
     bool MeshStreamsRestoresCallerDevice(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -16181,9 +14858,7 @@ namespace {
         return after == 0;
     }
 
-    // 003f9e33c2: every DistributedMemoryPool was constructed on whichever device happened to
-    // be current, while ownership was recorded from the loop index. Ask the driver where each
-    // block actually lives.
+    // DistributedMemoryPool allocates on and reports each block's attributed device.
     bool DistributedPoolAllocatesOnAttributedDevice(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
             return true;
@@ -16221,14 +14896,7 @@ namespace {
         return ok;
     }
 
-    // b091c2da3c: get_best_device() ranked devices by total memory minus this pool's own
-    // allocations. That is not free memory -- every other tenant on the device is invisible to
-    // it -- so with 60 GB held on device 0 and 30 GB on device 1 by an unrelated allocation it
-    // answered device 0, the busiest one, and allocate_auto() sent every request there. On an
-    // idle machine every device is equally free and the old ranking agrees with the driver by
-    // accident, so the property creates the contention itself: it holds a large block on the
-    // device the driver calls emptiest and requires the answer to move to the device that is
-    // emptiest afterwards.
+    // DistributedMemoryPool::get_best_device() ranks by driver free memory.
     bool DistributedPoolBestDeviceUsesDriverFreeMemory(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -16340,15 +15008,12 @@ namespace {
             return true;
         }
 
-        // Hold most of the emptiest device's room. A live driver query has to name another
-        // device now, while total minus this pool's own zero use does not move.
+        // Hold most of the emptiest device's room so another device becomes best.
         if (!hold(emptiest, std::min(free_now[static_cast<size_t>(emptiest)] / 2, kHogCap))) {
             return true;
         }
 
-        // The pre-fix code always answered device 0, so the setup has to put device 0 clearly
-        // below the driver's maximum; when it does not, move device 0 down as well and look
-        // again. Ties at the top are fine -- any of them is a correct answer on an idle machine.
+        // Ensure device 0 is clearly below the driver's maximum; ties at the top remain valid.
         int expected = -1;
         bool distinguishable = false;
         for (int attempt = 0; attempt <= count; ++attempt) {
@@ -16423,16 +15088,7 @@ namespace {
         return true;
     }
 
-    // 13aaf344eb: the OccupancyAnalyzer constructor declared `int old_device;`, called
-    // cudaGetDevice(&old_device) without checking it, and at the end passed old_device to
-    // cudaSetDevice unconditionally. When the query failed, the restore switched the calling
-    // thread to whatever the uninitialised variable held. The constructor now restores only
-    // when the query succeeded, so a caller whose query fails stays on the device it was on.
-    //
-    // The injected failure writes device 1, which is present here (the property requires two
-    // visible devices). That detail is the whole test: cudaSetDevice rejects an out-of-range id,
-    // and the pre-fix code ignores its return, so a poison like -1 would leave the caller on 0
-    // and the regression would pass.
+    // OccupancyAnalyzer keeps the caller's device when cudaGetDevice fails.
     bool OccupancyAnalyzerKeepsTheCallerDeviceWhenGetDeviceFails(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -16466,9 +15122,7 @@ namespace {
         const bool query_works = cudaGetDevice(&after) == cudaSuccess;
         (void)cudaGetLastError();
         (void)cudaSetDevice(original);
-        // attempts >= 1 proves the failure seam fired rather than the property passing before
-        // the constructor's query; after == 0 is the contract. The pre-fix constructor would
-        // have restored the injected id 1 here.
+        // Require the failure seam to fire and the caller's device to remain 0.
         return attempts >= 1 && query_works && after == 0;
     }
 
@@ -16488,10 +15142,7 @@ namespace {
         return can_access != 0;
     }
 
-    // One device-resident buffer on each side of the peer pair. cudaFree acts on the device that
-    // owns the pointer, so Release() selects each owner before freeing and returns the calling
-    // thread to the device it was on when the property started. The destructor makes an early
-    // return or a throw from either property leak-free and device-clean.
+    // One device-resident buffer per peer; Release selects each pointer's owner and restores the caller's device.
     class PeerPairBuffers {
     public:
         PeerPairBuffers(int src_device, int dst_device, size_t src_bytes, size_t dst_bytes)
@@ -16542,13 +15193,7 @@ namespace {
         void* destination_ = nullptr;
     };
 
-    // 708faa98bf: send_async() called cudaMemcpyAsync with a null destination, and recv_async()
-    // recorded its event without ever storing the buffer it was handed, so the transfer had no
-    // target at all. The fix stores the destination pointer from recv_async() and copies to it with
-    // cudaMemcpyPeerAsync(dst_ptr_, dst_device_, data, src_device_, ...). The property fills the
-    // source with a random non-zero pattern, receives across the pair and compares the bytes read
-    // back from the destination; a self-copy or a copy to the wrong buffer leaves the registered
-    // destination at the zero fill it started with, so the mismatch does not depend on timing.
+    // P2PSendRecv copies to the destination registered by recv_async().
     bool P2PSendCopiesToTheRegisteredDestination(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent() || !PeerPairIsAvailable(0, 1)) {
             return true;
@@ -16581,11 +15226,7 @@ namespace {
         return received == expected;
     }
 
-    // b867d64930: recv_async() stored the receive buffer's size in bytes_ and send_async() never
-    // read it, so a send larger than the buffer the receiver registered ran past the end of that
-    // allocation. The property registers a small destination, asks to send four times as much and
-    // requires a refusal whose message names the limit, then sends the matching size to show the
-    // check is a limit and not a blanket rejection.
+    // send_async() refuses a transfer larger than the registered receive buffer.
     bool P2PRefusesASendLargerThanTheRegisteredBuffer(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent() || !PeerPairIsAvailable(0, 1)) {
             return true;
@@ -16626,13 +15267,7 @@ namespace {
         return refused && names_the_limit && matching_size_accepted;
     }
 
-    // ce9b3a257c: the constructor created its events and enabled peer access on whatever device
-    // the calling thread happened to be on, a second object for the same pair threw "peer access
-    // is already enabled", and send_async() returned silently when no destination had been
-    // registered, dropping the data while the receiver waited for bytes that were never queued.
-    // All three facets are pinned on one pair from the destination device: both objects must
-    // construct without migrating the caller, and the send with nowhere to go must be refused with
-    // a message that names the missing destination.
+    // P2P objects construct on either device, allow one per pair, and refuse a send with no destination.
     bool P2PConstructsRepeatAndRefusesADroppedSend(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent() || !PeerPairIsAvailable(0, 1)) {
             return true;
@@ -16654,8 +15289,7 @@ namespace {
             (void)cudaGetLastError();
             return false;
         }
-        // Sit on the destination device. The pre-fix constructor acted on the current device, so
-        // from here enabling the pair either fails outright or configures the wrong one.
+        // Sit on the destination device so the constructor must act on the pair's device.
         const bool caller_parked = cudaSetDevice(1) == cudaSuccess;
         bool first_constructed = false;
         bool first_has_access = false;
@@ -16699,14 +15333,7 @@ namespace {
                && names_the_missing_destination && restored;
     }
 
-    // f269814996: main() in src/main.cpp had no exception handler, and every device call reports
-    // failure by throwing CudaException. With no usable device the pre-fix binary ended in
-    // std::terminate -- measured as SIGABRT/exit 134 with a core dump -- instead of a diagnostic and
-    // a status a script can check. The probe forks its own child and execs NOVA_BENCHMARK_BIN, the
-    // executable built from src/main.cpp (target `nova`); `nova_benchmarks` is the separate Google
-    // Benchmark executable, whose main never contained this handler. The child runs with
-    // CUDA_VISIBLE_DEVICES="" and its output is discarded; the property requires a normal exit with
-    // status 1 and no terminating signal.
+    // Benchmark main prints a diagnostic and exits with status 1 when no device is usable.
     bool BenchmarkMainReportsNoDeviceAndExitsWithStatus1(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -16733,8 +15360,7 @@ namespace {
             execl(NOVA_BENCHMARK_BIN, NOVA_BENCHMARK_BIN, static_cast<char*>(nullptr));
             _exit(127);
         }
-        // The binary fails on its first device call, so the bounded wait only guards against a hang.
-        // A signal exit or any status other than 1 is the pre-fix behaviour.
+        // Bounded wait only guards against a hang; a normal exit status 1 is required.
         int status = 0;
         for (int waits = 0; waits < 600; ++waits) {
             const pid_t done = waitpid(child, &status, WNOHANG);
@@ -16760,13 +15386,7 @@ namespace {
 #endif
     }
 
-    // 8498d33c6f: compact() built the block remap by reading back the bookkeeping vector it
-    // had already rewritten. A block that moved made std::find return end(), and
-    // end() - begin() == size() indexed one past the last element. A normal build reads the
-    // adjacent heap word and continues, which is why the fix commit calls the defect ASan-only.
-    // The observation point is a separate executable compiled with the libstdc++ debug
-    // containers, which abort on that subscript; this property execs it and requires a normal
-    // exit with status 0 and no terminating signal.
+    // compact() reads bookkeeping without out-of-bounds access; debug-container probe exits 0.
     bool KvCompactionNeverReadsPastBookkeeping(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -16817,14 +15437,7 @@ namespace {
 #endif
     }
 
-    // 30ee9f368b: Benchmark::run() created both CUDA events before the measurement loop and
-    // destroyed them only on the last line, past six CUDA_CHECKs. The kernel, the two records, the
-    // synchronise and the elapsed-time query can all throw, and an exception unwound straight past
-    // both destroys -- a throw from the measured kernel left the two events alive for the life of
-    // the process. CUDA offers no handle-count query, so the injection wrapper's live_event_count()
-    // is the only way to observe it; it counts the events created and destroyed through the wrapper
-    // in this translation unit. The fixed code cleans up in a catch and rethrows, so the same throw
-    // leaves zero.
+    // Benchmark::run() releases its CUDA events when a measurement step throws.
     bool BenchmarkRunReleasesEventsOnThrow(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -16864,11 +15477,7 @@ namespace {
         return true;
     }
 
-    // 5d72c8a796: get_health_snapshot() queried cudaGetDeviceProperties into a local cudaDeviceProp
-    // it never read, behind an `if` that assigned utilization_percent = 0.0f either way. The query
-    // cost a driver round-trip and changed nothing: the field is the same literal zero when the
-    // query fails. No snapshot result can reveal the call, so the property counts it through the
-    // injection seam and requires zero; the pre-fix tail issued one.
+    // get_health_snapshot() skips the unused device-properties query.
     bool HealthSnapshotSkipsDiscardedPropertyQuery(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -16886,15 +15495,7 @@ namespace {
         return true;
     }
 
-    // b43aeef64e: StreamManager caches one CUDA stream per requested priority and broke both of the
-    // rules ci.md gives for handle caches at once. It registered no resetter, so
-    // reset_all_singletons() walked past it and the cache kept handing out streams created on a
-    // context this tree had already reset; and its destructor destroyed those handles from a
-    // process-wide static during __run_exit_handlers. The reset facet is directly observable:
-    // num_streams() is the cache size, so a reset that reaches the manager must leave it empty.
-    // reset_all_singletons() also tears down the mesh and every other registered singleton, so the
-    // default path runs the probe in a forked child; the filtered ctest entry runs it in-process,
-    // where the process exits right after the reset.
+    // StreamManager registers a resetter that clears its stream cache.
     bool StreamManagerResetClearsTheCacheProbe(RandomGenerator& gen) {
         (void)gen;
         if (!CudaDeviceIsPresent()) {
@@ -16924,15 +15525,7 @@ namespace {
         return PropertyPassesInAChildProcess("PROP-STREAM-MANAGER-RESET-CLEARS-CACHE");
     }
 
-    // 5ad2980ba4: spmv_impl() and spmv_transpose_impl() handed cuSPARSE a y buffer nothing had
-    // written. beta == 0 makes that harmless for the answer -- cuSPARSE overwrites y -- but the
-    // vector_scalar_multiply fast path it picks for small matrices loads y before scaling it by
-    // beta, so compute-sanitizer --tool initcheck reported 22 uninitialised reads across the
-    // sparse suites. The fix clears y before the call and changes no result, so a normal build
-    // could not observe the defect at all. This property poisons the fresh output allocation with
-    // 0xFF and has the wrapped cusparseSpMV read y back on entry: the pre-fix code forwards the
-    // poison to the memset-free call, the fixed code forwards zeros. The result comparison keeps
-    // the property honest about the forward still computing the product.
+    // Poison fresh spmv output with 0xFF and verify cuSPARSE receives zeroed y before computing.
     class ScopedSpmvOutputCheck {
     public:
         ScopedSpmvOutputCheck() {
@@ -16988,7 +15581,7 @@ namespace {
         cuda::memory::Buffer<float> d_x(static_cast<size_t>(n));
         std::optional<cuda::memory::Buffer<float>> d_y;
         {
-            // The pre-fix code passed exactly this: a fresh cudaMalloc nobody had written to.
+            // The fresh cudaMalloc is poisoned before the call.
             ScopedPoisonAllocations poison;
             d_y.emplace(static_cast<size_t>(n));
         }
@@ -17045,22 +15638,8 @@ namespace {
         return true;
     }
 
-    // a01686973c: exclusiveScanOptimizedKernelImpl() fused the read and the write of each
-    // Hillis-Steele doubling step into one barrier-free block, so thread `tid` read
-    // temp[tid - offset] while thread `tid - offset` could be overwriting it in the same step.
-    // The arithmetic stayed correct because the hardware schedules the read first in practice,
-    // and the six tests/sparse/scan_race_test.cpp cases pass against the pre-fix source too in an
-    // ordinary build: only compute-sanitizer --tool racecheck reports the defect, and it reports
-    // hazards on the pre-fix kernel (11 displayed in the recorded run) and 0 after the fix.
-    // 6a466db1e4 is the same class of defect in the SDPA and layer-norm block reductions, so both
-    // properties below observe a subprocess: they exec the sanitizer on the gtest cases that
-    // exercise those kernels and require a clean exit, which the pre-fix source cannot produce
-    // because --error-exitcode=1 turns the hazards into status 1. The probe has to be opt-in: it
-    // costs a sanitizer pass over the test binary, so the default property run returns true
-    // without it and the ctest entries property.sanitizer.* set NOVA_RUN_RACE_PROBE=1. The paths
-    // come from CMake, which makes them the exact binaries this build produced rather than names
-    // looked up at run time. NOVA_RACE_FILTER selects the gtest cases; each property supplies the
-    // pattern for the cases that exercise its own kernels and the ctest entries set it explicitly.
+    // Racecheck probe for scan and block reduction hazards; enabled by NOVA_RUN_RACE_PROBE.
+    // NOVA_RACE_FILTER selects the exercised gtest cases.
     bool RacecheckReportsNoHazards(const char* default_filter, const char* property_id) {
 #if !defined(__linux__)
         // The probe needs fork/exec.
@@ -17146,26 +15725,13 @@ namespace {
         return RacecheckReportsNoHazards("ScanRaceTest.*", "PROP-SCAN-NO-SHARED-MEMORY-RACE");
     }
 
-    // 6a466db1e4: the SDPA kernels call block_reduce_max/block_reduce_sum several times on the
-    // same shared buffer, and ln_block_reduce_sum is called several times per layer-norm block.
-    // Each helper writes red[wid] at entry and returns red[0] after its final barrier, so without
-    // an entry barrier the next call's first writer races the previous call's last readers.
-    // Native warp lockstep masked it and the results stayed correct, so only racecheck reports
-    // it. AttentionKernelsTest drives the forward (max then sum) and backward (max, then two
-    // sums) passes; LayerNormTrainableTest drives the forward and backward ln reductions.
+    // SDPA and layer-norm repeated block reductions use an entry barrier so consecutive calls do not race.
     bool AttentionReductionsNeverRaceAcrossCalls(RandomGenerator& gen) {
         (void)gen;
         return RacecheckReportsNoHazards("AttentionKernelsTest.*:LayerNormTrainableTest.*", "PROP-ATTENTION-NO-CROSS-CALL-SHARED-RACE");
     }
 
-    // 980bde46f8: circuit_breaker stored state_, failure_count_, success_count_ and
-    // last_failure_time_ with no lock, while allow_request(), record_success() and record_failure()
-    // are called from whichever thread ran the retry. The ordinary build shows nothing -- the
-    // fields are word-sized, so the race only loses updates -- and property_fixes itself is not
-    // instrumented for it. The observation point is a separate ThreadSanitizer executable that
-    // compiles src/cuda/error/retry.cpp into itself and hammers one breaker from several threads;
-    // TSan reports the races on the pre-fix code and the process exits 66. This property execs it
-    // and requires a normal exit with status 0 and no terminating signal.
+    // Circuit breaker state is synchronized; TSan probe exits clean.
     bool CircuitBreakerNeverRacesUnderConcurrency(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17213,15 +15779,7 @@ namespace {
 #endif
     }
 
-    // 3aad3411e1: MemoryDefragmenter walked, grew, erased from and sorted blocks_ from every
-    // method with no lock at all -- the class did not even declare a mutex, while the other
-    // classes in the same file do. The ordinary build shows nothing: a torn block list only
-    // reports a wrong fragmentation number, and property_fixes itself is not instrumented for it.
-    // The observation point is a separate ThreadSanitizer executable that compiles
-    // src/cuda/memory_opt/memory_optimizer.cpp into itself, registers/unregisters allocations and
-    // defragments from one thread while seven threads read the fragmentation accessors; TSan
-    // reports the data races on the pre-fix code and the process exits 66. This property execs it
-    // and requires a normal exit with status 0 and no terminating signal.
+    // MemoryDefragmenter synchronization; TSan probe exits clean.
     bool MemoryDefragmenterNeverRacesUnderConcurrency(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17270,16 +15828,7 @@ namespace {
 #endif
     }
 
-    // 0269538dfd: DeviceHealthMonitor's monitor loop read check_interval, the warning/critical
-    // thresholds and health_callback on every pass while set_check_interval(),
-    // set_memory_threshold() and set_health_callback() assigned those fields with no
-    // synchronisation at all. The ordinary build shows nothing: a stale interval or threshold only
-    // changes the health value the monitor reports, and property_fixes itself is not instrumented
-    // for it. The observation point is a separate ThreadSanitizer executable that compiles
-    // src/cuda/memory_error/memory_error_handler.cpp into itself, starts the monitor and calls the
-    // three setters from another thread; TSan reports a data race on the pre-fix code and the
-    // process exits 66. This property execs it and requires a normal exit with status 0 and no
-    // terminating signal.
+    // DeviceHealthMonitor setters synchronize with the monitor loop; TSan probe exits clean.
     bool DeviceHealthMonitorNeverRacesUnderConcurrency(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17328,14 +15877,7 @@ namespace {
 #endif
     }
 
-    // 59d724ec65: watchdog_loop() spun on `while (watchdog_running_)`, the only read of that flag,
-    // and took no lock; start/stop/reset wrote it under mutex_, and the field was a plain bool. The
-    // ordinary build shows nothing: the loop exits either way, and property_fixes itself is not
-    // instrumented for it. The observation point is a separate ThreadSanitizer executable that
-    // compiles src/cuda/error/timeout.cpp into itself, starts the watchdog and then alternates
-    // starts and resets while tracking operations; TSan reports the read/write pair on the pre-fix
-    // code and the process exits 66. This property execs it and requires a normal exit with status
-    // 0 and no terminating signal.
+    // Timeout watchdog flag access is synchronized; TSan probe exits clean.
     bool TimeoutWatchdogNeverRacesUnderConcurrency(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17384,15 +15926,7 @@ namespace {
 #endif
     }
 
-    // d302987ef5: begin_graceful_shutdown(), checkpoint_coordinated() and finalize_shutdown() read
-    // impl_->stage_callback with no lock while set_stage_callback() assigned that same std::function
-    // under callback_mutex. The ordinary build shows nothing: the phases complete either way, and
-    // property_fixes itself is not instrumented for it. The observation point is a separate
-    // ThreadSanitizer executable that compiles src/cuda/preemption/preemption_handler.cpp into
-    // itself, drives the three phases from one thread while another thread keeps re-registering
-    // the callback; TSan reports the data race on the pre-fix code (or the torn std::function takes
-    // the process down with a SEGV, as the fix commit records). This property execs it and requires
-    // a normal exit with status 0 and no terminating signal.
+    // Shutdown stage callback access is synchronized; TSan probe exits clean.
     bool ShutdownStageCallbackNeverRacesUnderConcurrency(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17440,17 +15974,7 @@ namespace {
 #endif
     }
 
-    // 5f22e19bd5: request_shutdown() ran the begin -> checkpoint -> finalize sequence on a detached
-    // std::thread, so nothing waited for that worker. The process could then destroy the
-    // ShutdownCoordinator singleton -- and with it shutdown_cv -- while the worker was still inside
-    // finalize_shutdown() calling notify_all() on it. The ordinary build shows nothing: the teardown
-    // happens after main() returns, and property_fixes itself is not instrumented for it. The
-    // observation point is a separate ThreadSanitizer executable that compiles
-    // src/cuda/preemption/preemption_handler.cpp into itself, requests one shutdown, lets the
-    // worker reach finalize_shutdown(), and returns from main() so the singleton teardown runs; TSan
-    // reports the pthread_cond_destroy/pthread_cond_broadcast pair on the pre-fix code (or the
-    // destroyed condvar takes the worker down). This property execs it and requires a normal exit
-    // with status 0 and no terminating signal.
+    // Shutdown worker does not use a destroyed condition variable; TSan probe exits clean.
     bool ShutdownDetachedWorkerNeverUsesDestroyedCondvar(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17499,17 +16023,7 @@ namespace {
 #endif
     }
 
-    // fae24cae27: evict_importance_weighted() released prefetch_mutex_ after collecting the
-    // sequence ids and then read importance_weights_ inside the std::sort comparator while
-    // update_importance() wrote the same map under that mutex. The ordinary build shows nothing:
-    // the keys already exist, so the map keeps its shape and the eviction only ranks a stale
-    // float, and property_fixes itself is not instrumented for it. The observation point is a
-    // separate ThreadSanitizer executable that compiles
-    // src/cuda/memory/streaming_cache_manager.cpp into itself, builds a real 4-block
-    // KVCacheAllocator and races an update_importance() loop against an
-    // evict_importance_weighted(1) loop; TSan reports the map race on the pre-fix code and the
-    // process exits 66. This property execs it and requires a normal exit with status 0 and no
-    // terminating signal.
+    // Streaming cache eviction synchronizes importance_weights_ reads and writes; TSan probe exits clean.
     bool StreamingCacheEvictionNeverRacesWithImportanceUpdates(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17558,15 +16072,7 @@ namespace {
 #endif
     }
 
-    // a02ac90906: initialize() read the plain bool initialized_ without synchronisation and then
-    // wrote device_count_ and peer_capabilities_, so two threads calling it concurrently both
-    // proceeded and raced. The ordinary build shows nothing: every initializer computes the same
-    // topology and the last write wins with a plausible value, and property_fixes itself is not
-    // instrumented for it. The observation point is a separate ThreadSanitizer executable that
-    // compiles src/cuda/mesh/device_mesh.cu's host side into itself and has eight threads call
-    // DeviceMesh::instance().initialize() from one barrier; on the pre-fix code TSan reports the
-    // races on device_count_ and peer_capabilities_ and the process exits 66. This property execs
-    // the probe and requires a normal exit with status 0 and no terminating signal.
+    // DeviceMesh initialization is synchronized; TSan probe exits clean.
     bool DeviceMeshInitializeNeverRaces(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17583,11 +16089,7 @@ namespace {
             return false;
         }
         if (child == 0) {
-            // Stop at the first report. The pre-fix race has all eight threads re-initialize the
-            // same PeerCapabilityMap, and the default (keep-going) TSan behaviour lets the later
-            // runs damage the container the first report named, so the process can spin in the
-            // corrupted vectors instead of reaching TSan's exit status. TSan reads this variable
-            // only at startup, which is why it has to be set before exec rather than in the probe.
+            // Stop at the first TSan report so later re-initializations cannot damage containers before exit.
             setenv("TSAN_OPTIONS", "halt_on_error=1", 0);
             execl(NOVA_MESH_TSAN_PROBE, NOVA_MESH_TSAN_PROBE, static_cast<char*>(nullptr));
             _exit(127);
@@ -17620,15 +16122,7 @@ namespace {
 #endif
     }
 
-    // f93a649595: MemoryPool::num_allocations() returned allocation_map_.size() without taking the
-    // mutex that allocate() and deallocate() hold while they insert into and erase from that map.
-    // The ordinary build shows nothing -- the count is a plausible integer either way -- and
-    // property_fixes itself is not instrumented for it. The observation point is a separate
-    // ThreadSanitizer executable that compiles src/cuda/memory/memory_pool.cpp into itself, has two
-    // threads allocate and release small buffers while two others sample num_allocations(), and
-    // reports the unlocked read against the map's insert/erase traffic; on the pre-fix accessor it
-    // exits 66. This property execs it and requires a normal exit with status 0 and no terminating
-    // signal.
+    // MemoryPool::num_allocations() locks mutex_; TSan probe exits clean.
     bool MemoryPoolAccessorNeverRaces(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17677,15 +16171,7 @@ namespace {
 #endif
     }
 
-    // 2547029895: KVCacheAllocator::append() looked its sequence up in sequence_blocks_ once and
-    // then called evict(), which erases the entry when it pops the last block of the sequence it
-    // is evicting -- and append() may be appending to exactly that sequence. Everything after the
-    // call then read the freed hash node. The ordinary build reads the adjacent heap word and
-    // continues, which is why the fix commit calls the defect ASan-only, and property_fixes is not
-    // instrumented for it. The observation point is a separate AddressSanitizer executable that
-    // drives the public sequence from the fix commit's report; on the pre-fix append() it reports
-    // heap-use-after-free and exits non-zero. This property execs it and requires a normal exit
-    // with status 0 and no terminating signal.
+    // KVCacheAllocator::append() does not use a freed iterator after eviction; ASan probe exits clean.
     bool KvAppendNeverUsesFreedIterator(RandomGenerator& gen) {
         (void)gen;
 #if !defined(__linux__)
@@ -17746,11 +16232,7 @@ namespace {
 #endif
     }
 
-    // found-2026-12-14-audit: set_config(false) used to clear watchdog_threads_ while
-    // holding mutex_. Each jthread join can wait for a watchdog that has passed the loop
-    // condition and is blocked in check_timeouts() on the same mutex -- the joiner holds the
-    // lock the worker needs. Toggling watchdog_enabled repeatedly reaches it; the probe runs
-    // under alarm() so a deadlock fails the property instead of hanging the suite.
+    // set_config(false) does not deadlock while joining watchdog threads.
     bool TimeoutConfigDisableDoesNotDeadlockProbe(RandomGenerator& gen) {
         (void)gen;
 #ifdef __linux__
@@ -18526,13 +17008,7 @@ namespace {
 }  // namespace
 
 namespace {
-    // The suite exercises single-device code paths. SyncBatchNorm's backward and training
-    // entry points consult DeviceMesh, whose count is the number of visible devices; with
-    // eight visible GPUs they take the multi-GPU all-reduce path and fail unless an NCCL
-    // context is initialized, which these properties do not model (the documented run uses
-    // one visible device). Re-exec once with CUDA_VISIBLE_DEVICES=0 so the ctest entry runs
-    // the same environment as the developer command instead of failing on an unmodelled
-    // condition. NOVA_PROPERTY_ALLOW_MULTI_GPU=1 keeps the old all-devices behaviour.
+    // Re-exec with one visible device for single-device properties unless NOVA_PROPERTY_ALLOW_MULTI_GPU=1.
     void UseOneVisibleDeviceForSingleDeviceProperties(char** argv) {
 #if defined(__linux__)
         if (std::getenv("NOVA_PROPERTY_ALLOW_MULTI_GPU") != nullptr || std::getenv("NOVA_PROPERTY_SINGLE_DEVICE_REEXEC") != nullptr) {
@@ -18544,12 +17020,7 @@ namespace {
             return;
         }
 
-        // Re-exec with the device that currently has the most free memory, not blindly
-        // device 0: the machine is shared, and a tenant can leave device 0 with barely
-        // enough memory for the suite (observed as an unrelated segfault inside the
-        // memory-error property). The visible-device string is preserved by picking the
-        // matching token, so a CUDA_VISIBLE_DEVICES=6,7 parent still re-execs onto one of
-        // its own devices rather than switching to physical device 0.
+        // Re-exec on the visible device with the most free memory, preserving CUDA_VISIBLE_DEVICES tokens.
         int original = 0;
         CUDA_CHECK(cudaGetDevice(&original));
         int best_logical = 0;
@@ -18597,11 +17068,7 @@ namespace {
 #endif
     }
 
-    // Hidden mode for PROP-NCCL-STATIC-EXIT-AFTER-DEVICE-RESET. Reproduces the pre-fix teardown
-    // sequence in a process of its own: initialise the singleton NcclContext, destroy the CUDA
-    // context directly (no reset_all_singletons()), then return from main() and let the static
-    // destructors run. Exit status is the entire observation, so failures are reported as a
-    // non-zero return instead of a printed message.
+    // Hidden probe: initialize NcclContext, cudaDeviceReset without singleton reset, return from main.
     int NcclStaticExitProbeMain() {
 #if NOVA_NCCL_ENABLED
         int visible_devices = 0;
@@ -18621,9 +17088,7 @@ namespace {
             (void)cudaGetLastError();
             return 1;
         }
-        // Deliberately no reset_all_singletons(): the context keeps streams and communicators built
-        // on the context this reset destroys, so any teardown that runs afterwards touches dead
-        // handles -- the pre-fix state the property pins.
+        // Deliberately skip reset_all_singletons() so teardown touches handles from the reset context.
         const cudaError_t reset_status = cudaDeviceReset();
         if (reset_status != cudaSuccess) {
             std::fprintf(stderr, "[PROP-NCCL-STATIC-EXIT-AFTER-DEVICE-RESET] cudaDeviceReset failed: %s\n", cudaGetErrorString(reset_status));

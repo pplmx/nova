@@ -17,10 +17,8 @@ namespace {
         }
     };
 
-    // The old monte_carlo_integration never called the integrand: it filled the
-    // sample buffer with uniforms in [0,1) and returned mean * (b-a), so every
-    // function "integrated" to ~(b-a)/2. These tests pin that the integrand is
-    // actually evaluated over [a,b].
+    // monte_carlo_integration must evaluate the integrand over [a,b], not just
+    // return a uniform sample mean.
     TEST_F(NumericTest, MonteCarloIntegratesXSquare) {
         const size_t n = 200000;
         auto result = monte_carlo_integration([](float x) { return x * x; }, 0.0f, 1.0f, n);
@@ -32,9 +30,8 @@ namespace {
     }
 
     TEST_F(NumericTest, MonteCarloResultDependsOnIntegrand) {
-        // Constant integrands have zero variance, so the estimates are exact and
-        // must differ between functions (the broken version returned the same
-        // ~0.5 for both).
+        // Constant integrands have zero variance, so estimates are exact and must
+        // depend on the integrand.
         auto c1 = monte_carlo_integration([](float) { return 1.0f; }, 0.0f, 1.0f, 100000);
         auto c2 = monte_carlo_integration([](float) { return 2.0f; }, 0.0f, 1.0f, 100000);
         EXPECT_NEAR(c1.mean, 1.0f, 1e-3f);

@@ -1,17 +1,6 @@
 /**
  * @file grid_helper_zero_test.cpp
  * @brief The calc_grid_* helpers must not return a zero-block grid
- *
- * All four computed `(n + block - 1) / block`, which is 0 when n is 0. A launch with a zero
- * dimension is rejected by CUDA with "invalid configuration argument", so a caller that
- * legitimately passes an empty batch or a graph with no vertices got a driver error where the
- * intended behaviour is a launch that does nothing.
- *
- * The same gap was fixed in csr_mv and csr_mv_transpose and in pagerank; these are the generic
- * helpers those callers use, so every new call site inherited it.
- *
- * No existing test called calc_grid_1d, _2d or _3d — the only calc_grid coverage was for
- * calc_grid_auto, and it used non-zero sizes.
  */
 
 #include <cuda/algo/kernel_launcher.h>

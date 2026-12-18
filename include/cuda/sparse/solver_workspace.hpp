@@ -55,10 +55,7 @@ namespace nova {
              * @param size Problem size
              */
             void resize(int size) {
-                // A negative size is not a request for zero storage: std::vector::resize
-                // takes size_t, so it converts to a value near SIZE_MAX and the call
-                // either throws length_error or attempts an exabyte allocation. Rejecting
-                // it here keeps the message about the caller's input.
+                // Negative size would convert to a huge size_t; reject explicitly.
                 if (size < 0) {
                     throw std::invalid_argument("SolverWorkspace::resize: size must not be negative");
                 }
@@ -66,12 +63,8 @@ namespace nova {
                     return;
                 }
 
-                // Publish size_ only after every container has the new length. The
-                // assignment used to come first, so a throw part-way through left size_
-                // reporting the new size while most of the vectors still held the old
-                // one -- an object whose accessors disagree with each other and which no
-                // later resize() would repair, because the early return above then
-                // matched size_ == size.
+                // Assign size_ only after all vectors resize so a throw leaves a
+                // consistent object.
                 r_.resize(static_cast<size_t>(size));
                 p_.resize(static_cast<size_t>(size));
                 Ap_.resize(static_cast<size_t>(size));

@@ -53,16 +53,10 @@ namespace cuda::testing {
         std::vector<LayerStats> get_stats() const;
 
     private:
-        /// One injector per LayerBoundary value.
-        ///
-        /// Sized from the enum rather than written as a literal: the bounds checks in the .cpp used
-        /// `< 6` in four places, decoupled from this array and from the enum. Adding a seventh
-        /// LayerBoundary would have left those checks silently ignoring the new layer -- no crash,
-        /// no error, just an injector that could never fire. static_assert below fails the build if
-        /// the two ever disagree.
+        /// One injector per LayerBoundary value, sized from the enum.
         static constexpr size_t kLayerCount = static_cast<size_t>(LayerBoundary::Production) + 1;
         cuda::production::ErrorInjector injectors_[kLayerCount];
-        /// Every layer is enabled by default, matching the previous literal initialiser.
+        /// Every layer is enabled by default.
         bool layer_enabled_[kLayerCount] = {true, true, true, true, true, true};
         static_assert(kLayerCount == 6, "LayerBoundary gained a value: update the layer handling in layer_error_injection.cpp");
     };
@@ -70,13 +64,6 @@ namespace cuda::testing {
     const char* layer_boundary_name(LayerBoundary layer);
 
     /// Look up a layer by name, or nullopt when the name is not one of them.
-    ///
-    /// This used to return LayerBoundary::Memory for anything it did not recognise, so a caller
-    /// that mistyped a layer name -- or passed the "Unknown" that layer_boundary_name() itself
-    /// returns for an out-of-range value -- silently got a valid, wrong layer. An injector aimed
-    /// at "Inferrence" armed the Memory layer and did nothing where the test meant it to fire.
-    /// Returns optional for the same reason parse_sysfs_int() in topology_map.cpp does: "the
-    /// caller named something that does not exist" is an answer, not a layer.
     std::optional<LayerBoundary> parse_layer_boundary(const std::string& name);
 
     class ScopedLayerErrorInjection {

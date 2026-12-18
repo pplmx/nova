@@ -1,16 +1,6 @@
 /**
  * @file priority_stream_pool_test.cpp
  * @brief Releasing a stream twice must not corrupt the pool
- *
- * PriorityStreamPool::release() pushed the handle into the pool's vector without checking
- * whether it was already there. Releasing the same PriorityStream twice therefore stored two
- * copies, and cleanup() later called cudaStreamDestroy on both — measured: the second release
- * of an acquired stream dumped core under timeout. Nothing in the header documented acquire /
- * release as a pairing either; it had no comment at all.
- *
- * release() now returns early when the pool already holds the handle. The cases below cover
- * that, the ordinary acquire/release cycle, and cleanup being callable from outside the
- * destructor.
  */
 
 #include <cuda/production/priority_stream.h>
@@ -48,7 +38,7 @@ namespace priority_stream_pool_test {
         const size_t after_first = pool.total_available();
         EXPECT_EQ(after_first, before + 1) << "one release should return one stream";
 
-        // Regression: this call used to put a second copy of the handle in the pool.
+        // Releasing twice must not store a duplicate handle.
         EXPECT_NO_THROW(pool.release(stream));
         EXPECT_EQ(pool.total_available(), after_first) << "a second release of the same handle must not add another entry";
     }

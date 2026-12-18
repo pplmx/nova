@@ -31,13 +31,8 @@ TEST_F(DeviceInfoTest, MemoryBandwidthIsPositive) {
     EXPECT_GT(bandwidth, 0);
 }
 
-// The field is *_gbps and every other bandwidth figure in the tree is decimal GB/s, but this
-// accessor divided bytes/second by 1024^3. On an A100-80GB (1593 MHz, 5120-bit bus) it
-// reported 1899 against the published 2039 -- 6.9% low -- while bandwidth_tracker.cpp and
-// roofline_model.cpp both reported 2039 for the same device.
-//
-// The expected value is computed from the attribute values rather than from a constant, so the
-// case makes the same claim on any part.
+// Field is *_gbps: bandwidth must be decimal GB/s (1e9), not binary 1024^3. Expected value
+// is derived from the device attributes so the check holds on any part.
 TEST_F(DeviceInfoTest, MemoryBandwidthIsDecimalGigabytesPerSecond) {
     cudaDeviceProp prop {};
     ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
@@ -74,8 +69,7 @@ TEST_F(DeviceInfoTest, SetAndGetDeviceRoundTrip) {
     ASSERT_TRUE(current.has_value());
     EXPECT_EQ(current.value(), 0);
 
-    // Put the caller back where it started. The value was captured for this and then
-    // never used, so the case left the thread on device 0 regardless of where it began.
+    // Restore the caller's original device after the round-trip.
     if (orig.has_value()) {
         cuda::performance::set_device(original_device);
         auto restored = cuda::performance::get_current_device();

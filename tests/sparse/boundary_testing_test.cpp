@@ -1,22 +1,6 @@
 /**
  * @file boundary_testing_test.cpp
  * @brief Contracts for the CUDA boundary-condition harness
- *
- * src/cuda/testing/boundary_testing.cpp enumerates the hardware and API limits a
- * kernel must respect and checks each one. Three of its seventeen functions had
- * any test reference, and two defects made its verdicts meaningless:
- *
- * - run_all_boundaries judged EVERY condition with test_allocation(), so an
- *   alignment or grid-size expectation was decided by whether cudaMalloc
- *   succeeded. A 255-byte allocation and a 65535^2-byte allocation are both
- *   perfectly legal, so "misaligned" and "oversubscribed_grid" reported
- *   "Unexpectedly succeeded" — two false failures out of twelve.
- *
- * - test_memory_boundaries() and test_alignment_boundaries() both returned
- *   run_all_boundaries() unfiltered, so asking for one category gave all twelve
- *   results.
- *
- * BoundaryCondition now carries a BoundaryKind and the harness dispatches on it.
  */
 
 #include <cuda/device/error.h>
@@ -43,8 +27,7 @@ namespace cuda::testing::test {
 
     }  // namespace
 
-    // Regression: two of the twelve entries failed because the wrong check was
-    // applied to them.
+    // Each boundary entry must be judged by the check matching its kind.
     TEST(BoundaryConditionHarnessTest, EveryConditionPassesItsOwnCheck) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -106,7 +89,7 @@ namespace cuda::testing::test {
         EXPECT_FALSE(harness.test_block_size(dim3 {CUDA_MAX_THREADS_PER_BLOCK + 1, 1, 1}));
     }
 
-    // Regression: these returned all twelve results regardless of category.
+    // Category queries must return only their own entries.
     TEST(BoundaryConditionHarnessTest, CategoryHelpersReportOnlyTheirOwnCategory) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

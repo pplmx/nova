@@ -1,22 +1,5 @@
-# git-cliff configuration, used by release.yml to generate GitHub Release notes.
-# https://git-cliff.org/docs/configuration
-#
-# This file was deleted by accident in 46b22d2 ("test: fix fake tests and add
-# comprehensive real tests"), a commit about tests which had no reason to touch
-# it. Nothing noticed, because git-cliff treats a missing --config as a warning
-# and falls back to its built-in defaults: release.yml has been referencing a
-# file that was not there, and would have produced release notes in git-cliff's
-# default style rather than this one.
-#
-# The copy recovered from history named the repository "pplmx/cu"; it is
-# renamed to nova here, which is what the remote and the project actually are.
-# That name is baked into every commit and compare link in the generated notes,
-# so a stale value would emit links to a repository that does not exist.
-#
-# This config is deliberately used only for release notes. CHANGELOG.md is
-# maintained by hand in Keep a Changelog format (see CONTRIBUTING.md, "Updating
-# the changelog"), and this file's output is a different shape, so writing it
-# over CHANGELOG.md would replace the curated history with generated text.
+# git-cliff configuration for GitHub Release notes (used by release.yml).
+# CHANGELOG.md is maintained by hand in Keep a Changelog format.
 
 [remote.github]
 owner = "pplmx"

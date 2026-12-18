@@ -2,16 +2,8 @@
  * @file raytrace_primitives_test.cpp
  * @brief Contracts for the ray/box and ray/sphere intersection entry points
  *
- * include/cuda/raytrace/primitives.h held only the data structures; the two
- * batch entry points in src/cuda/raytrace/primitives.cu were declared nowhere.
- * The symbols were exported by the library, so they appeared to exist, while no
- * translation unit could name them. They are declared now, and these tests
- * exercise them through the public header.
- *
- * The per-primitive math (AABB::intersect, Sphere::intersect) is __host__
- * __device__, so the expected values are computed here on the host with the same
- * functions and compared against what the kernels produce. That checks the
- * kernels' selection logic rather than re-deriving geometry twice.
+ * Expected values use the host/device intersection functions; the tests check batch
+ * selection logic.
  */
 
 #include <cuda/device/error.h>
@@ -84,8 +76,7 @@ namespace cuda::raytrace::test {
 
     }  // namespace
 
-    // Regression: this entry point could not be named from any other translation
-    // unit because the header declared no functions at all.
+    // The batch entry point must be declared in the public header.
     TEST(RayBoxBatchTest, IsCallableThroughThePublicHeader) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -181,16 +172,8 @@ namespace cuda::raytrace::test {
         EXPECT_FALSE(results[1].hit);
     }
 
-    // Regression: same undeclared-symbol defect as the box variant.
-    // The zero-PRIMITIVE case differs from the zero-ray case, and only the latter was covered: the
-    // existing edge case calls the batch with (0 rays, 0 boxes), which returns early because there
-    // are no rays. With rays but no boxes there is one answer per ray and it is "missed", and the
-    // implementation fills the caller's buffer rather than returning without writing anything --
-    // a distinction the all-zero input cannot reach.
-    //
-    // The results buffer starts deliberately poisoned: if the fill does not happen, a stale "hit"
-    // would survive and the assertion below would catch it rather than reading an uninitialised
-    // zero that happens to look like a miss.
+    // With rays but no primitives there is one "missed" result per ray. The results buffer
+    // starts deliberately poisoned so an unwritten entry is distinguishable from a miss.
     TEST(RayBoxBatchTest, NoBoxesMarksEveryRayAsAMiss) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -349,12 +332,8 @@ namespace cuda::raytrace::test {
         (void)cudaGetLastError();
     }
 
-    // Zero primitives is not the same case as zero rays, and the two were handled identically:
-    // both returned without writing anything. With rays present and no boxes to test against,
-    // the documented answer is one "missed" result per ray, and the buffer used to keep
-    // whatever the caller left in it. Measured: a results array pre-filled with
-    // {hit = true, t_near = -12345} came back unchanged, so a caller reading it saw a hit that
-    // no box could have produced.
+    // With rays present and no boxes, results must be written as misses rather than left
+    // untouched.
     TEST(RayBatchTest, ZeroPrimitivesReportsAMissForEveryRay) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

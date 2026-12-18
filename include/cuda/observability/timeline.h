@@ -6,11 +6,7 @@
 #include <string>
 #include <vector>
 
-// getpid() lives in <unistd.h> on POSIX and in <process.h> as _getpid() on
-// Windows. Both the constructor and clear() need it, and both are in a header
-// that users of the library include, so the platform split has to be here
-// rather than behind a source file. The two-argument localtime case in
-// logger.hpp uses the same #if defined(_WIN32) shape.
+// getpid() lives in <unistd.h> on POSIX and <process.h> as _getpid() on Windows.
 #if defined(_WIN32)
 #include <process.h>
 #else
@@ -73,11 +69,7 @@ namespace cuda::observability {
         void clear() {
             std::lock_guard<std::mutex> lock(mutex_);
             events_.clear();
-            // pid_ is writable through set_process_id() and a test that changes it has no
-            // obvious reason to change it back; when it does not, every later reader in the
-            // same binary attributes its events to the wrong process. Clearing restores the
-            // value this exporter would have reported on its own, so clear() means "back to
-            // the state I started in" rather than "drop the events and keep the overrides".
+            // Restore the default pid, discarding any set_process_id() override.
             pid_ = detail::current_process_id();
         }
 
@@ -89,11 +81,7 @@ namespace cuda::observability {
     private:
         TimelineExporter() = default;
 
-        /// Seeds pid_ from detail::current_process_id(). The exporter previously
-        /// left pid_ at 0 and
-        /// nothing in production ever called set_process_id, so every trace
-        /// advertised itself as process 0 — a value Chrome's trace viewer cannot use
-        /// to tell processes apart.
+        /// Seeds pid_ from detail::current_process_id().
         explicit TimelineExporter(ProcessIdTag);
         ~TimelineExporter() = default;
         TimelineExporter(const TimelineExporter&) = delete;
@@ -118,17 +106,13 @@ namespace cuda::observability {
         }
 
         ~ScopedTimelineEvent() {
-            // start_time_ is recorded so the class documents its own lifetime, but the
-            // duration is measured inside end_event() from its own timestamp -- computing
-            // it here as well produced a value that was then discarded.
+            // Duration is computed inside end_event() from its own timestamp; start_time_
+            // only records this object's lifetime.
             TimelineExporter::instance().end_event(name_, category_);
         }
 
-        /// Exclusive to its scope: the destructor closes the event, and closing is not something two
-        /// objects can each do for the same record. The compiler-generated copy would have had every
-        /// copy pop the open-event stack once, closing records that belong to other scopes and leaving
-        /// the trace with mismatched durations and no error. Moving is refused for the same reason as
-        /// ScopedKernelTiming: the record boundary is where the object dies.
+        /// Non-copyable and non-movable: the destructor closes the event, so the record
+        /// boundary is where this object dies.
         ScopedTimelineEvent(const ScopedTimelineEvent&) = delete;
         ScopedTimelineEvent& operator=(const ScopedTimelineEvent&) = delete;
         ScopedTimelineEvent(ScopedTimelineEvent&&) = delete;

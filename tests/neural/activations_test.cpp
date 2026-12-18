@@ -30,11 +30,7 @@ namespace {
 
 }  // namespace
 
-// These seven cases used to evaluate std::fmaxf, std::tanh, std::exp and a ternary against
-// literals -- for example `EXPECT_EQ(std::fmaxf(0.0f, 5.0f), 5.0f)`. Not one of them called
-// relu(), leaky_relu(), sigmoid() or tanh() from this library, so they tested the C++ standard
-// library and could never fail because of a nova bug. Rewritten to drive the device
-// implementations and compare against a defensible reference.
+// Drive the device activation implementations and compare against host references.
 
 TEST_F(ActivationTest, ReLUZeroesNegativesAndPassesPositives) {
     const std::vector<float> input {-5.0f, -0.5f, -0.0f, 0.0f, 0.5f, 5.0f, 100.0f};
@@ -93,9 +89,7 @@ TEST_F(ActivationTest, ActivationOptionsDefaults) {
     EXPECT_EQ(options.negative_slope, 0.01f);
 }
 
-// Milestone v2.21: silu_and_mul is the gated-activation used by the
-// weight-managed TensorParallelMLP (gate projection through SiLU, elementwise
-// with up). Pin it against the host formula out = silu(gate) * up.
+// silu_and_mul: out = silu(gate) * up, pinned against the host formula.
 TEST_F(ActivationTest, SiluAndMulMatchesHostFormula) {
     const int size = 2048;
     std::mt19937 rng(5);
@@ -140,7 +134,7 @@ TEST_F(ActivationTest, SiluAndMulNegativeGate) {
     EXPECT_NEAR(out[2], 3.0f * (2.0f / (1.0f + std::exp(-2.0f))), 1e-5f);
 }
 
-// v2.23: silu_and_mul_backward must match the analytic derivatives
+// silu_and_mul_backward must match the analytic derivatives
 // (dout = du .* up .* silu'(g), dup = dout .* silu(g)).
 TEST_F(ActivationTest, SiluAndMulBackwardMatchesFormula) {
     const int size = 1024;
@@ -177,7 +171,7 @@ TEST_F(ActivationTest, SiluAndMulBackwardMatchesFormula) {
     }
 }
 
-// v2.23: elementwise_add and transpose must match their host references.
+// elementwise_add and transpose must match their host references.
 TEST_F(ActivationTest, ElementwiseAddMatchesReference) {
     const int size = 512;
     std::vector<float> a(size), b(size), ref(size);

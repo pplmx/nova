@@ -14,17 +14,8 @@ namespace cuda::performance::fusion::test {
         return Operation {name, type, latency_ns, 1024, 64, 1, 1, 1, 128, 1, 1, 0.75f, false};
     }
 
-    // FusionRecommendation divides by the pattern's estimated speedup without checking it:
-    //
-    //     after_latency_us_ = static_cast<uint64_t>(before_latency_us_ / speedup);
-    //     latency_saved_us_ = before_latency_us_ - after_latency_us_;
-    //
-    // FusionPattern is a public aggregate and FusionOpportunity accepts any pattern, so a speedup
-    // below 1 is reachable from caller-constructed input. Then after > before, and the two are
-    // uint64_t: latency_saved_us_ underflows to about 1.8e19 and is summed into the exported
-    // total_latency_saved_us. A speedup of exactly 0 makes the division infinite, and casting that
-    // to uint64_t is undefined behaviour. kernel_fusion_analyzer.cpp guards the same comparison
-    // (potential_latency_saved_ns() checks `speedup > 1.0`); this one did not.
+    // FusionRecommendation must guard speedup <= 1: dividing by speedup and subtracting uint64
+    // latencies underflows or is undefined behaviour.
     TEST_F(FusionAnalyzerTest, ANonPositiveSpeedupSavingsDoesNotUnderflow) {
         Operation first {"a", OpType::Matmul, 5000000, 1, 1, 1, 1, 1, 1, 1, 1, 1.0f, false};
         Operation second {"b", OpType::ElementWise, 5000000, 1, 1, 1, 1, 1, 1, 1, 1, 1.0f, false};
@@ -93,21 +84,8 @@ namespace cuda::performance::fusion::test {
         EXPECT_GT(opportunities[0].potential_latency_saved_ns(), 0u);
     }
 
-    // matches_pattern() special-cased Matmul and Conv with:
-    //
-    //     if (op1.type == OpType::Matmul || op1.type == OpType::Conv) {
-    //         return op2.type == OpType::ElementWise;
-    //     }
-    //
-    // which ignores the pattern. detect_opportunities() hands it one adjacent pair, so the pair
-    // [Matmul, ElementWise] matched every matmul pattern at once and produced FOUR matmul-family
-    // opportunities for a two-operation input. Only one of them ("matmul_bias") is a pattern the
-    // input can satisfy; the three matmul_bias_act_* patterns need a third op (an Activation) and
-    // are otherwise identical in their first two ops.
-    //
-    // The general branch right below already required op2 == pattern.ops[1]. Requiring the same
-    // of Matmul and Conv removes the duplicates without weakening anything: every pattern this
-    // special case accepted had ops[1] == ElementWise anyway.
+    // matches_pattern() must require op2 to match pattern.ops[1], not just ElementWise, so an
+    // adjacent pair does not match every pattern sharing its two-op prefix.
     TEST_F(FusionAnalyzerTest, AMatmulBiasPairIsNotReportedOncePerMatmulPattern) {
         analyzer.add_operation(make_op("matmul", OpType::Matmul, 100));
         analyzer.add_operation(make_op("bias", OpType::ElementWise, 50));
@@ -132,12 +110,7 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(opportunities[0].pattern().name, "matmul_bias") << "the pattern whose ops the pair actually satisfies";
     }
 
-    // The Conv special case had the same shape, and here the consequence is starker: the pattern
-    // set contains no two-operation Conv pattern at all. Both conv entries are
-    // conv_bias_act_relu and conv_bias_act_gelu, which need a third op (an Activation). A
-    // [Conv, ElementWise] pair therefore satisfies NEITHER, and the old rule -- which accepted any
-    // Conv followed by any ElementWise -- reported two opportunities for a fusion that cannot
-    // happen.
+    // Conv patterns need an activation third op; [Conv, ElementWise] must not match.
     TEST_F(FusionAnalyzerTest, AConvBiasPairWithNoActivationMatchesNoPattern) {
         analyzer.add_operation(make_op("conv", OpType::Conv, 100));
         analyzer.add_operation(make_op("bias", OpType::ElementWise, 50));
@@ -177,17 +150,7 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(parse_op_type("bias_add"), OpType::ElementWise);
     }
 
-    // parse_op_type() matches substrings in a fixed order, and two of its keyword sets overlap:
-    //
-    //     Pooling   : "pool" | "max" | "avg"
-    //     Reduction : "reduce" | "sum" | "max"
-    //
-    // "max" is in BOTH, and Pooling is tested first, so every name containing "max" is classified
-    // Pooling -- including ones that name a reduction. Measured: "max_reduce" and "reduce_max"
-    // both came back Pooling, while "reduce_sum" (no "max") came back Reduction.
-    //
-    // The existing case only tries "max_pool" and "reduce_sum", the two names that do not
-    // overlap, so it could not see the collision.
+    // Names containing both "max" and "reduce" must classify as Reduction, not Pooling.
     TEST_F(FusionAnalyzerTest, AMaxReductionIsNotClassifiedAsPooling) {
         // "reduce" is unambiguous in both keyword sets: only Reduction lists it. A name holding
         // both "max" and "reduce" is a reduction, because pooling has nothing to reduce.
@@ -204,26 +167,12 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(parse_op_type("reduce_sum"), OpType::Reduction);
         EXPECT_EQ(parse_op_type("sum"), OpType::Reduction);
 
-        // "softmax" contains the substring "max". Before softmax was tested ahead of the
-        // max-keyword families, it could only be reached if neither Pooling nor Reduction claimed
-        // it first; the keyword precedence fix moved those tests, so this pins that softmax still
-        // wins over them.
+        // softmax must classify as Activation, not Pooling/Reduction via the "max" substring.
         EXPECT_EQ(parse_op_type("softmax"), OpType::Softmax);
         EXPECT_EQ(parse_op_type("softmax_forward"), OpType::Softmax);
     }
 
-    // parse_op_type() decides Activation with four keywords: "relu", "gelu", "silu", "sigmoid".
-    // The library's own ActivationType enum lists two more as first-class activations -- Tanh and
-    // LeakyReLU -- and neither reaches the Activation branch. Measured:
-    //
-    //     tanh          -> Unknown
-    //     leaky_relu    -> Activation (only because "relu" is a substring of "leaky_relu")
-    //     leakyrelu     -> Unknown
-    //
-    // So a tanh kernel is not an activation as far as the analyzer is concerned. The consequence
-    // is downstream: get_applicable_patterns() and matches_pattern() compare OpType values, so a
-    // tanh op cannot complete any pattern ending in Activation -- including the whole
-    // *_bias_act_* family -- and the fusion is reported as absent.
+    // parse_op_type() must classify tanh and leakyrelu as Activation.
     TEST_F(FusionAnalyzerTest, EveryCommonActivationNameClassifiesAsActivation) {
         // The four the table already knew, unchanged.
         EXPECT_EQ(parse_op_type("relu"), OpType::Activation);
@@ -241,15 +190,7 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(parse_op_type("tanh_backward_bias"), OpType::Activation) << "still an activation by its leading op";
     }
 
-    // The ElementWise keywords are bare substrings, and "mul" is short enough to appear inside
-    // ordinary words. Measured: "accumulate" classified as ElementWise, because "accu-MUL-ate"
-    // contains "mul". An accumulating kernel is a Reduction or a Matmul-shaped op, not an
-    // element-wise one, and the analyzer uses the type to decide which fusion patterns apply.
-    //
-    // The fix requires the keyword to START a word: the character before it must be absent or
-    // non-alphanumeric. What follows is left free, because "multiply" is an element-wise multiply
-    // and has no separator after "mul". So "mul", "mul_kernel", "x_mul_y" and "multiply" classify
-    // while "accumulate", "simulate" and "accumulator" do not.
+    // "mul" must match at a word start, not inside words like "accumulate".
     TEST_F(FusionAnalyzerTest, ElementWiseKeywordsDoNotMatchInsideOrdinaryWords) {
         // Genuine element-wise names, in the shapes the rest of the tree writes them.
         EXPECT_EQ(parse_op_type("mul"), OpType::ElementWise);
@@ -389,16 +330,7 @@ namespace cuda::performance::fusion::test {
         EXPECT_GE(patterns.size(), 3u);
     }
 
-    // FusionRecommendation::to_json() streams the pattern's name and description straight between
-    // quotes:
-    //
-    //     oss << "  \"pattern\": \"" << pattern_name_ << "\",\n";
-    //     oss << "  \"description\": \"" << description_ << "\",\n";
-    //
-    // Both come from the FusionPattern the caller handed to FusionOpportunity, whose constructor
-    // is public, so a tool that registers its own pattern decides what those strings contain. A
-    // quote in either one produces a document that is not JSON -- and nothing reported it, because
-    // to_json() returns a string the caller has no way to validate.
+    // to_json() must escape the caller-supplied pattern name and description.
     TEST_F(FusionProfitabilityTest, ARecommendationWithAQuoteInItsPatternNameExportsValidJson) {
         FusionPattern pattern {"matmul\"custom", {OpType::Matmul, OpType::ElementWise}, "a \"quoted\" description", 1.5};
 
@@ -415,10 +347,7 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(json.find("matmul\"custom"), std::string::npos) << "an unescaped quote survives:\n" << json;
         EXPECT_NE(json.find("a \\\"quoted\\\" description"), std::string::npos) << "the description is not escaped:\n" << json;
 
-        // A JSON object with an unescaped quote has an even number of them per line only by
-        // accident; the decisive check is that every quote belongs to a key or a string boundary,
-        // so the document round-trips through the strictest reader available here: counting brace
-        // and quote balance.
+        // Verify the JSON document's braces and quotes are balanced.
         EXPECT_EQ(std::count(json.begin(), json.end(), '{'), std::count(json.begin(), json.end(), '}')) << "braces must balance:\n" << json;
     }
 
@@ -452,18 +381,7 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(analyzer_patterns.size(), patterns.size());
     }
 
-    // find_by_op_type() asked whether the FIRST operation of a pattern matched:
-    //
-    //     if (!p.ops.empty() && p.ops[0] == type) { ... }
-    //
-    // FusionPattern::ops is the whole sequence a pattern fuses, so a query for an op that appears
-    // anywhere but first came back empty even though the pattern clearly contains it. Measured on the
-    // ten built-in patterns: Activation appears in five of them (three matmul variants and two conv
-    // variants), and the query returned only one -- relu_pool, the single pattern that starts with it.
-    // A caller asking "which fusions involve an activation?" was told 1 of 5.
-    //
-    // The existing two cases query Matmul, which happens to be the first op of every pattern that
-    // contains it, so neither could see this.
+    // find_by_op_type() must match an op anywhere in the pattern, not only the first op.
     TEST(FusionPatternsOpQueryTest, FindsAnOperationAnywhereInThePattern) {
         const auto activation_patterns = FusionPatterns::find_by_op_type(OpType::Activation);
 

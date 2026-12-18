@@ -1,40 +1,8 @@
 """Bounded models of ``nova::error::timeout_context`` and ``timeout_manager``.
 
-Source of truth (line numbers from the tree at verification time):
-
-* ``src/cuda/error/timeout_context.cpp:5-24`` -- the context constructor copies
-  the parent's remaining time when the requested timeout is zero or longer
-  than what the parent has left, then registers with ``start_operation``.  The
-  comment documents the pre-fix behaviour: only a zero timeout consulted the
-  parent, so ``parent(50 ms)`` + ``child(&parent, 5000 ms)`` reported 4999 ms
-  remaining and kept counting after the parent expired.
-* ``src/cuda/error/timeout_context.cpp:26-40`` -- ``~timeout_context`` calls
-  ``end_operation``; ``remaining()``/``is_expired()`` forward to the manager.
-* ``include/cuda/error/timeout_context.hpp:35-37,76-83`` -- effective deadline
-  is ``min(parent_deadline, start + timeout)``; remaining is clamped at zero
-  and ``is_expired`` is the query that distinguishes "expired" from "just
-  under a millisecond left".
-* ``src/cuda/error/timeout.cpp:24-45`` -- ``start_operation`` refuses at
-  ``max_concurrent_`` and returns 0 without inserting; ids come from
-  ``next_id_++`` starting at 1.
-* ``src/cuda/error/timeout.cpp:79-104`` -- ``end_operation`` erases the id;
-  ``get_remaining`` clamps at zero on ``now >= deadline``; ``is_expired`` is
-  strict (``now > deadline``).
-* ``src/cuda/error/timeout.cpp:152-155`` -- ``active_count`` is the size of the
-  operation map.
-* ``src/cuda/error/timeout.cpp:181-209`` -- the watchdog collects
-  un-notified, un-cancelled expired operations under the lock, marks
-  ``notified`` before releasing it, and then invokes the callback.  The
-  ``operation_context::notified`` comment (timeout.hpp:196-206) is the reason
-  one operation must not be reported twice.
-
-Abstraction: the clock advances in whole milliseconds (matching the
-``duration_cast<milliseconds>`` truncation).  The operation map is reduced to a
-count plus ``started_ok``/``ended`` ghost counters; the model tracks one live
-operation for the remaining/expired/notified properties and a separate counter
-system for capacity.  Parent/child lifetimes are modelled with one parent and
-one child; a child is only started while the parent is tracked (a refused
-parent id 0 therefore is not modelled, see README limitations).
+Child deadline is min(parent_deadline, start + timeout) and remaining clamps at
+zero; capacity accounting and watchdog notification mark notified before the
+callback. Source: timeout_context.{hpp,cpp}, timeout.cpp.
 """
 
 from __future__ import annotations
@@ -457,9 +425,7 @@ def build_parent_child_system(variant: Literal["fixed", "pre_fix"] = "fixed") ->
     system.add_action(
         "parent_start",
         parent_start,
-        # One parent slot per model: a new parent context may only be created
-        # after the previous child is gone (in C++ the parent must outlive the
-        # child context because the child stores a raw parent pointer).
+        # New parent only after the prior child ends; child holds a raw parent pointer.
         guard=lambda state, params: z3.And(
             state["parent_tracked"] == z3.BoolVal(False),
             state["child_tracked"] == z3.BoolVal(False),
@@ -864,7 +830,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Known historical defect: 5000 ms child outlived a 50 ms parent.
+    # Pre-fix defect: 5000 ms child outlives a 50 ms parent.
     pre_fix_run = concrete_path(
         build_parent_child_system("pre_fix"),
         [

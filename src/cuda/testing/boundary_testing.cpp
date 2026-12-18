@@ -82,23 +82,14 @@ namespace cuda::testing {
             TestResult result;
             result.condition_name = bc.name;
 
-            // Dispatch on the condition's kind. Judging every entry by whether
-            // cudaMalloc succeeded made the alignment and grid expectations
-            // meaningless: a 255-byte allocation and a 65535^2-byte allocation both
-            // succeed, so "misaligned" and "oversubscribed_grid" were reported as
-            // unexpected successes.
+            // Dispatch on the condition's kind so each expectation checks its own property.
             bool succeeded = false;
             switch (bc.kind) {
                 case BoundaryKind::Allocation:
                     succeeded = test_allocation(bc.value);
                     break;
                 case BoundaryKind::Alignment:
-                    // Each entry names an alignment in bytes and asks whether that
-                    // alignment is legal. A warp-size alignment (32 B) is legal even
-                    // though it is not a multiple of the 256-byte base alignment, so
-                    // the requirement scales with the value: an alignment is valid
-                    // when it is a power of two. 255 is not, which is why that entry
-                    // is expected to fail.
+                    // An alignment value is legal when it is a non-zero power of two.
                     succeeded = (bc.value != 0) && ((bc.value & (bc.value - 1)) == 0);
                     break;
                 case BoundaryKind::Compute:
@@ -126,8 +117,7 @@ namespace cuda::testing {
 
     namespace {
 
-        /// Runs only the conditions of one kind, so the category helpers report their
-        /// own category instead of all twelve entries.
+        /// Runs only the conditions of one kind.
         std::vector<BoundaryConditionTest::TestResult> run_kind(BoundaryKind kind) {
             BoundaryConditionTest test;
             const auto all = test.run_all_boundaries();

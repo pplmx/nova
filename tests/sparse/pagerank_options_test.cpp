@@ -1,18 +1,6 @@
 /**
  * @file pagerank_options_test.cpp
- * @brief PageRank's options were never validated
- *
- * Three fields drove the iteration with no checks:
- *
- *   damping         teleport = (1 - damping) / n. At exactly 1 the random walk never jumps, so
- *                   the iteration has no fixed point and can cycle until max_iterations; above
- *                   1 the "probabilities" it accumulates are negative.
- *   tolerance       a negative value makes delta < tolerance false for every iteration, so the
- *                   loop always runs to max_iterations.
- *   max_iterations  zero or negative makes the loop body never run, returning the uniform
- *                   initial ranks as though that were a converged answer.
- *
- * All three are rejected now with a message naming the field and the value.
+ * @brief PageRank options (damping, tolerance, max_iterations) must be validated
  */
 
 #include <cuda/graph/pagerank.h>

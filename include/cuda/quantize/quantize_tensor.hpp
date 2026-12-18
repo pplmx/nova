@@ -4,25 +4,7 @@
  * @defgroup quantize_tensor Tensor Quantization
  * @ingroup quantize
  *
- * Provides quantization modes, metadata structures, and type definitions
- * for numerical precision reduction in deep learning workloads.
- *
- * Supported modes:
- * - PerTensor: Single scale for entire tensor
- * - PerChannel: Scale per output channel
- *
- * Example usage:
- * @code
- * QuantizationMetadata meta{
- *     .mode = QuantizationMode::PerTensor,
- *     .scale = 0.1f,
- *     .zero_point = 128,
- *     .num_bits = 8
- * };
- * @endcode
- *
- * @see calibrator.hpp For scale calibration
- * @see quantize_ops.hpp For quantization operations
+ * Quantization modes (PerTensor, PerChannel), metadata, and half-precision helpers.
  */
 
 #ifndef NOVA_CUDA_QUANTIZE_TENSOR_HPP
@@ -90,17 +72,14 @@ namespace nova {
 
             f = std::abs(f);
 
-            // frexp returns f == mantissa * 2^exp with mantissa in [0.5, 1), while IEEE
-            // half stores 1.<frac> * 2^(exp_field - 15). Converting between the two
-            // means the field is (exp - 1) + 15, not exp + 15: the previous code was
-            // off by one and encoded 1.0f as 0x4000, which decodes to 2.0f.
+            // frexp returns mantissa in [0.5, 1), while IEEE half stores
+            // 1.<frac> * 2^(exp_field - 15), so exp_field = exp - 1 + 15.
             int exp = 0;
             float mantissa = std::frexp(f, &exp);
             const int exp_field = exp - 1 + 15;
 
             if (exp_field <= 0) {
-                // Underflows the smallest normal (2^-14); flush to signed zero rather
-                // than pretend a subnormal was produced.
+                // Underflows the smallest normal (2^-14); flush to signed zero.
                 value = sign;
                 return;
             }
@@ -161,10 +140,8 @@ namespace nova {
          * @param scale Per-tensor scale, or <= 0 to derive it from the max |value|
          * @return Quantized tensor, or nullopt for an empty or non-finite input
          *
-         * @note A free function rather than a static member of QuantizedTensor: the two
-         *       conversions have different return types, so as members of one class
-         *       template they formed an overload set that a plain `std::vector<float>`
-         *       argument matched ambiguously.
+         * @note Free function because static members would form an overload set with
+         *       different return types.
          */
         inline std::optional<QuantizedTensor<int8_t>> quantize_int8_from_float(std::span<const float> data, float scale = 0.0f) {
             const size_t size = data.size();

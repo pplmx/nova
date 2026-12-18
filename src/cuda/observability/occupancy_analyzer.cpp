@@ -11,10 +11,7 @@ namespace cuda::observability {
           max_threads_per_sm_(0),
           max_blocks_per_sm_(0),
           warp_size_(32) {
-        // old_device must start at a known value: cudaGetDevice writes through the
-        // pointer and nobody checks its result, so on failure the uninitialised value
-        // was passed straight to cudaSetDevice at the end, switching the calling
-        // thread to an arbitrary device.
+        // Initialize old_device so a failed cudaGetDevice cannot restore garbage.
         int old_device = 0;
         const bool have_old_device = cudaGetDevice(&old_device) == cudaSuccess;
         cudaSetDevice(device_);
@@ -45,25 +42,15 @@ namespace cuda::observability {
             return analysis;
         }
 
-        // old_device must start at a known value: cudaGetDevice writes through the
-        // pointer and nobody checks its result, so on failure the uninitialised value
-        // was passed straight to cudaSetDevice at the end, switching the calling
-        // thread to an arbitrary device.
+        // Initialize old_device so a failed cudaGetDevice cannot restore garbage.
         int old_device = 0;
         const bool have_old_device = cudaGetDevice(&old_device) == cudaSuccess;
         cudaSetDevice(device_);
 
         cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&analysis.active_blocks_per_sm, kernel_func, block_size, dynamic_smem_bytes);
 
-        // Consume the error this query may have raised. cudaOccupancyMax... leaves it in the
-        // thread's error state, and cudaGetLastError() is the only thing that clears it:
-        // measured, a call with a non-kernel pointer returns cudaErrorInvalidResourceHandle
-        // and the NEXT unrelated CUDA call in the process then reads that same 400. In the
-        // full single-process run it surfaced as an unrelated test's cudaMemset failing with
-        // "invalid resource handle" two suites later.
-        //
-        // This function already reports the failure through analysis.active_blocks_per_sm
-        // == 0, so the error state is not part of its contract with the caller.
+        // Clear the query's error state so it does not leak into the next CUDA call;
+        // failure is already reported via active_blocks_per_sm == 0.
         (void)cudaGetLastError();
 
         if (err == cudaSuccess) {
@@ -94,10 +81,7 @@ namespace cuda::observability {
             return rec;
         }
 
-        // old_device must start at a known value: cudaGetDevice writes through the
-        // pointer and nobody checks its result, so on failure the uninitialised value
-        // was passed straight to cudaSetDevice at the end, switching the calling
-        // thread to an arbitrary device.
+        // Initialize old_device so a failed cudaGetDevice cannot restore garbage.
         int old_device = 0;
         const bool have_old_device = cudaGetDevice(&old_device) == cudaSuccess;
         cudaSetDevice(device_);
@@ -107,8 +91,7 @@ namespace cuda::observability {
         size_t dynamic_smem = dynamic_smem_bytes;
 
         cudaError_t err = cudaOccupancyMaxPotentialBlockSize(&num_blocks, &rec.recommended_block_size, kernel_func, dynamic_smem, block_size_hint);
-        // Same reason as analyze(): the query's error must not be left for the next
-        // unrelated CUDA call in the process to read.
+        // Clear the query's error state, as in analyze().
         (void)cudaGetLastError();
 
         if (err == cudaSuccess) {

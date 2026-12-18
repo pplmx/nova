@@ -168,10 +168,7 @@ namespace nova::sparse::test {
         BiCGSTAB<float> solver(config);
         auto result = solver.solve(*matrix, b.data(), x.data());
 
-        // A solver that fails to converge on a 50x50 tridiagonal system has failed, and saying so
-        // is the point of the case. This used to call GTEST_SKIP() when converged was false, and
-        // gtest counts a skipped test as passed — so a BiCGSTAB that never converged on anything
-        // would have left this file green forever.
+        // A solver that fails to converge must fail the test; GTEST_SKIP would count as passed.
         ASSERT_TRUE(result.converged) << "BiCGSTAB did not converge on a well-conditioned 50x50 system within " << config.max_iterations << " iterations";
 
         EXPECT_LT(result.iterations, 100);

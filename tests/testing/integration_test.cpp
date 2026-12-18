@@ -21,22 +21,10 @@ namespace cuda::testing::test {
 
         EXPECT_TRUE(result.robust) << "E2E robustness test failed for: " << result.failed_tests.size() << " tests";
 
-        // tests_passed is size_t, so `EXPECT_GE(result.tests_passed, 0u)` -- what stood here -- is
-        // always true and could not fail for any implementation, including one that never
-        // incremented the counter at all.
-        //
-        // The profile registers exactly four probes (memory allocation, stream creation, event
-        // creation, context sync), so the pass count has to account for every one of them: passed
-        // plus failed equals the number registered, and a fully robust run passed all four.
+        // Four probes are registered; passed + failed must equal four and a robust run passes all.
         EXPECT_EQ(result.tests_passed + result.tests_failed, 4u) << "the profile registers four probes and every one is counted exactly once";
 
-        // Whether all four PASS is a property of the machine, not of this code: each probe takes
-        // device memory, and on a host where another process holds most of the cards cudaMalloc
-        // fails and the probe legitimately reports false. Asserting tests_passed == 4 made this
-        // case fail on exactly such a host (measured: 672 MiB free, 2 probes failed).
-        //
-        // What must hold is that the verdict and the counts agree, which is what the old
-        // `EXPECT_GE(tests_passed, 0u)` could never check.
+        // Whether all probes pass is machine-dependent; assert the verdict and counts agree.
         EXPECT_EQ(result.robust, result.tests_failed == 0u) << "robust means exactly that nothing failed";
         EXPECT_EQ(result.failed_tests.size(), result.tests_failed) << "every failure is named exactly once";
         EXPECT_EQ(result.tests_passed, 4u - result.tests_failed) << "every probe is either passed or failed, never both or neither";
@@ -49,10 +37,7 @@ namespace cuda::testing::test {
 
         EXPECT_TRUE(result.all_safe);
 
-        // `EXPECT_GE(result.algorithms_validated, 0u)` on a size_t was always true. The function
-        // registers four probes and increments the counter once per probe it actually ran, so the
-        // count has to be four -- which is what makes "validated" mean something. A version that
-        // ran nothing reported 0 and passed the old assertion.
+        // All four registered probes must be counted as validated.
         EXPECT_EQ(result.algorithms_validated, 4u) << "the validator registers four algorithms";
         EXPECT_EQ(result.issues_found, 0u) << "a safe run reports no issues";
     }

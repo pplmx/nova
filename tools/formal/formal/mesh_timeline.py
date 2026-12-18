@@ -1,11 +1,8 @@
 """Bounded models of DeviceMesh peer matrix and TimelineVisualizer pairing.
 
-Sources (HEAD 8f1e5bb):
-- include/cuda/mesh/device_mesh.h / src/cuda/mesh/device_mesh.cu:
-  PeerCapabilityMap n x n matrix, self-access true, out-of-range false.
-- include/cuda/tools/timeline_visualizer.h: begin/end events, nested events,
-  event count, clear, enabled.
-Arithmetic/flags only; no CUDA calls.
+Peer matrix is n x n with self true and out-of-range false; timeline tracks begin/end
+events, nesting, count, clear and enabled state. Source: device_mesh.{h,cu},
+timeline_visualizer.h.
 """
 
 from __future__ import annotations
@@ -151,7 +148,5 @@ def timeline_checks() -> list[Check]:
     return r
 
 
-# The five raw peer-matrix arithmetic rows were removed (AUDIT_4 M-01); the
-# DeviceMesh init lifecycle is modelled in memory_defrag_mesh.py instead.
 def checks() -> list[Check]:
     return timeline_checks()

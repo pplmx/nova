@@ -152,15 +152,8 @@ TEST_F(AsyncCopyTest, AsyncCopyToPinnedWorks) {
     cudaFree(d_ptr);
 }
 
-// async_copy_from_pinned / async_copy_to_pinned took an `offset` and a `count` and used them as
-// `pinned.data() + offset` for `count` elements, with no test that the pair fits inside the pinned
-// buffer. Both entry points were only ever exercised at offset 0 with count == the full buffer, so
-// neither the offset arithmetic nor its bounds were covered.
-//
-// An offset+count past the end reads or writes pinned host memory outside the allocation. It
-// cannot be caught by the CUDA error check, because the call itself succeeds; it just corrupts a
-// neighbour. The functions have PinnedMemory::size() available, so the condition is checkable
-// here.
+// offset + count past the pinned buffer end corrupts neighboring memory and cannot be caught
+// by CUDA error checks; both entry points must reject it with invalid_argument.
 TEST_F(AsyncCopyTest, CopyingFromPinnedRejectsAnOutOfRangeSpan) {
     constexpr size_t N = 64;
     auto pinned = cuda::async::make_pinned<int>(N);
@@ -191,8 +184,7 @@ TEST_F(AsyncCopyTest, CopyingToPinnedRejectsAnOutOfRangeSpan) {
     cudaFree(d_ptr);
 }
 
-// The in-range case still has to work, and an offset is what distinguishes it from the existing
-// cases, all of which used 0.
+// In-range offset still works; existing cases all used offset 0.
 TEST_F(AsyncCopyTest, CopyingFromPinnedHonoursTheOffset) {
     constexpr size_t N = 64;
     auto pinned = cuda::async::make_pinned<int>(N);
@@ -204,7 +196,6 @@ TEST_F(AsyncCopyTest, CopyingFromPinnedHonoursTheOffset) {
     ASSERT_EQ(cudaMalloc(&d_ptr, N * sizeof(int)), cudaSuccess);
     cuda::stream::Stream stream;
 
-    // Elements 10..19 of the pinned buffer.
     constexpr size_t offset = 10;
     constexpr size_t count = 10;
     cuda::async::async_copy_from_pinned(d_ptr, pinned, offset, count, stream.get());

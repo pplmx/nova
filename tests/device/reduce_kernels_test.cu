@@ -1,21 +1,10 @@
 /**
  * @file reduce_kernels_test.cu
- * @brief Contracts for the parallel reduction kernels
+ * @brief Contracts for the parallel reduction kernels.
  *
- * include/cuda/device/reduce_kernels.h is compiled only by nvcc (it names
- * threadIdx and __syncthreads at namespace scope), so this lives in a .cu file
- * and runs as its own executable — the shared gtest binary is built by the host
- * compiler and cannot host it. It is registered with add_test rather than
- * gtest_discover_tests for the same reason.
- *
- * The kernels had no tests, and both of them were wrong for MAX and MIN:
- *
- *   T val = T{};   // zero
- *
- * Zero is the identity only for SUM. The out-of-range slots of the final block
- * contribute this padding value, so MAX over an all-negative array returned 0
- * (the padding beat every real element) and MIN over an all-positive array did
- * the same. Both kernels now use the operation's own identity.
+ * include/cuda/device/reduce_kernels.h is compiled only by nvcc, so this lives in a .cu
+ * file with its own executable registered via add_test. MAX/MIN must use the operation's
+ * identity, not T{} (zero), since out-of-range padding participates in the reduction.
  */
 
 #include <cuda/device/reduce_kernels.h>
@@ -47,11 +36,8 @@ namespace cuda::device::test {
         }
 
         /**
-         * @brief Run one reduction kernel over `values` and return the first block result
-         *
-         * The kernels write one partial per block, so the full result needs a second
-         * pass; every case here is small enough to finish in a single block, which keeps
-         * the test focused on the kernel's own correctness.
+         * @brief Run one reduction kernel over `values` and return the first block result.
+         * Every case is small enough to finish in a single block.
          */
         template <typename T>
         T reduce(const std::vector<T>& values, ReduceOp op, bool optimized) {
@@ -80,7 +66,7 @@ namespace cuda::device::test {
 
     }  // namespace
 
-    // Regression: with the zero padding, the all-negative MAX returned 0.
+    // With zero padding, an all-negative MAX returned 0.
     TEST(ReduceBasicKernelTest, MaxOverAllNegativeValues) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -89,7 +75,7 @@ namespace cuda::device::test {
         EXPECT_FLOAT_EQ(reduce(values, ReduceOp::MAX, false), -1.0f) << "zero padding must not outrank the real values";
     }
 
-    // Regression: with the zero padding, the all-positive MIN returned 0.
+    // With zero padding, an all-positive MIN returned 0.
     TEST(ReduceBasicKernelTest, MinOverAllPositiveValues) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -157,8 +143,7 @@ namespace cuda::device::test {
 
     // ------------------------------------------------ optimized kernel --------
     //
-    // Same identity defect, separately instantiated; the shuffle-based path has its
-    // own initialisation of the inactive lanes.
+    // Optimized shuffle-based kernel shares the same identity requirement.
 
     TEST(ReduceOptimizedKernelTest, MaxOverAllNegativeValues) {
         if (!device_available()) {

@@ -1,17 +1,6 @@
 /**
  * @file optimizers_kernels_test.cpp
  * @brief Contracts for the device AdamW / LAMB update kernels
- *
- * src/cuda/neural/optimizers/optimizers_kernels.cu implements the fused device
- * update steps. Nine functions, of which only one was referenced from any test;
- * adamw_step_device, lamb_step_device, clip_device and gradient_norm_device had
- * no direct coverage.
- *
- * The math was verified against hand-computed values before writing these tests,
- * and it is correct — AdamW's bias-corrected moments and weight decay, LAMB's
- * trust ratio with both clamping and the param == 0 guard, the L2 and Inf norms,
- * and clipping. What was missing was any regression net, so a future change to
- * the update rule could break training silently. That is what this adds.
  */
 
 #include <cuda/neural/optimizers/optimizers.h>

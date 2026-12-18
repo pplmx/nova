@@ -21,41 +21,10 @@ namespace cuda::performance::bandwidth {
             return peaks;
         }
 
-        // Peak bandwidth in GB/s = clock * bus_width_bytes * 2.
-        //
-        // The factor 2 is the double data rate every GDDR and HBM part uses: one word per
-        // clock edge, two edges per clock. Without it the figure is exactly half the real
-        // one, and on this host (A100-80GB, 1593 MHz, 5120-bit bus) query() reported
-        // 1019.5 GB/s against a published 2039 GB/s.
-        //
-        // This is the same omission that was found and fixed in
-        // src/cuda/observability/bandwidth_tracker.cpp (see device_bandwidth_formula_test.cpp);
-        // device_info.h's get_device_properties already carries the factor, so this file was the
-        // last one halving the number. It matters here because ridge_point() divides the FP64
-        // peak by this bandwidth and every memory-bound/compute-bound classification is measured
-        // against that ridge: a half-sized denominator doubles the ridge point and made the model
-        // call compute workloads memory-bound.
+        // Peak HBM bandwidth in decimal GB/s (DDR: two transfers per clock).
         peaks.hbm_bandwidth_gbs = 2.0 * static_cast<double>(memory_clock_khz) * 1e3 * static_cast<double>(prop.memoryBusWidth) / 8.0 / 1e9;
 
-        // Peak FP64 in GFLOPS = SMs * (FP64 cores per SM) * 2 * clock.
-        //
-        // The factor 2 is the FMA: each core retires one multiply-add, i.e. two
-        // floating-point operations, per clock. The previous table omitted it and used
-        // core counts that did not match the hardware --
-        //
-        //     major >= 9: 32      (Hopper H100: 64)
-        //     major >= 7:  8      (Volta V100: 32, Ampere A100: 32, Ada consumer: 2)
-        //     otherwise:  64      (Pascal P100: 32)
-        //
-        // so an A100 reported 108 * 8 * 1.41e9 = 1.22 TFLOPS against a published 9.7 --
-        // 8x low, measured on this host. Every ridge-point and memory-bound/compute-bound
-        // classification was made against that wrong number.
-        //
-        // The counts below are the datacenter parts' published FP64 cores per SM. Parts
-        // whose FP64 is cut down (consumer Ada/Ampere, 2 per SM) will still be
-        // overestimated: cudaDeviceProp carries no core-count field, so this table is the
-        // best available from the device properties alone, and it is documented as such
-        // rather than presented as exact.
+        // Datacenter FP64 cores per SM; cudaDeviceProp has no exact core-count field.
         double fp64_cores_per_sm = 32.0;
         if (prop.major >= 9) {
             fp64_cores_per_sm = 64.0;  // Hopper / Blackwell datacenter
@@ -63,19 +32,12 @@ namespace cuda::performance::bandwidth {
             fp64_cores_per_sm = 32.0;  // Pascal P100
         }
 
-        // Divide by 1e9 on purpose. clock_rate_khz is in kHz, so clock_rate_khz * 1e3 is Hz and
-        // the product below is FLOP per second. The field is named *_gflops and
-        // ridge_point() divides it by a GB/s bandwidth to get FLOP/Byte, so it has to be
-        // GFLOPS. Without this division every peak was 1e9 too large and the ridge point
-        // came out around 9.5e9 FLOP/Byte, which no kernel can reach -- measured, and it
-        // made get_compute_bound_points() return empty for every workload.
+        // Return GFLOPS (clock is in kHz, so multiply by 1e3 and divide by 1e9).
         const double clock_hz = static_cast<double>(clock_rate_khz) * 1e3;
         peaks.fp64_gflops = static_cast<double>(prop.multiProcessorCount) * fp64_cores_per_sm * 2.0 * clock_hz / 1e9;
         peaks.fp32_gflops = peaks.fp64_gflops * 2.0;
 
-        // fp16 was assigned the fp32 rate, so the field carried a number nothing had computed
-        // for it. Ampere's FP16 vector path has four times FP32 throughput (A100: 78 TFLOPS
-        // FP16 against 19.5 FP32), so use that ratio here.
+        // Ampere's FP16 vector path has four times FP32 throughput.
         peaks.fp16_gflops = peaks.fp32_gflops * 4.0;
 
         return peaks;
@@ -211,10 +173,7 @@ namespace cuda::performance::bandwidth {
 
     BandwidthUtilizationTracker::BandwidthUtilizationTracker() {}
 
-    // The four adders used to store a single bool, and add_d2h_sample/add_d2d_sample both set it to
-    // the same value as add_h2d_sample, so the record could not say which link a sample came from.
-    // Nothing read the flag either. Each sample now carries its direction, which is what lets the
-    // per-direction accessors below select their own samples.
+    // Each sample records its transfer direction.
     void BandwidthUtilizationTracker::add_sample(double bandwidth_gbs, size_t bytes, uint64_t elapsed_ns) {
         samples_.push_back({bandwidth_gbs, bytes, elapsed_ns, TransferDirection::D2D});
     }
@@ -278,11 +237,7 @@ namespace cuda::performance::bandwidth {
         if (samples_.empty()) {
             return 0.0;
         }
-        // This was the one accessor in the group without a peak check, while h2d_, d2h_ and d2d_ all
-        // open with `if (peak_ <= 0.0) return 0.0;`. set_peak_bandwidth() documents itself as taking
-        // values read from the device, so a zero is a plausible input rather than a caller mistake;
-        // the division then produced an infinity that dashboard_exporter sums into the report.
-        // Measured: utilization_percent() == inf with peak_d2d_ == 0 and one sample present.
+        // Avoid division by a zero peak.
         if (peak_d2d_ <= 0.0) {
             return 0.0;
         }
@@ -293,10 +248,7 @@ namespace cuda::performance::bandwidth {
         if (peak_h2d_ <= 0.0) {
             return 0.0;
         }
-        // Only this direction's samples: dividing the mean of everything by one link's peak gives a
-        // ratio that is not a utilization. Measured before: one H2D sample at 10 GB/s plus one D2D
-        // sample at 450 GB/s made h2d_utilization_percent() report 1150% while the honest answer was
-        // 50%.
+        // Use only this direction's samples and its own peak.
         return (mean_for(samples_, TransferDirection::H2D) / peak_h2d_) * 100.0;
     }
 
@@ -304,10 +256,7 @@ namespace cuda::performance::bandwidth {
         if (peak_d2h_ <= 0.0) {
             return 0.0;
         }
-        // Only this direction's samples: dividing the mean of everything by one link's peak gives a
-        // ratio that is not a utilization. Measured before: one H2D sample at 10 GB/s plus one D2D
-        // sample at 450 GB/s made h2d_utilization_percent() report 1150% while the honest answer was
-        // 50%.
+        // Use only this direction's samples and its own peak.
         return (mean_for(samples_, TransferDirection::D2H) / peak_d2h_) * 100.0;
     }
 
@@ -315,10 +264,7 @@ namespace cuda::performance::bandwidth {
         if (peak_d2d_ <= 0.0) {
             return 0.0;
         }
-        // Only this direction's samples: dividing the mean of everything by one link's peak gives a
-        // ratio that is not a utilization. Measured before: one H2D sample at 10 GB/s plus one D2D
-        // sample at 450 GB/s made h2d_utilization_percent() report 1150% while the honest answer was
-        // 50%.
+        // Use only this direction's samples and its own peak.
         return (mean_for(samples_, TransferDirection::D2D) / peak_d2d_) * 100.0;
     }
 

@@ -17,11 +17,9 @@ namespace cuda::neural {
           d_mean(nullptr),
           d_variance(nullptr),
           size(size) {
-        // Six allocations, any of which can fail: three host arrays and three device buffers. A
-        // constructor that throws does not run its destructor, so everything taken before the failure
-        // had no owner. BFSResult and PageRankResult in this tree already guard this shape; this one
-        // did not. clear() is safe to call on a partly-built object -- it null-checks the device
-        // pointers and delete[] accepts nullptr.
+        // Release partial allocations if a later allocation throws, since a
+        // throwing constructor does not run the destructor. clear() is safe on a
+        // partly-built object.
         try {
             output = new float[size];
             mean = new float[size];
@@ -59,8 +57,7 @@ namespace cuda::neural {
 
     LayerNormResult& LayerNormResult::operator=(LayerNormResult&& other) noexcept {
         if (this != &other) {
-            // Release what this object holds before taking the other's, so the buffers are not
-            // orphaned. clear() nulls them, so a moved-from target is left empty either way.
+            // Release current buffers before taking ownership.
             clear();
 
             output = other.output;
@@ -117,16 +114,9 @@ namespace cuda::neural {
 
         constexpr int kLnBlock = 256;
 
-        // Block-wide sum over kLnBlock lanes (all threads active; kLnBlock % 32 == 0
-        // so the full-warp shuffle masks are valid). `red` must hold kLnBlock/32
-        // floats; the reduced value is broadcast to ALL threads on return.
-        //
-        // The entry __syncthreads() is load-bearing: this helper both returns `red[0]`
-        // (a read every thread issues after the final barrier) AND writes `red[wid]`
-        // (lane 0's STS) at its start. Kernels call it several times on the same
-        // buffer, so without the entry barrier the first writer of the next call races
-        // the last reader of the previous call (attention_kernels.cu had the same
-        // fault — cpp-reviewer, compute-sanitizer racecheck-verified).
+        // Block-wide sum over kLnBlock active lanes; `red` needs kLnBlock/32 floats
+        // and the result is broadcast to all threads. The entry barrier prevents a
+        // later call's first write from racing the previous call's final read.
         __device__ float ln_block_reduce_sum(float v, float* red) {
             __syncthreads();
             constexpr unsigned kFull = 0xffffffffu;
@@ -151,12 +141,8 @@ namespace cuda::neural {
             return red[0];
         }
 
-        // One block per row. The row mean/variance are block reductions over the hidden
-        // dim instead of a one-thread-per-row serial sum: with the old shape a thread
-        // walked its row with a stride-of-hidden access pattern, so 1024x4096 took
-        // 7.2 ms against tens of microseconds for the coalesced block reduction.
-        // kWriteStats=false is the inference path, which needs no mean/variance output
-        // and therefore no per-call scratch buffers.
+        // One block per row with block-reduced mean/variance.
+        // kWriteStats=false is the inference path, skipping stats stores.
         template <bool kWriteStats>
         __global__ void layer_norm_row_kernel(
             const float* input, const float* gamma, const float* beta, float* output, float* mean, float* variance, int batch_size, int normalized_shape, float eps) {
@@ -213,11 +199,7 @@ namespace cuda::neural {
                     int normalized_shape,
                     float eps,
                     cudaStream_t stream) {
-        // A non-positive batch makes grid_size invalid for the launch config, and a non-positive
-        // normalized_shape leaves the per-row reduction with nothing to average. Neither was checked:
-        // layer_norm(..., batch_size = 0, ...) launched <<<0, 256>>> and left CUDA_CHECK to report
-        // whatever cudaGetLastError made of it, and layer_norm_inference sized its scratch
-        // Buffer<float>(batch_size), whose parameter is size_t, so -1 became a 2^64-1 request.
+        // Reject non-positive extents; zero would launch an invalid grid.
         if (batch_size <= 0) {
             throw std::invalid_argument("layer_norm: batch_size must be positive, got " + std::to_string(batch_size));
         }
@@ -230,12 +212,7 @@ namespace cuda::neural {
     }
 
     void layer_norm_inference(const float* input, const float* gamma, const float* beta, float* output, int batch_size, int normalized_shape, float eps, cudaStream_t stream) {
-        // The scratch below takes batch_size through Buffer<float>'s size_t parameter, so this has
-        // to be checked HERE and not only inside layer_norm(): a negative batch would already have
-        // become a 2^64-1 allocation request by the time that function's guard ran. Measured:
-        // layer_norm_inference(..., -1, ...) surfaced as "CUDA error: out of memory" from
-        // buffer-inl.h, naming neither the parameter nor the call -- which is the hazard
-        // layer_norm()'s own comment describes, left unguarded one frame above where it happens.
+        // Reject non-positive extents before any size_t scratch sizing.
         if (batch_size <= 0) {
             throw std::invalid_argument("layer_norm_inference: batch_size must be positive, got " + std::to_string(batch_size));
         }
@@ -243,27 +220,18 @@ namespace cuda::neural {
             throw std::invalid_argument("layer_norm_inference: normalized_shape must be positive, got " + std::to_string(normalized_shape));
         }
 
-        // Inference normalizes with internally computed per-row stats and has no
-        // mean/variance outputs. The templated kernel skips the stats stores, so no
-        // per-call scratch buffers (two cudaMalloc/cudaFree pairs) are needed.
+        // Inference has no mean/variance outputs; the kernel skips stats stores.
         layer_norm_row_kernel<false><<<batch_size, kLnBlock, 0, stream>>>(input, gamma, beta, output, nullptr, nullptr, batch_size, normalized_shape, eps);
         CUDA_CHECK(cudaGetLastError());
     }
 
-    // ============================================================================
-    // v2.28 trainable LayerNorm: device forward + analytic
-    // backward with trainable affine gamma/beta. Collective-free — each row
-    // normalizes independently over the (replicated) hidden dim.
-    // ============================================================================
+    // Trainable LayerNorm: device forward + analytic backward with affine
+    // gamma/beta; each row normalizes independently over the replicated hidden dim.
 
     namespace {
 
-        // Forward: y = gamma * xhat + beta per row, one BLOCK per row (v2.29).
-        // The row mean/variance are block reductions over the hidden dim instead of
-        // the v2.28 one-thread-per-row serial sums (fine at hidden<=64, a per-row
-        // serialization bottleneck at hidden>=512 — Round-28 LEARN M2). The reduction
-        // order differs from the serial sum only at ~ulp level, inside the parity
-        // tolerance.
+        // Forward: y = gamma * xhat + beta per row, one block per row with
+        // block-reduced mean/variance.
         __global__ void ln_forward_trainable_kernel(const float* x, const float* gamma, const float* beta, float* y, int m, int h, float eps) {
             const int row = blockIdx.x;
             if (row >= m) {
@@ -290,12 +258,8 @@ namespace cuda::neural {
             }
         }
 
-        // Backward pass 1 (one block per row): row mean/var/inv + the row sums
-        // sum_dxhat and sum_dxhat*xhat that dL/dx needs (stats[4*row …]), and the
-        // dgamma/dbeta row contributions accumulated with atomics (the affine grads
-        // are sums over the batch rows; float atomicAdd order only perturbs the sum at
-        // ~ulp level, far inside the parity tolerance). Stats are block reductions
-        // (v2.29), same ~ulp deviation budget as forward.
+        // Backward pass 1 (one block per row): write per-row stats and accumulate
+        // dgamma/dbeta with atomics (reduction order differs only at ~ulp level).
         __global__ void ln_backward_stats_kernel(const float* x, const float* gamma, const float* dy, float* dgamma, float* dbeta, float* stats, int m, int h, float eps) {
             const int row = blockIdx.x;
             if (row >= m) {
@@ -353,9 +317,7 @@ namespace cuda::neural {
             dx[idx] = inv * (dxhat - sdx / h - xhat * (sdxh / h));
         }
 
-        // ceil(batch*hidden / 256) grid count computed in 64-bit so the product can't
-        // wrap (a wrapped grid would launch too few blocks and silently compute nothing
-        // for the remaining elements).
+        // Grid count computed in 64-bit to avoid overflow.
         int layer_norm_bwd_grid(int m, int h) {
             const int64_t total = static_cast<int64_t>(m) * h;
             const int64_t grid = (total + 255) / 256;
@@ -377,10 +339,7 @@ namespace cuda::neural {
                              int normalized_shape,
                              float eps,
                              cudaStream_t stream) {
-        // Routes through the v2.29 device entry (block-reduction kernels). This
-        // stateless free function allocates its per-call stats scratch inside the
-        // detail:: entry (the M1 per-call-buffer debt); the LayerNorm class keeps
-        // its cached stats buffer below.
+        // Allocates per-call stats scratch in the detail entry.
         detail::layer_norm_backward_trainable(input, gamma, grad_output, grad_input, grad_gamma, grad_beta, batch_size, normalized_shape, eps, stream);
     }
 
@@ -414,11 +373,7 @@ namespace cuda::neural {
     }
 
     void LayerNorm::backward(const float* input, const float* grad_output, float* grad_input, float* grad_gamma, float* grad_beta, int batch, cudaStream_t stream) {
-        // batch is a grid dimension below, and ensure_stats()'s early return is true for any negative
-        // value (stats_batch_ starts at 0), so a non-positive batch skipped the allocation and then
-        // asked for an invalid grid -- reported as "invalid configuration argument" from inside the
-        // kernel line, with no indication that the batch was the problem. The two free functions in
-        // this file reject the same input with invalid_argument; this method did not.
+        // Reject non-positive batch before sizing stats or launching.
         if (batch <= 0) {
             throw std::invalid_argument("LayerNorm::backward: batch must be positive, got " + std::to_string(batch));
         }

@@ -7,18 +7,8 @@ namespace cuda::production {
         void* ptr = nullptr;
         CUDA_CHECK(cudaMalloc(&ptr, size));
 
-        // Anchor the allocation to the graph with a valid no-op node. The prior
-        // implementation added a degenerate 3D *self*-copy memcpy node whose
-        // cudaMemcpy3DParms lacked `extent`, so cudaGraphAddMemcpyNode always
-        // failed with cudaErrorInvalidValue (the tests never reached this line:
-        // every begin_capture()/end_capture() pair previously crashed on a
-        // dangling capture stream). Graph memcpy nodes also cannot source host
-        // memory, so no-op nodes are the correct placeholder for tracked
-        // allocations.
-        // The node is added and the allocation recorded under a guard: both can throw, and until the
-        // push_back lands nothing but this frame knows about the memory cudaMalloc just handed out.
-        // cudaGraphAddEmptyNode failing on a graph that is mid-capture or already instantiated is the
-        // ordinary way to get here, and push_back itself can throw bad_alloc.
+        // Anchor the allocation with a no-op node; graph memcpy nodes cannot source host memory.
+        // Free the buffer if adding the node or recording the allocation throws.
         cudaGraphNode_t node {};
         try {
             CUDA_CHECK(cudaGraphAddEmptyNode(&node, cuda_graph, nullptr, 0));
@@ -46,8 +36,7 @@ namespace cuda::production {
             throw;
         }
 
-        // Three things can fail after the two allocations land: the graph node, and either
-        // push_back. All three leaked both buffers before this guard.
+        // Free both buffers if the graph node or either push_back throws.
         cudaGraphNode_t node {};
         try {
             CUDA_CHECK(cudaGraphAddEmptyNode(&node, cuda_graph, nullptr, 0));

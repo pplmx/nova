@@ -2,22 +2,12 @@
  * @file ring_attention.cu
  * @brief Device kernels for RingSequenceParallelism multi-GPU ring attention
  *
- * Milestone v2.22: the ring algorithm walks P-1 remote KV blocks
- * (sent clockwise / received counter-clockwise around the ring via NCCL P2P)
- * and accumulates partial attention over each block with the standard online
- * softmax (running max m_i + running denominator l_i), so the final output is
- * exactly the local queries' attention over the FULL KV sequence.
+ * Walks P-1 remote KV blocks and accumulates each with online softmax
+ * (running max m_i, denominator l_i), producing attention over the full KV
+ * sequence. One thread per query token.
  *
- * The per-block kernel is deliberately simple: one thread per query token,
- * sequentially accumulating over that block's key rows with the rescale-on-
- * max-update rule. It is the reference-correct first implementation; a
- * tiled/reduction kernel is a performance follow-up, not a correctness one.
- *
- * Three host entry points (declared in sequence_parallel.h, consumed by both
- * the header's ring_attention orchestration and any .cpp TU):
- *  - ring_attn_init:      zero the accumulation / running max=-inf / l=0 state
- *  - ring_attn_block:     attend one KV block into the running state
- *  - ring_attn_finalize:  divide the accumulation by l_i
+ * Host entry points: ring_attn_init zeroes state, ring_attn_block attends one
+ * KV block into the running state, ring_attn_finalize divides by l_i.
  */
 
 #include "cuda/distributed/sequence_parallel.h"
@@ -87,10 +77,8 @@ namespace cuda::distributed {
             if (i >= local_seq) {
                 return;
             }
-            // running_l is the sum of exp(score - max). When no key was visited it stays
-            // zero and 1/0 would turn the whole output row into NaN. A row with no keys
-            // has no weights to apply, so leave it at whatever the caller accumulated
-            // (ring_attn_init zeroes it).
+            // No keys visited leaves l = 0; skip the divide to avoid NaN and leave
+            // the initialized zero row untouched.
             const float l = running_l[i];
             if (!(l > 0.0f)) {
                 return;
@@ -107,10 +95,7 @@ namespace cuda::distributed {
     void ring_attn_init(float* out, float* running_max, float* running_l, int local_seq, int hidden, cudaStream_t stream) {
         const int threads = 256;
         const int blocks = (local_seq + threads - 1) / threads;
-        // An empty sequence produces a zero-sized grid, which CUDA rejects with
-        // "invalid configuration argument". ring_attn_block and ring_attn_finalize
-        // already guard this; ring_attn_init did not, so initialising an empty shard
-        // threw while the other two were no-ops.
+        // CUDA rejects a zero-sized grid; an empty shard is a no-op.
         if (blocks == 0) {
             return;
         }

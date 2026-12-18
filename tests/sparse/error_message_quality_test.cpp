@@ -1,25 +1,6 @@
 /**
  * @file error_message_quality_test.cpp
  * @brief Contracts for how backend failures describe themselves
- *
- * Five error paths reported only the numeric status code, which is the one piece
- * of information a caller cannot act on without opening the vendor headers:
- *
- *   - CublasException: "cuBLAS error: 3"
- *   - the cuFFT check in src/cuda/signal/signal.cu: "cuFFT error: 8"
- *   - the cuSOLVER check in src/cuda/linalg/linalg.cu: "cuSOLVER error: 8"
- *   - CusparseContext: a bare integer after "Failed to create cuSPARSE handle:"
- *   - MpiException: "MPI error <n>", discarding the text MPI_Error_string offers
- *
- * A related defect: CUBLAS_CHECK was defined unconditionally in both
- * include/cuda/device/error.h and include/cuda/error/cublas_error.hpp, with
- * different semantics (one throws CublasException from the call site, the other
- * uses a guard object). A translation unit including both took whichever came
- * second, so the include order silently chose the exception type and the message
- * format. The second definition now yields when the first is present.
- *
- * Each message now carries the enumerator name plus the number, so a failure is
- * self-describing while still greppable by code.
  */
 
 #include <cuda/device/error.h>
@@ -51,16 +32,14 @@ namespace cuda::device::test {
     }  // namespace
 
     TEST(ErrorMessageQualityTest, BothCublasCheckDefinitionsCoexist) {
-        // This translation unit includes both headers. Before the guard, whichever
-        // came second redefined the macro: the build warned and the surviving
-        // behaviour depended on include order. Compiling without a redefinition is
-        // the assertion; CUBLAS_CHECK must also still expand to working code.
+        // This translation unit includes both CUBLAS_CHECK headers; they must not
+        // conflict and the macro must still expand to working code.
         const cublasStatus_t ok = CUBLAS_STATUS_SUCCESS;
         EXPECT_EQ(ok, CUBLAS_STATUS_SUCCESS);
     }
 
     TEST(ErrorMessageQualityTest, CublasExceptionNamesTheStatus) {
-        // Regression: the message was "cuBLAS error: 3".
+        // cuBLAS errors must include the enumerator name.
         const std::string message = message_from([] { throw CublasException(CUBLAS_STATUS_ALLOC_FAILED, "op.cu", 42); });
 
         ASSERT_FALSE(message.empty());

@@ -1,26 +1,6 @@
 /**
  * @file occupancy_analyzer_test.cpp
  * @brief Contracts for the occupancy and block-size analyser
- *
- * src/cuda/observability/occupancy_analyzer.cpp queries CUDA occupancy limits. Two of
- * its functions had any test reference, and one defect was found in three places:
- *
- *   int old_device;
- *   cudaGetDevice(&old_device);
- *   ...
- *   cudaSetDevice(old_device);
- *
- * Nobody checked cudaGetDevice's result and old_device was uninitialised, so on
- * failure the garbage value went straight to cudaSetDevice and switched the
- * calling thread to an arbitrary device — corrupting the caller's device context
- * for every subsequent CUDA call in that thread. The compiler stays silent here
- * because the callee writes through a pointer. old_device is now initialised and
- * the restore is skipped when the read failed.
- *
- * The analyser's arithmetic and its degradation on a bad device were checked and
- * are correct: the occupancy ratio, the ceil-division for a full-occupancy block
- * count, an empty range, and a nonexistent device reporting zero rather than
- * throwing.
  */
 
 #include <cuda/observability/occupancy_analyzer.h>
@@ -47,17 +27,9 @@ namespace cuda::observability::test {
             return count > 0;
         }
 
-        /// A plain host function used as an opaque kernel handle.
-        ///
-        /// This file is a .cpp, so it cannot define a __global__ function, and the CUDA
-        /// occupancy API returns cudaErrorInvalidResourceHandle for a non-kernel pointer.
-        /// That is fine for what these tests check -- the device queries, the range walk,
-        /// the degradation on a bad device, and that the caller's device is restored --
-        /// because the error is a plain return value: measured, it does NOT survive into
-        /// the next CUDA call (a following cudaMalloc reports success). An earlier revision
-        /// of this comment blamed this handle for an unrelated failure two suites later;
-        /// that attribution was wrong, which was confirmed by reverting the probe and
-        /// finding the failure unchanged.
+        /// A plain host function used as an opaque kernel handle. The occupancy API
+        /// reports an invalid handle for non-kernel pointers; the error does not persist
+        /// into the next CUDA call.
         void occupancy_probe_target() {}
 
     }  // namespace
@@ -72,16 +44,9 @@ namespace cuda::observability::test {
         EXPECT_GT(analyzer.sm_count(), 0) << "a real device has SMs";
     }
 
-    // Regression: an uninitialised old_device could be passed to cudaSetDevice.
-    //
-    // LIMITATION, stated rather than hidden: cudaGetDevice does not fail on a healthy
-    // driver, so this test cannot exercise the failing branch and therefore does not
-    // distinguish the fixed code from the broken code — it passes either way. It is
-    // kept because it pins the property that must hold on the normal path (the
-    // caller's device is restored) and would catch a regression that dropped the
-    // restore altogether. The uninitialised read itself was verified by reproducing
-    // the pattern outside CUDA: with the getter failing, the pre-fix code calls the
-    // setter with whatever was on the stack, the fixed code skips the call.
+    // The caller's device must be restored after analysis. cudaGetDevice does not
+    // fail on a healthy driver, so this pins the normal path; the failing branch is
+    // covered by review.
     TEST(OccupancyQueryTest, LeavesTheCallingDeviceUnchanged) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

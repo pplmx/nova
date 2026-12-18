@@ -67,12 +67,8 @@ namespace cuda::performance::fusion {
         static std::vector<FusionPattern> get_known_patterns();
 
     private:
-        /// True when `pattern` matches the operations starting at `start` in `ops`.
-        ///
-        /// Takes the whole sequence rather than the first two operations, because a pattern is a
-        /// sequence: matmul_bias_act_relu and matmul_bias share their first two ops, so a
-        /// two-operation window cannot tell them apart and reported the three-activation patterns
-        /// for a [Matmul, ElementWise] pair that has no activation in it at all.
+        /// True when `pattern` matches the whole op sequence starting at `start` in `ops`.
+        /// A two-op window cannot distinguish patterns sharing the same first two ops.
         [[nodiscard]] bool matches_pattern(const std::vector<Operation>& ops, size_t start, const FusionPattern& pattern) const;
         [[nodiscard]] std::vector<FusionPattern> get_applicable_patterns(const Operation& op) const;
 

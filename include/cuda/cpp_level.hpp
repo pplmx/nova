@@ -2,14 +2,8 @@
  * @file cpp_level.hpp
  * @brief Single place that records which C++ standard each header may target
  *
- * The project does not compile with one standard. Host code is C++23
- * (CMAKE_CXX_STANDARD 23), but nvcc 12.9 tops out at -std=c++20, so everything
- * a .cu file can reach has to stay C++20. Before this header that split was
- * implicit: nothing stopped a C++23-only construct from being added to a header
- * that device code includes, and the failure then surfaced in some unrelated
- * .cu file long after the change.
- *
- * The contract:
+ * Host code is compiled as C++23, but nvcc tops out at C++20, so anything a .cu file
+ * can reach must stay C++20. The contract:
  *
  * 1. A .cu translation unit defines NOVA_DEVICE_REACHABLE (wired in
  *    CMakeLists.txt for the CUDA language).
@@ -17,10 +11,8 @@
  *    NOVA_REQUIRE_CPP23_HOST("<header name>") at namespace scope, right after
  *    its includes.
  *
- * Then including such a header from device code stops the build with a message
- * naming it, instead of a confusing failure deep inside a template. This header
- * itself is included by everything, so it must NOT be the thing that fires —
- * only the marker call does.
+ * Including such a header from device code then fails the build with a message naming
+ * it. This header itself must not fire; only the marker call does.
  *
  * @note Stays C++17-clean and pulls in no other nova header. It does include
  *       <version> so the feature-test macros are visible.

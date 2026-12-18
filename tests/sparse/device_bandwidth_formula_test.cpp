@@ -2,23 +2,7 @@
  * @file device_bandwidth_formula_test.cpp
  * @brief Contracts for the theoretical memory-bandwidth calculation
  *
- * src/cuda/observability/bandwidth_tracker.cpp derived peak bandwidth as
- *
- *     clock_ghz * bus_width_bytes
- *
- * leaving out the factor of two for the double data rate that every GDDR and HBM
- * part uses. The reported figures were therefore EXACTLY half the real ones:
- *
- *     reported d2d = 968.5 GB/s
- *     actual peak  = 2039.0 GB/s   (clock 1593000 kHz x 5120-bit bus x 2 / 8)
- *
- * The A100-80GB specification is 2039 GB/s, so the arithmetic can be checked
- * against published hardware data rather than only against itself. The repository
- * already had the correct formula in device_info.h's get_device_properties, which
- * multiplies by two.
- *
- * A wrong peak propagates into utilization: tools.cpp computes
- * max_observed / theoretical * 100, so every reported utilization was doubled.
+ * Peak is clock * bus_width_bytes * 2 for the double-data-rate factor.
  */
 
 #include <cuda/observability/bandwidth_tracker.h>
@@ -57,7 +41,7 @@ namespace cuda::observability::test {
 
     }  // namespace
 
-    // Regression: the DDR factor of two was missing, halving every figure.
+    // Theoretical peak must include the DDR factor of two.
     TEST(DeviceBandwidthFormulaTest, PeakIncludesTheDoubleDataRateFactor) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -158,16 +142,7 @@ namespace cuda::observability::test {
         (void)cudaGetLastError();
     }
 
-    // DeviceMemoryBandwidth declared peak_memory_clock_gbps() and memory_bus_width_bits() in
-    // include/cuda/observability/bandwidth_tracker.h and defined neither. Neither had a caller, so
-    // the missing definitions only showed up when something finally tried:
-    //
-    //     undefined reference to `DeviceMemoryBandwidth::peak_memory_clock_gbps() const'
-    //     undefined reference to `DeviceMemoryBandwidth::memory_bus_width_bits() const'
-    //
-    // They exist to expose the two numbers query() reads and then throws away, so a caller can
-    // see the hardware the model was built from instead of only the derived figure. query() now
-    // keeps them and these return them.
+    // DeviceMemoryBandwidth must expose the clock rate and bus width it derives its figure from.
     TEST(DeviceBandwidthFormulaTest, QueryExposesTheHardwareItDerivedFrom) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

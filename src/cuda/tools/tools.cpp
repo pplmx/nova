@@ -52,10 +52,7 @@ namespace cuda::tools {
     }
 
     int detect_bank_conflicts(const void* shared_mem_ptr, int num_elements, int stride) {
-        // The outer loop advances by `stride`, so a stride of 0 never advances: measured, this
-        // hung indefinitely (no return within 3 seconds, killed at exit 124) and a negative
-        // stride walks backwards off the start of the array. Both are caller errors the
-        // signature cannot prevent, so report them instead of looping or reading out of bounds.
+        // Stride <= 0 would loop forever or walk backwards out of bounds.
         if (stride <= 0) {
             throw std::invalid_argument("detect_bank_conflicts: stride must be positive");
         }
@@ -98,9 +95,7 @@ namespace cuda::tools {
     }
 
     int SharedMemoryAnalyzer::suggest_padding(int data_type_size, int num_elements) {
-        // The switch actually gates the suggestion. enable_padding_hints() used to store
-        // the flag and nothing read it, so a caller who turned hints off still got a
-        // padding figure back and had no way to tell the setting had not taken.
+        // When hints are disabled, suggest no padding.
         if (!padding_hints_enabled_) {
             return 0;
         }
@@ -134,14 +129,8 @@ namespace cuda::tools {
             return;
         }
 
-        // Both creates, the record, and the three map inserts below can fail, and end_event() is the
-        // only place that destroys anything -- so a throw before the map entries are all in place used
-        // to leak whatever had been taken. The events were also uninitialised, so no cleanup could
-        // have told which existed.
-        //
-        // Ordering matters: each event is transferred to the guard's counterpart right before the map
-        // insert that makes end_event() responsible for it. That way a throw can never leave the maps
-        // holding a handle this guard also destroys.
+        // Hand each event to the map right before end_event() becomes responsible for it,
+        // so a throw cannot leak it or leave both guard and map owning it.
         cudaEvent_t start = nullptr;
         cudaEvent_t end = nullptr;
         struct PendingStart {
@@ -190,16 +179,7 @@ namespace cuda::tools {
         const auto end_it = end_events_.find(name);
         const auto cpu_it = cpu_starts_.find(name);
 
-        // Take both handles out of the maps before anything that can throw. From here this
-        // function owns them, and the guard below is what releases them.
-        //
-        // They used to be copied into the KernelEvent appended to events_ and erased from
-        // the maps, and nothing ever destroyed them: begin_event() creates two events per
-        // pair and this was the only place that could have released them. Every completed
-        // pair therefore leaked both for the life of the process, and clear() -- which
-        // destroys what the two maps still hold -- could not recover them, because they
-        // were no longer in either map. Measured: one begin/end pair left two live events,
-        // and clearing afterwards still left two.
+        // Remove both handles from the maps first; the guard below now owns and destroys them.
         const cudaEvent_t start = it->second;
         const cudaEvent_t end = end_it != end_events_.end() ? end_it->second : nullptr;
         const auto cpu_start = cpu_it != cpu_starts_.end() ? cpu_it->second : std::chrono::steady_clock::now();
@@ -224,9 +204,7 @@ namespace cuda::tools {
             }
         } guard {start, end};
 
-        // A pair with no end handle cannot be closed. begin_event() always inserts both, so
-        // this only happens if a caller removed one behind our back; say so rather than
-        // recording a duration measured against a null event.
+        // begin_event() always inserts both handles; missing end means inconsistent state.
         if (end == nullptr) {
             throw std::runtime_error("TimelineVisualizer::end_event: no end event is held for \"" + name + "\"");
         }
@@ -281,12 +259,7 @@ namespace cuda::tools {
         }
 
         for (const auto& event : events_) {
-            // Built as one aggregate initialiser rather than field by field. gcc at -O3 reports
-            // "'*(const size_t*)((char*)&trace +56)' may be used uninitialized" when the fields
-            // are assigned individually: that offset is the padding between the three
-            // std::strings and the first int, and the compiler's analysis loses track of it
-            // across the string assignments. Assigning them all in the declaration lets it see
-            // the whole object is initialised.
+            // Use aggregate initialization: gcc -O3 otherwise warns about uninitialized padding.
             long long start_us = std::chrono::duration_cast<std::chrono::microseconds>(event.cpu_start.time_since_epoch()).count();
             const TraceEvent trace {
                 event.name, event.bytes_transferred > 0 ? "memory" : "kernel", "X", 1, 0, start_us - base_ts, static_cast<long long>(event.gpu_duration_ms * 1000)};

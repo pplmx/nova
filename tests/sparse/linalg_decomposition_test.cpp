@@ -1,26 +1,6 @@
 /**
  * @file linalg_decomposition_test.cpp
  * @brief Contracts for the SVD, eigendecomposition, QR and Cholesky entry points
- *
- * src/cuda/linalg/linalg.cu implements the matrix decompositions. Only one of its
- * seven functions was referenced from a test, and the condition number had its
- * meaning inverted:
- *
- *   return (min_s > 0) ? (max_s / min_s) : 0.0f;
- *
- * The condition number is sigma_max / sigma_min, so it grows without bound as a
- * matrix approaches singularity. Returning 0 for a singular matrix describes a
- * PERFECTLY conditioned one, so the worst case was reported as the best.
- * Measured on a rank-deficient 2x2 with singular values {1, 0}: the pre-fix code
- * reported condition_number = 0, i.e. "ideal".
- *
- * The same inversion appeared twice more: in eigenvalue_decomposition's final
- * expression, and in the empty-matrix early returns of both svd and
- * eigenvalue_decomposition, which set the field to 0 as well.
- *
- * svd also reported actual_rank = min_dim unconditionally, so a rank-deficient
- * matrix claimed full rank. It now counts singular values above a relative
- * tolerance.
  */
 
 #include <cuda/linalg/linalg.h>
@@ -78,7 +58,7 @@ namespace cuda::linalg::test {
 
     }  // namespace
 
-    // Regression: this returned 0, which reads as "perfectly conditioned".
+    // A singular matrix has an unbounded condition number, not 0.
     TEST(SvdConditionNumberTest, SingularMatrixReportsInfiniteCondition) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -127,7 +107,8 @@ namespace cuda::linalg::test {
         EXPECT_NEAR(result.condition_number, 1.0f, 1e-4f);
     }
 
-    // Regression: actual_rank was set to min_dim regardless of the spectrum.
+    // actual_rank must count singular values above tolerance, not unconditionally
+    // min_dim.
     TEST(SvdRankTest, RankDeficientMatrixReportsItsNumericalRank) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -223,7 +204,7 @@ namespace cuda::linalg::test {
         EXPECT_NEAR(result.condition_number, 3.0f, 1e-2f) << "condition number is max/min eigenvalue";
     }
 
-    // Regression: a non-positive eigenvalue returned a condition number of zero.
+    // A singular/indefinite matrix must not report condition number 0.
     TEST(EigenDecompositionTest, IndefiniteMatrixDoesNotReportAZeroCondition) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -268,13 +249,7 @@ namespace cuda::linalg::test {
         EXPECT_EQ(result.R.size(), 4u);
     }
 
-    // Q is row-major, as linalg.h now states and as every other result in that header is:
-    // the (3x2) factor has element (i, j) at q[i*2 + j]. This case previously read it as
-    // column-major (q[i + j*3]) -- while the very same file declares DeviceMatrix "a device
-    // copy of a row-major matrix". For the chosen input that misreading happened to look
-    // right: column-major reads of the row-major 3x2 Q gave [1,0,0] (norm 1, so "unit
-    // length") and [1,1,1] (norm 3), and the old assertions only checked the first column's
-    // unit length and a dot product against a column it had misread, so they passed at 1e-3.
+    // Q is row-major: element (i, j) is q[i * cols + j].
     TEST(QrDecompositionTest, QIsOrthonormal) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -348,15 +323,8 @@ namespace cuda::linalg::test {
         EXPECT_FALSE(result.is_positive_definite) << "an indefinite matrix must not be reported as factorizable";
     }
 
-    // svd() takes an SVDMode and reads nothing: `(void)mode;` sat at the top of the function, so all
-    // three modes returned the same thin factorization. A caller asking for the FULL decomposition
-    // got thin buffers -- U sized m*min_dim and Vt sized min_dim*n -- while the enum in the header
-    // promises three different shapes. This is the same class of defect the signal module fixed for
-    // BoundaryMode: a mode that is accepted and ignored is worse than one that is rejected, because
-    // the caller has no way to find out.
-    //
-    // Full and Thin are implemented; Randomized is not, and now says so instead of quietly doing
-    // something else.
+    // svd() must honor SVDMode: Full and Thin produce different buffer shapes, and
+    // Randomized (unimplemented) must be rejected.
     TEST(SvdModeTest, TheRequestedModeDeterminesTheBufferShapes) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -380,11 +348,7 @@ namespace cuda::linalg::test {
         EXPECT_NE(thin.U.size(), full.U.size()) << "the mode must change something, or it is being ignored";
     }
 
-    // What Full mode has to add is a complete orthonormal basis: the singular vectors it shares
-    // with Thin, unchanged, plus enough extra columns to span m. This checks the basis directly
-    // rather than reproducing A, so it says nothing about how the input matrix is laid out --
-    // that is a separate question about the header's wording and does not belong in a case about
-    // the mode parameter.
+    // Full mode adds orthonormal basis columns to Thin's leading columns.
     TEST(SvdModeTest, TheFullModeAddsOrthonormalColumnsToTheSameSingularVectors) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

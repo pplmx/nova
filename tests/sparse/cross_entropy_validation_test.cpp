@@ -1,26 +1,6 @@
 /**
  * @file cross_entropy_validation_test.cpp
  * @brief Contracts for the cross-entropy entry point's input validation
- *
- * include/cuda/neural/loss/loss_functions.h computes the mean cross-entropy over
- * HOST buffers (the device kernels in that file are documented as dead code, and
- * the existing fixture passes std::vector data pointers). Two inputs were used
- * without validation, and both produced results a caller could not act on:
- *
- * - targets[b] was used directly as an index into log_probs:
- *
- *       int target_class = targets[b];
- *       float loss = -log_probs[b * num_classes + target_class];
- *
- *   Measured with target 99 and 3 classes: the process aborted with
- *   "dumped core" — an out-of-bounds read.
- *
- * - batch_size == 0 divided by zero for the mean and returned -nan. num_classes
- *   == 0 left every max_logit at -inf, making the loss meaningless and also
- *   crashing.
- *
- * Both are now rejected with std::invalid_argument naming the offending value, and
- * an empty batch returns 0 rather than NaN.
  */
 
 #include <cuda/neural/loss/loss_functions.h>
@@ -52,7 +32,7 @@ namespace cuda::neural::loss::test {
 
     }  // namespace
 
-    // Regression: this aborted the process with an out-of-bounds read.
+    // Out-of-range target must be rejected, not read out of bounds.
     TEST(CrossEntropyValidationTest, TargetAtOrAboveNumClassesIsRejected) {
         constexpr int batch = 2, classes = 3;
         const std::vector<float> logits(batch * classes, 0.5f);
@@ -78,7 +58,7 @@ namespace cuda::neural::loss::test {
         EXPECT_NE(message.find("-1"), std::string::npos) << message;
     }
 
-    // Regression: this returned -nan.
+    // Empty batch must return 0, not NaN.
     TEST(CrossEntropyValidationTest, EmptyBatchReturnsZeroNotNaN) {
         const float result = cross_entropy_loss(nullptr, nullptr, nullptr, 0, 4, {}, nullptr);
 
@@ -86,7 +66,7 @@ namespace cuda::neural::loss::test {
         EXPECT_FLOAT_EQ(result, 0.0f) << "the mean loss over no samples is zero by convention";
     }
 
-    // Regression: this also crashed.
+    // Zero classes must be rejected, not crash.
     TEST(CrossEntropyValidationTest, ZeroClassesIsRejected) {
         const std::string message = message_from([] { (void)cross_entropy_loss(nullptr, nullptr, nullptr, 2, 0, {}, nullptr); });
 

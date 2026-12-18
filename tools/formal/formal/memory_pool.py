@@ -1,37 +1,9 @@
 """Bounded model of ``cuda::memory::MemoryPool`` accounting and bump allocation.
 
-Source of truth (line numbers from the tree at verification time, HEAD 7aee3b5):
-
-* ``include/cuda/memory/memory_pool.h:42-43`` -- ``allocate(bytes)`` /
-  ``deallocate(ptr, bytes)``.
-* ``include/cuda/memory/memory_pool.h:139-157`` -- ``AllocationInfo`` records the
-  real ``bytes`` handed out; ``total_allocated_`` / ``total_available_`` are the
-  pool-wide counters.
-* ``src/memory/memory_pool.cpp:95-120`` -- ``allocate_block`` adds a block,
-  fails at ``max_blocks``, and adds ``block_size`` to ``total_available_``.
-* ``src/memory/memory_pool.cpp:132-139`` -- first-fit search by
-  ``block.size - block.offset >= bytes``.
-* ``src/memory/memory_pool.cpp:141-182`` -- ``allocate``: rejects 0 bytes and
-  requests larger than a block, obtains a block, records
-  ``allocation_map_[result] = {block_idx, stream_id, bytes}``, bumps
-  ``block->offset`` by ``bytes``, moves ``bytes`` from available to allocated.
-* ``src/memory/memory_pool.cpp:184-252`` -- ``deallocate``: null/unknown
-  pointers return; the release uses ``it->second.bytes`` (not the caller's
-  ``bytes``); ``total_allocated_`` is clamped at zero; ``offset`` is rewound to
-  zero only when the block has no live allocations left.  Commit ``1c82384``
-  documents the old unconditional rewind (two live allocations shared memory)
-  and ``095b7a4`` documents the old caller-size subtraction (underflow).
-* ``src/memory/memory_pool.cpp:254-300`` -- ``clear`` / ``release_noexcept``
-  zero both counters and drop every block.
-
-Abstraction: at most 2 blocks of 64 bytes and at most 3 live allocations.  A
-pointer is represented by the allocation slot that owns it; a stale/unknown
-deallocation is the model's ``miss`` action.  The model may allocate from any
-block with room, while the C++ uses first-fit; that is a superset of reachable
-placement, so safety proofs still apply (and the concrete traces below use a
-valid first-fit placement).  Pointer reuse after a block becomes empty is not
-distinguished from a new slot; a stale pointer that happens to alias a later
-allocation is outside this abstraction.
+Covers allocate (reject 0 and oversized requests), deallocate (uses recorded bytes,
+clamps total_allocated, rewinds offset only when the block is empty) and clear.
+At most 2 blocks of 64 bytes and 3 live allocations are modelled.
+Source: memory_pool.{h,cpp}.
 """
 
 from __future__ import annotations
@@ -306,7 +278,7 @@ def _deallocate_effect(
             z3.IntVal(0),
         )
     elif variant == "buggy_rewind":
-        # Commit 1c82384's old body: offset -= released unconditionally.
+        # Pre-fix variant: offset -= released unconditionally.
         new_offset0 = z3.If(block == 0, state["offset0"] - released, state["offset0"])
         new_offset1 = z3.If(block == 1, state["offset1"] - released, state["offset1"])
         new_allocated = z3.If(
@@ -314,7 +286,7 @@ def _deallocate_effect(
             state["total_allocated"] - released,
             z3.IntVal(0),
         )
-    else:  # caller_size: commit 095b7a4's old body used the caller's byte count.
+    else:  # Pre-fix variant: uses the caller-reported byte count.
         new_offset0 = z3.If(block == 0, state["offset0"] - reported, state["offset0"])
         new_offset1 = z3.If(block == 1, state["offset1"] - reported, state["offset1"])
         new_allocated = state["total_allocated"] - reported
@@ -634,7 +606,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Known historical defect 1c82384: unconditional offset rewind hands out a live range.
+    # Defect guarded: unconditional offset rewind hands out a live range.
     rewind_run = concrete_path(
         build_system("buggy_rewind"),
         [
@@ -677,7 +649,7 @@ def checks() -> list[Check]:
         )
     )
 
-    # Known historical defect 095b7a4: accounting used the caller-reported size.
+    # Defect guarded: accounting uses the caller-reported size.
     caller_run = concrete_path(
         build_system("caller_size"),
         [

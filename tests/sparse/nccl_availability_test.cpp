@@ -2,24 +2,8 @@
  * @file nccl_availability_test.cpp
  * @brief has_nccl() must answer whether a collective can actually run
  *
- * NcclContext::has_nccl() is the readiness gate every caller uses before entering a
- * collective, so it has to be false whenever one cannot run. It tested
- * `!communicators_.empty()`, which is a different question: create_streams_and_comms()
- * resizes that vector to device_count_ before either branch runs, and only the NCCL branch
- * fills it. In a NOVA_ENABLE_NCCL=OFF build the vector therefore holds device_count_ null
- * entries and the gate answered true.
- *
- * Measured on this host before the fix, with a small programme linked against the no-NCCL
- * library:
- *
- *     NOVA_NCCL_ENABLED=0 has_nccl=1 device_count=2
- *
- * so callers were told NCCL was ready and then posted a collective that returned "NCCL not
- * enabled". The build without NCCL is the configuration where this answer matters most, and
- * it was the one that was wrong.
- *
- * The assertions are written so they hold in both configurations: with NCCL the answer is
- * true, and without it the answer must be false.
+ * The assertions hold in both configurations: with NCCL the answer is true, without
+ * it the answer must be false.
  */
 
 #include <cuda/nccl/nccl_context.h>
@@ -34,16 +18,13 @@
 
 namespace cuda::nccl::test {
 
-    // A default-constructed context has not been initialised, so nothing can run on it
-    // regardless of how the build was configured. This was already correct and stays here to
-    // pin the "not initialised" half of the condition.
+    // An uninitialised context can never run a collective.
     TEST(NcclAvailabilityTest, AnUninitialisedContextIsNotReady) {
         NcclContext context;
         EXPECT_FALSE(context.has_nccl());
     }
 
-    // The regression. Without NCCL compiled in, no arrangement of the context can make a
-    // collective work, so the gate must never report ready.
+    // Without NCCL compiled in, has_nccl() must be false.
     TEST(NcclAvailabilityTest, AContextIsNeverReadyWhenNcclIsNotCompiledIn) {
 #if NOVA_NCCL_ENABLED
         GTEST_SKIP() << "this build links NCCL; the no-NCCL answer is covered by the sibling case";
@@ -74,8 +55,7 @@ namespace cuda::nccl::test {
 #endif
     }
 
-    // The singleton and a fresh context must agree about readiness being a property of the
-    // configuration rather than of which instance was asked.
+    // The singleton and a fresh context must agree about readiness.
     TEST(NcclAvailabilityTest, TheAnswerDoesNotDependOnWhichInstanceIsAsked) {
 #if NOVA_NCCL_ENABLED
         GTEST_SKIP() << "covered with NCCL compiled out, where the answer is unambiguously false";

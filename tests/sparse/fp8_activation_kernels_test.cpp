@@ -1,25 +1,6 @@
 /**
  * @file fp8_activation_kernels_test.cpp
  * @brief Contracts for the FP8 activation launch wrappers
- *
- * src/cuda/quantize/fp8_activation.cu wraps four element-wise activation kernels.
- * Only two of its seven functions were referenced from a test, and the launch
- * wrappers had a defect shared with the f32 activations:
- *
- *   relu_kernel<<<grid_for(n), kBlockSize, 0, stream>>>(...);
- *
- * grid_for(0) is 0, and CUDA rejects a zero-sized grid with "invalid configuration
- * argument". report_launch_error prints that to stderr and CLEARS it by reading it,
- * so the caller's later cudaGetLastError() returns success: an empty tensor
- * silently failed to launch and nothing reported it. Measured on the pre-fix code:
- *
- *   relu(n=0): CUDA error in relu: invalid configuration argument
- *   no throw; cudaGetLastError=0 (no error)
- *
- * All four wrappers now return early when there is nothing to do.
- *
- * The maths live in fp8_activation.hpp and were checked and are correct: relu
- * clamping at zero, the exact erf-based GELU, the sigmoid, and leaky relu's slope.
  */
 
 #include <cuda/quantize/fp8_activation.hpp>
@@ -90,7 +71,7 @@ namespace nova::quantize::cuda::test {
 
     }  // namespace
 
-    // Regression: this launched a zero-sized grid and the error was swallowed.
+    // Empty tensors must return early rather than launch a zero-sized grid.
     TEST(Fp8ActivationLaunchTest, EmptyInputsDoNotLaunchAndLeaveNoError) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -101,11 +82,8 @@ namespace nova::quantize::cuda::test {
         DeviceArray<FP8E4M3> input(1);
         DeviceArray<FP8E4M3> output(1);
 
-        // The wrappers report launch failures by printing to stderr and then READING
-        // the error to clear it, so the post-call cudaGetLastError() is success either
-        // way. What distinguishes the fix is on the stderr stream: the pre-fix code
-        // prints "CUDA error in relu: invalid configuration argument" for an empty
-        // tensor. Capture stderr to observe that directly.
+        // The wrappers print and clear launch errors, so capture stderr to detect a
+        // failed launch.
         testing::internal::CaptureStderr();
 
         EXPECT_NO_THROW(relu(input.data(), output.data(), 0, nullptr));

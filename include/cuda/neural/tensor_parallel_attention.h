@@ -2,27 +2,11 @@
 
 /**
  * @file tensor_parallel_attention.h
- * @brief Weight-sharded tensor-parallel Multi-Head Attention block (v2.26)
+ * @brief Weight-sharded tensor-parallel Multi-Head Attention block
  *
- * Milestone v2.26: the v2.21-25 stack could train a plain MLP on the
- * parallel path but had no attention. This block builds attention on the
- * *verified* layer conventions so a real transformer block can be trained
- * end-to-end:
- *
- * - Q/K/V projections: ColumnParallelLayer (hidden -> heads*head_dim). Each
- *   rank owns contiguous head columns (heads/tp per rank), so the forward
- *   produces the rank's local heads with NO cross-rank communication.
- * - Multi-head SDPA: per-head softmax(Q K^T / sqrt(d)) V over the full
- *   sequence. All heads of a rank are complete on that rank, so the attention
- *   math itself is local (only the output projection below is collective).
- * - Output projection: RowParallelLayer (heads*head_dim -> hidden): local
- *   partial + one block-wise AllReduce -> replicated [m x hidden] output.
- *
- * Backward follows the v2.23 pattern: the output row-layer backward produces
- * the local head-gradients (sharded); SDPA backward yields dQ/dK/dV (analytic
- * scaled-dot-product chain); each of the QKV column layers scatters its
- * column-slice grad-weight and AllReduces the (replicated-input) grad-input,
- * which are summed to the full block grad-input.
+ * Q/K/V are column-parallel (each rank owns contiguous heads), SDPA runs
+ * locally over complete heads per rank, and the output projection is
+ * row-parallel with one AllReduce to a replicated [m x hidden] output.
  */
 
 #include "cuda/neural/tensor_parallel_layers.h"
@@ -80,7 +64,7 @@ namespace cuda::neural {
         void set_weight(const float* wq, const float* wk, const float* wv, const float* wo);
 
         /**
-         * @brief Upload this rank's Q/K/V/output weight shards directly (v2.33)
+         * @brief Upload this rank's Q/K/V/output weight shards directly
          *
          * The no-slice dual of copy_weights: wq/wk/wv column shards
          * [hidden x local_heads*head_dim], wo row shard
@@ -114,13 +98,10 @@ namespace cuda::neural {
 
         /**
          * @brief Apply one optimizer step to the Q/K/V/output weight shards
-         *        (v2.26)
          *
-         * One AdamW per weight tensor: each projection's m/v moments must belong
-         * to exactly one weight (the per-tensor-optimizer convention from the
-         * v2.24 cpp-review). Each rank extracts its shard slice from the caller's
-         * full grad-weight buffers (column slices for Q/K/V, row block for Wo)
-         * and steps its private shard in place.
+         * One AdamW per weight tensor. Each rank extracts its shard slice from the
+         * caller's full grad-weight buffers (column slices for Q/K/V, row block for
+         * Wo) and steps its private shard in place.
          *
          * @param opt_q/opt_k/opt_v/opt_o AdamW instances (one per weight tensor)
          * @param grad_wq/grad_wk/grad_wv Full [hidden x qkv], as from backward()
@@ -182,7 +163,7 @@ namespace cuda::neural {
 
     /**
      * @brief Local multi-head scaled-dot-product self-attention on one rank's
-     *        head shard (v2.26)
+     *        head shard
      *
      * Computes out = softmax(Q K^T / sqrt(d)) V for the rank-local heads, and its
      * analytic backward. Called by TensorParallelMultiHeadAttention with the
@@ -215,15 +196,9 @@ namespace cuda::neural {
                        cudaStream_t stream = nullptr);
 
     namespace detail {
-        // v2.29 device multi-head SDPA: the GPU kernels that replace
-        // the host D2H/H2D round-trip in sdpa_forward/sdpa_backward (the v2.26 header
-        // deferred them to 'a later performance pass'; Round-28 LEARN M3 named the
-        // per-block host round-trip the binding deep-trainer latency). Same semantics
-        // and layout as the public functions — q/k/v/dq/dk/dv/out are [m x
-        // local_heads*head_dim] device buffers, self-attention over m keys, dims must
-        // be positive. This is the P1 RED contract surface: tested directly against
-        // fp64 references in attention_kernels_test.cpp, then wired into the public
-        // API in P2 (attention_kernels.cu).
+        // Device multi-head SDPA: same semantics and layout as the public functions.
+        // q/k/v/dq/dk/dv/out are [m x local_heads*head_dim] device buffers,
+        // self-attention over m keys; dims must be positive.
         void sdpa_forward_device(const float* q, const float* k, const float* v, float* out, int m, int local_heads, int head_dim, cudaStream_t stream = nullptr);
 
         void sdpa_backward_device(const float* q,

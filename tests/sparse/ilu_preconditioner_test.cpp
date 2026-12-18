@@ -38,10 +38,7 @@ namespace nova {
                 }
             };
 
-            // Constructing and discarding an object asserts nothing: the case cannot fail, and
-            // a class that stopped being default-constructible would fail the build instead of
-            // this test. The property worth pinning is the trait, which a compile-time assert
-            // can state and enforce.
+            // The property worth pinning is the default-constructible trait.
             TEST_F(ILUPreconditionerTest, DefaultConstructor) {
                 static_assert(std::is_default_constructible_v<ILUPreconditioner<double>>,
                               "ILUPreconditioner must stay default-constructible: the interface declares "
@@ -51,9 +48,7 @@ namespace nova {
                 (void)prec;
             }
 
-            // ILU is not implemented: setup and both apply overloads fail fast with a
-            // PreconditionerError instead of silently pretending to factorize/solve (the
-            // old stub recorded n_ and returned the output buffer unchanged).
+            // ILU is not implemented: setup and apply must throw PreconditionerError.
             TEST_F(ILUPreconditionerTest, SetupFailsFastNotImplemented) {
                 auto matrix = create_spd_matrix(5);
                 ILUPreconditioner<double> prec;

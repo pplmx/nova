@@ -1,19 +1,9 @@
 /**
  * @file distributed_test_common.h
- * @brief Shared thread-per-rank multi-GPU test harness
+ * @brief Shared thread-per-rank multi-GPU test harness.
  *
- * The collective contract used throughout the multi-GPU tests (NCCL suite,
- * distributed ops, distributed matmul, SyncBatchNorm): one thread per visible
- * device, each pinned with cudaSetDevice, all entering the collective
- * together. This header is the single home of that harness; before it existed
- * the identical RankBarrier + run_per_rank were copy-pasted across four test
- * files and could drift.
- *
- * Bounded barrier (milestone v2.18 P3): the barrier wait times out
- * after a configurable interval so a rank thread that dies before reaching the
- * barrier fails the suite with a clear diagnosis instead of hanging the other
- * ranks forever — previously the only way to produce an unkillable (>120s)
- * test stall.
+ * One thread per visible device, pinned with cudaSetDevice, all entering the collective.
+ * The bounded barrier times out with RankBarrierTimeout instead of hanging.
  */
 
 #pragma once
@@ -32,10 +22,8 @@
 
 namespace cuda::distributed::test {
 
-    // Keeps every rank thread entering the collective together. A stray-rank start
-    // would otherwise leave peers waiting on cross-thread work (NCCL collectives
-    // are per-rank: every rank must post its op before any completes, so a
-    // straggler burns safe_stream_wait's timeout).
+    // Keeps rank threads entering the collective together; NCCL collectives are per-rank,
+    // so a straggler would burn safe_stream_wait's timeout.
     class RankBarrier {
     public:
         explicit RankBarrier(int count, std::chrono::milliseconds timeout = std::chrono::seconds(120))
@@ -70,20 +58,9 @@ namespace cuda::distributed::test {
                                  + "before entering the collective)") {}
     };
 
-    // Self-healing multi-GPU-of-NCCL readiness gate for the distributed suites
-    // (milestone v2.18 P3). The suites share the process-wide
-    // NcclContext singleton and deliberately never destroy it, so after a single
-    // genuine timeout/async failure the context is broken (has_nccl()==false) and
-    // — without recovery — every later test in the binary would silently GTEST_SKIP,
-    // masking a real regression as a green-with-skips run. This gate heals that:
-    // when the singleton is broken it performs the documented destroy() +
-    // initialize() recovery and only reports false if NCCL genuinely cannot come
-    // back (e.g. no NCCL build / < 2 GPUs). A one-off flake no longer sinks the
-    // rest of the suite into skips.
-    //
-    // `>= 2 GPUs` check is outside (needs cuda::mesh::DeviceMesh / context), so
-    // callers are expected to mirror the per-file multigpu_nccl_ready() shape and
-    // call this only after confirming device count.
+    // Self-healing multi-GPU/NCCL readiness gate: the shared NcclContext is process-wide and
+    // never destroyed, so a broken context is healed via destroy()+initialize() rather than
+    // silently skipping every later test. Callers check device count first.
     inline bool heal_and_ready(cuda::nccl::NcclContext& ctx) {
         if (ctx.broken()) {
             ctx.destroy();
@@ -96,16 +73,9 @@ namespace cuda::distributed::test {
         return ctx.has_nccl();
     }
 
-    // Runs `per_rank(d)` on one thread per visible device, each pinned to its own
-    // device. cudaSetDevice is per-thread state, so this is the only way to issue
-    // each rank's part of a multi-device operation from one process.
-    //
-    // Thread exceptions (e.g. a CUDA_CHECK surfacing a sticky device error) are
-    // collected and rethrown once after all threads join — rethrowing from inside
-    // join() on the first thread would leave the others running and hit
-    // std::terminate instead of producing a normal test failure. A rank that dies
-    // before reaching the barrier is likewise surfaced as RankBarrierTimeout
-    // rather than hanging the rest of the suite.
+    // Runs per_rank on one thread per visible device, each pinned via cudaSetDevice (per-thread
+    // state). Thread exceptions are collected and rethrown after all join; a rank dying
+    // before the barrier surfaces as RankBarrierTimeout.
     template <typename F>
     void run_per_rank(int device_count, F&& per_rank) {
         RankBarrier barrier(device_count);
@@ -126,12 +96,9 @@ namespace cuda::distributed::test {
                     }
                     failed = true;
                 }
-                // Always signal the barrier: a rank that failed before reaching it
-                // must still let the others proceed, otherwise they hang forever.
+                // Always signal the barrier so a failed rank does not hang the others.
                 if (!barrier.wait()) {
-                    // Another rank died before reaching the barrier: record the
-                    // timeout and skip the collective (entering it would block on
-                    // a rank that is never coming).
+                    // Another rank died before reaching the barrier: record timeout and skip.
                     barrier_timed_out.store(true, std::memory_order_release);
                     return;
                 }

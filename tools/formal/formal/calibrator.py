@@ -1,28 +1,8 @@
 """Bounded Z3 models of the quantization calibrators' scale/zero-point contract.
 
-Source of truth (line numbers from the tree at verification time, HEAD f815b14):
-
-* ``include/cuda/quantize/calibrator.hpp:39-77`` -- ``CalibrationResult`` fields.
-* ``src/cuda/quantize/calibrator.cpp:19-38`` -- ``stabilized_scale``: a
-  degenerate range uses the magnitude; ordinary scales have a ``1e-6`` floor.
-* ``src/cuda/quantize/calibrator.cpp:50-143`` -- MinMax calibration: empty
-  input rejection, symmetric/asymmetric scale, zero point centre and clamp;
-  commit ``f64b8bc`` changed the asymmetric zero point to data units.
-* ``src/cuda/quantize/calibrator.cpp:145-269`` -- Histogram constructor
-  validation (bins > 0, percentile in (0,100]) and calibration; commits
-  ``6ef1285``/``9b78f6d``.
-* ``src/cuda/quantize/calibrator.cpp:271-337`` -- MSE search; commit
-  ``88416d2`` made a zero-range input search from the magnitude instead of
-  leaving the ``1.0f`` initialiser.
-* ``src/cuda/quantize/calibrator.cpp:339-438`` -- PerChannel shape/channel
-  validation and the inner-extent overflow guard; commits ``2f07ae6``,
-  ``afb9c34``.
-
-The model works with exact Real arithmetic for the scale/zero-point formulas
-and reuses the INT8 round-to-nearest-even model for round-trip bounds.  Finite
-input data is assumed (Z3 Reals have no NaN/Inf); the NaN/Inf branches are
-documented as limitations.  Empty/histogram/per-channel checks model the
-constructor's guards as arithmetic predicates, not the GPU histogram kernel.
+Covers MinMax, Histogram, MSE and PerChannel formulas with exact Real arithmetic,
+including validation guards and degenerate ranges. Finite inputs are assumed.
+Source: ``src/cuda/quantize/calibrator.cpp``.
 """
 
 from __future__ import annotations

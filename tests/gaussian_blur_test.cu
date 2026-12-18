@@ -145,9 +145,8 @@ TEST_F(GaussianBlurTest, LargeKernel) {
     }
 }
 
-// Neither argument was validated. sigma 0 makes the exponent -(x*x)/(2*sigma*sigma) divide by zero,
-// every weight becomes 0, the normaliser sums to 0, and 0/0 gives NaN weights -- the image comes back
-// as NaN rounded to bytes with no error. kernel_size 0 leaves the kernel empty and does nothing.
+// sigma <= 0 divides by zero in the kernel exponent and yields NaN weights; kernel_size must be
+// positive and odd.
 TEST_F(GaussianBlurTest, AZeroSigmaIsRejected) {
     EXPECT_THROW(cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, 0.0f, 5), std::invalid_argument);
     EXPECT_THROW(cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, -1.0f, 5), std::invalid_argument);

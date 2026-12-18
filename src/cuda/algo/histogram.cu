@@ -67,13 +67,8 @@ namespace cuda::algo {
     }
 
     void computeHistogram(const uint8_t* d_input, uint32_t* d_histogram, size_t width, size_t height, int bins) {
-        // histogramKernel accumulates into exactly HIST_BINS buckets, because the
-        // pixel value is used as the bucket index and it is a uint8_t. The bins
-        // argument therefore cannot change the shape of the histogram: clearing only
-        // `bins` entries left the rest uninitialised, and a caller asking for fewer
-        // than 256 buckets got a buffer whose tail was never cleared while the kernel
-        // still wrote every index. Clearing HIST_BINS is the only correct size; a
-        // different bin count needs a value-remapping kernel, which does not exist.
+        // The kernel indexes HIST_BINS buckets directly by uint8_t pixel value, so
+        // only HIST_BINS buckets are supported and all of them must be cleared.
         if (bins != HIST_BINS) {
             throw std::invalid_argument("computeHistogram: the kernel produces exactly " + std::to_string(HIST_BINS) + " buckets (one per uint8_t value); requested "
                                         + std::to_string(bins));
@@ -120,13 +115,7 @@ namespace cuda::algo {
     }
 
     void equalizeHistogram(const uint8_t* d_input, uint8_t* d_output, const uint32_t* d_histogram, size_t width, size_t height) {
-        // This is the only entry in the file whose grid is derived from the image size, so it is the only
-        // one an empty image breaks: total is 0, the grid is 0, CUDA rejects the launch, and the error
-        // surfaces as "invalid configuration argument" from the launch line. scale would also be 255/0.
-        // The image layer next door documents zero extents as a no-op ("A zero width or height is a no-op
-        // rather than a launch failure", include/cuda/image/morphology.h) and sobel_edge and brightness both
-        // return early that way; this matches them. computeHistogram and computeHistogramPerChannel use a
-        // constant grid of 256 and need nothing.
+        // Empty images are a no-op: total is 0 (zero grid) and scale would divide by 0.
         if (width == 0 || height == 0) {
             return;
         }

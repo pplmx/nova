@@ -1,23 +1,9 @@
 """Bounded models of memory-error handler telemetry, callbacks and health gates.
 
-Source of truth (line numbers from the tree at verification time, HEAD 812efc9):
-
-* ``include/cuda/memory_error/memory_error_handler.h:28-62`` -- MemoryError
-  fields and severity-based recoverability.
-* ``include/cuda/memory_error/memory_error_handler.h:130-154`` --
-  MemoryErrorHandler telemetry/callback API.
-* ``src/cuda/memory_error/memory_error_handler.cpp:139-214`` -- health cache:
-  unmeasured devices report ``is_healthy=false`` / "Unknown"; check interval and
-  threshold validation; commits ``4bae3e2``/``f41524d``.
-* ``src/cuda/memory_error/memory_error_handler.cpp:222-320`` -- telemetry
-  counters, callback copy-out, single callback (register replaces, empty
-  unregisters) and ``handle_error`` accounting.
-* ``src/cuda/memory_error/memory_error_handler.cpp:339-377`` --
-  should_reduce_parallelism / should_fallback_to_cpu / recommended TP degree.
-
-The telemetry model tracks total/critical/recoverable/reduction counters, one
-callback slot and the current TP degree.  Health checks are arithmetic over the
-threshold/interval domain; no threads, mutexes or CUDA calls are modelled.
+Telemetry tracks total/critical/recoverable/reduction counters, one callback slot
+and TP degree; unmeasured devices report unhealthy and health checks model
+thresholds/intervals. No threads or CUDA calls are modelled.
+Source: memory_error_handler.{h,cpp}.
 """
 
 from __future__ import annotations

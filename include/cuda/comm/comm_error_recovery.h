@@ -109,20 +109,12 @@ namespace nova::comm {
                 const int base_delay = static_cast<int>(config.initial_delay.count());
                 const int ceiling = static_cast<int>(config.max_delay.count());
 
-                // Grow first, then jitter, then clamp. The clamp used to run before the jitter,
-                // so the returned delay could reach 1.5x max_delay -- measured with a 500 ms
-                // maximum, the worst of 200 draws at attempt 6 was 743 ms. A maximum the function
-                // routinely exceeds is not a maximum: a caller sizing a watchdog from it
-                // under-provisions by half.
+                // Grow then clamp to max_delay before applying jitter.
                 auto delay = static_cast<int>(base_delay * std::pow(config.backoff_multiplier, attempt - 1));
                 delay = std::min(delay, ceiling);
 
                 if (config.use_jitter) {
-                    // Spread the delay DOWNWARD from the clamped value, so jitter varies the result
-                    // without ever exceeding the ceiling. Adding a positive offset and clamping the
-                    // sum produces a constant once the base reaches the maximum -- every draw would
-                    // land on the ceiling and the jitter would stop doing anything, which is what
-                    // the first version of this fix did.
+                    // Subtract a jitter spread downward so the delay never exceeds the ceiling.
                     const int spread = std::max(0, delay / 2);
                     std::uniform_int_distribution<int> dist(0, spread);
                     delay -= dist(rng);
@@ -137,9 +129,7 @@ namespace nova::comm {
 
         template <typename Func>
         auto execute_with_retry(Func&& func, const std::string& operation_name) -> std::invoke_result_t<Func> {
-            // A template's definition must be reachable from every call site, so it
-            // lives here rather than in the .cpp (where it could never be
-            // instantiated: "declared using local type ... used but never defined").
+            // Template definitions must be visible at every call site.
             if (is_circuit_open()) {
                 throw std::runtime_error("Circuit breaker is open for: " + operation_name);
             }
@@ -147,16 +137,8 @@ namespace nova::comm {
             int attempt = 0;
             while (true) {
                 try {
-                    // Both shapes have to be supported. execute_with_retry() advertises
-                    // std::invoke_result_t<Func>, but `auto result = func(); ... return result;`
-                    // is ill-formed when Func returns void, so an operation retried for its side
-                    // effect could not be passed here at all:
-                    //
-                    //     error: deduced type 'void' for 'result' is incomplete
-                    //
-                    // retry_executor::execute() in error/retry.hpp carried the same defect and the
-                    // same fix. Branching inside the try keeps the retry loop, the circuit-breaker
-                    // bookkeeping and the exhausted-attempts path shared by both shapes.
+                    // Support both void and non-void callables so the retry loop and
+                    // circuit-breaker bookkeeping are shared.
                     if constexpr (std::is_void_v<std::invoke_result_t<Func>>) {
                         func();
                         impl_->record_success();
@@ -181,7 +163,7 @@ namespace nova::comm {
         bool is_circuit_open() const;
 
     private:
-        // State is complete before the template above, so the template can use it.
+        // State must be complete before the template above uses it.
         RetryHandler() = default;
 
         std::unique_ptr<State> impl_;
@@ -220,7 +202,7 @@ namespace nova::comm {
         /// Runs @p func under the retry policy.
         template <typename CollectiveFunc>
         auto wrap_collective(CollectiveFunc&& func, const std::string& operation_name) -> std::invoke_result_t<CollectiveFunc> {
-            // Same reason as execute_with_retry: the definition has to be visible.
+            // Template definitions must be visible at every call site.
             return RetryHandler::instance().execute_with_retry([&func]() { return func(); }, operation_name);
         }
 

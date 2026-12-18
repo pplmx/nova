@@ -26,11 +26,7 @@ namespace cuda::production {
         L2PersistenceManager(const L2PersistenceManager&) = delete;
         L2PersistenceManager& operator=(const L2PersistenceManager&) = delete;
 
-        /// persistence_size_ travels with the rest. Without it a moved-to manager reported
-        /// is_active() == true with a size of zero while the moved-from one reported a non-zero size
-        /// and is_active() == false -- both silently wrong for a caller computing L2 occupancy from
-        /// them, and the reason the existing MoveSemantics case did not catch it is that it only
-        /// checked is_active().
+        /// persistence_size_ moves with the rest so is_active() and size stay consistent.
         L2PersistenceManager(L2PersistenceManager&& other) noexcept
             : saved_config_(std::exchange(other.saved_config_, std::nullopt)),
               active_(std::exchange(other.active_, false)),

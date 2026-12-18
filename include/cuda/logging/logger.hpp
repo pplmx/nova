@@ -3,21 +3,6 @@
  * @brief Structured logging infrastructure
  * @defgroup logger Structured Logging
  * @ingroup observability
- *
- * Provides structured logging with multiple severity levels:
- * - ERROR: Failures preventing operation
- * - WARN: Recoverable issues, degraded performance
- * - INFO: Significant milestones
- * - DEBUG: Detailed trace information
- * - TRACE: Per-iteration logging (disabled by default)
- *
- * Example usage:
- * @code
- * NOVA_LOG_INFO("operation=allocate", "bytes=" << size);
- * NOVA_LOG_WARN("device=" << device_id, "reason=low_memory");
- * @endcode
- *
- * Compile-time filtering via NOVA_LOG_LEVEL
  */
 
 #ifndef NOVA_CUDA_LOGGER_HPP
@@ -44,25 +29,8 @@ namespace nova {
          * @brief Get current log level
          * @return Active log level
          *
-         * Set at compile time by defining ONE of the level macros below, with the level as a
-         * SUFFIX and no value:
-         *
-         *     -DNOVA_LOG_LEVEL_TRACE
-         *     -DNOVA_LOG_LEVEL_DEBUG
-         *     -DNOVA_LOG_LEVEL_INFO
-         *     -DNOVA_LOG_LEVEL_WARN
-         *     -DNOVA_LOG_LEVEL_ERROR
-         *
-         * With none defined the level is INFO.
-         *
-         * This note used to say "overridden at compile time via NOVA_LOG_LEVEL", which does not
-         * work: nothing in the tree defines or reads a bare NOVA_LOG_LEVEL. Measured with
-         * `-DNOVA_LOG_LEVEL=TRACE`, get_log_level() still returned INFO and should_log(TRACE) was
-         * still false -- silently, because a macro nothing reads is simply ignored. The spelling
-         * with the level in the name is the one that takes effect.
-         *
-         * Levels are ordered ERROR < WARN < INFO < DEBUG < TRACE, and should_log() accepts a level
-         * at or above the configured one, so a more verbose setting admits everything above it.
+         * Set at compile time with -DNOVA_LOG_LEVEL_<LEVEL>; default INFO. Levels are ordered
+         * ERROR < WARN < INFO < DEBUG < TRACE.
          */
         inline LogLevel get_log_level() {
 #if defined(NOVA_LOG_LEVEL_TRACE)
@@ -98,9 +66,7 @@ namespace nova {
             const auto time = std::chrono::system_clock::to_time_t(now);
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
 
-            // std::localtime returns a pointer to a shared static buffer, so two threads
-            // logging at once raced on it (ThreadSanitizer flags format_timestamp
-            // directly). localtime_r writes into caller-owned storage.
+            // localtime_r avoids std::localtime's shared static buffer.
             std::tm broken_down {};
 #if defined(_WIN32)
             localtime_s(&broken_down, &time);
@@ -111,9 +77,7 @@ namespace nova {
             char buf[32];
             std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &broken_down);
 
-            // Milliseconds are zero-padded to three digits. Without this a timestamp at
-            // +7ms read ".7", which is both wrong for ISO 8601 and breaks the
-            // lexicographic ordering of a fixed-width log line.
+            // Zero-pad milliseconds to three digits for ISO 8601 and fixed-width ordering.
             char millis[8];
             std::snprintf(millis, sizeof(millis), "%03lld", static_cast<long long>(ms.count()));
             return std::string(buf) + "." + millis;
@@ -162,13 +126,7 @@ namespace nova {
         /**
          * @brief Log a message built from a streamed expression
          *
-         * The macros accept `"key=" << value` (see the example at the top of this
-         * file), so something has to turn that into a string. Without this overload the
-         * documented form did not compile at all: the macro passed the streamed
-         * expression to a `const char*` parameter.
-         *
-         * Only the selected stream operator runs when the level is filtered out, so an
-         * expensive value is not formatted for a message that is then discarded.
+         * Accepts `"key=" << value`; the operator only runs when the level is enabled.
          */
         template <typename... Args>
         void log(LogLevel level, const char* context, Args&&... args) {
@@ -178,9 +136,7 @@ namespace nova {
 
             std::ostringstream stream;
             (stream << ... << std::forward<Args>(args));
-            // Calls write_log_line, not log(): an unqualified log(...) with a
-            // std::string argument selects this template again (a forwarding reference
-            // binds better than const&) and recurses until the stack is gone.
+            // Call write_log_line(): unqualified log(...) would select this template again.
             write_log_line(level, context, stream.str());
         }
 

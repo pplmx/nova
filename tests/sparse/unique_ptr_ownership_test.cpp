@@ -2,16 +2,7 @@
  * @file unique_ptr_ownership_test.cpp
  * @brief cuda::memory::unique_ptr must free what it owns and hand back what it releases
  *
- * include/cuda/memory/unique_ptr.h had no documentation at all. What a reader most needs to
- * know is the difference between get() and release(): the first keeps ownership, the second
- * gives it away, and an ignored release() leaks the allocation because cudaFree is the only
- * way back. A test in this tree discarded a release() result and leaked 4 MB per run.
- *
- * The leak itself cannot be measured here — cudaMemGetInfo is device-wide, and the allocator
- * pools freed blocks so a small per-run leak need not move it at all (an injected leak was
- * measured passing such a check). These cases pin the semantics instead: what the pointer is
- * before and after, and that a released pointer is still usable, which is only true if it was
- * not freed.
+ * get() keeps ownership; release() hands it to the caller.
  */
 
 #include <cuda/memory/unique_ptr.h>

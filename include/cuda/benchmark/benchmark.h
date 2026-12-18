@@ -62,11 +62,7 @@ namespace cuda::benchmark {
             std::vector<double> measurements;
             measurements.reserve(static_cast<size_t>(options_.measurement_iterations));
 
-            // Both events are released on every path out of this function. The first version created
-            // them and destroyed them at the end, past six CUDA_CHECKs -- the second create, the two
-            // record calls, the synchronise and the elapsed-time query all throw, and any of them
-            // leaked both events. A leaked cudaEvent_t is not reclaimed by cudaDeviceReset() being
-            // reached later, so repeated failing runs accumulate handles.
+            // Release both events on every exit path, including CUDA_CHECK exceptions.
             cudaEvent_t start = nullptr;
             cudaEvent_t stop = nullptr;
             CUDA_CHECK(cudaEventCreate(&start));
@@ -109,11 +105,7 @@ namespace cuda::benchmark {
             double baseline_mean = baseline_.value().mean_ms;
             double current_mean = current.mean_ms;
 
-            // A baseline that holds no measurement has no mean to compare against. Dividing by its
-            // zero gives inf or NaN, and `NaN <= tolerance` is false, so the old form reported a
-            // REGRESSION for a comparison it could not make. compute_statistics produces exactly
-            // such a baseline for an empty measurement set, and measurement_iterations is not
-            // validated, so a zero-iteration run is an ordinary input rather than a caller mistake.
+            // An empty measurement set has mean 0; treat it as having nothing to regress against.
             if (!(baseline_mean > 0.0)) {
                 return true;  // nothing to regress against
             }

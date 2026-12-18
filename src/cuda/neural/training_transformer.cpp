@@ -1,18 +1,10 @@
 /**
  * @file training_transformer.cpp
- * @brief TransformerTrainer — deep multi-block training driver (v2.28)
+ * @brief TransformerTrainer — deep multi-block training driver
  *
- * Milestone v2.28: MicroTrainer (v2.25) trains a single
- * unnormalized MLP. This driver turns the v2.28 TransformerBlock into a
- * reusable deep learning loop: N pre-LN residual blocks + a final LayerNorm
- * (the hidden == classes head), one AdamW per weight tensor (11N + 2, so each
- * tensor's moments stay private per the v2.24 cpp-review convention).
- *
- * train_step() runs forward (N blocks + final LN) -> device
- * cross_entropy_logits_backward (dlogits = (softmax - onehot)/B) -> per-block
- * backward -> per-tensor AdamW, and returns the mean CE loss as a host scalar
- * (recomputed from the replicated final-LN logits, matching the MicroTrainer
- * seed contract).
+ * Owns N pre-LN residual blocks plus a final LayerNorm head and one AdamW per
+ * weight tensor. train_step() runs forward, cross_entropy_logits_backward,
+ * per-block backward, and per-tensor AdamW, returning the mean CE loss.
  */
 
 #include "cuda/neural/training_transformer.h"
@@ -28,16 +20,11 @@ namespace cuda::neural::training {
 
     namespace {
 
-        // A TransformerBlock's weight-tensor layout: LN1 gamma/beta, Wq/Wk/Wv/Wo,
-        // LN2 gamma/beta, MLP gate/up/down — the fixed order set_block_weight /
-        // copy_block_weights / backward use. Shared by the 11-tensor grad sizes, the
-        // checkpoint tensor sizes, and the 11-entry per-block arrays (one source of
-        // truth for the layout count).
+        // TransformerBlock weight layout: LN1 gamma/beta, Wq/Wk/Wv/Wo, LN2
+        // gamma/beta, MLP gate/up/down.
         constexpr int kBlockTensorCount = 11;
 
-        // 11 weight-grad tensor sizes per block, in the fixed order the block step /
-        // copy/backward signatures use: LN1 gamma/beta, Wq/Wk/Wv/Wo, LN2 gamma/beta,
-        // MLP gate/up/down.
+        // Tensor sizes per block in the fixed block layout order.
         inline int block_grad_size(int idx, int hidden, int qkv, int inter) {
             switch (idx) {
                 case 0:
@@ -67,11 +54,8 @@ namespace cuda::neural::training {
             }
         }
 
-        // A block's kBlockTensorCount weight-tensor element counts, in the canonical
-        // order of set_block_weight / copy_block_weights (matches block_grad_size's
-        // layout except that the checkpoint records are RANK-SHARD sizes at tp > 1:
-        // the 7 matmul tensors divide by tp, the 4 replicated LayerNorm gamma/beta
-        // stay full hidden — v2.33).
+        // Checkpoint tensor sizes: matmul tensors are rank shards (divide by tp),
+        // LayerNorm gamma/beta are replicated full hidden.
         void block_tensor_sizes(int hidden, int qkv, int inter, int tp, size_t sizes[]) {
             const size_t h = static_cast<size_t>(hidden);
             const size_t q = static_cast<size_t>(qkv) / tp;
@@ -138,7 +122,7 @@ namespace cuda::neural::training {
         d_logits_ = std::make_unique<cuda::memory::Buffer<float>>(needed);
         d_dlogits_ = std::make_unique<cuda::memory::Buffer<float>>(needed);
 
-        // Device scalar for the reported loss (v2.30).
+        // Device scalar for the reported loss.
         if (d_loss_ == nullptr) {
             d_loss_ = std::make_unique<cuda::memory::Buffer<float>>(1);
         }
@@ -254,10 +238,7 @@ namespace cuda::neural::training {
                                                   step_no);
         }
 
-        // Device scalar for the reported loss (v2.30): the loss is reduced
-        // on-device and ONE float is read back,
-        // instead of the whole m*hidden logits buffer + host loop. Same mean-CE
-        // scalar as the host cross_entropy_loss (MicroTrainer seed contract).
+        // Reduce the loss on-device and read back one float.
         loss::cross_entropy_loss_device(d_logits_->data(), d_targets_->data(), d_loss_->data(), m, hidden_, ce_cfg_, nullptr);
         float dev_loss = 0.0f;
         d_loss_->copy_to(&dev_loss, 1);
@@ -279,8 +260,7 @@ namespace cuda::neural::training {
         final_ln_->forward(h_prev, d_logits_->data(), m);
         d_targets_->copy_from(targets, static_cast<size_t>(m));
 
-        // Device loss + device top-1 accuracy (v2.30): the whole logits buffer
-        // stays on device; only the two scalars come back.
+        // Compute loss and accuracy on-device; only scalars come back.
         loss::cross_entropy_loss_device(d_logits_->data(), d_targets_->data(), d_loss_->data(), m, hidden_, ce_cfg_, nullptr);
         float loss = 0.0f;
         d_loss_->copy_to(&loss, 1);
@@ -312,8 +292,7 @@ namespace cuda::neural::training {
         w.u32(cp::kVersion);
         w.u32(cp::kKindTransformerTrainer);
         w.u32(static_cast<uint32_t>(tp_degree()));
-        // v3: this rank's shard id, so a same-topology file from another
-        // rank is rejected on load instead of silently restoring its shard.
+        // This rank's shard id, validated on load.
         w.u32(cp::shard_rank(ctx_, tp_degree()));
         w.u32(static_cast<uint32_t>(num_blocks_));
         w.u32(static_cast<uint32_t>(hidden_));
@@ -321,8 +300,7 @@ namespace cuda::neural::training {
         w.u32(static_cast<uint32_t>(head_dim_));
         w.u32(static_cast<uint32_t>(intermediate_));
 
-        // Records are this rank's shard sizes (full at tp == 1); copy_block_weights
-        // returns exactly these, and each tensor's moment capacity matches.
+        // Records are this rank's shard sizes (full at tp == 1).
         const int qkv = heads_ * head_dim_;
         size_t sz[kBlockTensorCount];
         block_tensor_sizes(hidden_, qkv, intermediate_, tp_degree(), sz);
@@ -375,9 +353,7 @@ namespace cuda::neural::training {
         if (ftp != static_cast<uint32_t>(tp_degree())) {
             throw std::runtime_error("Nova checkpoint: TP-degree mismatch (checkpoint " + std::to_string(ftp) + " vs trainer " + std::to_string(tp_degree()) + ")");
         }
-        // v3: the writer's shard id must be this trainer's rank — a
-        // same-topology file from another rank matches every size check and used
-        // to silently restore the wrong shard.
+        // Reject a checkpoint written by another rank.
         const uint32_t frank = r.u32();
         const uint32_t my_rank = cp::shard_rank(ctx_, tp_degree());
         if (frank != my_rank) {
@@ -390,12 +366,8 @@ namespace cuda::neural::training {
                                      + std::to_string(fhd) + "/" + std::to_string(fi) + " vs trainer " + std::to_string(num_blocks_) + "x" + std::to_string(hidden_) + "/"
                                      + std::to_string(heads_) + "/" + std::to_string(head_dim_) + "/" + std::to_string(intermediate_) + ")");
         }
-        // Records validate against THIS trainer's shard sizes (matmul /tp, LN
-        // replicated full — v2.33), so only the same topology roundtrips; applied
-        // via the block's shard setters (no-slice) rather than the full-weight
-        // set_block_weight. Two-phase load (cpp-reviewer MEDIUM):
-        // read + validate everything into host memory FIRST, then apply — a
-        // corrupt/truncated stream throws with this trainer untouched.
+        // Two-phase load: validate every record into host memory first, then
+        // apply, so a corrupt stream leaves the trainer untouched.
         const int qkv = heads_ * head_dim_;
         size_t sz[kBlockTensorCount];
         block_tensor_sizes(hidden_, qkv, intermediate_, tp_degree(), sz);

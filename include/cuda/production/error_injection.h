@@ -55,8 +55,7 @@ namespace cuda::production {
             std::atomic<size_t> count {0};
         };
 
-        // mutable so const queries (should_inject) may record an injection decision
-        // in the per-target counter.
+        // Mutable so const should_inject() can update per-target counts.
         mutable InjectionConfig configs_[5];
         std::atomic<bool> enabled_ {true};
         mutable std::mt19937 rng_ {std::random_device {}()};
@@ -66,7 +65,7 @@ namespace cuda::production {
     public:
         ScopedErrorInjection(ErrorInjector& injector, ErrorTarget target, cudaError_t error);
         ~ScopedErrorInjection();
-        // Destructor cannot throw. Use these to retrieve the injected error.
+        // Destructor cannot throw; retrieve the injected error here.
         [[nodiscard]] cudaError_t get_injected_error() const;
         [[nodiscard]] bool was_injected() const;
 

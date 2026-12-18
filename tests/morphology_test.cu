@@ -94,19 +94,9 @@ TEST_F(MorphologyTest, ErodeSolidImage) {
     }
 }
 
-// The four morphology entry points in src/cuda/image/morphology.cu take kernel_size with no validation:
-//
-//     int half = kernel_size / 2;          // -3 -> -1
-//     for (int dy = -half; dy <= half; ...) // never runs
-//     minVal stays at its 255 initialiser    // erode writes an all-white image
-//
-// A negative kernel therefore produces an all-white erosion (all-black dilation) and reports
-// success, which is a silently wrong result rather than a diagnosable error. kernel_size = 2 does
-// real 3x3 work while the caller asked for a 2-wide window.
-//
-// The sibling filters in this tree do check: gaussianBlur rejects `kernel_size <= 0 || even`, and
-// conv2d's require_odd_kernel_size is shared by three entry points. These four were the ones left
-// out, so the same parameter is validated on one side of the image layer and trusted on the other.
+// Morphology entry points must validate kernel_size: negative values produce degenerate
+// kernels that silently return all-white erosion or all-black dilation, and even sizes run
+// a larger window than requested.
 TEST_F(MorphologyTest, MorphologyRejectsANonPositiveKernelSize) {
     h_input_.assign(size_, 128);
     uploadInput();
@@ -212,13 +202,8 @@ TEST_F(MorphologyTest, SharpenOutputInRange) {
     sharpenImage(d_input_, d_output_, width_, height_, 0.5f);
     downloadOutput();
 
-    // The two assertions here used to be EXPECT_GE(h_output_[i], 0) and EXPECT_LE(..., 255) on a
-    // std::vector<uint8_t>, which are true for every possible byte: sharpenImage could have written
-    // nothing, written zeros, or written uninitialised memory and this case stayed green.
-    //
-    // The input is a sawtooth (i % 256), which has hard discontinuities every 256 pixels, so the
-    // sharpened image must differ from it somewhere. Counting the changes distinguishes a sharpen
-    // that ran from one that returned the input untouched or wrote a constant.
+    // Sawtooth input has hard discontinuities, so a real sharpen must change some pixels;
+    // this distinguishes a kernel that ran from one that left the image untouched or constant.
     size_t changed = 0;
     for (size_t i = 0; i < size_; ++i) {
         if (h_output_[i] != h_input_[i]) {
@@ -249,9 +234,7 @@ TEST_F(MorphologyTest, SharpenPreservesDimensions) {
     sharpenImage(d_input_, d_output_, width_, height_, 1.0f);
     downloadOutput();
 
-    // The only assertion here used to be that the output vector kept its size, which the fixture
-    // guarantees. A uniform image has a zero Laplacian everywhere, so any strength must leave it
-    // untouched -- a sharpen that scaled, inverted or cleared the image fails this.
+    // A uniform image has zero Laplacian everywhere, so any strength must leave it untouched.
     for (size_t i = 0; i < size_; ++i) {
         EXPECT_EQ(h_output_[i], 128) << "a uniform image has no edges to sharpen (index " << i << ")";
     }

@@ -36,11 +36,7 @@ TEST_F(PipelineTest, BubbleOverheadMultipleStages) {
     EXPECT_LE(overhead, 25.0f);
 }
 
-// The constructor validates all three of its numeric arguments and refuses a bad one, but only two
-// of them can be read back afterwards: num_stages() and num_microbatches() exist and
-// microbatch_size() did not. A caller that hands the scheduler a shape -- or a test that wants to
-// confirm what it was given -- had no way to ask what the object was actually built with, and
-// microbatch_size_ was stored and then never read by anything.
+// PipelineScheduler must expose microbatch_size() like num_stages()/num_microbatches().
 TEST_F(PipelineTest, MicrobatchSizeIsReadableBack) {
     ::cuda::nccl::NcclContext ctx;
     ctx.initialize();
@@ -62,10 +58,8 @@ TEST_F(PipelineTest, ScheduleTypeEnum) {
     EXPECT_EQ(static_cast<int>(ScheduleType::Interleaved), 1);
 }
 
-// The old schedule_1f1b dropped almost all work: the steady-state forward
-// passed stage = step >= K (ignored by run_forward's bounds check) and the
-// warmup only issued stage 0. The schedule must run every (stage, microbatch)
-// exactly once for both directions, in a dependency-safe order.
+// schedule_1f1b must run every (stage, microbatch) exactly once in both directions
+// in a dependency-safe order.
 TEST_F(PipelineTest, Schedule1F1BCoversEveryStageMicrobatchOnce) {
     ::cuda::nccl::NcclContext ctx;
     ctx.initialize();
@@ -179,18 +173,8 @@ TEST_F(PipelineTest, StageBalanceValidatorReset) {
     EXPECT_TRUE(validator.is_balanced());
 }
 
-// ---------------------------------------------------------------------------
-// StageBalanceValidator: three contract defects.
-//
-//  - profile_stage() with a negative index wrote before the vector: a negative
-//    index passes `stage >= size()`, so no resize happened and the assignment
-//    landed out of bounds. ASan: heap-buffer-overflow WRITE inside profile_stage.
-//  - Unprofiled gaps in the stage range were averaged in as 0 ms, so two equal
-//    10 ms stages profiled as 0 and 5 reported a mean of 3.33 ms, a variance of
-//    141% and "unbalanced".
-//  - A NaN time made variance_percent() return NaN; NaN < threshold is false, so
-//    is_balanced() reported a confident "unbalanced" from an unvalidated input.
-// ---------------------------------------------------------------------------
+// StageBalanceValidator contracts: negative indices, unprofiled gaps, and NaN times
+// must be rejected/handled.
 
 TEST_F(PipelineTest, StageBalanceRejectsANegativeStageIndex) {
     StageBalanceValidator validator;
@@ -287,16 +271,7 @@ TEST_F(PipelineTest, StageBalanceResetClearsTheProfiledState) {
     EXPECT_FLOAT_EQ(validator.get_time(0), 5.0f);
 }
 
-// ---------------------------------------------------------------------------
-// PipelineScheduler accepted any counts. Each bad combination produced a
-// confident wrong number instead of an error:
-//
-//   num_microbatches = 0  -> bubble_overhead_percent() = 100% for a pipeline
-//                            that would run nothing
-//   num_stages < 0        -> 0%, because the `num_stages_ <= 1` early return
-//                            swallowed it, while run() iterated an empty range
-//                            and still set completed_ = true
-// ---------------------------------------------------------------------------
+// PipelineScheduler must reject non-positive num_microbatches and num_stages.
 
 TEST_F(PipelineTest, SchedulerRejectsANonPositiveStageCount) {
     auto& ctx = cuda::nccl::NcclContext::instance();
@@ -342,9 +317,7 @@ TEST_F(PipelineTest, SchedulerBubbleOverheadMatchesThe1F1BFormula) {
     }
 }
 
-// Every (stage, microbatch) pair must run forward once and backward once: that coverage is
-// the scheduler's whole contract, and the comment in schedule_1f1b() records that an earlier
-// version silently dropped most of it.
+// Every (stage, microbatch) pair must run forward once and backward once.
 TEST_F(PipelineTest, SchedulerRunsEveryStageAndMicrobatchOnce) {
     auto& ctx = cuda::nccl::NcclContext::instance();
     constexpr int stages = 4;

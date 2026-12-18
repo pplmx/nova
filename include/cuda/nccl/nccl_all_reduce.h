@@ -32,9 +32,7 @@ namespace cuda::nccl {
      *
      * NcclAllReduce reduce(ctx);
      *
-     * // NCCL's op and type enums are C-style, not scoped: write ncclSum, not
-     * // ncclRedOp_t::ncclSum. The scoped form does not compile — ncclRedOp_t is a
-     * // typedef, not a class or namespace.
+     * // NCCL enums are C-style: use ncclSum, not ncclRedOp_t::ncclSum.
      * auto result = reduce.all_reduce_async(
      *     send_data, recv_data, count,
      *     ncclSum,
@@ -55,11 +53,7 @@ namespace cuda::nccl {
         NcclAllReduce(const NcclAllReduce&) = delete;
         NcclAllReduce& operator=(const NcclAllReduce&) = delete;
 
-        // Not movable. These read `= default` under a `// Movable` comment, which claimed a
-        // capability the type does not have: NcclCollective declares a destructor and deleted
-        // copies but no moves, so it has no move operation and any derived `= default` move is
-        // defined as deleted. Nothing in the tree moves one; declaring `= delete` puts the fact
-        // and its reason at the declaration instead of leaving it to a call site's error.
+        // Not movable: NcclCollective declares a destructor and no move operations.
         NcclAllReduce(NcclAllReduce&&) = delete;
         NcclAllReduce& operator=(NcclAllReduce&&) = delete;
 

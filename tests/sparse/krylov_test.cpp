@@ -88,10 +88,9 @@ namespace nova {
                     }
 
                     std::vector<T> Ax(n, T {0});
-                    // The (pointer, pointer) overload is the DEVICE one: passing host
-                    // vectors to it makes cusparse dereference host addresses and the
-                    // kernel faults. The host-vector overload stages the data and sizes
-                    // Ax itself.
+                    // The (pointer, pointer) overload is the device one; host vectors would
+                    // make cusparse dereference host addresses. The host-vector overload stages
+                    // the data and sizes Ax itself.
                     spmv(*matrix, x, Ax);
                     T residual = T {0};
                     for (int i = 0; i < n; ++i) {

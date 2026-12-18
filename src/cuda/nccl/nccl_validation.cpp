@@ -12,12 +12,8 @@
 #include <cstring>
 #include <sstream>
 
-// statfs() is POSIX: <sys/statfs.h> on Linux, <sys/param.h> + <sys/mount.h> on
-// macOS/BSD. Windows has no statfs at all, and the shared-memory check is
-// meaningless there because NCCL itself is Linux-only. validate_shared_memory()
-// below reports "not checked" on any platform without statfs rather than
-// failing the validation, which is what it already did when statfs returned an
-// error.
+// statfs() is POSIX. Platforms without it report "not checked" and remain
+// valid rather than failing validation.
 #if defined(__linux__)
 #include <sys/statfs.h>
 #elif defined(__APPLE__) || defined(__FreeBSD__)
@@ -125,9 +121,7 @@ namespace cuda::nccl {
             result.message = "Shared memory OK: " + std::to_string(shm_available / (1024 * 1024)) + " MB available (" + std::to_string(shm_total / (1024 * 1024)) + " MB total)";
         }
 #else
-        // No statfs on this platform. Report "not checked" and stay valid, which is
-        // the same outcome as a statfs that failed above: an unavailable check is
-        // not a failed check, and NCCL does not run on these platforms anyway.
+        // No statfs here: report "not checked" and stay valid.
         result.warnings.push_back("statfs is unavailable on this platform -- assuming /dev/shm is available");
         result.message = "Shared memory check skipped";
 #endif
@@ -139,18 +133,11 @@ namespace cuda::nccl {
         ValidationResult result;
         result.valid = true;
 
-        // Both checks always run, and both contribute their warnings. Returning the
-        // first failing result discarded the other check's warnings entirely: a host
-        // that fails the version check also got no shared-memory advice, including
-        // the two "Docker users: ..." hints that are the actionable part of a
-        // /dev/shm failure. The caller then had to run validate_shared_memory()
-        // itself to find out it was also short on shared memory.
+        // Run both checks so warnings from both survive.
         auto version_result = validate_version();
         auto shm_result = validate_shared_memory();
 
-        // A failure is reported with the message of the check that failed first, so
-        // the reason is unchanged from before; what is new is that the warnings from
-        // both checks survive.
+        // Report the first failure's message.
         const bool version_ok = static_cast<bool>(version_result);
         const bool shm_ok = static_cast<bool>(shm_result);
 

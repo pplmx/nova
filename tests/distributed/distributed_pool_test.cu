@@ -38,9 +38,7 @@ protected:
     std::unique_ptr<DistributedMemoryPool> pool_;
 };
 
-// ============================================================================
-// MGPU-09: Per-Device Pool Allocation
-// ============================================================================
+// Per-device pool allocation
 
 TEST_F(DistributedMemoryPoolTest, DeviceCountMatchesCUDA) {
     int cuda_device_count = 0;
@@ -58,28 +56,17 @@ TEST_F(DistributedMemoryPoolTest, AllocateOnSpecificDevice) {
 
         EXPECT_NE(ptr, nullptr);
 
-        // Verify ownership tracking
         auto ownership = pool_->get_ownership(ptr);
         EXPECT_EQ(ownership.ptr, ptr);
         EXPECT_EQ(ownership.owning_device, device_id);
         EXPECT_EQ(ownership.bytes, bytes);
 
-        // Deallocate
         pool_->deallocate(ptr);
     }
 }
 
-// Every pool was constructed on whatever device happened to be current, because the loop
-// never selected the device its pool is meant to serve:
-//
-//     for (int i = 0; i < device_count; ++i) {
-//         pools_.emplace_back(pool_config);      // cudaMalloc on the CURRENT device
-//     }
-//
-// Ownership was still recorded from the loop index, so the bookkeeping said device 1 while
-// the block sat on device 0. The existing cases only compare get_ownership() against the
-// device id that was asked for -- they never ask the driver where the memory actually is,
-// which is the one question that distinguishes the two.
+// Pools must be constructed on the device they serve; ownership bookkeeping alone does not
+// prove where cudaMalloc ran, so ask the driver where the memory actually is.
 TEST_F(DistributedMemoryPoolTest, AllocationLivesOnTheDeviceItIsAttributedTo) {
     auto& mesh = cuda::mesh::DeviceMesh::instance();
     mesh.initialize();
@@ -111,11 +98,9 @@ TEST_F(DistributedMemoryPoolTest, AllocationLivesOnTheDeviceItIsAttributedTo) {
 }
 
 TEST_F(DistributedMemoryPoolTest, PerDeviceAllocationTracking) {
-    // Allocate from multiple devices
     void* ptr0 = pool_->allocate(1024, 0);
     void* ptr1 = pool_->device_count() > 1 ? pool_->allocate(2048, 1) : nullptr;
 
-    // Verify metrics for each device
     auto metrics0 = pool_->get_device_metrics(0);
     EXPECT_GT(metrics0.allocated_bytes, 0);
 
@@ -124,16 +109,13 @@ TEST_F(DistributedMemoryPoolTest, PerDeviceAllocationTracking) {
         EXPECT_GT(metrics1.allocated_bytes, 0);
     }
 
-    // Cleanup
     pool_->deallocate(ptr0);
     if (ptr1) {
         pool_->deallocate(ptr1);
     }
 }
 
-// ============================================================================
-// MGPU-10: Auto-Allocation
-// ============================================================================
+// Auto-allocation
 
 TEST_F(DistributedMemoryPoolTest, AutoAllocateSelectsDevice) {
     if (pool_->device_count() < 2) {
@@ -142,11 +124,9 @@ TEST_F(DistributedMemoryPoolTest, AutoAllocateSelectsDevice) {
 
     void* ptr = pool_->allocate_auto(4096);
 
-    // Should have allocated successfully
     EXPECT_NE(ptr, nullptr);
     EXPECT_TRUE(pool_->owns_pointer(ptr));
 
-    // Get best device and verify allocation
     int best_device = pool_->get_best_device();
     auto ownership = pool_->get_ownership(ptr);
     EXPECT_GE(ownership.owning_device, 0);
@@ -161,26 +141,9 @@ TEST_F(DistributedMemoryPoolTest, GetBestDeviceReturnsValidId) {
     EXPECT_LT(best_device, pool_->device_count());
 }
 
-// Regression: get_best_device() ranked devices by total memory minus this pool's OWN
-// allocations, which is not free memory as soon as anything else on the machine holds any.
-// Measured with 60 GB of device 0 and 30 GB of device 1 taken by another allocation while
-// device 2 was untouched:
-//
-//     dev 0: real_free=20.1 GB   dev 1: 52.4 GB   dev 2: 84.6 GB
-//     get_best_device() = 0      <- the device with the LEAST free memory
-//
-// Every auto-allocation therefore went to the busiest device, the opposite of the policy the
-// method exists to implement. The case above only checked that the id is in range.
-//
-// NOTE ON DETECTION: on an idle machine every device is equally free and the old ranking
-// agrees with the driver by accident, so this case has to CREATE the contention. It takes a
-// large block on the device the driver calls emptiest and holds it while asking again; only a
-// live query moves its answer.
-// Serial for the same reason as FreeMemoryMetricMatchesTheDriver: the case snapshots free memory
-// on every device and then asks the pool the same question, and cudaMemGetInfo aggregates every
-// process. Under ctest -j8 another test allocating on any device between the two makes the answer
-// look wrong. Measured in a full run: "get_best_device() returned device 5 while the driver
-// reported device 1 as emptiest, after 62492344320 bytes were taken from device 7".
+// get_best_device() must rank by real free memory from the driver, not total - own allocations.
+// Create contention by taking a large block on the emptiest device and verify the answer moves.
+// Serial because cudaMemGetInfo aggregates every process.
 TEST_F(DistributedMemoryPoolSerialTest, GetBestDevicePicksTheDeviceWithTheMostFreeMemory) {
     const int device_count = pool_->device_count();
     if (device_count < 2) {
@@ -190,7 +153,7 @@ TEST_F(DistributedMemoryPoolSerialTest, GetBestDevicePicksTheDeviceWithTheMostFr
     int original = 0;
     ASSERT_EQ(cudaGetDevice(&original), cudaSuccess);
 
-    // Ask the driver what the answer is, independently of the pool.
+    // Ask the driver independently of the pool.
     const auto free_on = [](int device) -> size_t {
         size_t free_mem = 0, total_mem = 0;
         if (cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) {
@@ -214,7 +177,7 @@ TEST_F(DistributedMemoryPoolSerialTest, GetBestDevicePicksTheDeviceWithTheMostFr
     EXPECT_GE(before, 0);
     EXPECT_LT(before, device_count);
 
-    // Make the emptiest device the fullest: hold most of its free memory while asking again.
+    // Hold most of the emptiest device's free memory while asking again.
     ASSERT_EQ(cudaSetDevice(emptiest), cudaSuccess);
     void* hog = nullptr;
     const size_t reserve = (free_per_device[static_cast<size_t>(emptiest)] / 4) * 3;
@@ -225,7 +188,7 @@ TEST_F(DistributedMemoryPoolSerialTest, GetBestDevicePicksTheDeviceWithTheMostFr
         GTEST_SKIP() << "could not reserve memory to create contention";
     }
 
-    // What the driver says now, and what a live query should therefore answer.
+    // What the driver reports now.
     int expected_after = -1;
     size_t expected_free = 0;
     for (int i = 0; i < device_count; ++i) {
@@ -262,16 +225,8 @@ TEST_F(DistributedMemoryPoolTest, AllMetricsAccessible) {
     }
 }
 
-// Regression: the metrics reported free_memory as total - this pool's own allocations. That
-// is not free memory; it is wrong by whatever every other tenant on the device holds.
-// Measured with an 8 GB allocation from another source on device 0: the pool reported
-// 85.1 GB free where the driver said 76.1 GB. The field is advertised as free memory, so it
-// now comes from the driver.
-// Moved out of DistributedMemoryPoolTest into a serial suite: this case compares two
-// device-wide cudaMemGetInfo snapshots, and cudaMemGetInfo aggregates every process on the
-// device, so a concurrent test's allocation is indistinguishable from the disagreement the case
-// is looking for. The rest of DistributedMemoryPoolTest does not read device-wide memory and
-// stays in the parallel set. See the RUN_SERIAL registration in tests/CMakeLists.txt.
+// Metrics must report driver free memory, not total - own allocations; serial because
+// cudaMemGetInfo aggregates every process.
 TEST_F(DistributedMemoryPoolSerialTest, FreeMemoryMetricMatchesTheDriver) {
     int original = 0;
     cudaGetDevice(&original);
@@ -280,8 +235,7 @@ TEST_F(DistributedMemoryPoolSerialTest, FreeMemoryMetricMatchesTheDriver) {
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
     ASSERT_EQ(cudaMemGetInfo(&driver_free, &driver_total), cudaSuccess);
 
-    // Take a chunk of memory that the pool knows nothing about, standing in for another
-    // tenant. Without it the two definitions agree and the case proves nothing.
+    // Take memory the pool does not own so the two definitions can disagree.
     void* outsider = nullptr;
     const size_t outsider_bytes = size_t(2) << 30;  // 2 GB
     const bool took_memory = (cudaMalloc(&outsider, outsider_bytes) == cudaSuccess);
@@ -296,25 +250,15 @@ TEST_F(DistributedMemoryPoolSerialTest, FreeMemoryMetricMatchesTheDriver) {
 
     const auto metrics = pool_->get_device_metrics(0);
 
-    // The two figures are separate cudaMemGetInfo calls -- this test reads one, then
-    // get_device_metrics() reads another -- so the allowance has to cover whatever the host does
-    // between them. A flat 64 MB failed in a full-suite run at load average 753 while passing
-    // alone: ctest -j8 runs the inference suites concurrently and they allocate and release
-    // multi-gigabyte buffers.
-    //
-    // The check that matters is directional, and it survives any allowance that stays well below
-    // the 2 GB allocation above: free_memory must DROP when that memory was taken, and it must
-    // stay near the driver's figure rather than near total - pool_allocations. Both bounds are
-    // therefore derived from the allocation that distinguishes them.
+    // Two separate cudaMemGetInfo calls, so check directionally against the 2 GB outsider
+    // allocation rather than a tight absolute bound.
     const size_t slack = size_t(512) << 20;
     EXPECT_LE(metrics.free_memory, driver_free + slack) << "reported free_memory " << metrics.free_memory << " exceeds the driver's " << driver_free
                                                         << ": the field is not free memory";
     EXPECT_GE(metrics.free_memory + slack, driver_free) << "reported free_memory " << metrics.free_memory << " is below the driver's " << driver_free;
     EXPECT_EQ(metrics.total_memory, driver_total) << "total_memory must be the device's total, not its free memory";
 
-    // And the figure is genuinely free memory, not the pool's own allocation count: the 2 GB
-    // outsider allocation is invisible to the pool, so a field computed as total - own_allocations
-    // would sit about that much ABOVE the driver's free figure.
+    // free_memory must sit near the driver's figure, not total - own_allocations.
     EXPECT_LT(metrics.free_memory, driver_free + (outsider_bytes / 2)) << "free_memory is far above the driver's free figure, which is what total - own_allocations looks like";
 
     cudaSetDevice(0);
@@ -322,9 +266,7 @@ TEST_F(DistributedMemoryPoolSerialTest, FreeMemoryMetricMatchesTheDriver) {
     cudaSetDevice(original);
 }
 
-// ============================================================================
-// MGPU-11: Cross-Device Ownership Tracking
-// ============================================================================
+// Cross-device ownership tracking
 
 TEST_F(DistributedMemoryPoolTest, OwnershipTrackingOnAllocate) {
     void* ptr = pool_->allocate(1024, 0);
@@ -344,10 +286,8 @@ TEST_F(DistributedMemoryPoolTest, OwnershipTrackingAfterDeallocate) {
 
     pool_->deallocate(ptr);
 
-    // Should no longer own the pointer
     EXPECT_FALSE(pool_->owns_pointer(ptr));
 
-    // get_ownership should return invalid record
     auto ownership = pool_->get_ownership(ptr);
     EXPECT_EQ(ownership.ptr, nullptr);
 }
@@ -357,15 +297,13 @@ TEST_F(DistributedMemoryPoolTest, DeallocateFromCorrectDevice) {
         GTEST_SKIP() << "Requires multiple GPUs";
     }
 
-    // Allocate from device 1
     void* ptr = pool_->allocate(2048, 1);
     auto ownership = pool_->get_ownership(ptr);
     EXPECT_EQ(ownership.owning_device, 1);
 
-    // Deallocate - should route to device 1's pool
+    // Deallocate must route to device 1's pool
     EXPECT_NO_THROW(pool_->deallocate(ptr));
 
-    // Verify pointer is no longer tracked
     EXPECT_FALSE(pool_->owns_pointer(ptr));
 }
 
@@ -384,12 +322,9 @@ TEST_F(DistributedMemoryPoolTest, DoubleDeallocateThrows) {
     EXPECT_THROW(pool_->deallocate(ptr), std::invalid_argument);
 }
 
-// ============================================================================
-// Aggregate Statistics
-// ============================================================================
+// Aggregate statistics
 
 TEST_F(DistributedMemoryPoolTest, AggregateStatistics) {
-    // Allocate on multiple devices
     std::vector<void*> ptrs;
     for (int i = 0; i < pool_->device_count(); ++i) {
         ptrs.push_back(pool_->allocate(1024, i));
@@ -402,41 +337,33 @@ TEST_F(DistributedMemoryPoolTest, AggregateStatistics) {
         total_allocated += metrics.allocated_bytes;
     }
 
-    // Should have allocated at least one block per device
     EXPECT_GE(total_allocated, pool_->device_count() * 1024);
 
-    // Cleanup
     for (void* ptr : ptrs) {
         pool_->deallocate(ptr);
     }
 }
 
 TEST_F(DistributedMemoryPoolTest, ClearAllPools) {
-    // Allocate some memory
     std::vector<void*> ptrs;
     for (int i = 0; i < std::min(2, pool_->device_count()); ++i) {
         ptrs.push_back(pool_->allocate(1024, i));
     }
 
-    // Clear all pools
     pool_->clear();
 
-    // All pointers should be invalid
     for (void* ptr : ptrs) {
         EXPECT_FALSE(pool_->owns_pointer(ptr));
     }
 }
 
-// ============================================================================
-// Single-GPU Fallback Tests (PITFALL-6, PITFALL-9)
-// ============================================================================
+// Single-GPU fallback tests
 
 TEST_F(DistributedMemoryPoolTest, SingleGpuFallback) {
     if (pool_->device_count() > 1) {
         GTEST_SKIP() << "This test is for single-GPU fallback";
     }
 
-    // Should still work on single GPU
     void* ptr = pool_->allocate(1024, 0);
     EXPECT_NE(ptr, nullptr);
     EXPECT_TRUE(pool_->owns_pointer(ptr));
@@ -455,9 +382,7 @@ TEST_F(DistributedMemoryPoolTest, IsSingleGpuFlag) {
     }
 }
 
-// ============================================================================
-// Pool Metrics Tests
-// ============================================================================
+// Pool metrics tests
 
 TEST_F(DistributedMemoryPoolTest, DeviceMetricsIncludeLocalPoolMetrics) {
     void* ptr = pool_->allocate(4096, 0);
@@ -481,9 +406,7 @@ TEST_F(DistributedMemoryPoolTest, AllocationCountTracking) {
     pool_->deallocate(ptr2);
 }
 
-// ============================================================================
-// Config Tests
-// ============================================================================
+// Config tests
 
 TEST_F(DistributedMemoryPoolTest, CustomConfig) {
     DistributedMemoryPool::Config config;
@@ -493,10 +416,9 @@ TEST_F(DistributedMemoryPoolTest, CustomConfig) {
 
     DistributedMemoryPool custom_pool(config);
 
-    // Should have same device count
     EXPECT_EQ(custom_pool.device_count(), pool_->device_count());
 
-    // Auto-allocation should be disabled, so it should fall back to device 0
+    // Auto-allocation disabled: fall back to device 0.
     void* ptr = custom_pool.allocate_auto(1024);
     EXPECT_NE(ptr, nullptr);
     EXPECT_TRUE(custom_pool.owns_pointer(ptr));
@@ -507,26 +429,21 @@ TEST_F(DistributedMemoryPoolTest, CustomConfig) {
     custom_pool.deallocate(ptr);
 }
 
-// ============================================================================
-// Move Semantics Tests
-// ============================================================================
+// Move semantics tests
 
 TEST_F(DistributedMemoryPoolTest, MoveConstructor) {
     void* ptr = pool_->allocate(1024, 0);
     EXPECT_TRUE(pool_->owns_pointer(ptr));
 
-    // Store original device count
     int original_device_count = pool_->device_count();
 
-    // Move construct
     DistributedMemoryPool moved_pool(std::move(*pool_));
 
-    // The moved pool should own the pointer and have same device count
+    // Moved pool owns the pointer and keeps the device count.
     EXPECT_TRUE(moved_pool.owns_pointer(ptr));
     EXPECT_EQ(moved_pool.device_count(), original_device_count);
 
-    // Original pool should be in valid but unspecified state
-    // (device_count() will return 0 as pools_ was moved from)
+    // Source pool is valid but unspecified; pools_ was moved from.
 
     moved_pool.deallocate(ptr);
 }
@@ -539,19 +456,16 @@ TEST_F(DistributedMemoryPoolTest, MoveAssignment) {
     void* ptr2 = other_pool.allocate(2048, 0);
     EXPECT_TRUE(other_pool.owns_pointer(ptr2));
 
-    // Move assign
     *pool_ = std::move(other_pool);
 
-    // pool_ should now own ptr2, not ptr1
+    // pool_ must own ptr2, not ptr1.
     EXPECT_TRUE(pool_->owns_pointer(ptr2));
     EXPECT_FALSE(pool_->owns_pointer(ptr1));
 
     pool_->deallocate(ptr2);
 }
 
-// ============================================================================
-// Error Handling Tests
-// ============================================================================
+// Error handling tests
 
 TEST_F(DistributedMemoryPoolTest, InvalidDeviceIdThrows) {
     int max_device = pool_->device_count();

@@ -12,12 +12,9 @@ namespace cuda::distributed::test {
             stream_ = std::make_unique<stream::Stream>();
         }
 
-        // NOTE: single-GPU suite — deliberately no cudaDeviceReset() in TearDown.
-        // A reset here destroys the CUDA context the shared NcclContext singleton's
-        // communicators live on (undetectable to the context, per the v2.19
-        // shared-reset convention), so an earlier suite's initialized communicators
-        // go stale and the NEXT multi-GPU suite crashes on them.
-        // stream_.reset() is the real cleanup.
+        // Single-GPU suite: no cudaDeviceReset() in TearDown — it would destroy the shared
+        // NcclContext's communicators and leave later multi-GPU suites with stale handles.
+        // stream_.reset() is the cleanup.
         void TearDown() override { stream_.reset(); }
 
         std::unique_ptr<stream::Stream> stream_;

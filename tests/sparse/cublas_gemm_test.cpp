@@ -1,24 +1,6 @@
 /**
  * @file cublas_gemm_test.cpp
- * @brief Contracts for the row-major cuBLAS matrix multiply
- *
- * src/cuda/algo/cublas_matmul.cu implements cuda::algo::matrixMultiply, which
- * multiplies two ROW-MAJOR buffers via cuBLAS. It had no test coverage at all,
- * and the call was wrong:
- *
- * cuBLAS is column-major only. Reading row-major A as if it were column-major
- * means the buffer really holds A transpose, so C = A*B has to be expressed as
- * C^T = B^T * A^T: one call with the operands and the result dimensions SWAPPED.
- *
- * The old code passed the operands in order with lda=k, ldb=n, ldc=n. Two
- * consequences:
- *
- * - For m=2, n=4, k=3 it produced {4,5,0,0,4,5,0,0} instead of the correct
- *   {0,6,0,6,0,15,0,15} — a wrong answer, not a rounding difference.
- * - Whenever m > n it passed ldc = n < m, which cuBLAS rejects with
- *   "parameter number 10 had an illegal value", so the call could not complete.
- *
- * These tests compare against a direct row-major product computed on the host.
+ * @brief Contracts for the row-major cuBLAS matrix multiply (C^T = B^T * A^T)
  */
 
 #include <cuda/algo/cublas_matmul.h>
@@ -61,7 +43,7 @@ namespace cuda::algo::test {
 
     }  // namespace
 
-    // Regression: the old call returned a different matrix entirely.
+    // Must compute the row-major product, not a transposed result.
     TEST(CublasGemmTest, MatchesTheRowMajorProduct) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -97,7 +79,7 @@ namespace cuda::algo::test {
         }
     }
 
-    // Regression: m > n made ldc = n < m, which cuBLAS rejects outright.
+    // m > n must still work, with ldc at least m.
     TEST(CublasGemmTest, WorksWhenRowsOutnumberColumns) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

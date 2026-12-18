@@ -17,14 +17,7 @@ namespace cuda::fft {
     /**
      * @brief cuFFT status codes
      *
-     * Every member is a real cufftResult value. NotSupported previously mapped to
-     * CUFFT_UNALIGNED_DATA (0x9), while CUFFT_NOT_SUPPORTED is 0x10, so a genuine
-     * "not supported" answer was reported as "data is unaligned" — and the nine
-     * other codes below were missing entirely, making them unrepresentable.
-     *
-     * CUDA 13 removed the legacy CUFFT_INCOMPLETE_PARAMETER_LIST,
-     * CUFFT_PARSE_ERROR and CUFFT_LICENSE_ERROR codes, so they are no longer
-     * members here.
+     * Every member is a real cufftResult value. Legacy codes removed in CUDA 13 are omitted.
      */
     enum class Result {
         Success = CUFFT_SUCCESS,
@@ -71,10 +64,6 @@ namespace cuda::fft {
 
     /**
      * @brief Human-readable name for a cuFFT result code
-     *
-     * The plan constructors used to throw "cuFFT error: 8" with no indication of
-     * which parameter was wrong; 8 is CUFFT_INVALID_SIZE, i.e. a bad transform
-     * length. Callers should not have to consult the CUDA headers to decode that.
      *
      * @param result Code returned by a cuFFT call
      * @return A stable identifier such as "CUFFT_INVALID_SIZE"

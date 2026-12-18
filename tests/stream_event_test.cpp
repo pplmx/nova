@@ -8,11 +8,8 @@
 namespace {
 
     void reset() {
-        // Was cudaDeviceReset(): that tears down the whole process context and leaves
-        // every singleton's cached handles stale, which libcuda dereferences rather than
-        // reporting when they are used again (measured: cuEventDestroy on a handle created
-        // before the reset segfaults). Synchronising gives these fixtures what they
-        // actually want -- no work still in flight from the previous case.
+        // Synchronize so no work from the previous case is in flight. Avoid cudaDeviceReset:
+        // it tears down the process context and leaves cached handles stale.
         (void)cudaDeviceSynchronize();
     }
 
@@ -96,13 +93,8 @@ TEST_F(StreamTest, QueryAfterAsyncWork) {
 
     CUDA_CHECK(cudaMemcpyAsync(d_data, h_data.data(), N * sizeof(int), cudaMemcpyHostToDevice, stream.get()));
 
-    // Busy-waiting until query() reports idle was the whole test and it asserted nothing.
-    // The read-back below is more than that, but it is not enough to catch a query() that
-    // lies: measured with query() mutated to return true unconditionally, this case still
-    // passed on every run, because the 400-byte copy completes before the read-back issues
-    // regardless of what the loop believed. So the assertion here catches a broken copy, not
-    // a broken query, and the difference is worth stating instead of implying the case
-    // proves more than it does.
+    // The read-back catches a broken copy, not a broken query(): the 400-byte copy can
+    // complete before the read-back issues even if query() returns true prematurely.
     while (!stream.query()) {}
 
     std::vector<int> result(N, 0);

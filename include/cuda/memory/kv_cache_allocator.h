@@ -77,19 +77,7 @@ namespace cuda::memory {
         KVCacheAllocator(const KVCacheAllocator&) = delete;
         KVCacheAllocator& operator=(const KVCacheAllocator&) = delete;
 
-        /// Deleted rather than defaulted.
-        ///
-        /// These were `= default`, which reads as "movable" but is not: the class holds a
-        /// std::recursive_mutex and a std::atomic<uint64_t>, neither of which is movable, so the
-        /// defaulted move is implicitly deleted. The declaration therefore promised something the
-        /// type cannot do, and a caller only found out at the point of use:
-        ///
-        ///     KVCacheAllocator b(std::move(a));
-        ///     error: use of deleted function 'KVCacheAllocator(KVCacheAllocator&&)'
-        ///     note: 'std::recursive_mutex::recursive_mutex(const std::recursive_mutex&)' is deleted
-        ///
-        /// Nothing in the tree moves one, so saying so in the declaration costs nothing and moves the
-        /// error from the call site to the reader.
+        /// Not movable: contains std::recursive_mutex and std::atomic<uint64_t>.
         KVCacheAllocator(KVCacheAllocator&&) = delete;
         KVCacheAllocator& operator=(KVCacheAllocator&&) = delete;
 
@@ -100,13 +88,7 @@ namespace cuda::memory {
         void evict(int num_blocks_needed);
         std::vector<const KVCacheBlock*> get_blocks(int64_t sequence_id) const;
 
-        /// Ids of the sequences that currently hold at least one block.
-        ///
-        /// Added for StreamingCacheManager's importance-weighted eviction, which has to rank
-        /// the sequences that actually hold memory. Without an enumeration it could only see
-        /// the ids the caller had already scored, so a sequence holding blocks but never
-        /// scored was invisible to it and the eviction freed nothing. The order is not
-        /// meaningful; the returned vector is a snapshot taken under the lock.
+        /// Ids of sequences holding at least one block; snapshot under the lock, order unspecified.
         std::vector<int64_t> get_sequence_ids() const;
 
         const KVCacheBlock* get_block(int64_t sequence_id, int block_index) const;
@@ -123,11 +105,6 @@ namespace cuda::memory {
         void reset_stats();
 
         /// Number of blocks currently available for allocation.
-        ///
-        /// Reads free_list_, which allocate() and every release path mutate under mutex_;
-        /// get_stats() in this same class already takes that lock, and this accessor did not.
-        /// racing a vector::size() against push_back/pop_back is a data race, and the value
-        /// read is not merely stale but undefined.
         int get_num_free_blocks() const {
             std::unique_lock lock(mutex_);
             return static_cast<int>(free_list_.size());
@@ -144,14 +121,9 @@ namespace cuda::memory {
         /**
          * @brief Hash the contents of a token block for prefix sharing
          *
-         * @param tokens Buffer of `num_tokens * config.num_heads * config.head_dim`
-         *        floats. Each token carries one head_dim vector per head, so passing a
-         *        buffer sized from `num_tokens` alone under-sizes it by a factor of
-         *        num_heads * head_dim.
-         * @param num_tokens Number of tokens in the buffer (not the float count)
+         * @param tokens Buffer of num_tokens * num_heads * head_dim floats
+         * @param num_tokens Number of tokens (not floats); reads at most 1024 floats at stride 4
          * @return 64-bit content hash; empty or null input yields the fixed seed value
-         *
-         * @note Reads at most 1024 floats of the buffer, at a stride of 4.
          */
         uint64_t compute_content_hash(const void* tokens, int num_tokens) const;
 
@@ -183,12 +155,9 @@ namespace cuda::memory {
 
         /// One chunk of a prompt being prefilled.
         ///
-        /// `embedding` holds the WHOLE prompt's embeddings, not just this chunk: `offset` is both
-        /// the chunk's position in the sequence and the offset into this buffer, which is why one
-        /// `offset` field serves both. A caller that passes only the chunk's own tokens and an
-        /// offset into the sequence reads past the end of the buffer.
-        ///
-        /// The layout per token is `num_layers * num_heads * head_dim` floats.
+        /// `embedding` holds the whole prompt's embeddings; `offset` is both the chunk's position
+        /// in the sequence and its offset into `embedding`. Layout per token is
+        /// `num_layers * num_heads * head_dim` floats.
         struct ChunkedPrefill {
             memory::Buffer<float> embedding;
             /// Chunk position in the sequence, in tokens. Also the offset into `embedding`.
@@ -210,13 +179,7 @@ namespace cuda::memory {
         std::vector<KVCacheBlock> blocks_;
         std::vector<int> free_list_;
         std::unordered_map<int64_t, std::vector<int>> sequence_blocks_;
-        /// Prefix cache: hash of a registered prefix -> the block that starts it and how many
-        /// tokens that prefix covers.
-        ///
-        /// The value used to be the block index alone, which cannot express the length. Every
-        /// lookup therefore reported the block's CAPACITY as the match length -- a 32-token
-        /// prefix spanning two 16-token blocks reported 16 -- and a caller would skip prompts it
-        /// had never stored.
+        /// Prefix cache entry: first block and token length of a registered prefix.
         struct PrefixCacheEntry {
             int first_block;
             int num_tokens;
@@ -240,11 +203,7 @@ namespace cuda::memory {
             throw std::invalid_argument("block_size_tokens must be 16, 32, or 64");
         }
 
-        // The four fields below are multiplied into block_memory_size_ and total_memory as size_t,
-        // and only block_size_tokens used to be checked. A negative num_blocks therefore became a
-        // request for close to 2^64 bytes: measured, it surfaced as "CUDA error: out of memory"
-        // raised from buffer-inl.h, naming neither the field nor the call. Checked here, before any
-        // of them is used in arithmetic, so the message can say which one.
+        // Validate before arithmetic so each bad field is named in the error.
         if (config_.num_layers <= 0) {
             throw std::invalid_argument("num_layers must be positive, got " + std::to_string(config_.num_layers));
         }
@@ -312,8 +271,7 @@ namespace cuda::memory {
             block.last_access = ++access_counter_;
             block.prev = nullptr;
             block.next = nullptr;
-            // A reused block must not inherit the sharing state of its previous life. reset_stats()
-            // and the release paths clear it too; this is the defensive half of that contract.
+            // A reused block must not inherit the sharing or sink state of its previous life.
             block.ref_count = 1;
             block.shared_by.clear();
             block.is_attention_sink = false;
@@ -354,14 +312,8 @@ namespace cuda::memory {
 
         if (static_cast<int>(free_list_.size()) < new_blocks_needed) {
             const int need = new_blocks_needed - free_list_.size();
-            // evict() can erase this sequence from sequence_blocks_, and `it` is not usable after
-            // that. It picks the least recently used sequence, and when this one is the oldest --
-            // its last block has the smallest last_access -- its blocks are the first to go; when
-            // the last of them is popped, evict() erases the whole entry. Measured under ASan on a
-            // 4-block pool: append() then read it->second.back() out of the freed hash node
-            // (heap-use-after-free at this line).
+            // evict() may erase this sequence from sequence_blocks_; re-find it afterwards.
             evict(need);
-            // Re-find rather than reuse: the sequence may have been evicted in whole.
             it = sequence_blocks_.find(sequence_id);
         }
 
@@ -370,8 +322,7 @@ namespace cuda::memory {
             return {};
         }
 
-        // Null when the sequence was just evicted, which is the case where this append starts a new
-        // chain rather than extending an existing one.
+        // Null when the sequence was evicted and this append starts a new chain.
         KVCacheBlock* last_block = (it != sequence_blocks_.end() && !it->second.empty()) ? &blocks_[it->second.back()] : nullptr;
         std::vector<KVCacheBlock*> result;
 
@@ -395,8 +346,7 @@ namespace cuda::memory {
             last_block = &block;
 
             result.push_back(&block);
-            // operator[] re-creates the entry if evict() removed it above, which is what makes the
-            // append succeed after losing its own sequence.
+            // operator[] recreates the entry if evict() removed it above.
             sequence_blocks_[sequence_id].push_back(block_idx);
 
             stats_.allocated_blocks++;
@@ -409,9 +359,7 @@ namespace cuda::memory {
         return result;
     }
 
-    // Return one block to the free list and update the two counters that describe it. Every
-    // release path (free(), evict()) goes through here so a block cannot be returned twice and
-    // cannot keep stale sharing or sink state. Callers hold mutex_.
+    // Return one block to the free list and update counters; callers hold mutex_.
     inline void KVCacheAllocator::free_block_internal(int block_idx) {
         KVCacheBlock& block = blocks_[block_idx];
 
@@ -444,24 +392,14 @@ namespace cuda::memory {
             return;
         }
 
-        // The entry is erased here, unconditionally. It used to be erased only through
-        // merge_prefix_blocks(), which free() called only when prefix caching was enabled, so a
-        // second free(sequence_id) with prefix caching off ran the same block list again:
-        // allocated_blocks went to -2 and free_blocks to 6 on a 4-block pool, with the same blocks
-        // twice in free_list_. Reproduced against this class before the fix.
+        // Erase the entry unconditionally so a repeated free() is a no-op.
         const std::vector<int> blocks_to_free = std::move(it->second);
         sequence_blocks_.erase(it);
 
         for (const int block_idx : blocks_to_free) {
             KVCacheBlock& block = blocks_[block_idx];
 
-            // Release this sequence's reference. A block forked into another sequence stays in
-            // use until the last holder lets go. The old loop skipped ref_count > 1 without
-            // decrementing anything, and because merge_prefix_blocks() had already decremented
-            // the count it was reading, a forked block reached this loop with ref_count == 1 while
-            // the source still listed it; freeing it then double-freed the block when the source
-            // was freed. Reproduced: free(fork) left the source's block in_use=false, and
-            // free(source) took allocated_blocks to -2 and free_blocks to 6 on a 4-block pool.
+            // Release this sequence's reference; only the last holder frees the block.
             const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
             if (shared != block.shared_by.end()) {
                 block.shared_by.erase(shared);
@@ -503,8 +441,7 @@ namespace cuda::memory {
                 block.shared_by.erase(shared);
             }
 
-            // Eviction releases a sequence's reference; it must not free a block another
-            // sequence still lists through a fork.
+            // Release one reference; only the last holder frees the block.
             if (block.ref_count > 1) {
                 --block.ref_count;
                 if (!block.shared_by.empty()) {
@@ -588,10 +525,7 @@ namespace cuda::memory {
 
             if (block.in_use && block.sequence_id >= 0) {
                 stats_.prefix_cache_hits++;
-                // The registered prefix's own length, not the block's capacity. A 32-token prefix
-                // spanning two 16-token blocks used to report 16, and the caller would skip a
-                // prompt it had never stored. Capped by the lookup so an entry registered for a
-                // longer prefix cannot claim more than was asked for.
+                // Report the registered prefix length, capped by the requested prefix length.
                 const int matching_tokens = std::min(prefix_length, it->second.num_tokens);
                 return PrefixMatch {.sequence_id = block.sequence_id, .num_matching_tokens = matching_tokens, .first_block_index = 0};
             }
@@ -721,19 +655,7 @@ namespace cuda::memory {
             return;
         }
 
-        // The sequence is giving up its references without being "freed": the blocks it
-        // shared with its source (or with forks) stay with their remaining holders, and
-        // only a block whose last reference this was returns to the free list.
-        //
-        // This used to erase the sequence entry even when every block was owned outright
-        // and it also normalised `ref_count == 1 && !shared_by.empty()` by clearing the
-        // shared_by list. With a source and two forks, free(source) left shared_by =
-        // [f1, f2] and ref_count = 2; merge(f1) then set ref_count = 1 and cleared the
-        // list, so merge(f2) saw ref_count == 1, decremented nothing, and erased the
-        // sequence: a block stayed allocated with no holder. The property test
-        // PROP-KV-CACHE-ACCOUNTING found that on a seed sweep; this loop now removes
-        // only the merging sequence's own entry from shared_by and frees on the last
-        // reference.
+        // Release this sequence's references; blocks still held by forks stay allocated.
         const std::vector<int> blocks_to_release = std::move(it->second);
         sequence_blocks_.erase(it);
 
@@ -769,18 +691,7 @@ namespace cuda::memory {
             return hash ^ p2;
         }
 
-        // num_tokens counts TOKENS. The buffer holds num_tokens * num_heads * head_dim
-        // floats, because every token carries a head_dim vector per head; the sampling
-        // below reads at most 1024 of them, at a stride of 4. The loop bound is
-        // expressed in that same unit so it can never exceed what the contract says the
-        // buffer contains.
-        //
-        // The previous loop was `i < num_floats && i < 1024` over data[i], with
-        // num_floats computed from the config: it kept the LOOP under 1024 but said
-        // nothing about the BUFFER, so a caller that sized its buffer from num_tokens
-        // alone (as one test did: 512 floats for 32 tokens at 32 heads/128 dim) was read
-        // 256x past its end. AddressSanitizer reported it as a heap-buffer-overflow at
-        // this function.
+        // num_tokens counts tokens; the buffer holds num_tokens * num_heads * head_dim floats.
         constexpr size_t kMaxHashFloats = 1024;
         const size_t num_floats = static_cast<size_t>(num_tokens) * static_cast<size_t>(config_.num_heads) * static_cast<size_t>(config_.head_dim);
         const size_t limit = std::min(num_floats, kMaxHashFloats);
@@ -807,10 +718,7 @@ namespace cuda::memory {
             if (seq_id == reference_sequence_id) {
                 continue;
             }
-            // Prefix sharing is a min-length prefix match: a sequence that forks
-            // only part of the reference's prefix (e.g. a 1-block fork of a 2-block
-            // sequence) still shares that prefix. The previous `blocks.size() >=
-            // reference.size()` gate excluded exactly those shorter forks.
+            // Min-length prefix match: partial forks still share their common prefix.
             const size_t m = std::min(blocks.size(), ref_it->second.size());
             if (m == 0) {
                 continue;
@@ -844,18 +752,7 @@ namespace cuda::memory {
 
         report.largest_free_block_size = 0.0f;
 
-        // The largest RUN of consecutive free blocks, in tokens -- not the size of one block.
-        //
-        // This loop used to take max() of the block size on every iteration, which is the same
-        // number each time, so largest_free_block_size was always exactly
-        // config_.block_size_tokens (16 in the unit-test geometry) whether the pool held one
-        // contiguous run of 64 free blocks or 64 isolated single-block holes. Measured on three
-        // states that differ only in how the free blocks are arranged: all three reported 16.0.
-        //
-        // The field's whole purpose is that difference: a caller asking for the largest extent it
-        // can satisfy in one allocation reads this value, and a constant tells it every request
-        // fits. blocks_[i].in_use is the authority on which blocks are free (free_list_ holds the
-        // same indices, but as a list, not a contiguous run).
+        // Largest run of consecutive free blocks, in tokens; blocks_[i].in_use marks free blocks.
         int current_run = 0;
         for (int i = 0; i < config_.num_blocks; ++i) {
             if (blocks_[i].in_use) {
@@ -897,18 +794,7 @@ namespace cuda::memory {
 
         std::sort(allocated_blocks.begin(), allocated_blocks.end());
 
-        // The compaction loop below rewrites allocated_blocks[i] as it moves blocks, so
-        // the vector no longer answers "where did block N go?" by the time the sequence
-        // maps are remapped. Keep the original (old -> new) mapping instead.
-        //
-        // Reading the mutated vector was worse than stale: a block that had already been
-        // rewritten (or any block not present, such as one belonging to a freed
-        // sequence) made std::find return end(), and end() - begin() == size() then
-        // indexed one past the end. AddressSanitizer, 15 lines against the public API:
-        //
-        //   alloc.allocate(1, 32); alloc.allocate(2, 32); alloc.free(1);
-        //   alloc.compact();
-        //   -> READ of size 4 ... heap-buffer-overflow at kv_cache_allocator.h:696
+        // Keep the old-to-new mapping: compaction rewrites allocated_blocks in place.
         std::unordered_map<int, int> old_to_new;
         old_to_new.reserve(allocated_blocks.size());
         for (size_t i = 0; i < allocated_blocks.size(); ++i) {
@@ -931,8 +817,7 @@ namespace cuda::memory {
 
         for (auto& [seq_id, blocks] : sequence_blocks_) {
             for (int& block_idx : blocks) {
-                // A block with no mapping belongs to a sequence that has since been
-                // freed; dropping it is correct, inventing an index for it is not.
+                // Missing mapping means the sequence was freed; drop the stale entry.
                 const auto it = old_to_new.find(block_idx);
                 if (it == old_to_new.end()) {
                     continue;
@@ -1074,45 +959,20 @@ namespace cuda::memory {
         auto it = sequence_blocks_.find(sequence_id);
         std::vector<KVCacheBlock*> blocks;
 
-        // Where this chunk starts inside the sequence, and therefore how much KV the sequence
-        // already holds. `offset` is the chunk's position in the sequence's token stream, so a
-        // first chunk has offset 0 and the nth chunk starts where the previous one ended.
-        //
-        // The growth below used to compute `needed` from chunk.length alone, ignoring what the
-        // sequence already held. A second chunk of the same size as the first therefore computed
-        // the same block count as the first, decided nothing was needed, and never grew the
-        // sequence -- measured: two 16-token chunks into a 16-token block size left
-        // get_blocks().size() at 1, so the second chunk's tokens had nowhere to go and were
-        // dropped.
+        // `offset` is the chunk's position in the sequence's token stream (0 for the first).
         const int already_held = chunk.offset > 0 ? chunk.offset : 0;
 
         if (it == sequence_blocks_.end()) {
             blocks = allocate_with_dynamic_size(sequence_id, already_held + chunk.length);
         } else {
-            // append() is the entry point that knows the sequence's existing token count and
-            // grows it by the right number of blocks; the hand-rolled arithmetic here ignored
-            // that count. It returns only the NEW blocks, in allocation order, which is exactly
-            // the order the chunk's tokens need them in.
+            // append() grows by the needed block count; re-find the sequence afterwards.
             auto new_blocks = append(sequence_id, chunk.length);
             (void)new_blocks;
-            // Re-read the sequence after append(): it may have reallocated, and the ordering below
-            // has to reflect what the sequence holds now.
             it = sequence_blocks_.find(sequence_id);
         }
 
-        // The blocks the chunk writes into are the LAST ones of the sequence, in order: the chunk
-        // appends to the sequence's token stream, so its first token belongs after everything
-        // already stored. The previous code inserted the newly grown blocks FIRST and then
-        // appended the older ones, which reversed the two groups and made the copy loop overwrite
-        // the existing KV with the new chunk's leading tokens.
-        //
-        // Taking the tail also handles the case where this chunk needed no new blocks (it fits in
-        // the last partially written block).
-        // How many blocks this chunk touches. When the chunk starts partway into a block, the
-        // tokens before it in that block are already stored, so those don't count towards its
-        // span: with a 16-token block, a chunk at offset 4 of length 16 spans 4+16 = 20 tokens and
-        // therefore 2 blocks, not the 1 that ceil(16/16) suggests. Getting this wrong selects too
-        // few blocks from the tail and silently drops the overflow.
+        // The chunk writes to the last blocks of the sequence, in order.
+        // A chunk starting mid-block touches enough blocks for the tokens before it as well.
         const int tokens_before_in_first_block = already_held % config_.block_size_tokens;
 
         if (it != sequence_blocks_.end()) {
@@ -1129,8 +989,7 @@ namespace cuda::memory {
             const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
             const size_t bytes_per_token = elements_per_token * sizeof(float);
 
-            // Within the first block of this chunk, the write starts partway in when the chunk
-            // begins mid-block: skip the tokens of that block that were already stored.
+            // Skip tokens already stored when the chunk starts mid-block.
             const int tokens_before_in_block = tokens_before_in_first_block;
 
             int token_offset = 0;
@@ -1148,9 +1007,7 @@ namespace cuda::memory {
                     continue;
                 }
 
-                // chunk.embedding is a device Buffer<float>, so this is a
-                // device-to-device copy; labeling it HostToDevice made cudaMemcpy
-                // read the device source through the host path (error/corruption).
+                // chunk.embedding is device memory, so this is a device-to-device copy.
                 const float* src = embedding_data + (chunk.offset + token_offset) * elements_per_token;
                 float* dst = static_cast<float*>(block->data) + static_cast<size_t>(block_token_start) * elements_per_token;
                 CUDA_CHECK(cudaMemcpyAsync(dst, src, tokens_in_block * bytes_per_token, cudaMemcpyDeviceToDevice, stream.get()));

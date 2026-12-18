@@ -7,11 +7,9 @@
  * Each GPU contributes its local data, and all GPUs receive the concatenated
  * results from all GPUs. The output buffer has size count * n GPUs.
  *
- * @warning send_data and recv_data must be DEVICE pointers. The single-device path copies
- * with cudaMemcpyDeviceToDevice and the multi-device path hands the pointers to NCCL; a host
- * pointer from a std::vector or a stack array is passed through unchanged and faults. This
- * was measured: calling all_gather with host arrays raises "an illegal memory access was
- * encountered" at the cudaMemcpy in the fallback.
+ * @warning send_data and recv_data must be device pointers. The single-device path copies
+ * with cudaMemcpyDeviceToDevice and the multi-device path passes them to NCCL; host pointers
+ * fault.
  *
  * @example
  * @code
@@ -33,14 +31,8 @@
 namespace cuda::distributed {
 
     /**
-     * @class DistributedAllGather
-     * @brief Multi-GPU all-gather collective operation
-     *
-     * Concatenates data from all GPUs into a single buffer on each GPU.
-     * Each GPU contributes count elements, and receives count * n elements.
-     *
-     * @note Single-GPU fallback: Copy send_data to recv_data (same size)
-     * @note recv_data size must be count * n elements
+     * @brief Multi-GPU all-gather: each GPU contributes count elements and receives
+     * count * n elements; single-GPU fallback copies send_data to recv_data.
      */
     class DistributedAllGather {
     public:
@@ -48,12 +40,10 @@ namespace cuda::distributed {
          * @brief All-gather: gather data from all GPUs
          *
          * @param send_data Input: count elements from this GPU (device pointer)
-         * @param recv_data Output: count * n elements, all GPUs' data concatenated
-         *                   (device pointer)
+         * @param recv_data Output: count * device_count elements, all GPUs' data
+         *                 concatenated (device pointer)
          * @param count Number of elements per GPU
          * @param dtype CUDA data type (default: CUDA_R_32F)
-         *
-         * @note recv_data must have space for count * device_count elements
          */
         static void all_gather(const void* send_data, void* recv_data, size_t count, cudaDataType dtype = cudaDataType::CUDA_R_32F);
 

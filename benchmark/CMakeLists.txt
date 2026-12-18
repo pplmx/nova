@@ -17,17 +17,8 @@ FetchContent_Declare(
   GIT_REPOSITORY https://github.com/google/benchmark.git
   GIT_TAG v1.9.1
 )
-# BENCHMARK_ENABLE_GTEST_TESTS is not the switch that stops benchmark building its own
-# test executables -- BENCHMARK_ENABLE_TESTING is, and it defaults to ON. Setting only the
-# former left googlebenchmark-build/test/ in the tree, and under a sanitizer build one of
-# those tests fails to compile:
-#
-#   googlebenchmark-build/test/.../output_test_helper.cc.o
-#   error: ... std_function.h:405: 'may be used uninitialized'
-#            [-Werror=maybe-uninitialized]
-#
-# which is a diagnostic inside libstdc++ against a third-party test this project never
-# runs. With both off, the build no longer depends on code we do not execute.
+# BENCHMARK_ENABLE_TESTING defaults to ON; disable both test settings so
+# third-party tests are not built (one fails under sanitizer -Werror).
 set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
 set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
@@ -53,10 +44,7 @@ target_link_libraries(nova_benchmarks PRIVATE
     CUDA::cufft
 )
 
-# NVTX3 headers are not part of every CUDA 12.6 toolkit install: nvtx3.hpp
-# ships with Nsight Compute or a standalone NVTX3 package, while the CUDA
-# 12.6 cuda-nvtx package only has the older nvToolsExt headers. Enable the
-# annotations only when the header is actually present.
+# NVTX3 headers are not in every CUDA toolkit install; enable only when present.
 find_path(NVTX3_INCLUDE_DIR
     NAMES nvtx3/nvtx3.hpp
     HINTS ${CUDAToolkit_INCLUDE_DIRS}

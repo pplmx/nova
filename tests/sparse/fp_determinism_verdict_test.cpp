@@ -2,27 +2,8 @@
  * @file fp_determinism_verdict_test.cpp
  * @brief Contracts for what a determinism check actually establishes
  *
- * src/cuda/testing/fp_determinism.cpp compares floating-point outputs across iterations.
- * Its early return claimed a verdict it never reached:
- *
- *     DeterminismResult result;
- *     result.deterministic = true;
- *     ...
- *     if (iterations < 2 || data == nullptr || size == 0) {
- *         return result;                       // deterministic == true
- *     }
- *
- * Measured before the fix:
- *
- *     null data, iterations = 16 -> deterministic = true
- *     single iteration           -> deterministic = true
- *
- * In both cases nothing was compared, yet a caller reading the flag would conclude
- * the computation had been shown to be reproducible. The struct had no way to
- * express "not checked", so the false positive was indistinguishable from a pass.
- *
- * A `verified` flag now records whether a comparison happened, and the unverifiable
- * cases report deterministic = false so the check cannot be mistaken for approval.
+ * verified records whether a comparison happened; unverifiable cases must report
+ * deterministic = false rather than claiming a pass.
  */
 
 #include <cuda/testing/fp_determinism.h>
@@ -44,7 +25,7 @@ namespace cuda::testing::test {
 
     }  // namespace
 
-    // Regression: this reported deterministic = true having compared nothing.
+    // Null data cannot be verified; must not report deterministic.
     TEST(FpDeterminismVerdictTest, NullDataIsNotACertificateOfDeterminism) {
         const auto result = check({}, 16);
 
@@ -54,7 +35,7 @@ namespace cuda::testing::test {
         EXPECT_DOUBLE_EQ(result.max_difference, 0.0);
     }
 
-    // Regression: a single iteration also claimed determinism.
+    // A single iteration compares nothing and must not claim determinism.
     TEST(FpDeterminismVerdictTest, ASingleIterationCannotEstablishDeterminism) {
         const std::vector<double> values = {1.0};
 
@@ -127,12 +108,8 @@ namespace cuda::testing::test {
         EXPECT_FALSE(result.deterministic);
     }
 
-    // The FTZ/DAZ toggles record a request; they do not change device floating-point
-    // behaviour. This case exists so the distinction is written down where a reader will
-    // find it, because the old implementation called cudaDeviceSetCacheConfig and
-    // cudaDeviceSetSharedMemConfig — cache preference and shared-memory bank width — which
-    // have nothing to do with denormal handling, and the only test of the feature checked the
-    // flag it had just set.
+    // FTZ/DAZ toggles record a request only; they do not change device floating-point
+    // behaviour.
     TEST(FpDeterminismVerdictTest, FlushToZeroTogglesRecordIntentOnly) {
         auto& control = FPDeterminismControl::instance();
         const bool ftz_before = control.is_flush_to_zero_enabled();
@@ -158,15 +135,7 @@ namespace cuda::testing::test {
         }
     }
 
-    // The level tables are indexed straight from the enum with no bound. Measured before the guard:
-    //
-    //     level 2 -> "gpu_to_gpu"
-    //     level 3 -> (null)                                  <- read past a 3-entry array
-    //     level 4 -> "No determinism guarantees between runs" <- the NEIGHBOURING array's string
-    //
-    // Index 4 returning a sentence from LEVEL_DESCRIPTIONS is the visible proof that the read left
-    // the table. Note this one is not caught by a sanitiser in a normal build: both arrays live in
-    // the same translation unit and the access lands inside defined static storage.
+    // Invalid determinism levels must not index past the level tables.
     TEST(DeterminismLevelNameTest, OutOfRangeLevelsReportUnknownInsteadOfReadingPastTheTable) {
         EXPECT_STREQ(determinism_level_name(DeterminismLevel::NotGuaranteed), "not_guaranteed");
         EXPECT_STREQ(determinism_level_name(DeterminismLevel::RunToRun), "run_to_run");

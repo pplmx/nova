@@ -4,10 +4,7 @@
  * @defgroup quantize_ops Quantization Operations
  * @ingroup quantize
  *
- * Provides core quantization arithmetic operations including
- * quantized matrix multiplication.
- *
- * @see quantize_tensor.hpp For type definitions
+ * Quantized matrix multiplication and mixed-precision helpers.
  */
 
 #ifndef NOVA_CUDA_QUANTIZE_OPS_HPP
@@ -23,17 +20,7 @@
 namespace nova {
     namespace quantize {
 
-        /**
-         * @brief Supported numerical precisions
-         * @enum Precision
-         * @ingroup quantize_ops
-         */
-        // Precision lives in qat.hpp. Defining it again here made the same name mean two different
-        // things in nova::quantize: three enumerators in this header, five in qat.hpp. Any
-        // translation unit including both failed to compile ("multiple definition of 'enum class
-        // nova::quantize::Precision'"), and a build that pulled them into separate translation units
-        // would have been an ODR violation rather than a compile error. This header uses FP32, FP16
-        // and INT8, all of which qat.hpp already provides.
+        // Precision is defined in qat.hpp and shared across quantize headers.
 
         /**
          * @brief Quantized matrix multiplication
@@ -61,20 +48,9 @@ namespace nova {
             float scale_b = b.metadata().scale;
             float output_scale = scale_a * scale_b;
 
-            // The accumulator holds the INTEGER dot product of the two int8 quantized
-            // operands (|sum| can reach 127*127*k), not a real value:
-            //
-            //   real[i][j] = scale_a * scale_b * int_sum[i][j]
-            //
-            // Two bugs lived here. First, the raw integer was scaled by scale_a*scale_b
-            // and stored directly as the int8 result, so the byte was meaningless.
-            // Second, even after dequantizing correctly, reusing a's scale as the
-            // output scale cannot work: k can push |real| far past 127 * scale_a, so
-            // every entry saturated.
-            //
-            // An int8 result needs its own scale. Derive it from the largest magnitude
-            // in the integer accumulator, which keeps the full int8 range in use and
-            // makes the store lossless up to one quantization step.
+            // The accumulator holds the integer dot product; real = scale_a * scale_b
+            // * int_sum. The int8 output needs its own scale derived from the largest
+            // accumulator magnitude so the full int8 range is used.
             std::vector<int32_t> int_sums(static_cast<size_t>(m) * static_cast<size_t>(n), 0);
             int32_t max_abs_sum = 0;
             for (int i = 0; i < m; ++i) {

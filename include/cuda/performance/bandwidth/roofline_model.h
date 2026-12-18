@@ -40,12 +40,7 @@ namespace cuda::performance::bandwidth {
         [[nodiscard]] double compute_performance_gflops(uint64_t flops, uint64_t elapsed_ns) const;
 
         /// Override the peaks query() found at construction.
-        ///
-        /// The constructor calls DevicePeaks::query(), which reports what the driver
-        /// says the device can do. A caller that measures its own hardware, or targets
-        /// a device other than the one the process is bound to, needs to say so; the
-        /// arithmetic-intensity classification and the ridge point are computed from
-        /// these values, so replacing them changes the answers.
+        /// Classification and ridge_point() are computed from these values.
         void set_peaks(const DevicePeaks& peaks) { peaks_ = peaks; }
 
         [[nodiscard]] const DevicePeaks& peaks() const { return peaks_; }
@@ -58,28 +53,9 @@ namespace cuda::performance::bandwidth {
         [[nodiscard]] std::string to_json() const;
         [[nodiscard]] std::string to_csv() const;
 
-        /// Which side of the ridge a single arithmetic intensity falls on.
-        ///
-        /// This is NOT the same partition the two get_*_bound_points() accessors above use, and the
-        /// difference is deliberate in one direction and surprising in the other:
-        ///
-        ///   get_memory_bound_points()   ai <  ridge            (mem)
-        ///   get_compute_bound_points()  ai >= ridge            (compute)
-        ///
-        ///   classify_point()            ai <  0.9 * ridge     -> Memory
-        ///                               ai >  1.1 * ridge     -> Compute
-        ///                               otherwise             -> Unknown
-        ///
-        /// So every point is in exactly one of the two lists, while classify_point() answers
-        /// Unknown for the whole band between 0.9 and 1.1 times the ridge. Measured on a model with
-        /// a ridge of 10 and points at intensities 9.5, 10.0 and 10.5: all three are in exactly one
-        /// list, and all three classify as Unknown.
-        ///
-        /// The Unknown band is defensible -- a point within 10% of the ridge genuinely sits on the
-        /// boundary. What is not defensible is a caller reading one accessor and the other and
-        /// getting two answers for one kernel with nothing in the interface saying why. Use the
-        /// lists for a partition and classify_point() for a confidence-weighted single answer, and
-        /// do not compare them across the band.
+        /// Classify an arithmetic intensity relative to the ridge.
+        /// Unlike the get_*_bound_points() partition (ai < ridge / ai >= ridge), points within
+        /// +/-10% of the ridge return Unknown. Use the lists for partitioning, not this.
         enum class BoundType { Memory, Compute, Unknown };
         [[nodiscard]] BoundType classify_point(double arithmetic_intensity) const;
 
@@ -107,10 +83,8 @@ namespace cuda::performance::bandwidth {
     public:
         BandwidthUtilizationTracker();
 
-        /// Adds a sample whose direction the caller does not know or does not care about.
-        ///
-        /// Recorded as device-to-device, the widest of the three peaks. Prefer the three explicit
-        /// add_*_sample overloads when the direction is known.
+        /// Adds a sample of unknown direction; recorded as device-to-device.
+        /// Prefer the explicit add_*_sample overloads when the direction is known.
         void add_sample(double bandwidth_gbs, size_t bytes, uint64_t elapsed_ns);
         void add_h2d_sample(double bandwidth_gbs, size_t bytes, uint64_t elapsed_ns);
         void add_d2h_sample(double bandwidth_gbs, size_t bytes, uint64_t elapsed_ns);
@@ -122,27 +96,18 @@ namespace cuda::performance::bandwidth {
         [[nodiscard]] double average_bandwidth_gbs() const;
         /// Largest bandwidth among every recorded sample, regardless of direction.
         [[nodiscard]] double peak_bandwidth_gbs() const;
-        /// Mean against the device-to-device peak.
-        ///
-        /// This is an average over ALL samples divided by one direction's peak. When samples of
-        /// different directions are mixed the ratio is not a utilization of anything -- measured
-        /// 1150% for a pair of samples before the per-direction accessors were separated. Use the
-        /// matching *_utilization_percent() below for a ratio that means something.
+        /// Mean of all samples divided by the D2D peak. Mixed-direction samples make this
+        /// ratio meaningless; prefer the per-direction accessors below.
         [[nodiscard]] double utilization_percent() const;
 
-        /// Utilization of the host-to-device link: the mean of the H2D samples over the H2D peak.
-        ///
-        /// Returns 0 when no H2D sample has been recorded or when the peak is not positive. These
-        /// three accessors used to divide the mean of ALL samples by their own peak, so an H2D
-        /// accessor reported a D2D sample's bandwidth against the host link's peak.
+        /// Per-direction utilization: mean of that direction's samples over its peak.
+        /// Returns 0 when no sample exists or the peak is not positive.
         [[nodiscard]] double h2d_utilization_percent() const;
         [[nodiscard]] double d2h_utilization_percent() const;
         [[nodiscard]] double d2d_utilization_percent() const;
 
-        /// Sets the hardware peak of each link, in GB/s, for the machine being measured.
-        ///
-        /// The defaults below are placeholders for a generic accelerator, not this machine's
-        /// numbers; call this before reading any utilization, or the ratio is against fiction.
+        /// Sets each link's hardware peak in GB/s. Defaults are generic placeholders;
+        /// call before reading utilization.
         void set_peak_bandwidth(double h2d, double d2h, double d2d);
 
         [[nodiscard]] size_t sample_count() const;

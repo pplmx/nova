@@ -28,24 +28,8 @@ namespace cuda::inference {
         int block_size = 16;
 
         /// Number of transformer layers in the model being served.
-        ///
-        /// The KV cache is sized from this: one block holds
-        /// `num_layers * num_kv_heads * head_dim` floats per token, K and V, so the whole cache is
-        /// `max_batch_size * 64` blocks of that. The Scheduler used to hardcode 32 here with no way
-        /// to change it, which is right only for a 32-layer model -- the shape nobody had to notice,
-        /// because that is what the default happens to be.
-        ///
-        /// Measured against the other model sizes at the other default shapes
-        /// (num_kv_heads 8, head_dim 128, block_size 16, max_batch_size 32):
-        ///
-        ///     12-layer model   3.0 GiB needed, 8.0 GiB allocated   (5 GiB wasted)
-        ///     32-layer model   8.0 GiB needed, 8.0 GiB allocated   (correct by coincidence)
-        ///     40-layer model  10.0 GiB needed, 8.0 GiB allocated   (2 GiB SHORT)
-        ///     80-layer model  20.0 GiB needed, 8.0 GiB allocated   (12 GiB SHORT)
-        ///
-        /// A short allocation is the dangerous direction: KVCacheAllocator sizes each block from
-        /// num_layers, so a model with more layers than the cache was built for writes past the end
-        /// of its block.
+        /// KVCacheAllocator sizes each block from this value; it must match the model or
+        /// writes may run past the end of a block.
         int num_layers = 32;
     };
 
@@ -262,25 +246,14 @@ namespace cuda::inference {
     }
 
     inline void Scheduler::on_token_generated(int64_t seq_id) {
-        // This never advanced anything: it read the sequence's CURRENT token count, reported that
-        // plus one to the SequenceManager, and compared the stale count against max_tokens. The
-        // sequence's own count was the BlockManager's, and nothing here appended to it, so every
-        // call recomputed 0 + 1 and the completion test could never become true -- a sequence
-        // asked for N tokens and handed N generated ones stayed Running for the life of the
-        // process. Measured before the fix: after max_tokens calls to this method, the finished
-        // count was 0 and the active count was 1.
-        //
-        // append_tokens() is the owner of that count: it advances num_tokens and grows the block
-        // table, and it refuses to run past max_tokens. The stale read also had a second effect
-        // worth naming -- it wrote a number into the SequenceManager that disagreed with the
-        // BlockManager's, so the two views of the same sequence could not be reconciled.
+        // BlockManager owns the token count: append one token, then sync the
+        // SequenceManager and complete the sequence at max_tokens.
         const Sequence* seq = block_manager_.get_sequence(seq_id);
         if (seq == nullptr) {
             return;
         }
 
-        // Already at the limit: there is nothing left to append, and append_tokens() would throw.
-        // This is the state a decode loop reaches after it has taken its last token.
+        // At the limit: append_tokens() would throw, so complete immediately.
         if (seq->num_tokens >= seq->max_tokens) {
             on_sequence_complete(seq_id);
             return;
@@ -288,8 +261,7 @@ namespace cuda::inference {
 
         block_manager_.append_tokens(seq_id, 1);
 
-        // Re-read rather than reuse `seq`: the pointer stays valid, but the count it points at is
-        // the thing that just changed, and reading it back is what makes the two agree.
+        // Re-read the updated count after append_tokens().
         const Sequence* updated = block_manager_.get_sequence(seq_id);
         if (updated == nullptr) {
             return;
@@ -365,12 +337,8 @@ namespace cuda::inference {
     }
 
     inline void Scheduler::recompose_batch_static() {
-        // Non-continuous (static) batching: prune finished sequences, then compose a
-        // fresh cohort only when the current one has fully drained. Slots freed by
-        // mid-generation completions are NOT refilled (that is the continuous-mode
-        // behaviour); new requests wait for the next batch. Previously this branch
-        // did nothing, so with enable_continuous_batching=false every request stayed
-        // queued in pending_requests_ forever and get_batch() returned an empty set.
+        // Non-continuous batching: prune finished sequences and compose a fresh
+        // cohort only after the current batch fully drains.
         prune_completed();
 
         if (active_batch_.empty()) {

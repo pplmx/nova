@@ -1,17 +1,6 @@
 /**
  * @file fp8_conversion_edge_test.cpp
- * @brief Contracts for the FP8 conversion entry points on an empty input
- *
- * src/cuda/quantize/fp8_kernels.cu computed a grid as (n + 255) / 256 and launched it
- * unconditionally. With n == 0 that is a zero-sized grid, which CUDA rejects with a
- * generic "invalid configuration argument". The sibling file fp8_activation.cu already
- * short-circuits through its empty_launch helper; this one did not.
- *
- * Converting nothing is an ordinary request — a batch can legitimately be empty — so all
- * four entry points now return without launching.
- *
- * The conversion values themselves are covered by the existing fp8 suites; what this file
- * adds is the empty-input contract.
+ * @brief Contracts for the FP8 conversion entry points on empty input
  */
 
 #include <cuda/quantize/fp8_kernels.hpp>
@@ -38,7 +27,7 @@ namespace nova::quantize::cuda::test {
 
     }  // namespace
 
-    // Regression: all four threw "invalid configuration argument" for n == 0.
+    // Empty input must return without launching.
     TEST(Fp8ConversionEdgeTest, EmptyInputIsANoOp) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

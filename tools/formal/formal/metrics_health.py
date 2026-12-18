@@ -1,18 +1,9 @@
 """Bounded transition models of memory-metrics snapshots and health thresholds.
 
-Sources at verification time:
-- include/cuda/performance/memory_metrics.h:44-50: get_metrics samples once,
-  sets used=total-available and utilization=used/total*100.
-- src/cuda/memory_error/memory_error_handler.cpp:91-107,189-209: thresholds
-  require 0<=warning<critical<=1; status is Critical if u>=critical, Warning
-  if u>=warning, else Healthy; is_healthy = u<critical.
-
-Both components are TransitionSystems. The metrics system models a successful
-sample and a throwing failure (error state, no returned snapshot; the source has
-no previous-snapshot return); the health system configures thresholds and
-observes utilizations, with a historical variant that accepted inverted
-thresholds. Zero-total division is documented as an unmodelled arithmetic
-boundary in README, not counted as a proof.
+Metrics models a successful sample and a throwing failure (no snapshot returned);
+health requires 0 <= warning < critical <= 1 and is_healthy = u < critical.
+Zero-total division is not modelled. Sources: memory_metrics.h,
+memory_error_handler.cpp.
 """
 
 from __future__ import annotations

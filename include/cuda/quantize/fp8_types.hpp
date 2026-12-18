@@ -4,13 +4,7 @@
  * @defgroup fp8_types FP8 Types
  * @ingroup quantize
  *
- * Provides IEEE-like FP8 type definitions:
- * - FP8E4M3: 4-bit exponent, 3-bit mantissa (E4M3)
- * - FP8E5M2: 5-bit exponent, 2-bit mantissa (E5M2)
- *
- * Compatible with NVIDIA H100/H200 FP8 support.
- *
- * @see fp8_kernels.hpp For conversion kernels
+ * Software FP8E4M3 and FP8E5M2 types with host/device conversions.
  */
 
 #ifndef NOVA_CUDA_QUANTIZE_FP8_TYPES_HPP
@@ -21,13 +15,9 @@
 #include <cstdint>
 #include <algorithm>
 
-// <cuda/std/limits> used to be here for numeric_limits in fp8_to_float(), which is __host__
-// __device__. std::numeric_limits is not available in device code, but the two values needed are:
-// __builtin_huge_valf() and __builtin_nanf(""), both nvcc built-ins. Dropping the libcu++ include is
-// worth doing because including anything under <cuda/std/> creates a cuda::std namespace, and every
-// Nova header that writes unqualified `std::` inside namespace cuda:: then resolves it there instead
-// of to ::std. See docs/include-order.md -- this header was the only place in the tree that pulled
-// libcu++ in.
+// Device code uses __builtin_huge_valf()/__builtin_nanf() instead of std::numeric_limits.
+// Avoid including <cuda/std/> here: it creates cuda::std, which shadows unqualified std:: in
+// namespace cuda::.
 
 #if defined(__CUDA_ARCH__)
 #define NOVA_HD __host__ __device__
@@ -58,26 +48,9 @@ namespace nova {
 
             NOVA_HD uint8_t to_bits() const { return value; }
 
-            /// This encoding is NOT OCP FP8 E4M3, and the difference is easy to trip over.
-            ///
-            /// OCP E4M3 uses exponent 15 for finite values and spends only the all-ones mantissa on
-            /// NaN, so its range runs to 448:
-            ///
-            ///     OCP          0x78..0x7E = 256..448 finite, 0x7F = NaN, no infinity at all
-            ///     this file    0x7C = inf, 0x7D = NaN, and 240 is the largest finite value
-            ///
-            /// Everything from 256 to 448 is therefore unrepresentable here and saturates to
-            /// infinity. Measured: 256, 288, 320, 352, 384, 416 and 448 all encode as 0x7C and
-            /// decode as inf. A caller that assumes the OCP layout -- a reasonable assumption given
-            /// the E4M3 name -- will see infinities where it expected finite values in the top
-            /// binade, and its guard for `x > 448` will never fire.
-            ///
-            /// This is a deliberate encoding, not a bug being excused: fp8_kernels_test.cpp pins
-            /// the saturation behaviour ("the format saturates to infinity rather than clamping to a
-            /// finite value"), and code outside this header reads POS_INF and NAN_VAL. Changing it
-            /// would change what every quantised tensor means, so it needs a decision about the
-            /// format rather than a fix. What was missing is this note: the constants below carried
-            /// no explanation anywhere in the tree except one test comment about a different case.
+            /// This encoding is NOT OCP FP8 E4M3: 0x7C is infinity, 0x7D is NaN, and the
+            /// largest finite value is 240. Values from 256 to 448 saturate to infinity instead
+            /// of being finite as in OCP E4M3.
             static constexpr uint8_t POS_INF = 0x7C;
             static constexpr uint8_t NEG_INF = 0xFC;
             static constexpr uint8_t NAN_VAL = 0x7D;
@@ -110,12 +83,8 @@ namespace nova {
                 exp += EXP_BIAS - 1;
 
                 if (exp <= 0) {
-                    // Subnormal: a multiple of 2^(1-BIAS) with the exponent field 0, so
-                    // the stored field is value / 2^(1-BIAS). Folding the exponent into
-                    // the mantissa bits (the old expression) leaked it into the top
-                    // bits and produced a wrong magnitude for every subnormal input.
-                    // Subnormal step = 2^(1-BIAS-MANTISSA_BITS), i.e. the fraction
-                    // granularity of the smallest binade.
+                    // Subnormal: field = value / 2^(1-BIAS-MANTISSA_BITS), stored with
+                    // exponent field 0.
                     const float step = std::ldexp(1.0f, 1 - EXP_BIAS - MANTISSA_BITS);
                     const int field = static_cast<int>(std::lround(f / step));
                     if (field <= 0) {
@@ -134,10 +103,8 @@ namespace nova {
                 mantissa = mantissa * 2.0f - 1.0f;
                 mantissa = mantissa * (1 << MANTISSA_BITS);
 
-                // Rounding the fraction can carry into the exponent: 1.9545 rounds to
-                // fraction 8 in a 3-bit field, which is the first value of the NEXT
-                // binade. Masking it to 0 and leaving the exponent alone silently
-                // encoded 1.0 instead of the nearest representable 2.0.
+                // Rounding can carry into the exponent when the fraction reaches
+                // 2^MANTISSA_BITS (e.g. 1.9545 rounds up to the next binade).
                 int rounded = static_cast<int>(std::lround(mantissa));
                 if (rounded >= (1 << MANTISSA_BITS)) {
                     rounded = 0;
@@ -174,9 +141,7 @@ namespace nova {
                 int exp_bits = (bits >> MANTISSA_BITS) & 0x0F;
                 uint8_t mantissa_bits = bits & ((1 << MANTISSA_BITS) - 1);
 
-                // exp_bits == 0 encodes 0.<mantissa> * 2^(1-BIAS), not
-                // 1.<mantissa> * 2^(-BIAS): decoding it with the normal formula turned
-                // small values into much larger ones.
+                // exp_bits == 0 encodes 0.<mantissa> * 2^(1-BIAS).
                 if (exp_bits == 0) {
                     const float sub = static_cast<float>(mantissa_bits) * std::ldexp(1.0f, 1 - EXP_BIAS - MANTISSA_BITS);
                     return negative ? -sub : sub;
@@ -242,13 +207,8 @@ namespace nova {
                 exp += EXP_BIAS - 1;
 
                 if (exp <= 0) {
-                    // Subnormal: a multiple of 2^(1-BIAS-MANTISSA_BITS) with exponent field
-                    // 0. The old body folded the exponent into the top bits and masked with
-                    // 0x7F, so the result set exponent bits as well: measured with the real
-                    // header, FP8E5M2(2^-16) produced bits 0x10 and decoded to 2^-11, 32x
-                    // the input. The E4M3 path was fixed for the same mistake; this one was
-                    // found by the bounded model in tools/formal/formal/fp8.py and
-                    // reproduced by its host probe.
+                    // Subnormal: field = value / 2^(1-BIAS-MANTISSA_BITS), stored with
+                    // exponent field 0.
                     const float step = std::ldexp(1.0f, 1 - EXP_BIAS - MANTISSA_BITS);
                     const int field = static_cast<int>(std::lround(f / step));
                     if (field <= 0) {
@@ -304,10 +264,7 @@ namespace nova {
                 int exp_bits = (bits >> MANTISSA_BITS) & 0x1F;
                 uint8_t mantissa_bits = bits & ((1 << MANTISSA_BITS) - 1);
 
-                // exp_bits == 0 is the subnormal form 0.<mantissa> * 2^(1-BIAS), not
-                // 1.<mantissa> * 2^(-BIAS). The decoder had no such branch, so 0x01 decoded
-                // to 3.81469727e-05 instead of 1.52587891e-05 and every subnormal pattern was
-                // 2x-2.5x too large. Found by the same FP8 model.
+                // exp_bits == 0 is the subnormal form 0.<mantissa> * 2^(1-BIAS).
                 if (exp_bits == 0) {
                     const float sub = static_cast<float>(mantissa_bits) * std::ldexp(1.0f, 1 - EXP_BIAS - MANTISSA_BITS);
                     return negative ? -sub : sub;

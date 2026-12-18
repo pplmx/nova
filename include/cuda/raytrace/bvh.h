@@ -10,13 +10,8 @@
  * @brief Bounding volume hierarchy build and traversal
  *
  * @par Every pointer in this header is a HOST pointer
- * build_bvh(), build_bvh_spheres() and traverse_bvh() are ordinary host functions -- none of
- * them is __global__ -- and they dereference their arguments directly on the CPU. A caller
- * that passes cudaMalloc'd buffers gets a host SIGSEGV at the first element, not a CUDA
- * error. Measured: a five-box build with cudaMalloc'd prim_bounds dumped core inside
- * build_bvh, while the same call with std::vector storage returned a tree.
- *
- * These are host-side helpers; the tests are the only current caller.
+ * All functions are host-side and dereference arguments directly on the CPU; passing
+ * cudaMalloc'd buffers causes a host SIGSEGV, not a CUDA error.
  */
 
 namespace cuda::raytrace {
@@ -40,27 +35,8 @@ namespace cuda::raytrace {
             } leaf;
         };
 
-        /// Whether this node has no children.
-        ///
-        /// This cannot be derived from the union. Two separately broken definitions lived
-        /// here, and the second only surfaced after fixing the first:
-        ///
-        ///     return internal.prim_count > 0 || leaf.prim_count > 0;   // original
-        ///     return internal.left_child == 0;                        // first attempt
-        ///
-        /// The original was wrong because `internal.prim_count` is the THIRD word and is 0 on
-        /// both kinds of node, so the OR fell through to `leaf.prim_count`, which overlays
-        /// `internal.left_child` (the FIRST word) and is therefore a child index on any
-        /// internal node -- always >= 1. Every internal node claimed to be a leaf and the tree
-        /// was never descended: measured on five boxes along x, a ray that should have hit box
-        /// 0 at t = 5 reported box 2 at t = 11 after a single primitive test.
-        ///
-        /// The first attempt moved the test to `internal.left_child == 0`, which is true for a
-        /// leaf only if the builder zeroes that word. It cannot: the same word has to hold
-        /// `leaf.prim_count`, so zeroing one destroys the other, and the tree either loses its
-        /// leaf counts or grows a cycle through child index 0.
-        ///
-        /// The flag is therefore explicit and lives outside the union.
+        /// Whether this node has no children. Stored explicitly because the union fields
+        /// overlap between internal and leaf nodes and cannot distinguish the two.
         bool is_leaf_flag = true;
 
         __host__ __device__ bool is_leaf() const { return is_leaf_flag; }

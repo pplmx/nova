@@ -1,16 +1,9 @@
 /**
  * @file device_pointer_contract_test.cpp
- * @brief The functions that take raw device pointers must be documented and work that way
+ * @brief Functions taking raw device pointers must be documented and work that way
  *
- * cuda::algo::reduce_sum handed the caller's pointer straight to a CUDA kernel with no
- * staging, and its header carried no comment saying so. A fuzz target in this tree called it
- * with std::vector::data() and faulted — found when that target was rewritten to call the
- * library instead of its own loop.
- *
- * These cases pin the contract from the working side: staging host data into a
- * cuda::memory::Buffer and passing buffer.data() produces the right answer. The failing side
- * — passing a host pointer — would fault the process rather than fail an assertion, so it is
- * described here instead of executed.
+ * Passing a host pointer would fault the process rather than fail an assertion, so these
+ * cases pin the working device-pointer path.
  */
 
 #include <cuda/algo/reduce.h>

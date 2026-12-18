@@ -212,21 +212,8 @@ protected:
     cuda::memory::Buffer<float> d_values_;
 };
 
-// select_top_k acquires four things and releases all of them at the end:
-//
-//     if (temp_storage_bytes > 0) { CUDA_CHECK(cudaMalloc(&d_temp_storage, ...)); }
-//     CUDA_CHECK(cudaMemcpyAsync(result.keys.data(), sorted_keys.data(), ...));   // <- throws here
-//     size_t* h_indices = static_cast<size_t*>(malloc(...));
-//     size_t* h_all_values = static_cast<Value*>(malloc(...));
-//     CUDA_CHECK(cudaMemcpyAsync(h_all_values, values, ...));
-//     CUDA_CHECK(cudaStreamSynchronize(stream));
-//     ...
-//     free(h_indices); free(h_all_values); free(h_values);
-//     if (d_temp_storage) { CUDA_CHECK(cudaFree(d_temp_storage)); }
-//
-// Any throwing call in between leaves the already-taken ones with no owner. sort_keys and
-// binary_search in the same file were converted to cuda::memory::unique_ptr with a comment saying
-// why; select_top_k was the one left on the raw-pointer pattern.
+// select_top_k manages temp storage and host buffers with raw pointers; a throwing copy leaks
+// the already-taken allocations.
 TEST_F(TopKTest, SelectTopKReleasesItsTempStorageWhenACopyFails) {
     std::vector<float> keys = {1.0f, 5.0f, 3.0f, 9.0f, 7.0f}, values = keys;
     cuda::memory::Buffer<float> d_keys(keys.size()), d_values(values.size());
@@ -235,9 +222,8 @@ TEST_F(TopKTest, SelectTopKReleasesItsTempStorageWhenACopyFails) {
 
     cuda_test::reset_allocation_count();
 
-    // sort.cu's first cudaMemcpyAsync is inside the sort_keys call, before the temp storage is
-    // allocated; the second (line 135) copies the top-k keys into the result and runs after it.
-    // Index 0 would fail before any allocation exists and prove nothing, so fail index 1.
+    // sort_keys issues one copy before temp storage is allocated; fail the second copy so temp
+    // storage is live. Index 0 would fail before any allocation exists.
     cuda_test::fail_memcpy_after(1);
     EXPECT_THROW((void)select_top_k(d_keys.data(), d_values.data(), keys.size(), 3, Order::Descending), std::exception) << "the injected copy failure was expected to surface";
     cuda_test::stop_failing_memcpys();

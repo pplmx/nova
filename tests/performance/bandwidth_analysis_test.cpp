@@ -37,11 +37,8 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_GE(peaks.hbm_bandwidth_gbs, 0.0);
     }
 
-    // `EXPECT_GE(points.size(), 0u)` was tautological for a size_t, and the input made it worse:
-    // 1024 flops over 64 bytes is an intensity of 16, which is ABOVE the ridge point (4.78 on the
-    // default peaks of this host's A100-80GB: 9745.9 GFLOPS fp64 over 2039.0 GB/s), so this kernel
-    // is compute-bound. get_memory_bound_points() therefore returned zero points and the case named
-    // "MemoryBoundClassification" verified nothing about memory-bound classification at all.
+    // Intensity 16 is above the ridge point (compute-bound); use 64/1024 = 0.0625 to get
+    // memory-bound points.
     TEST_F(RooflineModelTest, MemoryBoundClassification) {
         // Intensity 64/1024 = 0.0625, comfortably below the ridge point.
         model.add_point("kernel1", 64, 1024, 1000);
@@ -79,15 +76,7 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_NE(csv.find("kernel1"), std::string::npos);
     }
 
-    // The kernel name is caller-supplied -- add_point() takes it as a std::string -- and both
-    // exporters write it between delimiters without escaping what it contains.
-    //
-    // to_json() streams it between JSON quotes, so a quote in the name ends the value early and the
-    // document stops being JSON. to_csv() wraps it in double quotes (correct for CSV) but does not
-    // double the quotes inside, which is how CSV escapes a literal quote: a name holding one closes
-    // the field early and shifts every later column by one.
-    //
-    // Both existing cases use "kernel1", which contains neither hazard, so neither could see this.
+    // Exported kernel names must be JSON- and CSV-escaped: quotes break JSON and shift CSV columns.
     TEST_F(RooflineModelTest, AKernelNameWithAQuoteIsEscapedInJson) {
         model.add_point("matmul\"quoted", 1024, 64, 1000);
 
@@ -126,11 +115,7 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_EQ(tracker.average_bandwidth_gbs(), 0.0);
     }
 
-    // Each utilization accessor must divide its OWN direction's mean by that link's peak. Before
-    // the fix all three divided the mean of every sample by their own peak, so mixing directions
-    // produced ratios that describe nothing. Measured: one H2D sample at 10 GB/s and one D2D sample
-    // at 450 GB/s, against peaks of 20/20/900, gave h2d_utilization_percent() = 1150% (the honest
-    // answer is 50%) and d2d_utilization_percent() = 25.56% (also 50%).
+    // Each utilization accessor must divide its own direction's mean by that link's peak.
     TEST_F(BandwidthUtilizationTest, DirectionalUtilizationsUseOnlyTheirOwnSamples) {
         tracker.set_peak_bandwidth(20.0, 20.0, 900.0);
         tracker.add_h2d_sample(10.0, 1000, 100);   // 50% of the 20 GB/s host link
@@ -142,8 +127,7 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_DOUBLE_EQ(tracker.d2h_utilization_percent(), 0.0);
     }
 
-    // A utilization cannot exceed 100%. With the default placeholder peaks a single sample above
-    // them used to produce one anyway, which is the visible symptom of dividing by the wrong peak.
+    // Utilization cannot exceed 100%.
     TEST_F(BandwidthUtilizationTest, UtilizationStaysAtOrBelowOneHundredPercentForAPlausibleSample) {
         tracker.set_peak_bandwidth(20.0, 900.0, 1555.0);
         tracker.add_h2d_sample(12.0, 1000, 100);    // 60% of 20
@@ -182,17 +166,7 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_LE(util, 100.0);
     }
 
-    // utilization_percent() is the one accessor in this group that does not check its peak:
-    //
-    //     double utilization_percent() const {
-    //         if (samples_.empty()) return 0.0;
-    //         return (average_bandwidth_gbs() / peak_d2d_) * 100.0;    // peak_d2d_ == 0 -> inf
-    //     }
-    //
-    // h2d_, d2h_ and d2d_utilization_percent() all open with `if (peak_ <= 0.0) return 0.0;`.
-    // set_peak_bandwidth documents itself as taking values the caller reads from the device, so a
-    // zero is a plausible input rather than a programming error, and the result is an infinity that
-    // dashboard_exporter sums into the exported report.
+    // utilization_percent() must guard a zero peak like the directional accessors.
     TEST_F(BandwidthUtilizationTest, UtilizationPercentIsFiniteWhenThePeakIsUnknown) {
         tracker.set_peak_bandwidth(20.0, 20.0, 0.0);
         tracker.add_sample(500.0, 1e9, 1e9);
@@ -232,9 +206,7 @@ namespace cuda::performance::bandwidth::test {
         CacheAnalyzer analyzer;
     };
 
-    // `bool available = analyzer.is_available(); EXPECT_TRUE(available || !available);` asserted
-    // nothing -- both halves of the disjunction are the same fact. Two entry points answer the
-    // same question here, so the useful check is that they agree.
+    // Both availability entry points must agree.
     TEST_F(CacheAnalyzerTest, CheckAvailability) {
         EXPECT_EQ(analyzer.is_available(), CacheAnalyzer::check_cupti_availability()) << "the cached instance flag must match the static probe";
 
@@ -242,9 +214,7 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_EQ(metrics.available, analyzer.is_available()) << "analyze() must not claim counters the analyzer knows it cannot read";
     }
 
-    // This case only asserted anything when counters happened to be available, so on a build
-    // without CUPTI it verified nothing at all. Both branches now have a requirement: real
-    // numbers when available, and an explanation when not.
+    // Both branches must have a requirement: numbers when available, explanation otherwise.
     TEST_F(CacheAnalyzerTest, Analyze) {
         auto metrics = analyzer.analyze(0);
         if (metrics.available) {
@@ -268,13 +238,7 @@ namespace cuda::performance::bandwidth::test {
         }
     }
 
-    // Regression: BandwidthAnalysis's peak setters stored into members that nothing read.
-    //
-    // set_roofline_peak_flops() wrote peak_fp64_/peak_fp32_/peak_fp16_ and
-    // set_roofline_peak_bandwidth() wrote peak_bandwidth_, but get_report() and
-    // generate_roofline_json() both read roofline_->peaks(), which those members were
-    // never copied into. A caller that configured device peaks before asking for a report
-    // got the RooflineModel's own defaults and no indication the call did nothing.
+    // Peak setters must propagate into the RooflineModel used by get_report/generate_roofline_json.
     TEST(BandwidthAnalysisTest, ConfiguredPeaksReachTheReport) {
         BandwidthAnalysis analysis;
         analysis.set_roofline_peak_flops(/*fp64=*/1000.0, /*fp32=*/2000.0, /*fp16=*/4000.0);
@@ -286,20 +250,7 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_NE(report.find("3500.0"), std::string::npos) << "bandwidth peak missing from report";
     }
 
-    // Regression: DevicePeaks::query() reported an FP64 peak eight times too low for
-    // Ampere.
-    //
-    // The table it used was "8 FP64 cores per SM for major >= 7, 32 for major >= 9", with
-    // one flop per core per clock. An A100 (sm_80, 108 SMs, 1.41 GHz) has 32 FP64 cores per
-    // SM and two flops per FMA, so the real peak is
-    //
-    //     108 * 32 * 2 * 1.41e9 = 9.75 TFLOPS   (NVIDIA's published FP64 figure is 9.7)
-    //
-    // and query() produced 108 * 8 * 1.41e9 = 1.22 TFLOPS. Because the roofline's ridge
-    // point and its memory-bound/compute-bound split are derived from this number, every
-    // classification was made against a device roughly 8x weaker than the real one.
-    //
-    // The old assertion was EXPECT_GE(peaks.fp64_gflops, 0.0), which any value satisfies.
+    // DevicePeaks::query() FP64 peak must account for 32 FP64 cores/SM and 2 FLOP per FMA.
     TEST(BandwidthAnalysisTest, Fp64PeakMatchesTheDeviceItQueried) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -326,22 +277,7 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_NEAR(peaks.fp32_gflops, peaks.fp64_gflops * 2.0, 1e-6 * peaks.fp32_gflops);
     }
 
-    // Regression: the peaks were FLOP/s stored in fields named *_gflops.
-    //
-    //     peaks.fp64_gflops = SMs * cores * 2.0 * prop.clockRate * 1e3;
-    //
-    // clockRate is in kHz, so clockRate * 1e3 is Hz, and the expression is FLOP per second.
-    // Assigning it to a field the whole class treats as GFLOPS made every peak 1e9 times
-    // too large, and everything derived from it too:
-    //
-    //     ridge_point() == fp64_gflops / hbm_bandwidth_gbs
-    //
-    // came out around 1e12 FLOP/Byte. Real arithmetic intensities are 0.1 to 100, so no
-    // point could ever reach the ridge and get_compute_bound_points() returned empty for
-    // every workload -- the model classified everything as memory-bound.
-    //
-    // This checks the consequence, which is what a user of the class sees, rather than the
-    // unit of one field.
+    // Peaks must be in GFLOPS (not FLOP/s), so the ridge point is a realistic FLOP/Byte value.
     TEST(BandwidthAnalysisTest, AComputeHeavyKernelIsClassifiedAsComputeBound) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -369,16 +305,8 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_LT(model.ridge_point(), 1e6) << "ridge point is orders of magnitude too large";
     }
 
-    // The two get_*_bound_points() accessors partition the points; classify_point() does not.
-    //
-    //   lists            ai < ridge is memory, ai >= ridge is compute -- a total, disjoint split
-    //   classify_point   ai < 0.9*ridge Memory, ai > 1.1*ridge Compute, otherwise Unknown
-    //
-    // Measured on a model with ridge 10 and points at 9.5, 10.0 and 10.5: each is in exactly one
-    // list and all three classify as Unknown. Nothing asserted either half of that before, so a
-    // caller reading one accessor next to the other got two answers for one kernel with nothing in
-    // the interface explaining it. The 0.9/1.1 band itself is defensible; what this pins is which
-    // accessor gives which answer, so changing either is a deliberate act.
+    // get_*_bound_points partition all points at the ridge (ai < ridge is memory);
+    // classify_point marks the 0.9-1.1 ridge band Unknown.
     TEST(BandwidthAnalysisTest, TheListsPartitionAndClassifyPointHasAnUnknownBand) {
         DevicePeaks peaks {};
         peaks.fp64_gflops = 1000.0;
@@ -423,19 +351,7 @@ namespace cuda::performance::bandwidth::test {
         EXPECT_EQ(model.classify_point(9.5), RooflineModel::BoundType::Unknown) << "9.5 is in get_memory_bound_points() but not Memory here";
     }
 
-    // Regression: DevicePeaks::query() derived the HBM peak without the double-data-rate
-    // factor of two, so every bandwidth figure it reported was exactly half the real one.
-    //
-    //     peaks.hbm_bandwidth_gbs = clock * bus_width / 8 / 1e9
-    //
-    // On an A100-80GB (1593 MHz, 5120-bit bus) that gives 1019.5 GB/s against a published
-    // 2039 GB/s. The same omission was found and fixed in bandwidth_tracker.cpp; device_info.h
-    // already carried the factor, so this file was the last one halving it.
-    //
-    // The consequence is the ridge point, which is fp64_gflops / hbm_bandwidth_gbs: a
-    // half-sized denominator doubles it, and every point below the doubled ridge is reported
-    // memory-bound. The expected value here is computed from the device attributes rather
-    // than from a constant, so the case makes the same claim on any part.
+    // HBM peak must include the DDR factor of two.
     TEST(BandwidthAnalysisTest, HbmPeakIncludesTheDoubleDataRateFactor) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -458,10 +374,7 @@ namespace cuda::performance::bandwidth::test {
                                                                         << prop.name << "; half the expected value is a missing DDR factor";
     }
 
-    // fp16_gflops was assigned the same value as fp32_gflops. Every part this table supports
-    // runs FP16 vector math at twice the FP32 rate per SM, so the two being equal is the
-    // tell that the field was never computed. On an A100 the published FP16 vector figure is
-    // 78 TFLOPS against 19.5 for FP32.
+    // fp16_gflops must be twice fp32_gflops.
     TEST(BandwidthAnalysisTest, Fp16PeakIsNotJustTheFp32Peak) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {

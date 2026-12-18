@@ -1,25 +1,6 @@
 /**
  * @file sdpa_head_dim_test.cpp
  * @brief Contracts for the scaled-dot-product attention dimension checks
- *
- * src/cuda/neural/attention_kernels.cu launches device kernels for fused attention.
- * validate_sdpa_dims rejected non-positive dims but not a head_dim whose shared-memory
- * requirement exceeds the device limit:
- *
- *     const int shared = (kSdpaBlock / 32 + head_dim) * sizeof(float);
- *
- * With head_dim = 20000 that is 78 KiB against the 48 KiB default, so CUDA rejected
- * the launch with a generic "invalid argument" naming neither the parameter nor the
- * limit. Measured before the fix:
- *
- *     sdpa_forward_device(m=1, heads=1, head_dim=20000)
- *       -> CUDA error: invalid argument
- *
- * The check now compares the computed requirement against
- * cudaDevAttrMaxSharedMemoryPerBlock and reports both numbers.
- *
- * The kernel maths were checked and are correct: the online max, the sum of
- * exponentials, the accumulated weighted value, and the final normalisation.
  */
 
 #include <cuda/neural/tensor_parallel_attention.h>
@@ -89,7 +70,7 @@ namespace cuda::neural::test {
 
     }  // namespace
 
-    // Regression: this surfaced as a generic "invalid argument" from the runtime.
+    // Oversized head_dim must report the shared-memory requirement and device limit.
     TEST(SdpaDimensionTest, HeadDimBeyondTheSharedMemoryLimitIsRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -171,10 +152,4 @@ namespace cuda::neural::test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     }
 
-    // NOTE: a case computing a softmax-weighted average was drafted and dropped. The
-    // signature takes (q, k, v, out, m, local_heads, head_dim), where m is BOTH the query
-    // count and the key count — this is self-attention, not cross-attention — so a test
-    // that supplies one query and two keys does not describe a shape the function accepts.
-    // The numeric behaviour of the kernel is covered by the existing attention suites;
-    // what this file adds is the dimension checking.
 }  // namespace cuda::neural::test

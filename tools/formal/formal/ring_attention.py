@@ -1,21 +1,8 @@
 """Bounded models of ring-attention shard/step arithmetic.
 
-Source of truth (line numbers from the tree at verification time, HEAD 70a26bb):
-
-* ``src/cuda/distributed/ring_attention.cu:20-70`` -- init/block/finalize
-  kernels: one thread per local query row; online-softmax running max and
-  denominator; zero-normaliser guard.
-* ``src/cuda/distributed/ring_attention.cu:92-151`` -- host entry points:
-  ``blocks = ceil(local_seq / 256)``, zero-sized grid early return, launch.
-* ``include/cuda/distributed/sequence_parallel.h:460-517`` -- ring
-  orchestration: world_size == sequence_parallel_size >= 2, hidden>0,
-  equal query/key/value sizes divisible by hidden, sp blocks and sp-1 sends,
-  finalize once.  Commit ``9f3506e`` documents the old zero-normaliser divide
-  and empty-shard zero-grid throw.
-
-The step model is a three-rank transcript: step 0..2, each step attends one
-block, sends for the first two, then one finalize.  Arithmetic checks cover the
-block count, empty shard and shard-size divisibility; no device kernels run.
+Covers block count ceil(local_seq/256), zero-size early return, shard divisibility
+and three-rank attend/send/finalize step order. Source: ring_attention.cu,
+sequence_parallel.h.
 """
 
 from __future__ import annotations

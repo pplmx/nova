@@ -4,18 +4,11 @@
  * @file reduce.h
  * @brief Multi-GPU all-reduce using ring algorithm
  *
- * Implements distributed reduction across multiple GPUs using the ring
- * all-reduce algorithm. Each GPU contributes its local data, and after
- * the operation, all GPUs have the reduced result.
+ * Ring all-reduce: reduce-scatter then all-gather, 2N-2 steps with O(N) bandwidth per GPU.
  *
- * Ring all-reduce algorithm:
- * - Phase 1 (Reduce-scatter): Each GPU sends/receives N-1 times, reducing data
- * - Phase 2 (All-gather): Each GPU sends/receives N-1 times, gathering results
- * - Total: 2N-2 steps, O(N) bandwidth per GPU
- *
- * @warning send_data and recv_data must be DEVICE pointers. The single-device path copies
- * with cudaMemcpyDeviceToDevice and the multi-device path hands the pointers to NCCL. Host
- * pointers fault — the same defect the all_gather and matmul examples had.
+ * @warning send_data and recv_data must be device pointers. The single-device path copies
+ * with cudaMemcpyDeviceToDevice and the multi-device path passes them to NCCL; host pointers
+ * fault.
  *
  * @example
  * @code
@@ -37,22 +30,12 @@
 namespace cuda::distributed {
 
     /**
-     * @class DistributedReduce
-     * @brief Multi-GPU all-reduce collective operation
-     *
-     * Provides static methods for all-reduce operations across all GPUs in the mesh.
-     * Uses the ring all-reduce algorithm for optimal bandwidth utilization.
-     *
-     * @note Single-GPU fallback: If only 1 GPU is available, copies send_data to
-     *       recv_data (identity operation).
+     * @brief Multi-GPU ring all-reduce. Single-GPU fallback copies send_data to recv_data.
      */
     class DistributedReduce {
     public:
         /**
          * @brief All-reduce across all GPUs in the mesh
-         *
-         * Performs a collective reduction operation where each GPU contributes
-         * its local data, and all GPUs receive the same reduced result.
          *
          * @param send_data Input data on each GPU (device pointer)
          * @param recv_data Output buffer (device pointer; same on all GPUs after call)

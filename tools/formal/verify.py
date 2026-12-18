@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
 """Single entry point for the Nova implicit-invariant bounded model checks.
 
-Run from ``tools/formal``:
-
-    uv run python verify.py
-
-Exit code 0 means every intended safety proof was UNSAT (within the unrolling
-bound), every known counterexample was reproduced as SAT, and every deliberately
-broken mutant was reported SAT (so the harness itself is not vacuous).
+Run from ``tools/formal``: ``uv run python verify.py``. Exit code 0 means every
+safety proof was UNSAT, every known counterexample and broken mutant was SAT.
 """
 
 from __future__ import annotations

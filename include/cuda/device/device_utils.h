@@ -2,11 +2,8 @@
 
 #include <cstddef>
 
-// Device-only. This header uses threadIdx, blockDim, __syncthreads and __shfl, which are nvcc
-// language extensions rather than declarations from any header, so a host translation unit cannot
-// compile it and no include would change that. Do not include it from a host-only header -- that is
-// exactly what went wrong in cuda/image/types.h, which is a plain host header and pulled this in without
-// using any of it.
+// Device-only: uses nvcc language extensions (threadIdx, blockDim, __syncthreads, __shfl),
+// so a host translation unit cannot compile it. Do not include from host-only headers.
 #include "error.h"
 
 namespace cuda::device {

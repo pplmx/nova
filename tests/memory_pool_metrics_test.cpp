@@ -21,21 +21,9 @@ TEST_F(MemoryPoolMetricsTest, InitialMetricsAreZero) {
     EXPECT_EQ(metrics.misses, 0);
 }
 
-// The destructor is implicitly noexcept, and a cudaFree that fails inside one reaches
-// std::terminate unless the failure is ignored. This case makes cudaFree fail and destroys the
-// pool.
-//
-// It used to do that by calling cudaDeviceReset(), which destroys the whole process context. That
-// is a much bigger hammer than the case needs, and it damaged everything else holding a handle
-// from the destroyed context: global_stream_manager()'s streams stayed live, and the binary
-// segfaulted during static destruction when their destructors called cudaStreamDestroy on handles
-// belonging to a context that no longer existed. Measured: every full run ended 139 at
-// StreamManager::~StreamManager, reproducibly, and the crash disappeared only when this case was
-// excluded.
-//
-// fail_free_after() makes cudaFree report cudaErrorInvalidValue -- the same error a dead context
-// produces -- without touching the context, so the behaviour under test is unchanged and the rest
-// of the process is left intact.
+// The destructor is implicitly noexcept, so a failing cudaFree must be ignored rather than
+// reach std::terminate. fail_free_after() injects cudaErrorInvalidValue without tearing down
+// the process context.
 TEST_F(MemoryPoolMetricsTest, DestructorDoesNotThrowWhenAFreeFails) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -91,9 +79,7 @@ TEST_F(MemoryPoolMetricsTest, AllocateIncrementsMisses) {
     pool.deallocate(ptr);
 }
 
-// Preallocating is setup, not a request. The counters used to start at max_blocks because the
-// constructor incremented misses_ for each block it created, so a caller reading get_metrics() before
-// asking for anything saw a non-zero miss count, and the first real request did not change it.
+// Preallocating blocks is setup, not a request, so the miss counters start at zero.
 TEST_F(MemoryPoolMetricsTest, PreallocationIsNotCountedAsAMiss) {
     cuda::memory::MemoryPool::Config config;
     config.block_size = 4096;
@@ -122,10 +108,7 @@ TEST_F(MemoryPoolMetricsTest, MultipleAllocationsFromSameBlock) {
     config.preallocate = true;
     cuda::memory::MemoryPool pool(config);
 
-    // This used to expect 1: preallocate=true created the block in the constructor and counted that
-    // as a miss. A miss is a request that found no block with room, and no request has been made yet,
-    // so the counter starts at zero. The old expectation described the setup cost as a request
-    // outcome.
+    // A miss is a request that found no block with room; no request has been made yet, so it is 0.
     auto metrics_before = pool.get_metrics();
     EXPECT_EQ(metrics_before.misses, 0) << "nothing has been requested yet";
     EXPECT_EQ(metrics_before.hits, 0);
@@ -153,9 +136,7 @@ TEST_F(MemoryPoolMetricsTest, ClearResetsMetrics) {
     pool.deallocate(ptr);
 
     auto metrics_before_clear = pool.get_metrics();
-    // Without this the case cannot tell "clear() reset the counters" from "they were
-    // never set": the value was collected and then discarded, which the compiler reports
-    // as -Wunused-but-set-variable.
+    // Verify clear() actually resets previously non-zero counters.
     EXPECT_GT(metrics_before_clear.misses, 0u) << "a cold pool must record at least one miss before clear() is meaningful";
 
     pool.clear();

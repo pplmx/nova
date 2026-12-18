@@ -69,10 +69,7 @@ namespace cuda::testing {
 
         IntegrationTestRunner runner;
 
-        // Each probe must release what it acquired. The originals returned the
-        // creation status and dropped the handle, so every run of this profile leaked
-        // 1 MiB of device memory plus a stream and an event — and a robustness suite
-        // that leaks is measuring the wrong thing.
+        // Each probe must release what it acquired.
         runner.add_test({"test_memory_allocation", "Memory allocation robustness", []() {
                              void* ptr = nullptr;
                              if (cudaMalloc(&ptr, 1024 * 1024) != cudaSuccess) {
@@ -133,11 +130,7 @@ namespace cuda::testing {
             std::function<bool()> validate;
         };
 
-        // Every entry here used to be `return true;`. The function therefore reported
-        // all_safe = true with a nonzero algorithms_validated count having inspected nothing
-        // at all — a claim of memory-safety validation that no code backed. These probes
-        // exercise the device allocation path each algorithm depends on and release
-        // what they take, so the verdict reflects something real.
+        // Each probe exercises the device allocation path the algorithm depends on.
         std::vector<AlgorithmValidation> algorithms = {
             {"spmv",
              []() {

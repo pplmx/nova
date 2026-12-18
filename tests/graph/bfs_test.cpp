@@ -26,9 +26,7 @@ protected:
 
     std::vector<std::vector<int>> create_simple_graph() { return {{1, 2}, {0, 2}, {0, 1}, {}}; }
 
-    // Computes the host reference distances and checks every observable field of a
-    // completed result against them: distances, visited flags, visited_count and
-    // max_distance are all part of the documented contract.
+    // Computes host reference distances and checks every documented result field.
     void expect_matches_host_bfs(const std::vector<std::vector<int>>& adjacency, int source, const BFSResult& result) {
         const int n = static_cast<int>(adjacency.size());
         ASSERT_EQ(result.num_vertices, n);
@@ -123,9 +121,7 @@ TEST_F(BFSTest, BFSResultIsMovable) {
     BFSResult a(4);
     a.init_source(0);
 
-    // Move construction must transfer ownership and empty the source. With the
-    // old implicit shallow copy, `a` would keep dangling pointers and the two
-    // objects would double-free.
+    // Move construction transfers ownership and empties the source without dangling pointers.
     BFSResult b = std::move(a);
     EXPECT_EQ(b.num_vertices, 4);
     EXPECT_EQ(b.distance_to(0), 0);
@@ -160,9 +156,7 @@ TEST_F(BFSTest, BfsAssignmentReusesResultWithoutDoubleFree) {
     EXPECT_EQ(result.distance_to(3), 1);
     EXPECT_EQ(result.visited_count, 4);
 
-    // A second call re-seats the result; with implicit shallow copy assignment
-    // the first bfs() temporary frees the buffers the result still points at
-    // (double free / use-after-free).
+    // A second bfs() call re-seats the result without double-free/use-after-free.
     result = bfs(*graph, 1);
     EXPECT_EQ(result.num_vertices, 4);
     EXPECT_EQ(result.distance_to(0), -1);
@@ -190,8 +184,7 @@ TEST_F(BFSTest, BFSOnSingleVertex) {
 }
 
 TEST_F(BFSTest, BFSFindsShortestPathsAcrossMultipleLevels) {
-    // Chain 0 -> 1 -> 2 plus a shortcut 0 -> 3. A correct level-synchronous
-    // BFS must reach depth 2 (node 2) through node 1.
+    // Chain 0 -> 1 -> 2 plus shortcut 0 -> 3; level-synchronous BFS reaches depth 2 via 1.
     std::vector<std::vector<int>> adj(4);
     adj[0] = {1, 3};
     adj[1] = {2};
@@ -241,8 +234,8 @@ TEST_F(BFSTest, BFSFindsEverythingInCompleteTriangle) {
     EXPECT_EQ(result.distance_to(3), -1);
 }
 
-// An empty graph (vertices but no edges) must finish after the source level with
-// every other vertex unreachable rather than looping until the level guard fires.
+// Empty graph (vertices, no edges) must finish with others unreachable rather than
+// looping until the level guard fires.
 TEST_F(BFSTest, BFSOnGraphWithoutEdges) {
     std::vector<std::vector<int>> adjacency(6);
     auto graph = create_csr_from_adjacency(adjacency);
@@ -273,9 +266,8 @@ TEST_F(BFSTest, BFSReturnsExactShortestPathsOnDisconnectedGraph) {
     EXPECT_EQ(result.max_distance, 1);
 }
 
-// A chain is the worst case for level-synchronous BFS: one vertex per frontier.
-// It pins the traversal across many levels, including a tail of unreachable
-// vertices that must stay out of visited_count and max_distance.
+// Chain is the worst case for level-synchronous BFS; pins many levels and an
+// unreachable tail that must stay out of visited_count and max_distance.
 TEST_F(BFSTest, BFSMatchesHostReferenceOnHighDiameterChain) {
     constexpr int kChainLength = 1024;
     std::vector<std::vector<int>> adjacency(kChainLength + 3);
@@ -295,9 +287,7 @@ TEST_F(BFSTest, BFSMatchesHostReferenceOnHighDiameterChain) {
     EXPECT_EQ(result.visited_count, kChainLength);
 }
 
-// Parallel edges and self-loops must not append a vertex to the next frontier
-// more than once or overwrite its distance; the atomic discovery check owns
-// each vertex once.
+// Parallel edges and self-loops must not duplicate frontier entries or overwrite distances.
 TEST_F(BFSTest, BFSDeduplicatesParallelEdgesAndSelfLoops) {
     std::vector<std::vector<int>> adjacency(4);
     adjacency[0] = {0, 1, 1, 2, 2, 1};
@@ -317,8 +307,7 @@ TEST_F(BFSTest, BFSDeduplicatesParallelEdgesAndSelfLoops) {
     EXPECT_EQ(result.max_distance, 2);
 }
 
-// bfs() with an explicit stream must also be complete and readable when it
-// returns; the stream changes where the work runs, not the synchronisation.
+// bfs() with an explicit stream must still be complete and readable on return.
 TEST_F(BFSTest, BFSAcceptsExplicitStreamAndReturnsReadyResult) {
     std::vector<std::vector<int>> adjacency = {{1, 2}, {2, 3}, {}, {4}, {}};
     auto graph = create_csr_from_adjacency(adjacency);
@@ -348,9 +337,8 @@ TEST_F(BFSTest, BFSRejectsZeroVertexGraph) {
     EXPECT_THROW(bfs(*graph, 0), std::invalid_argument);
 }
 
-// A source with thousands of neighbors exceeds the per-block frontier staging
-// buffer, exercising the direct global append fallback inside the cooperative
-// kernel; every neighbor must still appear exactly once at distance 1.
+// A source with thousands of neighbors exceeds the block staging buffer, exercising
+// the direct global append fallback; every neighbor appears once at distance 1.
 TEST_F(BFSTest, BFSWithHighDegreeSourceExceedsBlockFrontierStaging) {
     constexpr int kLeaves = 2048;
     std::vector<std::vector<int>> adjacency(kLeaves + 2);
@@ -367,9 +355,8 @@ TEST_F(BFSTest, BFSWithHighDegreeSourceExceedsBlockFrontierStaging) {
     EXPECT_EQ(result.max_distance, 2);
 }
 
-// A larger deterministic graph whose frontiers span several thread blocks and
-// several levels; every field must match the host reference. This exercises the
-// block-local frontier flush and the rotating frontier counts together.
+// Larger deterministic multi-block, multi-level graph exercising block-local frontier
+// flush and rotating frontier counts; every field must match the host reference.
 TEST_F(BFSTest, BFSMatchesHostReferenceOnLargeMultiLevelGraph) {
     constexpr int kVertices = 4096;
     std::vector<std::vector<int>> adjacency(kVertices);

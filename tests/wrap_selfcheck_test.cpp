@@ -1,4 +1,4 @@
-// Self-check: the new stream and async wrappers must actually intercept.
+// Self-check: stream and async wrappers must intercept.
 #include "cuda_alloc_injection.h"
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>

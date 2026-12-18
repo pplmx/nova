@@ -1,24 +1,4 @@
-/**
- * @file reordering.hpp
- * @brief Sparse matrix bandwidth reduction reordering
- * @defgroup reordering Matrix Reordering
- * @ingroup sparse
- *
- * Provides bandwidth reduction reordering for sparse matrices,
- * improving cache locality and solver convergence.
- *
- * Supported methods:
- * - RCM (Reverse Cuthill-McKee) for symmetric matrices
- *
- * Example usage:
- * @code
- * RCMReorderer<float> reorderer;
- * auto result = reorderer.reorder(A);
- * std::cout << "Bandwidth reduced by " << (result.bandwidth_reduction_ratio * 100.0) << "%\n";
- * @endcode
- *
- * @see krylov.hpp For iterative solvers that benefit from reordering
- */
+/** @file reordering.hpp @brief Reverse Cuthill-McKee sparse matrix reordering. */
 
 #pragma once
 
@@ -68,18 +48,7 @@ namespace nova::sparse {
         /** @brief Reordered matrix bandwidth */
         int reordered_bandwidth = 0;
 
-        /**
-         * @brief Fraction of the original bandwidth that the reordering removed, in [0, 1]
-         *
-         * Computed as `1 - reordered / original` when the original bandwidth is non-zero, and left
-         * at 0.0 otherwise. So 0.0 means "nothing was removed" -- which is also what an
-         * un-reordered matrix reports -- and a fully collapsed bandwidth would report 1.0.
-         *
-         * This used to say "Ratio of original to reordered bandwidth", which describes
-         * `original / reordered` and would report 1.0 for a matrix whose bandwidth did not change.
-         * The example above prints the value as "Bandwidth reduced by N x", and N is not a multiple
-         * here either. Both read as though the field were a ratio; it is a fraction removed.
-         */
+        /// Fraction of original bandwidth removed: `1 - reordered / original` in [0, 1].
         double bandwidth_reduction_ratio = 0.0;
     };
 
@@ -123,17 +92,12 @@ namespace nova::sparse {
         ReorderingResult result;
         const int n = A.rows();
 
-        // RCM relabels rows and columns with one permutation, which only makes
-        // sense for a square matrix. A rectangular one used to be accepted and then
-        // rewrote every column index through a permutation sized by rows() only —
-        // an out-of-bounds read that produced a silently corrupted matrix.
+        // RCM relabels rows and columns with one permutation; requires a square matrix.
         if (A.rows() != A.cols()) {
             throw ReorderingError("RCMReorderer::reorder: matrix must be square, got " + std::to_string(A.rows()) + "x" + std::to_string(A.cols()));
         }
 
-        // An empty matrix reorders to itself. Bail out before staging a host copy:
-        // there is nothing to read and the copy would fail on the zero-length
-        // buffers.
+        // An empty matrix reorders to itself; skip staging host buffers.
         if (n == 0) {
             return result;
         }
@@ -143,10 +107,7 @@ namespace nova::sparse {
         int start = find_starting_node(A);
         std::vector<int> level_order = bfs_level_order(A, start);
 
-        // A single BFS only reaches the start node's connected component. For
-        // disconnected graphs the remaining nodes were previously read out of
-        // bounds (level_order[i] for i >= size), yielding a garbage permutation.
-        // Continue BFS from each unvisited node so the permutation covers 0..n-1.
+        // Continue BFS from each unvisited node so disconnected graphs are covered.
         std::vector<char> visited(n, 0);
         for (int v : level_order) {
             visited[v] = 1;
@@ -164,12 +125,8 @@ namespace nova::sparse {
 
         result.permutation.resize(n);
         result.inverse_permutation.resize(n);
-        // `permutation` maps OLD vertex -> NEW position (what apply_permutation
-        // consumes: new_row = permutation[old_i], new_col = permutation[old_col]).
-        // The previous code set permutation[i] = level_order[i], which is the
-        // inverse mapping and scrambled the reordered matrix (bandwidth never
-        // reduced). level_order[i] IS the old vertex at new position i, and its new
-        // position i is the inverse.
+        // permutation maps old vertex -> new position; level_order[i] is the old
+        // vertex at new position i, so it is the inverse mapping.
         for (int i = 0; i < n; ++i) {
             result.inverse_permutation[i] = level_order[i];
             result.permutation[level_order[i]] = i;
@@ -232,8 +189,7 @@ namespace nova::sparse {
     int RCMReorderer<T>::find_starting_node(const SparseMatrix<T>& A) {
         const int n = A.rows();
 
-        // SparseMatrix stores arrays on the device; stage a host copy before the
-        // host-side degree scan (A.row_offsets() returns a device pointer).
+        // SparseMatrix accessors return device pointers; stage a host copy.
         std::vector<T> h_values;
         std::vector<int> h_row_offsets;
         std::vector<int> h_col_indices;
@@ -257,8 +213,7 @@ namespace nova::sparse {
     std::vector<int> RCMReorderer<T>::bfs_level_order(const SparseMatrix<T>& A, int start_node) {
         const int n = A.rows();
 
-        // Stage a host copy of the CSR arrays (device pointers cannot be read on
-        // the CPU).
+        // Stage a host copy; SparseMatrix accessors return device pointers.
         std::vector<T> h_values;
         std::vector<int> h_row_offsets;
         std::vector<int> h_col_indices;
@@ -311,13 +266,12 @@ namespace nova::sparse {
     int RCMReorderer<T>::compute_matrix_bandwidth(const SparseMatrix<T>& A) {
         const int n = A.rows();
 
-        // Nothing to measure, and staging a host copy of empty buffers would fail.
+        // Nothing to measure; skip staging empty buffers.
         if (n == 0) {
             return 0;
         }
 
-        // Stage a host copy of the CSR arrays (device pointers cannot be read on
-        // the CPU).
+        // Stage a host copy; SparseMatrix accessors return device pointers.
         std::vector<T> h_values;
         std::vector<int> h_row_offsets;
         std::vector<int> h_col_indices;
@@ -344,11 +298,7 @@ namespace nova::sparse {
         const int n = static_cast<int>(row_offsets.size()) - 1;
         int nnz = static_cast<int>(values.size());
 
-        // Compute the new row-offset table with a prefix sum over the permuted row
-        // lengths BEFORE writing values. The previous implementation read
-        // new_row_offsets[] inside the fill loop while it was still all zeros, so
-        // every row wrote at offset 0 and overwrote the previous row - the
-        // "reordered" CSR was garbage and never actually reduced bandwidth.
+        // Prefix-sum permuted row lengths before filling the new values.
         std::vector<int> new_row_lengths(n, 0);
         for (int i = 0; i < n; ++i) {
             new_row_lengths[perm[i]] = row_offsets[i + 1] - row_offsets[i];

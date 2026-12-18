@@ -1,33 +1,6 @@
 /**
  * @file checkpoint_manager_test.cpp
  * @brief Contracts for checkpoint save/load and the storage backend
- *
- * include/cuda/checkpoint/checkpoint_manager.h persists model and optimizer
- * state. It had no tests, and five defects lived in it:
- *
- * - CheckpointManager::instance() returned a default-constructed object whose
- *   `std::unique_ptr<Impl> impl_` was never allocated, so the first call through
- *   ANY member — even set_checkpoint_interval — dereferenced a null pointer and
- *   killed the process.
- *
- * - FileStorageBackend declared only an implicit destructor while holding
- *   `std::unique_ptr<Impl>` with Impl incomplete in the header. That makes the
- *   implicit destructor ill-formed, so the class could not be constructed from
- *   any other translation unit at all — `std::make_shared<FileStorageBackend>`
- *   failed with "invalid application of sizeof to incomplete type".
- *
- * - CheckpointManager builds paths as "/ckpt_<step>" (absolute), while
- *   FileStorageBackend::resolve_path deliberately REJECTS absolute paths. The
- *   two halves of the module could not work together: every save threw
- *   std::invalid_argument.
- *
- * - get_checkpoint_info() constructed a CheckpointInfo without default member
- *   initialisers and filled only `step` and `path`, handing the caller
- *   indeterminate `timestamp` and `size_bytes`.
- *
- * - load_checkpoint() read the blobs with a raw std::ifstream on the resolved
- *   path instead of calling backend->read(), so a checkpoint saved to a
- *   non-file backend could never be loaded.
  */
 
 #include <cuda/checkpoint/checkpoint_manager.h>
@@ -138,9 +111,8 @@ namespace nova::checkpoint::test {
 
             size_t blob_count() const { return files_.size(); }
 
-            /// Drop the last `bytes` bytes of a blob, keeping its length prefix. A
-            /// backend that hands out short reads is how a partially written
-            /// checkpoint looks to the loader.
+            /// Drop the last `bytes` bytes of a blob, keeping its length prefix
+            /// (simulates a short read from a partially written checkpoint).
             void truncate(const std::string& path, size_t bytes) {
                 auto& blob = files_.at(path);
                 if (bytes >= blob.size()) {
@@ -150,10 +122,8 @@ namespace nova::checkpoint::test {
                 blob.resize(blob.size() - bytes);
             }
 
-            /// Overwrite an 8-byte length field inside a blob. This builds a stream
-            /// whose own prefix is consistent with the buffer while a length INSIDE it
-            /// is not -- what a corrupted-but-not-truncated file looks like, and the
-            /// only shape that reaches the decoder's bounds checks.
+            /// Overwrite an 8-byte length field inside a blob, creating a stream
+            /// whose prefix matches the buffer but whose inner length does not.
             void overwrite_length(const std::string& path, size_t offset, size_t value) {
                 auto& blob = files_.at(path);
                 if (offset > blob.size() || sizeof(value) > blob.size() - offset) {
@@ -176,8 +146,7 @@ namespace nova::checkpoint::test {
 
     }  // namespace
 
-    // Regression: every member dereferenced a null impl_. Reaching this line at all
-    // is the assertion.
+    // Every member dereferenced a null impl_; reaching this line is the assertion.
     TEST(CheckpointManagerTest, ConfigurationSettersDoNotCrash) {
         auto& manager = CheckpointManager::instance();
 
@@ -189,7 +158,7 @@ namespace nova::checkpoint::test {
         manager.set_auto_checkpoint_on_error(true);
     }
 
-    // Regression: the absolute/relative mismatch made save throw before writing.
+    // save_checkpoint() must work with the backend's relative paths.
     TEST(CheckpointManagerTest, SavesAndLoadsThroughTheBackend) {
         auto& manager = CheckpointManager::instance();
         auto backend = std::make_shared<InMemoryBackend>();
@@ -213,21 +182,8 @@ namespace nova::checkpoint::test {
         EXPECT_EQ(loaded_optimizer.size(), optimizer.size());
     }
 
-    // A checkpoint whose bytes no longer match what was written is damaged and must not be loaded:
-    // the alternative is putting rotten weights into a training run and calling it a restore.
-    // Saving a checkpoint with no tensors reached two memcpy calls with a null source.
-    //
-    //     std::memcpy(model_blob.data() + sizeof(size_t), model_file.data(), model_file.size());
-    //
-    // An empty vector's data() is allowed to be null, and memcpy's second argument is declared
-    // nonnull even for a zero count. The copy does nothing either way, so nothing observable
-    // changes -- UBSan reports it and no test looks. Measured with `make sanitize`:
-    //
-    //   checkpoint_manager.cpp:315:20: runtime error: null pointer passed as argument 2,
-    //                                 which is declared to never be null
-    //   checkpoint_manager.cpp:350:20: runtime error: null pointer passed as argument 2, ...
-    //
-    // Every existing case saves at least one tensor, so none of them reached it.
+    // Saving with no tensors passes an empty vector's possibly-null data() to memcpy;
+    // this is UB even for a zero count and must be avoided.
     TEST(CheckpointManagerTest, SavingAnEmptyManifestIsWellDefined) {
         auto& manager = CheckpointManager::instance();
         auto backend = std::make_shared<InMemoryBackend>();
@@ -245,8 +201,8 @@ namespace nova::checkpoint::test {
         EXPECT_TRUE(loaded_optimizer.empty());
     }
 
-    // save_checkpoint() has always computed a per-tensor SHA-256; until it was serialised into the
-    // manifest, load_checkpoint() had nothing to compare against.
+    // A checkpoint whose bytes no longer match what was written must not be loaded.
+    // load_checkpoint() must verify the per-tensor SHA-256 recorded in the manifest.
     TEST(CheckpointManagerTest, LoadRejectsACheckpointWhosePayloadNoLongerMatches) {
         auto& manager = CheckpointManager::instance();
         auto backend = std::make_shared<InMemoryBackend>();
@@ -260,11 +216,8 @@ namespace nova::checkpoint::test {
         std::map<std::string, std::vector<float>> ok_optimizer;
         ASSERT_TRUE(manager.load_checkpoint("ckpt_1", ok_model, ok_optimizer)) << "the freshly written checkpoint must load";
 
-        // Flip a bit in the LAST byte of the blob. The stream is [len][name_len][name][shape_len]
-        // [shape][dtype][count][payload], so the final byte is the low byte of the last float: the
-        // frame stays intact and only a value changes. Corrupting an earlier offset risks hitting a
-        // length or shape field, which makes the decoder fail for a different reason and would not
-        // distinguish "decoded fine, checksum disagrees" from "could not decode at all".
+        // Flip the last payload byte so the frame stays intact and only a value changes.
+        // Corrupting earlier offsets could hit a length or shape field instead.
         const size_t length = backend->size("ckpt_1/model.bin");
         ASSERT_GT(length, sizeof(size_t) + 1) << "the blob is only a length prefix";
         ASSERT_TRUE(backend->corrupt_byte_at("ckpt_1/model.bin", length - 1)) << "could not corrupt the payload";
@@ -272,9 +225,8 @@ namespace nova::checkpoint::test {
         EXPECT_FALSE(manager.load_checkpoint("ckpt_1", ok_model, ok_optimizer)) << "a payload that no longer matches its checksum must be refused";
     }
 
-    // The length prefix is read from the file and used to size an allocation before anything is
-    // validated. A blob claiming more bytes than it holds would drive resize() to an arbitrary
-    // size; it is now checked against the backend's actual length.
+    // The length prefix sizes an allocation before decoding; it must not exceed the backend's
+    // actual length.
     TEST(CheckpointManagerTest, LoadRejectsALengthPrefixThatDisagreesWithTheBlobSize) {
         auto& manager = CheckpointManager::instance();
         auto backend = std::make_shared<InMemoryBackend>();
@@ -308,7 +260,7 @@ namespace nova::checkpoint::test {
         EXPECT_TRUE(model.empty());
     }
 
-    // Regression: timestamp and size_bytes were indeterminate.
+    // timestamp and size_bytes must be initialised and reflect the manifest.
     TEST(CheckpointManagerTest, CheckpointInfoIsFullyInitialised) {
         auto& manager = CheckpointManager::instance();
         auto backend = std::make_shared<InMemoryBackend>();
@@ -319,10 +271,8 @@ namespace nova::checkpoint::test {
         ASSERT_TRUE(info.has_value());
         EXPECT_EQ(info->step, 7);
         EXPECT_EQ(info->path, "ckpt_7");
-        // Reading an uninitialised field is undefined behaviour; these assertions pin that the
-        // values are defined. They used to read `EXPECT_GE(info->timestamp, 0)`, which a hard-coded
-        // 0 satisfies -- and a hard-coded 0 is exactly what get_checkpoint_info() returned, so the
-        // real timestamp in the manifest was written and never read.
+        // Assert the values actually read from the manifest; timestamp must be plausible
+        // wall-clock nanoseconds.
         EXPECT_GT(info->timestamp, 0) << "the timestamp save_checkpoint() records must be read back, not replaced with 0";
 
         // It must be a plausible wall-clock reading for a checkpoint written moments ago, in
@@ -379,10 +329,8 @@ namespace nova::checkpoint::test {
         EXPECT_EQ(first.find_first_not_of("0123456789abcdef"), std::string::npos);
     }
 
-    // Regression: the class was unconstructible from another translation unit.
-    // size() is the query the interface was missing: read() needs the caller to know the length,
-    // and there was no way to ask. Callers worked around it by guessing a bound and retrying, which
-    // against a backend that refuses over-long reads never converges.
+    // FileStorageBackend must be constructible from another translation unit, and size()
+    // must report the blob length.
     TEST(CheckpointManagerTest, BackendReportsBlobSize) {
         auto backend = std::make_shared<InMemoryBackend>();
         const char payload[9] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
@@ -432,14 +380,8 @@ namespace nova::checkpoint::test {
         std::filesystem::remove_all(path);
     }
 
-    // Regression: the traversal guard was a SUBSTRING search for "..", so any legitimate name
-    // containing two consecutive dots was refused. Measured before the fix:
-    //
-    //     file..name.bin     -> THROWS Path traversal is not allowed
-    //     v1..2/weights.bin  -> THROWS Path traversal is not allowed
-    //
-    // A ".." is dangerous only when it is a whole path component; inside a filename it is an
-    // ordinary character. The guard now walks the components.
+    // Path traversal checks must reject only whole ".." path components, not filenames
+    // that merely contain two consecutive dots.
     TEST(FileStorageBackendTest, TraversalIsAPathComponentNotASubstring) {
         const auto path = std::filesystem::temp_directory_path() / "nova_ckpt_component_test";
         std::filesystem::remove_all(path);
@@ -472,10 +414,7 @@ namespace nova::checkpoint::test {
         std::filesystem::remove_all(path);
     }
 
-    // Regression: read() treated a short file as success. `!ifs && !ifs.eof()` let a
-    // stream that ended early pass, so the caller's buffer kept whatever it held
-    // beyond the bytes the file actually provided, and the loader decoded it as
-    // though it were real data.
+    // read() must fail on a short file instead of leaving the buffer's tail as file content.
     TEST(FileStorageBackendTest, ShortReadIsRejected) {
         const auto path = std::filesystem::temp_directory_path() / "nova_ckpt_short_read_test";
         std::filesystem::remove_all(path);
@@ -495,11 +434,7 @@ namespace nova::checkpoint::test {
         std::filesystem::remove_all(path);
     }
 
-    // Regression: checkpoints are directories, and fs::remove() throws
-    // "Directory not empty" on a non-empty one. The rotation path therefore threw
-    // the moment a save exceeded max_checkpoints_to_keep and left every checkpoint
-    // on disk. A probe against the old code: saving steps 0..5 with a keep of 3
-    // threw at step 3 and reported six checkpoints still present.
+    // Rotation must remove old checkpoint directories recursively.
     TEST(CheckpointManagerTest, RotationKeepsTheNewestAndDeletesTheRest) {
         const auto path = std::filesystem::temp_directory_path() / "nova_ckpt_rotation_test";
         std::filesystem::remove_all(path);
@@ -531,12 +466,8 @@ namespace nova::checkpoint::test {
         std::filesystem::remove_all(path);
     }
 
-    // Regression: the loader read lengths out of the blob and memcpy'd straight past
-    // the end of the buffer. A truncated blob is caught by the backend (a short read
-    // throws) and reported as "cannot load". This case covers the other shape: a
-    // blob whose own prefix agrees with the buffer while a length INSIDE it does
-    // not, which is what a corrupted file looks like and what used to run off the
-    // end of the allocation.
+    // The decoder must reject internal lengths that exceed the blob's bounds, not only
+    // truncated blobs caught by the backend.
     TEST(CheckpointManagerTest, InconsistentInnerLengthIsRejectedInsteadOfOverRead) {
         auto& manager = CheckpointManager::instance();
         auto backend = std::make_shared<InMemoryBackend>();
@@ -598,17 +529,8 @@ namespace nova::checkpoint::test {
         EXPECT_TRUE(loaded_optimizer.empty()) << "a rejected load must not touch the optimizer map either";
     }
 
-    // set_max_checkpoints_to_keep(0) made cleanup_old_checkpoints() delete everything -- including
-    // the checkpoint that had just been written. The rotation loop is
-    //
-    //     while (checkpoints.size() > max_checkpoints_to_keep) { remove(front); }
-    //
-    // so a keep of 0 means "keep none", and save_checkpoint() then reports success while leaving
-    // nothing on disk. Measured: with keep 0, saving step 1 left 0 checkpoints and no error.
-    //
-    // A retention count of zero is not a retention policy; it silently discards every save. The
-    // setter now refuses it, and a negative count with it -- `size() > -1` is always true, so a
-    // negative value would have deleted the whole history on the first save as well.
+    // max_checkpoints_to_keep must reject <= 0; a keep of 0 would delete every checkpoint,
+    // including the one just saved, while reporting success.
     TEST(CheckpointManagerTest, ARetentionCountThatKeepsNothingIsRefused) {
         auto& manager = CheckpointManager::instance();
         manager.initialize(std::make_shared<InMemoryBackend>(), nullptr);
@@ -626,10 +548,7 @@ namespace nova::checkpoint::test {
         EXPECT_EQ(manager.available_checkpoints(), (std::vector<int> {2})) << "keep 1 retains only the newest";
     }
 
-    // The same shape for the step interval. on_step_complete() checkpoints whenever
-    // `step - last >= interval`, so an interval of 0 saves on every single step -- a checkpoint per
-    // training step, which is the opposite of what an interval is for. A negative interval behaves
-    // the same way, since every difference clears it.
+    // The checkpoint interval must also reject <= 0, which would checkpoint on every step.
     TEST(CheckpointManagerTest, ACheckpointIntervalOfZeroIsRefused) {
         auto& manager = CheckpointManager::instance();
         manager.initialize(std::make_shared<InMemoryBackend>(), nullptr);
@@ -643,23 +562,12 @@ namespace nova::checkpoint::test {
         EXPECT_NO_THROW(manager.set_full_checkpoint_interval(500));
     }
 
-    // on_step_complete() decides with:
-    //
-    //     if (last_checkpoint_step >= 0 && step - last_checkpoint_step < interval) return;
-    //
-    // which is only a sensible "not due yet" test while steps increase. If the caller's step
-    // counter goes backwards -- a restarted run, a re-executed stage, a resumed job that recounts
-    // from zero -- the difference is negative, so the condition holds and the manager never
-    // checkpoints again until the counter climbs back past the old high-water mark. Every step in
-    // between is silently dropped, and nothing distinguishes this from "not due yet".
-    //
-    // No existing case calls on_step_complete() at all: the only mention of it in this file is a
-    // comment explaining the interval guard. So its behaviour, including this, was unexercised.
+    // on_step_complete() must still checkpoint when step goes backwards (a restarted or
+    // resumed run), not suppress saves until the counter passes the old high-water mark.
     TEST(CheckpointManagerTest, AStepCounterGoingBackwardsDoesNotStopCheckpointing) {
         auto& manager = CheckpointManager::instance();
-        // Fresh backend AND a keep count large enough that the assertions below see every
-        // checkpoint written: other cases in this suite set max_checkpoints_to_keep, and this
-        // instance is a singleton, so a leftover value silently prunes what this case just wrote.
+        // Fresh backend and large keep count: the manager is a singleton, so leftover settings
+        // from other cases could prune what this case writes.
         manager.initialize(std::make_shared<InMemoryBackend>(), nullptr);
         manager.set_max_checkpoints_to_keep(10);
         manager.set_checkpoint_interval(100);
@@ -680,9 +588,8 @@ namespace nova::checkpoint::test {
         const auto after = manager.available_checkpoints();
         EXPECT_GT(after.size(), before.size()) << "two steps ran past the interval but no checkpoint was written: the counter went "
                                                   "backwards, `step - last` was negative, and the interval test read that as 'not due yet'";
-        // The earlier checkpoint at step 1000 is still on disk, so "newest" is not what this
-        // asserts -- the point is that the two steps after the counter went backwards each got
-        // their own checkpoint instead of being suppressed by the stale high-water mark.
+        // Both steps after the counter went backwards must get their own checkpoint despite
+        // the earlier checkpoint at step 1000 still being on disk.
         EXPECT_NE(std::find(after.begin(), after.end(), 100), after.end()) << "step 100 after the counter went backwards wrote no checkpoint";
         EXPECT_NE(std::find(after.begin(), after.end(), 200), after.end()) << "step 200 after the counter went backwards wrote no checkpoint";
     }

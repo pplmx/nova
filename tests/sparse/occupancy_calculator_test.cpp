@@ -1,28 +1,6 @@
 /**
  * @file occupancy_calculator_test.cpp
  * @brief Contracts for the occupancy calculator's input handling
- *
- * src/cuda/performance/occupancy_calculator.cpp computes a theoretical occupancy from a
- * block size, a register count and a shared-memory request. Two of the caller's
- * values divided directly without a guard:
- *
- *     prop.maxThreadsPerMultiProcessor / threads_per_block_clamped
- *     prop.regsPerBlock / registers_per_block
- *
- * Measured before the fix:
- *
- *     threads_per_block = 0   -> integer division by zero, process aborts
- *     registers_per_thread = 0 -> same
- *     threads_per_block = -64 -> returned 1.0, a nonsense "perfect" occupancy
- *
- * The negative case slipped through because std::min(-64, maxThreadsPerBlock) keeps
- * the negative value, so the clamp never fired. A block size of zero or less is now
- * rejected, and a zero register count is treated as "no register limit" rather than
- * a divisor.
- *
- * The arithmetic itself was verified and is correct: on this device 256 threads with
- * 32 registers per thread yields 8 blocks per SM (both the thread limit and the
- * register limit agree), which is exactly 2048 threads — a real occupancy of 1.0.
  */
 
 #include <cuda/performance/occupancy_calculator.h>
@@ -63,7 +41,7 @@ namespace cuda::performance::test {
 
     }  // namespace
 
-    // Regression: this aborted the process with integer division by zero.
+    // A non-positive block size must be rejected, not divide by zero.
     TEST(OccupancyCalculatorTest, ZeroBlockSizeIsRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -75,7 +53,7 @@ namespace cuda::performance::test {
         EXPECT_NE(message.find("threads_per_block"), std::string::npos) << message;
     }
 
-    // Regression: the clamp kept a negative value and returned 1.0.
+    // The clamp keeps negative values, so rejection must happen explicitly.
     TEST(OccupancyCalculatorTest, NegativeBlockSizeIsRejected) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -88,7 +66,7 @@ namespace cuda::performance::test {
         EXPECT_NE(message.find("-64"), std::string::npos) << message;
     }
 
-    // Regression: this also aborted the process.
+    // Zero registers per thread is treated as no register limit, not a divisor.
     TEST(OccupancyCalculatorTest, ZeroRegistersIsTreatedAsNoLimit) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -121,11 +99,8 @@ namespace cuda::performance::test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // My first version of this case asserted that a larger block cannot occupy more
-        // of the SM, and it failed: the implementation is right and the assumption was
-        // wrong. A 32-thread block is capped by maxBlocksPerMultiProcessor (32 blocks x
-        // 32 threads = 1024 of 2048 threads, i.e. 50%), while a 1024-thread block reaches
-        // two blocks per SM and fills it. The interesting property is the cap itself.
+        // A 32-thread block is capped by maxBlocksPerMultiProcessor; check the cap rather
+        // than monotonicity.
         cudaDeviceProp prop {};
         ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
 
@@ -182,15 +157,8 @@ namespace cuda::performance::test {
         EXPECT_EQ(block_size % 32, 0) << "the sweep steps by 32 threads, so the result must be a multiple of 32";
     }
 
-    // recommended_block_size() had a leading threads_per_block parameter that it never read: the
-    // body searched 32..maxThreadsPerBlock on its own. Measured, every one of
-    // (32, 32, 0, 0) through (99999, 32, 0, 0) returned 64. Nothing in the tree called it, so the
-    // parameter was removed rather than left as a trap.
-    //
-    // The expected value is computed HERE, independently, rather than read back from the function
-    // under test. An earlier version of this case compared the answer against an occupancy it
-    // derived from that same answer, which made it true by construction: replacing the body with
-    // `return 1024` left it green.
+    // recommended_block_size() searches candidate block sizes independently; the expected
+    // value is computed here rather than read back from the function under test.
     TEST(OccupancyCalculatorContractTest, RecommendedBlockSizeIsTheSmallestThatMaximisesOccupancy) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

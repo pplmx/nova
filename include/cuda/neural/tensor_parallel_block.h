@@ -2,25 +2,15 @@
 
 /**
  * @file tensor_parallel_block.h
- * @brief Pre-LN residual transformer block on the parallel stack (v2.28)
+ * @brief Pre-LN residual transformer block on the parallel stack
  *
- * Milestone v2.28: the v2.21-27 stack trains exactly one
- * model — an unnormalized single block (attention -> MLP, logits =
- * MLP(attn(X))) — because the layer_norm module was forward-only (untrainable)
- * and no residual connection existed anywhere. A real transformer block is
- * pre-norm with residuals:
+ *     h = x + MHA(LN1(x))
+ *     y = h + MLP(LN2(h))
  *
- *     h  = x + MHA(LN1(x))
- *     y  = h + MLP(LN2(h))
- *
- * This class composes the verified pieces — LayerNorm (v2.28, trainable,
- * collective-free), TensorParallelMultiHeadAttention (v2.26) and
- * TensorParallelMLP (v2.21) — with residual adds (elementwise_add). All
- * activations are replicated [m x hidden] so normalization and residuals are
- * collective-free; the only communicator in the block stays the MHA output
- * projection's AllReduce (v2.26). Weights per block: LN1 gamma/beta, MHA
- * Wq/Wk/Wv/Wo, LN2 gamma/beta, MLP gate/up/down — one AdamW per tensor,
- * stepped by the caller (v2.24 one-optimizer-per-tensor convention).
+ * Composes trainable LayerNorm, TensorParallelMultiHeadAttention, and
+ * TensorParallelMLP with residual adds. Activations are replicated [m x hidden]
+ * so normalization and residuals need no communication; the only collective is
+ * the MHA output projection's AllReduce.
  */
 
 #include "cuda/neural/tensor_parallel_attention.h"
@@ -37,7 +27,7 @@ namespace cuda::neural {
 
     /**
      * @class TransformerBlock
-     * @brief One pre-LN, residual, tensor-parallel transformer block (v2.28)
+     * @brief One pre-LN, residual, tensor-parallel transformer block
      *
      * forward():  y = x + MLP(LN2( x + MHA(LN1(x)) )). backward() fills the
      * caller's full grad-weight buffers (rank slices for the sharded MHA/MLP
@@ -90,7 +80,7 @@ namespace cuda::neural {
                         const float* wd);
 
         /**
-         * @brief Upload this rank's weight shards directly (v2.33)
+         * @brief Upload this rank's weight shards directly
          *
          * The no-slice dual of copy_weights: the 7 matmul tensors are this rank's
          * shards (wq/wk/wv [hidden x qkv/tp], wo [(qkv/tp) x hidden], wg/wu
@@ -157,8 +147,7 @@ namespace cuda::neural {
          *        (11 optimizers; one per tensor)
          *
          * LN gamma/beta are replicated full-[hidden] vectors stepped with the
-         * full (identical) grads on every rank; MHA/MLP shards step in place per
-         * v2.24.
+         * full (identical) grads on every rank; MHA/MLP shards step in place.
          *
          * @param o_l1g/o_l1b/o_q/o_k/o_v/o_o/o_l2g/o_l2b/o_g/o_u/o_d AdamW
          *        instances, one per weight tensor

@@ -264,21 +264,13 @@ namespace cuda::topology {
         EXPECT_TRUE(configs[0].require_rdma);
     }
 
-    // get_local_comm_size() and get_cross_node_comm_size() returned members that were set
-    // to 1 in the constructor and never assigned again, so both reported 1 for every
-    // topology. The existing case asserted >= 1, which a constant satisfies -- that is how
-    // the stubs survived.
-    //
-    // What the two are supposed to mean: a communicator that splits across hosts needs to
-    // know how many ranks stay inside one host (local) and how many are elsewhere (cross).
-    // After compute_communicator_configs() has been told about every node, those counts are
-    // determined by the hostnames.
+    // get_local_comm_size()/get_cross_node_comm_size() report ranks on the same host vs
+    // elsewhere, determined from the hostnames given to compute_communicator_configs().
     TEST_F(NcclTopologyContextTest, CommSizesReflectTheTopologyThatWasComputed) {
         NcclTopologyContext ctx(local_map_);
 
-        // The rank asking the question is itself in the list, so the fixture's own hostname
-        // must appear among the nodes -- leaving it out made local 0, which the first
-        // version of this case tripped over. Three ranks on node0, one on another host.
+        // The asking rank is itself in the list, so its hostname must appear among the nodes.
+        // Three ranks on node0, one on another host.
         std::vector<TopologyMap> nodes(4);
         nodes[0].hostname = local_map_.hostname;
         nodes[1].hostname = local_map_.hostname;
@@ -289,21 +281,15 @@ namespace cuda::topology {
         ASSERT_EQ(configs.size(), 4u);
 
         EXPECT_EQ(ctx.get_num_nodes(), 2) << "two distinct hostnames";
-        // The local communicator covers this rank's own host; with the constructor's
-        // local_topology_ being nodes' host we cannot know which, so assert the property
-        // that must hold either way: local + cross == total ranks, and neither is the
-        // hardcoded 1 unless the topology really is one rank per host.
+        // local + cross == total ranks, and neither is 1 unless the topology really is
+        // one rank per host.
         EXPECT_EQ(ctx.get_local_comm_size() + ctx.get_cross_node_comm_size(), 4) << "every rank is either local or cross-node";
         EXPECT_EQ(ctx.get_local_comm_size(), 3) << "three ranks share this host";
         EXPECT_EQ(ctx.get_cross_node_comm_size(), 1) << "one rank is elsewhere";
     }
 
-    // Regression: select_best_nic() was `is_rdma_capable && bandwidth > best`, which reduced to
-    // "RDMA and a POSITIVE bandwidth". An InfiniBand port has no /sys/class/net/<if>/speed --
-    // that attribute is Ethernet-only -- so its bandwidth is 0 and it could never be selected.
-    // Measured on this host: four active IB ports present, and the function returned a 10 GbE
-    // veth, from which network_type() reported "Ethernet". select_for_allreduce() only
-    // considers CollNet when network_type() is "InfiniBand", so the fabric could never be used.
+    // InfiniBand has no /sys/class/net/<if>/speed (Ethernet-only), so bandwidth is 0.
+    // select_best_nic() must still prefer an RDMA port over faster-looking Ethernet.
     TEST_F(TopologyMapTest, SelectsAnRdmaPortOverAFasterLookingEthernetOne) {
         TopologyMap map;
         NicInfo ethernet;
@@ -324,8 +310,7 @@ namespace cuda::topology {
         EXPECT_TRUE(map.has_rdma());
     }
 
-    // Among RDMA ports the fastest still wins, and among Ethernet interfaces too: the ranking
-    // must not have turned into "the first RDMA port always wins".
+    // The fastest port still wins within RDMA and within Ethernet.
     TEST_F(TopologyMapTest, PrefersMoreBandwidthWithinTheSameClass) {
         TopologyMap map;
         NicInfo slow;
@@ -356,32 +341,21 @@ namespace cuda::topology {
         EXPECT_EQ(map.select_best_nic().name, "eth1");
     }
 
-    // Regression: estimate_bandwidth() returned an int directly from a uint64_t function, so
-    // the kernel's "-1" -- which means "this interface cannot report its speed" -- became
-    // 18446744073709551615, the largest possible bandwidth. Six Docker bridges on this host
-    // reported that value and outranked every real port. "Unknown" must read as 0.
+    // estimate_bandwidth() must map the kernel's -1 (speed unavailable) to 0, not
+    // uint64_t max.
     TEST_F(TopologyMapTest, UnreportedSpeedIsNotTreatedAsInfiniteBandwidth) {
-        // A real interface whose driver reports no speed is what this asserts about; on a host
-        // where every interface reports one there is nothing to observe, so pick any and check
-        // the invariant that no interface claims an absurd bandwidth.
+        // Check the invariant that no interface claims an absurd bandwidth.
         const TopologyMap map = TopologyDetector::detect();
         for (const auto& nic : map.nics) {
             EXPECT_LT(nic.bandwidth_gbps, uint64_t(100) * 1000 * 1000) << nic.name << " reports an implausible bandwidth; -1 means unknown, not infinite";
         }
 
-        // And the translation itself, through the public entry point: an interface that does
-        // not exist has no speed file, so it must be 0 rather than anything else.
+        // A nonexistent interface has no speed file and must report 0.
         EXPECT_EQ(TopologyDetector::estimate_bandwidth("nova-no-such-interface"), 0u);
     }
 
-    // Regression: /sys/class/net also contains entries that are not interfaces with a type
-    // file (bonding_masters is the one on this host). directory_iterator lists them, and
-    // without a check they became NicInfo records of type Unknown -- and because
-    // bonding_masters sorts first, it won select_best_nic() on an otherwise idle machine.
-    // CollectiveProfiler::profile_allreduce creates two events, records both, synchronizes and reads
-    // the elapsed time, and only then destroys them. Every step in between is a CUDA_CHECK, so a
-    // failure on the second create (or anywhere after it) used to leak whatever had been taken, and
-    // neither handle was initialised.
+    // profile_allreduce() creates two events; if the second create fails, the first must be
+    // destroyed.
     TEST(CollectiveProfilerLeakTest, AFailedSecondEventCreateLeavesNothingBehind) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -402,6 +376,8 @@ namespace cuda::topology {
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "the event created before the failure must be destroyed";
     }
 
+    // /sys/class/net can contain non-interface entries without a type file
+    // (e.g. bonding_masters), which must not become NicInfo records.
     TEST_F(TopologyMapTest, OnlyRealInterfacesAreEnumerated) {
         const TopologyMap map = TopologyDetector::detect();
         for (const auto& nic : map.nics) {

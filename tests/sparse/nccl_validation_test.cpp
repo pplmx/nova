@@ -1,16 +1,6 @@
 /**
  * @file nccl_validation_test.cpp
  * @brief Contracts for the NCCL prerequisite checks
- *
- * include/cuda/nccl/nccl_validation.h decides whether the machine can run NCCL
- * at all: version compatibility and /dev/shm headroom. It had no tests.
- *
- * The checks are correct on a healthy host, but one diagnostic is misleading:
- * when the library is compiled WITHOUT NCCL (NOVA_NCCL_ENABLED=0), get_version()
- * correctly returns zeros, while validate_version() reports "Could not detect
- * NCCL version". That message points at a broken installation, when the actual
- * cause is that this build has no NCCL support at all — the fix is different
- * (rebuild with NCCL, not reinstall NCCL).
  */
 
 #include <cuda/nccl/nccl_validation.h>
@@ -103,9 +93,7 @@ namespace cuda::nccl::test {
         EXPECT_NE(result.message.find(get_version().version_string), std::string::npos) << result.message;
     }
 
-    // Regression: this said "Could not detect NCCL version", which reads as a broken
-    // installation. Without NCCL compiled in there is nothing to detect, and the
-    // remedy is a different one.
+    // Without NCCL compiled in, validate_version must say so rather than "Could not detect".
     TEST(ValidateVersionTest, MissingNcclSaysWhyRatherThanBlamingTheInstall) {
         if (NOVA_NCCL_ENABLED) {
             GTEST_SKIP() << "this build has NCCL";

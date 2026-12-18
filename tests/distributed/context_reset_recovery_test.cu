@@ -1,36 +1,9 @@
 /**
  * @file context_reset_recovery_test.cu
- * @brief A context reset must not leave library handles pointing at the old context
+ * @brief A context reset must not leave library handles pointing at the old context.
  *
- * execute_isolated() resets the registered singletons and then calls cudaDeviceReset(),
- * which destroys the process's CUDA context; the next runtime call builds a new one. Every
- * handle created in the old context -- cuBLAS handles, CUDA streams, NCCL communicators --
- * stops being usable, but nothing about it changes from the caller's side: the value stays
- * non-null, and the runtime answers queries about it as if it were fine.
- *
- * Measured on this host with standalone programmes:
- *
- *   cublasCreate(&h); cudaDeviceReset(); cublasDestroy(h);        // SIGSEGV in libcuda
- *   cublasCreate(&h); cudaDeviceReset(); cublasSgemm(h, ...);     // CUBLAS_STATUS_EXECUTION_FAILED
- *   cublasSetStream(fresh h, stale stream); cublasSgemm(...)      // SIGSEGV in libcuda
- *   cudaStreamSynchronize(stale); cudaStreamDestroy(stale);       // both report cudaSuccess
- *
- * The third line is what makes this a library problem rather than a test problem: a handle
- * created *after* the reset is still poisoned by a stream created before it, so caching
- * either one across a reset breaks the other. The fourth is why nothing caught it earlier --
- * the two calls that would reveal a dead stream both claim success.
- *
- * On the suite the visible symptoms were the multi-GPU matmul failing with
- * CUBLAS_STATUS_EXECUTION_FAILED when it ran after execute_isolated(), and the whole process
- * dying at exit inside cublasDestroy after reporting every test passed (exit 139).
- *
- * The fix is that the singletons owning those handles register a resetter with the test
- * isolation registry, which runs before the context is reset. These cases drive the same
- * sequence the suite does -- work, execute_isolated(), work again -- and require the second
- * round to produce the right numbers.
- *
- * The multi-GPU cases need two devices and NCCL, exactly like DistributedMatmulTest, and
- * skip for the same environmental reasons.
+ * Singletons owning handles register a resetter run before cudaDeviceReset(); these cases
+ * drive work, execute_isolated(), work again and require the second round to be correct.
  */
 
 #include <gtest/gtest.h>
@@ -80,9 +53,8 @@ namespace context_reset_recovery_test {
             if (!device_available()) {
                 return "no CUDA device";
             }
-            // device_count() is 0 until initialize() runs; the sibling matmul suite calls
-            // it through multigpu_nccl_ready()/DeviceMesh below, and this gate has to ask
-            // the same way or every case skips on a multi-GPU host.
+            // device_count() is 0 until initialize(); ask the same way as the sibling matmul
+            // suite or every case skips on a multi-GPU host.
             auto& mesh = cuda::mesh::DeviceMesh::instance();
             mesh.initialize();
             if (mesh.device_count() < 2) {
@@ -103,9 +75,7 @@ namespace context_reset_recovery_test {
             context->execute_isolated([] {});
         }
 
-        /// One call of the genuine multi-GPU path, cross-checked against a reference
-        /// computed on a single device. This is the only route to the per-device cuBLAS
-        /// handle cache: the single-GPU fallback uses cuda::neural::matmul's own handle.
+        /// One genuine multi-GPU matmul call, cross-checked against a single-device reference.
         void run_multigpu_matmul_and_check(int device_count, const char* when) {
             const int m = 6 * device_count - 1;  // a partial last block, as the sibling suite uses
             const int n = 16, k = 8;
@@ -154,10 +124,8 @@ namespace context_reset_recovery_test {
 
     }  // namespace
 
-    // The cuBLAS handles the matmul cache holds must be released before the context goes
-    // away, and recreated afterwards. Before the cache registered a resetter, the second
-    // matmul below handed a handle from the destroyed context to cublasSetStream, which
-    // SIGSEGVs inside libcuda; the sibling suite saw CUBLAS_STATUS_EXECUTION_FAILED from it.
+    // cuBLAS handles held in the matmul cache must be released before the context is reset
+    // and recreated afterwards.
     TEST(ContextResetRecoveryTest, MultiGpuMatmulWorksAfterTheContextIsReset) {
         const std::string reason = multigpu_skip_reason();
         if (!reason.empty()) {
@@ -168,18 +136,14 @@ namespace context_reset_recovery_test {
         run_multigpu_matmul_and_check(device_count, "before the reset");
         reset_like_execute_isolated();
 
-        // The reset releases the NCCL context too, so it reports itself uninitialised now
-        // rather than handing out communicators from the destroyed context. Re-establishing
-        // it is the caller's step, and it is what the on-demand path does; a matmul without
-        // it fails with "NCCL context not initialized", which is the honest answer.
+        // reset() releases the NCCL context too; callers must re-establish it before collectives.
         ASSERT_TRUE(multigpu_nccl_ready()) << "NCCL could not be reinitialised on the new context";
 
         run_multigpu_matmul_and_check(device_count, "after the reset");
     }
 
-    // The per-device stream cache has the same requirement, and it is the harder one to
-    // notice: cudaStreamSynchronize and cudaStreamDestroy both report cudaSuccess on a
-    // stream from the destroyed context, so only the next cuBLAS call that binds it fails.
+    // Per-device stream cache must also be dropped on reset; stale streams report cudaSuccess
+    // on sync/destroy and only fail when bound to a cuBLAS call.
     TEST(ContextResetRecoveryTest, MeshStreamsAreUsableAfterTheContextIsReset) {
         const std::string reason = multigpu_skip_reason();
         if (!reason.empty()) {
@@ -193,8 +157,7 @@ namespace context_reset_recovery_test {
 
         reset_like_execute_isolated();
 
-        // The reset must have dropped the old handles, so this creates new ones on the
-        // current context. Asking for the stream is what would hand back a dead one.
+        // After reset, asking for a stream must create a new one on the current context.
         streams.initialize(mesh.device_count());
         cudaStream_t stream = streams.get_stream(0);
         ASSERT_NE(stream, nullptr);
@@ -203,9 +166,7 @@ namespace context_reset_recovery_test {
         (void)cudaGetLastError();
     }
 
-    // NcclContext caches a stream and a communicator per device and answered
-    // has_nccl()==true and returned the same stream pointer after a reset, so only the next
-    // cuBLAS call could tell the handles were dead. It registers a resetter now too.
+    // NcclContext caches a stream and communicator per device; reset must drop them too.
     TEST(ContextResetRecoveryTest, NcclContextReinitialisesAfterTheContextIsReset) {
         const std::string reason = multigpu_skip_reason();
         if (!reason.empty()) {

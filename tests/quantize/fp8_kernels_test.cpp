@@ -60,14 +60,8 @@ namespace nova {
 
                 cudaMemcpy(dst.data(), d_dst, n * sizeof(FP8E4M3), cudaMemcpyDeviceToHost);
 
-                // The old pair here was EXPECT_GE(to_bits(), 0u) and EXPECT_LE(to_bits(), 255u).
-                // to_bits() returns uint8_t, so the first is always true and the second is always
-                // true: the case named "QuantizationBasic" verified that the copy produced bytes.
-                //
-                // The inputs are 0.5, 1.0, ... 32.0, and every E4M3 value in that range with a
-                // one-bit mantissa step is exact, so the encoding is checkable bit for bit. Bits
-                // are compared rather than floats re-derived, because that pins the conversion the
-                // kernel performs rather than a round trip through the header's own decoder.
+                // Inputs 0.5..32.0 are exact in E4M3, so compare encoded bits against the
+                // header's converter rather than re-deriving floats.
                 for (size_t i = 0; i < n; ++i) {
                     const FP8E4M3 expected(src[i]);
                     EXPECT_EQ(dst[i].to_bits(), expected.to_bits()) << "src[" << i << "] = " << src[i] << " encoded as 0x" << std::hex << static_cast<unsigned>(dst[i].to_bits())
@@ -140,9 +134,7 @@ namespace nova {
 
                 cudaMemcpy(dst.data(), d_dst, n * sizeof(FP8E5M2), cudaMemcpyDeviceToHost);
 
-                // Same pair as the E4M3 case above, tautological for the same reason: to_bits()
-                // returns uint8_t. E5M2 has a two-bit mantissa, so 10.0, 20.0, 30.0 ... stay exact
-                // across the range this case uses, and the encoding is checkable bit for bit.
+                // E5M2 values used here (10.0, 20.0, 30.0, ...) are exact; compare encoded bits.
                 for (size_t i = 0; i < n; ++i) {
                     const FP8E5M2 expected(src[i]);
                     EXPECT_EQ(dst[i].to_bits(), expected.to_bits()) << "src[" << i << "] = " << src[i] << " encoded as 0x" << std::hex << static_cast<unsigned>(dst[i].to_bits())

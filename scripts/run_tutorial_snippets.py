@@ -1,24 +1,12 @@
 #!/usr/bin/env python3
-"""Build and run the complete examples in docs/tutorials/ using the project's own CMake.
+"""Build and run the standalone examples in docs/tutorials/ using the project's CMake.
 
-check_tutorial_snippets.py only runs g++ -fsyntax-only. That catches a wrong namespace or a removed
-member, but not a program that compiles and then fails at run time -- which is exactly what happened
-to the all-reduce example in docs/tutorials/02-multi-gpu.md: it called a blocking collective once from
-the main thread instead of once per rank thread, so on a multi-GPU host it threw from a worker and
-terminated, while syntax-checking it was perfectly happy.
-
-Building these needs the project's link configuration (device-link objects, the whole library set,
-CUDA:: targets). Reproducing that by hand does not work: an earlier attempt with a standalone
-CMakeLists could not resolve __cudaRegisterLinkedBinary, and adding -rdc=true did not fix it. So this
-injects a temporary target into examples/CMakeLists.txt, builds it with the existing build tree and
-removes the target again.
+Injects a temporary target into examples/CMakeLists.txt, builds with the existing build tree,
+and removes the target again. Examples needing NCCL are skipped when unavailable.
 
 Usage:
     python3 scripts/run_tutorial_snippets.py --build-dir build-nccl
     python3 scripts/run_tutorial_snippets.py --build-dir build-ninja --timeout 60
-
-Requires a configured build directory. Examples that need an NCCL build are skipped automatically
-when NCCl is unavailable, and the reason is printed rather than counted as a pass.
 """
 
 from __future__ import annotations

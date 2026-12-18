@@ -1,22 +1,5 @@
 #!/usr/bin/env python3
-"""Check that the names in documentation's ```cmake blocks exist in the build.
-
-check_doc_examples.py compiles ```cpp blocks and skips everything else, so a ```cmake
-block was never read by any gate. docs/PERFORMANCE_TOOLING.md showed
-`target_link_libraries(your_target PRIVATE cuda_impl)` -- an installed package exports
-under the namespace its install(EXPORT ...) names, so the linkable target is
-Nova::cuda_impl and the bare name fails at configure time -- and nothing reported it
-for as long as the page existed.
-
-This checks two things in every ```cmake block under docs/ and in README.md:
-
-  - a target_link_libraries() target resolves to either an install()ed target with the
-    Nova:: namespace, or a target this build defines;
-  - a NOVA_* name is a CMake option, or a macro the sources define (NOVA_TIMELINE_*
-    macros, for example, are not options).
-
-Names that are placeholders (your_target, app) are the caller's to define, so only the
-library side of the link line is checked.
+"""Check that target and NOVA_* names in documentation's ```cmake blocks exist.
 
 Usage:
     python3 scripts/check_doc_cmake.py

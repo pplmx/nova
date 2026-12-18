@@ -1,17 +1,6 @@
 /**
  * @file json_escape_test.cpp
  * @brief Contracts for the shared JSON string escaper
- *
- * include/cuda/utility/json_escape.h exists because four modules grew their own copy of the same
- * function -- the timeline exporter, the observability tools, the flame-graph writer and the fusion
- * profitability report. Three were byte-identical and the fourth was the same logic as a member
- * function, and each had been added to fix the same real defect: a caller-supplied name streamed
- * straight between JSON quotes produces a document that is not JSON, and the reader on the other
- * side then stops the value at the embedded quote.
- *
- * Four copies means a fifth writer starts from whichever one its author happens to find, and a fix
- * to one does not reach the others. The header is now the single definition. These cases pin the
- * behaviour all four callers relied on, so an edit to that one copy is checked.
  */
 
 #include <cuda/utility/json_escape.h>

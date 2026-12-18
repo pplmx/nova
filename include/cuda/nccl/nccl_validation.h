@@ -25,11 +25,11 @@
 
 namespace cuda::nccl {
 
-    /// Minimum NCCL version required (2.25 per STACK.md)
+    /// Minimum NCCL version required (2.25)
     constexpr int NCCL_MIN_VERSION_MAJOR = 2;
     constexpr int NCCL_MIN_VERSION_MINOR = 25;
 
-    /// Minimum shared memory required for NCCL (512 MB per PITFALLS.md)
+    /// Minimum shared memory required for NCCL (512 MB)
     constexpr size_t NCCL_MIN_SHM_BYTES = 512 * 1024 * 1024;
 
     /**
@@ -121,7 +121,6 @@ namespace cuda::nccl {
      * This checks that sufficient space is available.
      *
      * @return ValidationResult with status
-     * @note Requires 512MB minimum per PITFALLS.md
      *
      * @example
      * @code

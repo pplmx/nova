@@ -20,10 +20,8 @@ namespace nova::comm {
         std::atomic<bool> running {false};
         std::thread monitor_thread;
         std::chrono::seconds timeout_threshold {60};
-        /// Milliseconds. Atomic because the monitor thread sleeps on it outside state_mutex while
-        /// set_check_interval() writes it under the lock: a plain member is a data race and
-        /// ThreadSanitizer reports one from
-        /// CommHealthMonitorTest.ReconfiguringWhileTheMonitorRunsDoesNotLoseTheCallback.
+        /// Milliseconds. Atomic because the monitor thread reads it outside state_mutex
+        /// while set_check_interval() writes it under the lock.
         std::atomic<std::chrono::milliseconds::rep> check_interval_ms {1000};
         ErrorCallback error_callback;
 
@@ -42,11 +40,9 @@ namespace nova::comm {
     };
 
     HealthMonitor& HealthMonitor::instance() {
-        // impl_ is a unique_ptr that nothing allocated: the constructor is
-        // `= default`, so the first member call dereferenced a null pointer.
         static HealthMonitor monitor;
-        // A lambda cannot capture a function-local static by reference, so the
-        // object is passed in explicitly instead.
+        // Pass the function-local static explicitly; a lambda cannot capture it
+        // by reference.
         static const bool initialized = [](auto& instance) {
             instance.impl_ = std::make_unique<HealthMonitor::Impl>();
             return true;
@@ -67,22 +63,13 @@ namespace nova::comm {
         impl_->running.store(true);
         impl_->monitor_thread = std::thread([this]() {
             while (impl_->running.load()) {
-                // Collect callback invocations under the lock, then invoke them
-                // after releasing it. Calling a user-supplied error_callback while
-                // holding state_mutex could self-deadlock if that callback calls
-                // register_comm()/unregister_comm() (which take a unique lock on
-                // the same mutex).
+                // Collect callbacks under the lock, then invoke them after
+                // releasing it to avoid self-deadlock if a callback re-enters.
                 ErrorCallback callback;
                 std::vector<CommError> to_report;
                 {
-                    // UNIQUE, not shared: this loop WRITES every field of CommState
-                    // (consecutive_not_ready, last_check, is_healthy, is_stalled). It used to
-                    // take a shared_lock, which excludes register_comm()/unregister_comm()
-                    // because they take a unique lock -- but does NOT exclude get_status(),
-                    // which also takes a shared lock. Two shared holders may run
-                    // concurrently, so the monitor's writes raced get_status()'s reads of
-                    // the same bools and time_points, and a reader could observe is_healthy
-                    // disagreeing with is_stalled or a partially updated timestamp.
+                    // Unique lock: this loop writes every field of CommState, so
+                    // a shared lock would race concurrent get_status() readers.
                     std::unique_lock lock(impl_->state_mutex);
                     callback = impl_->error_callback;
                     for (auto& [comm_id, state] : impl_->comm_states) {
@@ -145,18 +132,15 @@ namespace nova::comm {
         impl_->comm_states.erase(comm_id);
     }
 
-    // Every setter below writes a field the monitor thread reads on each pass
-    // (timeout_threshold, check_interval, stall_confirmations_required, error_callback), and
-    // none of them took the lock the monitor holds while reading the same fields. A configure
-    // call made while the monitor was running was therefore a plain data race.
+    // Every setter below writes a field the monitor thread reads each pass, so
+    // all take state_mutex.
     void HealthMonitor::set_timeout_threshold(std::chrono::seconds timeout) {
         std::unique_lock lock(impl_->state_mutex);
         impl_->timeout_threshold = timeout;
     }
 
     void HealthMonitor::set_check_interval(std::chrono::milliseconds interval) {
-        // The monitor sleeps on check_interval outside the lock, so an interval shorter than
-        // the monitor's own pass would spin; keep it positive.
+        // Keep the interval positive so the monitor does not spin.
         std::unique_lock lock(impl_->state_mutex);
         const auto ms = interval.count() > 0 ? interval.count() : 1;
         impl_->check_interval_ms.store(ms);
@@ -189,8 +173,8 @@ namespace nova::comm {
 
     RetryHandler& RetryHandler::instance() {
         static RetryHandler handler;
-        // A lambda cannot capture a function-local static by reference, so the
-        // object is passed in explicitly instead.
+        // Pass the function-local static explicitly; a lambda cannot capture it
+        // by reference.
         static const bool initialized = [](auto& instance) {
             instance.impl_ = std::make_unique<RetryHandler::State>();
             return true;
@@ -251,11 +235,7 @@ namespace nova::comm {
             // it out of the retry path.
             return ErrorCategory::Unknown;
         }
-        // Only enumerators present in every released nccl.h are used here. The
-        // names this replaced (ncclTransportFailure, ncclTimeoutError) do not
-        // exist in any released header, and newer releases add members rather than
-        // renaming them — the block had never been compiled because
-        // NOVA_NCCL_ENABLED did not reach this translation unit.
+        // Only enumerators present in every released nccl.h are used here.
         if (nccl_result == ncclSystemError) {
             // A system error in NCCL is a transport/host-level failure, not a
             // hardware fault; keep it in the network bucket so retry applies.
@@ -328,10 +308,8 @@ namespace nova::comm {
     }
 
     struct CommErrorRecovery::Impl {
-        // These singletons are valid from the moment they are constructed, so
-        // point at them here rather than only in initialize(). should_retry() and
-        // on_comm_error() dereference retry_handler/error_classifier, and calling
-        // them before initialize() used to dereference a null pointer.
+        // Point at the singletons immediately so should_retry() and
+        // on_comm_error() work before initialize().
         HealthMonitor* health_monitor = &HealthMonitor::instance();
         RetryHandler* retry_handler = &RetryHandler::instance();
         ErrorClassifier* error_classifier = &ErrorClassifier::instance();
@@ -341,8 +319,8 @@ namespace nova::comm {
 
     CommErrorRecovery& CommErrorRecovery::instance() {
         static CommErrorRecovery recovery;
-        // A lambda cannot capture a function-local static by reference, so the
-        // object is passed in explicitly instead.
+        // Pass the function-local static explicitly; a lambda cannot capture it
+        // by reference.
         static const bool initialized = [](auto& instance) {
             instance.impl_ = std::make_unique<CommErrorRecovery::Impl>();
             return true;

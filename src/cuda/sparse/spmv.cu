@@ -18,22 +18,11 @@ namespace nova::sparse {
 
         namespace {
 
-            /// Per-thread cuSPARSE SpMV external workspace.
-            ///
-            /// The workspace used to be a fresh cuda::memory::Buffer per call: an
-            /// allocation and a free per product, the free also synchronising the
-            /// device, which is what made the "async" entry points block. The buffer
-            /// is reused across calls instead, keyed by (device, stream) so two
-            /// streams used from one thread never share a workspace an earlier
-            /// product may still read.
-            ///
-            /// Allocated with cudaMallocAsync on the owning stream and released
-            /// the same way when a larger matrix needs more space, so neither
-            /// growing nor reusing the workspace waits for the device. Buffers are
-            /// deliberately never freed from a thread-exit destructor: CUDA calls
-            /// during teardown are unsafe in this tree (reduce.cu uses the same
-            /// policy). A context reset leaves the cached pointer unregistered;
-            /// the reuse validation below drops that record and allocates again.
+            /// Per-thread cuSPARSE SpMV external workspace, reused per (device, stream)
+            /// so concurrent streams never share a buffer. Allocated and grown with
+            /// cudaMallocAsync/cudaFreeAsync on the owning stream, so reuse does not wait
+            /// on the device. Never freed at thread exit (CUDA teardown is unsafe); a
+            /// context reset is detected by the pointer validation below.
             struct SpmvWorkspace {
                 void* data = nullptr;
                 size_t bytes = 0;
@@ -56,10 +45,7 @@ namespace nova::sparse {
                         continue;
                     }
                     if (workspace.data != nullptr) {
-                        // A cached pointer from a context that has since been reset
-                        // answers cudaPointerGetAttributes() with type unregistered
-                        // and device -2; tests here call cudaDeviceReset() between
-                        // fixtures. Verify before handing it to cuSPARSE.
+                        // Verify the cached pointer still belongs to this device/context.
                         cudaPointerAttributes attributes {};
                         const cudaError_t status = cudaPointerGetAttributes(&attributes, workspace.data);
                         if (status != cudaSuccess) {
@@ -157,9 +143,7 @@ namespace nova::sparse {
         template <typename T>
         void spmv_impl(const SparseMatrix<T>& A, const T* x, T* y, cudaStream_t stream, bool synchronize, cusparseOperation_t operation) {
             auto& ctx = CusparseContext::get();
-            // Always bind the stream, including nullptr. The previous code skipped
-            // nullptr, so a synchronous product after an asynchronous one ran on
-            // the asynchronous caller's stream instead of the default stream.
+            // Always bind the stream, including nullptr (the default stream).
             ctx.bind_stream(stream);
 
             const bool transpose = (operation == CUSPARSE_OPERATION_TRANSPOSE);
@@ -187,13 +171,8 @@ namespace nova::sparse {
             T alpha = T {1};
             T beta = T {0};
 
-            // beta == 0 means y is overwritten, so its incoming contents are irrelevant to
-            // the result — but cuSPARSE still reads it. Its vector_scalar_multiply fast path,
-            // chosen for small matrices, loads y before scaling it by beta. Passing an
-            // uninitialised buffer is harmless for the answer and misleading for any tool that
-            // checks for uninitialised reads: compute-sanitizer --tool initcheck reported 22
-            // such reads across the sparse suites, all of them here. Clearing y keeps the
-            // contract honest.
+            // beta == 0 overwrites y, but cuSPARSE may read it first; clear it to avoid
+            // uninitialised reads.
             if (beta == T {0}) {
                 CUDA_CHECK(cudaMemsetAsync(y, 0, static_cast<size_t>(y_size) * sizeof(T), stream));
             }
@@ -207,11 +186,8 @@ namespace nova::sparse {
             CUSPARSE_CHECK(
                 cusparseSpMV(ctx.handle(), operation, &alpha, descriptors.mat, descriptors.x, &beta, descriptors.y, CusparseTraits<T>::type, CUSPARSE_SPMV_ALG_DEFAULT, workspace));
 
-            // cuSPARSE reports a launch failure through the CUDA last-error state as
-            // well; observe it here without waiting for the kernel. The synchronous
-            // entry points then wait on this operation's stream (not the whole
-            // device), preserving their documented guarantee that the result is
-            // complete when they return. The async entry points do not wait.
+            // Observe a launch failure in CUDA last-error state without waiting.
+            // Synchronous entry points wait on this operation's stream; async do not.
             CUDA_CHECK(cudaGetLastError());
             if (synchronize) {
                 CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -229,17 +205,12 @@ namespace nova::sparse {
 
     template <typename T>
     void spmv(const SparseMatrix<T>& A, const std::vector<T>& x, std::vector<T>& y) {
-        // Reject a mismatched input instead of copying A.cols() elements out of a
-        // shorter vector: that read past the host buffer and produced a
-        // plausible-looking wrong answer with no error anywhere.
+        // Reject mismatched input rather than reading past a shorter vector.
         if (x.size() != static_cast<size_t>(A.cols())) {
             throw std::invalid_argument("spmv: input vector has " + std::to_string(x.size()) + " elements but the matrix has " + std::to_string(A.cols()) + " columns");
         }
 
-        // The output is this function's result, so size it here. Previously the
-        // caller had to pre-size y exactly: an empty (or short) one made the
-        // cudaMemcpy fail with "invalid argument", and a longer one kept its stale
-        // tail past rows().
+        // Size the output to A.rows(), discarding any previous contents.
         y.resize(static_cast<size_t>(A.rows()));
 
         cuda::memory::Buffer<T> d_x(A.cols());

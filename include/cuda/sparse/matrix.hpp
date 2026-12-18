@@ -48,15 +48,9 @@ namespace nova::sparse {
      * Provides GPU-resident sparse matrix storage with CSR format.
      * Data is stored in cuda::memory::Buffer for automatic management.
      *
-     * @note NOT thread-safe for mutation, despite what an earlier version of this note implied.
-     * The buffers below are cuda::memory::Buffer members with a raw pointer and a size and no
-     * lock: resize() and copy_from() write both, and the accessors at values_buffer() and its
-     * siblings hand out mutable references. Concurrent writes to one SparseMatrix — or to a
-     * buffer obtained from it — are a data race, and a concurrent resize can free the pointer
-     * another thread is reading.
-     *
-     * Separate objects are independent, and reading a fully built matrix from several threads is
-     * fine; that is the safe half of what the old note was reaching for.
+     * @note NOT thread-safe for mutation: buffers carry no lock and mutable accessors hand
+     * out raw references, so concurrent writes or resize can race. Separate objects are
+     * independent, and reading a fully built matrix concurrently is safe.
      *
      * @see cuda::memory::Buffer For memory management details
      */
@@ -210,10 +204,7 @@ namespace nova::sparse {
 
     template <typename T>
     SparseMatrix<T> SparseMatrix<T>::FromHostData(std::vector<T> values, std::vector<int> row_offsets, std::vector<int> col_indices, int num_rows, int num_cols) {
-        // Validate before allocating: the buffers are sized from (num_rows, values)
-        // while the copies below used the INPUT vector lengths, so a mismatched
-        // caller wrote past the device allocation (too long) or left trailing
-        // device memory uninitialized (too short) and got a corrupt matrix back.
+        // Validate CSR consistency before allocating and copying.
         if (num_rows < 0 || num_cols < 0) {
             throw std::invalid_argument("SparseMatrix::FromHostData: negative shape " + std::to_string(num_rows) + "x" + std::to_string(num_cols));
         }
@@ -257,8 +248,7 @@ namespace nova::sparse {
         for (size_t e = 0; e < edges.size(); ++e) {
             const int src = edges[e].first;
             const int dst = edges[e].second;
-            // Both endpoints index rows/columns of the result; an out-of-range one
-            // would make spmv read past x or write past y.
+            // Endpoints index rows and columns of the result.
             if (src < 0 || src >= num_vertices || dst < 0 || dst >= num_vertices) {
                 throw std::invalid_argument("SparseMatrix::FromEdgeList: edge " + std::to_string(e) + " (" + std::to_string(src) + ", " + std::to_string(dst) + ") is outside [0, "
                                             + std::to_string(num_vertices) + ")");
@@ -292,9 +282,7 @@ namespace nova::sparse {
 
     template <typename T>
     void SparseMatrix<T>::copy_to_host(std::vector<T>& out_values, std::vector<int>& out_row_offsets, std::vector<int>& out_col_indices) const {
-        // A default-constructed matrix owns zero-length buffers: there is nothing
-        // to copy, and asking CUDA to copy past them fails. Report the empty shape
-        // instead of throwing.
+        // A default-constructed matrix owns empty buffers; report an empty shape.
         if (values_.size() == 0 && row_offsets_.size() == 0) {
             out_values.clear();
             out_row_offsets.clear();

@@ -2,20 +2,7 @@
  * @file fft_roundtrip_test.cpp
  * @brief Numerical correctness for the forward/inverse FFT pair
  *
- * The existing FFT suites cover plan construction, enum values and configuration
- * defaults: fft_inverse_test.cpp checks that FFTPlan objects are truthy, and
- * fft_accuracy_test.cpp checks type traits and Direction/TransformType enumerators.
- * Neither ever runs a transform, so nothing in the tree verified that the forward and
- * inverse implementations agree on an answer.
- *
- * That gap matters because this module has been wrong before: fft_convolution once
- * failed with CUFFT_INVALID_VALUE for every input, which a plan-property test cannot
- * detect. The cases below run real transforms and compare against values computed in
- * host code.
- *
- * Scaling convention: cuFFT is unnormalised, so inverse(forward(x)) returns x * N.
- * Every expectation below accounts for that rather than assuming a normalised
- * transform.
+ * cuFFT is unnormalised: inverse(forward(x)) returns x * N.
  */
 
 #include <cuda/fft/fft.h>

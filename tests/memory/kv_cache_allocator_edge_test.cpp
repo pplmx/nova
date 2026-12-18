@@ -30,19 +30,9 @@ namespace cuda::memory::test {
         KVCacheAllocatorConfig config_;
     };
 
-    // The constructor validates one of its five geometry fields:
-    //
-    //     if (block_size_tokens != 16 && != 32 && != 64) throw ...;
-    //     block_memory_size_ = static_cast<size_t>(num_layers) * static_cast<size_t>(num_heads)
-    //                        * static_cast<size_t>(head_dim) * block_size_tokens * sizeof(float) * 2;
-    //     const size_t total_memory = block_memory_size_ * num_blocks;
-    //     gpu_memory_ = memory::Buffer<void>(total_memory);
-    //
-    // num_layers, num_heads, head_dim and num_blocks are cast to size_t and multiplied with no
-    // check, so a negative one becomes an enormous allocation request. Measured: num_blocks = -1
-    // surfaces as "CUDA error: out of memory" raised from buffer-inl.h, naming neither the field
-    // nor the call. BlockManager's own constructor cites this class as the one that already
-    // rejects a malformed geometry, which was true of exactly one field in five.
+    // Constructor must validate all geometry fields, not just block_size_tokens; a negative
+    // field cast to size_t becomes an enormous allocation and surfaces as CUDA OOM instead of
+    // invalid_argument.
     TEST(KVCacheConfigValidationTest, ANegativeGeometryFieldIsRefusedRatherThanAllocated) {
         KVCacheAllocatorConfig config;
         config.num_heads = 4;
@@ -309,14 +299,8 @@ namespace cuda::memory::test {
         EXPECT_EQ(match->sequence_id, 1);
     }
 
-    // find_prefix_match() reports how many tokens the match covers, and that is what a caller uses
-    // to decide how much of its prompt it can skip. It returned block.num_tokens, which is the
-    // block's CAPACITY (config_.block_size_tokens, set once when the pool is built) and says
-    // nothing about the prefix that was looked up.
-    //
-    // Measured before the fix: a 5-token prefix looked up against a 16-token block reported
-    // num_matching_tokens = 16 -- the caller is told three times as much of its prompt is cached
-    // as actually is, and would skip tokens that were never stored.
+    // find_prefix_match() must report the length of the matched prefix, not the block's full
+    // capacity (block_size_tokens).
     TEST_F(KVCacheAllocatorEdgeTest, APrefixMatchReportsTheTokensThatActuallyMatched) {
         auto allocator = std::make_unique<KVCacheAllocator>(config_);
 

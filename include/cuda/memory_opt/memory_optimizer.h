@@ -20,33 +20,14 @@ namespace cuda::memory_opt {
      * @class CheckpointCompressor
      * @brief Byte-for-byte checkpoint compression, when a codec is compiled in
      *
-     * @par This build may have no codec
-     * The implementation selects a backend with `NOVA_USE_ZSTD`, else `NOVA_USE_LZ4`, else
-     * falls back to a straight copy.
-     *
-     * The macros are set by the build: `-DNOVA_USE_ZSTD=ON` or `-DNOVA_USE_LZ4=ON`. Both default
-     * to OFF, so a default build compiles the memcpy fallback, compress() and decompress() are
-     * straight copies, every ratio is exactly 1.0, and `enable_compression` has no effect --
-     * measured, a 64 KiB buffer of easily compressible data came back byte-identical with the flag
-     * both on and off. Asking for a codec the system does not have is a configure-time error rather
-     * than a silent fallback, so a build that says it compresses does.
-     *
-     * `has_compression_backend()` answers this at compile time; consult it before presenting a
-     * ratio to a user.
-     *
-     * That is stated here because it cannot be inferred from the return value: compress()
-     * reports the number of bytes it WROTE, and a copy writes all of them. Use
-     * has_compression_backend() to decide whether compression is available instead of
-     * assuming enable_compression bought something.
+     * Backend selection is NOVA_USE_ZSTD, else NOVA_USE_LZ4, else a straight copy. Without a
+     * backend, compression is a no-op and every ratio is 1.0; check has_compression_backend().
      */
     class CheckpointCompressor {
     public:
         static CheckpointCompressor& instance();
 
-        /// Whether a real codec is compiled into this build.
-        ///
-        /// False means compress() stores the input verbatim. Check this before reporting a
-        /// compression ratio to a user, and before assuming checkpoint writes were reduced.
+        /// Whether a real codec is compiled into this build; false means compress() copies verbatim.
         [[nodiscard]] static constexpr bool has_compression_backend() noexcept {
 #if NOVA_USE_ZSTD || NOVA_USE_LZ4
             return true;
@@ -145,20 +126,7 @@ namespace cuda::memory_opt {
         std::vector<MemoryBlock> blocks_;
         ReallocateCallback reallocate_callback_;
 
-        /// Guards blocks_ and reallocate_callback_.
-        ///
-        /// This class had no mutex at all while every method walked or grew blocks_, so a
-        /// concurrent accessor racing a register_allocation() read through a vector mid-realloc.
-        /// Measured under ThreadSanitizer: "data race" in vector::_M_realloc_insert against
-        /// get_fragment_count(), and "heap-use-after-free" at memory_optimizer.cpp:291 -- the
-        /// reader dereferencing storage the writer had already freed. The other classes in this
-        /// file already lock; this one did not.
-        ///
-        /// defragment() does NOT hold it while calling the callback: user code that re-enters this
-        /// class would deadlock on a non-recursive mutex, which is the rule
-        /// memory_error_handler.cpp states ("Copy the callback out, release the lock, then call
-        /// it") after measuring that failure. It copies the callback and the block list under the
-        /// lock, calls out unlocked, then takes the lock once more to store the results.
+        /// Guards blocks_ and reallocate_callback_. defragment() releases it before calling out.
         mutable std::mutex mutex_;
     };
 
@@ -180,12 +148,7 @@ namespace cuda::memory_opt {
     public:
         static MemoryOptimizationManager& instance();
 
-        /// Turn checkpoint compression on or off.
-        ///
-        /// The manager only records what a caller did; it does not compress anything
-        /// itself. The flag is reported in get_stats() so a consumer can tell a zero
-        /// compression ratio caused by "compression was off" from one caused by nothing
-        /// having been recorded.
+        /// Turn checkpoint compression on or off; only records the setting for get_stats().
         void enable_checkpoint_compression(bool enable);
 
         void set_gradient_accumulation_steps(int steps);

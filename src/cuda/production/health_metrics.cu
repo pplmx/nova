@@ -16,20 +16,11 @@ namespace cuda::production {
         size_t free_mem = 0, total_mem = 0;
         if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
             metrics.memory_total_mb = static_cast<float>(total_mem / (1024 * 1024));
-            // memory_used_mb was assigned three times here: (total - free), then total, then
-            // `memory_total_mb - memory_used_mb`, which evaluates to free. The field reported
-            // FREE memory under a name that says used. Measured on this host with a 2 GiB
-            // allocation held: the driver reported used=2472.8 MiB / free=78679.9 MiB, and this
-            // returned memory_used_mb=78680.0 -- matching free to within 0.1 MiB and differing
-            // from used by 76207. to_json() emits this next to get_memory_snapshot()'s
-            // allocated_bytes (which is computed correctly as total - free), so the two figures
-            // in one payload contradicted each other.
+            // Report used memory (total - free), not free memory.
             metrics.memory_used_mb = static_cast<float>((total_mem - free_mem) / (1024 * 1024));
         }
 
-        // None of the three is measurable here without NVML (utilization, power) or a driver query
-        // this layer does not have (temperature). They stay at zero and are documented as such
-        // rather than dressed up as measurements.
+        // These need NVML or driver queries unavailable here, so they stay zero.
         metrics.utilization_percent = 0.0f;
         metrics.error_count_24h = error_count_24h_;
 
@@ -78,14 +69,7 @@ namespace cuda::production {
 
         std::ostringstream oss;
 
-        // A header row, which the other three to_csv() implementations in this tree all emit:
-        // RooflineModel, NVBloxMetricsCollector and DashboardExporter each start their output with
-        // one. This function did not, so its nine bare numbers could not be mapped back to what
-        // they measure without reading this source -- and THREE of the nine
-        // (utilization_percent, temperature_celsius and power_usage_watts) are always zero,
-        // which a reader had no way to notice.
-        // The trailing newline goes with it: without one, appending a second row produced
-        // `...6.5` followed immediately by the next record's timestamp.
+        // Emit a header row and trailing newline so rows map to columns and stay separated.
         oss << "timestamp_ns,device_id,utilization_percent,memory_used_mb,memory_total_mb,allocated_bytes,error_count_24h,temperature_celsius,power_usage_watts\n";
         oss << metrics.timestamp_ns << "," << metrics.device_id << "," << metrics.utilization_percent << "," << metrics.memory_used_mb << "," << metrics.memory_total_mb << ","
             << mem.allocated_bytes << "," << metrics.error_count_24h << "," << metrics.temperature_celsius << "," << metrics.power_usage_watts << "\n";

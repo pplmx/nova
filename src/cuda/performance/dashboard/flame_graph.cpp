@@ -250,10 +250,6 @@ namespace cuda::performance::dashboard {
     }
 
     FlameGraphGenerator FlameGraphGenerator::from_chrome_trace(const std::string& trace_json) {
-        // This used to return a default-constructed generator and drop the argument, so the inverse
-        // of to_chrome_trace() silently produced an empty graph. Measured: two events written by
-        // to_chrome_trace() (277 bytes of JSON) came back as event_count() == 0, which is
-        // indistinguishable from a trace that legitimately held nothing.
         FlameGraphGenerator generator;
         generator.add_events(parse_events(trace_json));
         return generator;
@@ -262,8 +258,7 @@ namespace cuda::performance::dashboard {
     NVTraceParser::NVTraceParser() {}
 
     std::vector<ChromeTraceEvent> NVTraceParser::parse_file(const std::string& path) const {
-        // A missing or unreadable file yields an empty vector, which is the same answer this always
-        // gave -- but it is now an honest empty rather than a stub that never looked at the file.
+        // A missing or unreadable file yields an empty vector.
         std::ifstream in(path, std::ios::binary);
         if (!in) {
             return {};

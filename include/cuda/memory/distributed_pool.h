@@ -28,9 +28,7 @@ namespace cuda::memory {
         size_t available_bytes = 0;
         /// Device memory total, as reported by the driver.
         size_t total_memory = 0;
-        /// Device memory free, as reported by the driver. Every figure derived from this
-        /// struct used to come from total minus this pool's own allocations, which overstates
-        /// free memory by whatever other tenants on the device are holding.
+        /// Device memory free, as reported by the driver.
         size_t free_memory = 0;
         int num_allocations = 0;
         MemoryPool::PoolMetrics local_metrics;
@@ -54,40 +52,28 @@ namespace cuda::memory {
         DistributedMemoryPool(DistributedMemoryPool&& other) noexcept;
         DistributedMemoryPool& operator=(DistributedMemoryPool&& other) noexcept;
 
-        // MGPU-09: Per-device allocation
         void* allocate(size_t bytes, int device_id, int stream_id = -1);
 
         /// Auto-allocation on the device with the most FREE memory, as the driver reports it.
         /// Falls back to device 0 when Config::enable_auto_allocation is false.
         void* allocate_auto(size_t bytes, int stream_id = -1);
 
-        // MGPU-11: Ownership tracking - deallocate handles cross-device correctly
         void deallocate(void* ptr);
 
-        // Get pointer ownership info
         OwnershipRecord get_ownership(void* ptr) const;
 
-        // Check if pointer is tracked
         bool owns_pointer(void* ptr) const;
 
-        // Per-device and aggregate statistics
         DevicePoolMetrics get_device_metrics(int device_id) const;
         std::vector<DevicePoolMetrics> get_all_metrics() const;
 
-        // Device count
         int device_count() const { return static_cast<int>(pools_.size()); }
 
-        /// Device with the most free memory, as reported by cudaMemGetInfo.
-        ///
-        /// Queried live: free memory changes as every process on the machine allocates. The
-        /// previous implementation ranked devices by total minus this pool's own allocations,
-        /// which ignores other tenants and sent every auto-allocation to the busiest device.
+        /// Device with the most free memory, queried live via cudaMemGetInfo.
         int get_best_device() const;
 
-        // Single-GPU fallback
         bool is_single_gpu() const { return pools_.size() == 1; }
 
-        // Clear all pools
         void clear();
 
     private:

@@ -32,17 +32,8 @@ void printResult(const char* name, T result) {
 }
 
 int main() {
-    // Every device call below reports failure by throwing CudaException (Buffer, reduce_* and the
-    // underlying CUDA_CHECK all do). Without a handler the process ends in std::terminate, so the
-    // only thing a user sees is
-    //
-    //     terminate called after throwing an instance of 'cuda::device::CudaException'
-    //       what(): ... CUDA error: no CUDA-capable device is detected
-    //     Aborted (core dumped)
-    //
-    // Measured by running this binary with CUDA_VISIBLE_DEVICES="" -- after printing the banner and
-    // the array size it dumped core. Catching here keeps the diagnostic, drops the core dump, and
-    // returns a status a script can check.
+    // Device calls throw CudaException on failure; catching keeps the diagnostic and returns
+    // a non-zero exit status instead of aborting.
     try {
         std::cout << "========================================" << std::endl;
         std::cout << "   CUDA Parallel Algorithms Benchmark   " << std::endl;

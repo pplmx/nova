@@ -42,50 +42,34 @@ namespace cuda::memory {
         void* allocate(size_t bytes, int stream_id = -1);
         void deallocate(void* ptr);
 
-        /// Bytes currently handed out. Reads total_allocated_, which allocate() and deallocate()
-        /// update under mutex_, so this takes the same lock: an unsynchronised read of a non-atomic
-        /// size_t against a concurrent write is a data race, and this class already locks in
-        /// num_allocations() for exactly that reason.
+        /// Bytes currently handed out.
         size_t total_allocated() const {
             std::lock_guard<std::mutex> lock(mutex_);
             return total_allocated_;
         }
 
-        /// Bytes still available in preallocated blocks. Same locking rationale as above.
+        /// Bytes still available in preallocated blocks.
         size_t total_available() const {
             std::lock_guard<std::mutex> lock(mutex_);
             return total_available_;
         }
 
-        /// Size of the block list. blocks_ is grown by allocate_block() under mutex_.
+        /// Size of the block list.
         size_t num_blocks() const {
             std::lock_guard<std::mutex> lock(mutex_);
             return blocks_.size();
         }
         /// Number of live allocations.
-        ///
-        /// allocation_map_ is written by allocate() and deallocate() under mutex_; reading
-        /// its size from outside that lock races with them. get_metrics() in this class
-        /// already takes a lock for the fields it reports, so this accessor was the
-        /// inconsistent one.
         size_t num_allocations() const {
             std::lock_guard<std::mutex> lock(mutex_);
             return allocation_map_.size();
         }
 
         PoolMetrics get_metrics() const;
-        /// Releases and reallocates each used block, shrinking it to the bytes in use.
+        /// Reclaims unused block tails by releasing and reallocating each used block.
         ///
-        /// @warning Does nothing while any allocation is live, and cannot be made to: the body frees
-        /// each used block and allocates a replacement, which moves the memory every pointer returned
-        /// by allocate() refers to. allocation_map_ keeps the old addresses, so deallocate() would
-        /// stop finding them too. Measured before the guard: defragment() moved a block holding 1000
-        /// used bytes, cudaMemcpy from the caller's pointer returned cudaErrorInvalidValue, and
-        /// because Block::size was left at the old block_size the pool then advertised 4096 free bytes
-        /// in a 1000-byte block and served allocate(3000) out of memory that did not exist.
-        ///
-        /// Call it when the pool holds no live allocations -- between phases, or after releasing
-        /// everything -- and it reclaims the unused tail of each block.
+        /// @warning Does nothing while any allocation is live: reallocation invalidates every
+        /// pointer returned by allocate() and allocation_map_.
         void defragment();
 
         /// Bytes currently handed out, grouped by the stream_id each allocation was made with.
@@ -97,23 +81,10 @@ namespace cuda::memory {
         void set_throw_on_failure(bool throw_on_failure);
         bool get_throw_on_failure() const { return throw_on_failure_; }
 
-        /**
-         * @brief Release every block, reporting failures through a CUDA exception
-         *
-         * Safe to call from ordinary code, where a failed cudaFree is worth surfacing.
-         */
+        /// Release every block, throwing on cudaFree failure.
         void clear();
 
-        /**
-         * @brief Release every block without throwing
-         *
-         * The destructor and the move assignment operator are the callers: both are noexcept, so an
-         * exception escaping them calls std::terminate. clear() throws on a cudaFree error, which
-         * is reachable -- measured, a cudaFree of a block allocated before cudaDeviceReset() returns
-         * "invalid argument". Freeing during teardown must not be able to kill the process, so the
-         * error is dropped here. The blocks are released either way; a cudaFree that fails leaves
-         * memory owned by a context that is already gone.
-         */
+        /// Release every block without throwing; used by noexcept teardown paths.
         void release_noexcept() noexcept;
 
     private:
@@ -121,9 +92,7 @@ namespace cuda::memory {
             void* ptr = nullptr;
             size_t size = 0;
             size_t offset = 0;
-            /// Largest offset this block has reached since the last defragment(). deallocate()
-            /// rewinds offset to zero when the block empties, so offset alone cannot tell
-            /// defragment() how much of the block was ever used.
+            /// Largest offset reached since the last defragment(); survives offset rewinding.
             size_t high_water = 0;
             int stream_id = -1;
         };
@@ -131,7 +100,7 @@ namespace cuda::memory {
         struct AllocationInfo {
             size_t block_idx;
             int stream_id;
-            /// Bytes handed out by the matching allocate(); deallocate() releases this size.
+            /// Bytes handed out by the matching allocate().
             size_t bytes;
         };
 

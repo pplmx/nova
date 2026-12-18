@@ -7,10 +7,8 @@ namespace cuda::memory {
     protected:
         void SetUp() override {
             KVCacheAllocatorConfig config {
-                // Unit-test-sized geometry: 32 heads x head_dim 128 x 32 layers over 256 blocks
-                // backs 4.3 GiB, taken up front by the allocator. Where that does not fit, SetUp()
-                // throws "CUDA error: out of memory" and every case fails before reaching its
-                // subject. These cases are about block bookkeeping, not per-head arithmetic.
+                // 32 heads x 128 head_dim x 32 layers over 256 blocks takes ~4.3 GiB up front,
+                // which can OOM on saturated hosts; these cases test block bookkeeping.
                 .num_heads = 4,
                 .head_dim = 64,
                 .block_size_tokens = 16,

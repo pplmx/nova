@@ -99,12 +99,7 @@ TEST_F(GNNTest, KHopAggregation) {
     EXPECT_NE(std::find(result.begin(), result.end(), 2), result.end());
 }
 
-// ---------------------------------------------------------------------------
-// Regressions for the bounds and argument defects in attention.hpp,
-// sampling.hpp and message_passing.hpp. Every case below was verified against
-// the unfixed header first, where it crashed, threw the wrong exception, or
-// produced the wrong numbers.
-// ---------------------------------------------------------------------------
+// Bounds and argument contracts for attention.hpp, sampling.hpp, and message_passing.hpp.
 
 namespace {
 
@@ -116,9 +111,7 @@ namespace {
 
 }  // namespace
 
-// Regression: attention_scores_ is sized num_nodes * num_nodes, but the write indexed
-// it with the graph's column index. ASan on a 2x3 graph: heap-buffer-overflow WRITE in
-// GraphAttention::forward.
+// Column indices must stay within the nodes/features, not just the score matrix.
 TEST_F(GNNTest, AttentionRejectsAColumnIndexOutsideTheNodes) {
     auto graph = wide_graph();
     std::vector<float> features(3, 1.0f);
@@ -128,8 +121,7 @@ TEST_F(GNNTest, AttentionRejectsAColumnIndexOutsideTheNodes) {
     EXPECT_THROW(gat.forward(graph, features.data(), output.data()), std::out_of_range);
 }
 
-// A negative column index is the same defect from the other end, and it must not be
-// silently treated as an unsigned offset either.
+// Negative column indices must be rejected, not treated as unsigned offsets.
 TEST_F(GNNTest, AttentionRejectsANegativeColumnIndex) {
     Graph graph({1.0f}, {0, 1, 1}, {-1}, 2, 2);
     std::vector<float> features(4, 1.0f);
@@ -139,8 +131,7 @@ TEST_F(GNNTest, AttentionRejectsANegativeColumnIndex) {
     EXPECT_THROW(gat.forward(graph, features.data(), output.data()), std::out_of_range);
 }
 
-// The column check must not reject a graph that is merely rectangular: columns may be
-// fewer than rows, which is a perfectly ordinary CSR matrix.
+// Rectangular graphs with fewer columns than rows are valid CSR matrices.
 TEST_F(GNNTest, AttentionAcceptsAFewerColumnsThanNodes) {
     Graph graph({1.0f, 1.0f}, {0, 1, 2}, {0, 1}, 2, 2);
     std::vector<float> features(2, 1.0f);
@@ -150,24 +141,20 @@ TEST_F(GNNTest, AttentionAcceptsAFewerColumnsThanNodes) {
     EXPECT_NO_THROW(gat.forward(graph, features.data(), output.data()));
 }
 
-// Regression: num_heads was stored and read by nothing. Measured: 1, 2 and 4 produced
-// bit-identical output, so a caller could believe it had multi-head attention.
+// num_heads > 1 is unsupported and must be rejected rather than silently ignored.
 TEST_F(GNNTest, AttentionRejectsMultiHeadRatherThanIgnoringIt) {
     EXPECT_THROW(GraphAttention(3, 2, 2), std::invalid_argument);
     EXPECT_THROW(GraphAttention(3, 2, 4), std::invalid_argument);
     EXPECT_NO_THROW(GraphAttention(3, 2, 1));
 }
 
-// Regression: set_attention_weights stored a vector that forward() never read. Measured:
-// calling it changed nothing about the output.
+// set_attention_weights is unsupported and must be rejected rather than silently ignored.
 TEST_F(GNNTest, AttentionRejectsAttentionWeightsRatherThanIgnoringThem) {
     GraphAttention gat(3, 2, 1);
     EXPECT_THROW(gat.set_attention_weights({5.0f, 5.0f, 5.0f}), std::logic_error);
 }
 
-// The existing GraphAttention case only asserted each output was within +/-1000, which
-// any finite garbage satisfies. These are the values the implementation actually
-// produces, derived independently from the definition:
+// Expected values derived independently from the definition:
 //   score(src, dst) = tanh(dot(feat[src], feat[dst]) / sqrt(F))
 //   out[dst][o]     = sum over neighbours src of normalised(score) * feat[src][o % F]
 TEST_F(GNNTest, AttentionProducesTheDefinedWeighting) {
@@ -186,8 +173,7 @@ TEST_F(GNNTest, AttentionProducesTheDefinedWeighting) {
     EXPECT_NEAR(output[5], 1.4999949f, 1e-5f);
 }
 
-// Regression: a seed outside the graph indexed row_offsets() directly. ASan on a
-// 3-node graph with seed 7: heap-buffer-overflow in sample_neighbors.
+// A seed outside the graph must be rejected rather than indexing past row_offsets().
 TEST_F(GNNTest, NeighborSamplingRejectsASeedOutsideTheGraph) {
     auto graph = create_test_graph();
     GraphSampler sampler(42);
@@ -196,8 +182,7 @@ TEST_F(GNNTest, NeighborSamplingRejectsASeedOutsideTheGraph) {
     EXPECT_THROW(sampler.sample_neighbors(graph, {0, -1}, 2), std::out_of_range);
 }
 
-// Regression: a negative budget reached all_neighbors.begin() + num_samples, which
-// threw std::length_error from inside vector's constructor.
+// A negative budget must throw std::invalid_argument, not reach vector arithmetic.
 TEST_F(GNNTest, NeighborSamplingRejectsANegativeBudget) {
     auto graph = create_test_graph();
     GraphSampler sampler(42);
@@ -205,8 +190,7 @@ TEST_F(GNNTest, NeighborSamplingRejectsANegativeBudget) {
     EXPECT_THROW(sampler.sample_neighbors(graph, {0}, -1), std::invalid_argument);
 }
 
-// A budget larger than every degree is satisfied by returning all neighbours, and it
-// already did; this pins that the new guard did not narrow it.
+// A budget larger than every degree returns all neighbours.
 TEST_F(GNNTest, NeighborSamplingAcceptsABudgetLargerThanEveryDegree) {
     auto graph = create_test_graph();
     GraphSampler sampler(42);
@@ -216,7 +200,7 @@ TEST_F(GNNTest, NeighborSamplingAcceptsABudgetLargerThanEveryDegree) {
     EXPECT_EQ(result.neighbor_counts[0], 2);
 }
 
-// Regression: the same out-of-range read, in k_hop_aggregation.
+// Out-of-range seeds must also be rejected in k_hop_aggregation.
 TEST_F(GNNTest, KHopAggregationRejectsASeedOutsideTheGraph) {
     auto graph = create_test_graph();
     GraphSampler sampler(42);
@@ -225,7 +209,7 @@ TEST_F(GNNTest, KHopAggregationRejectsASeedOutsideTheGraph) {
     EXPECT_THROW(sampler.k_hop_aggregation(graph, {-2}, 1), std::out_of_range);
 }
 
-// Regression: k < 0 returned the seeds unchanged, which reads as "nothing reachable".
+// Negative hop counts must be rejected rather than returning seeds unchanged.
 TEST_F(GNNTest, KHopAggregationRejectsANegativeHopCount) {
     auto graph = create_test_graph();
     GraphSampler sampler(42);
@@ -233,8 +217,7 @@ TEST_F(GNNTest, KHopAggregationRejectsANegativeHopCount) {
     EXPECT_THROW(sampler.k_hop_aggregation(graph, {0}, -1), std::invalid_argument);
 }
 
-// k=0 is meaningful: the neighbourhood of a node at zero hops is the node itself. It
-// must keep returning exactly the seeds now that 0 is no longer lumped in with negative.
+// k=0 returns the seeds themselves (zero-hop neighbourhood).
 TEST_F(GNNTest, KHopAggregationAtZeroHopsReturnsTheSeedsUnchanged) {
     auto graph = create_test_graph();
     GraphSampler sampler(42);
@@ -245,8 +228,7 @@ TEST_F(GNNTest, KHopAggregationAtZeroHopsReturnsTheSeedsUnchanged) {
     EXPECT_EQ(result[1], 2);
 }
 
-// Regression: gcn_propagate's `hops <= 1` branch sent 0 and every negative value
-// through one aggregation. Measured: hops 0, 1 and -5 produced identical output.
+// hops=0 must copy the input unchanged; negative hop counts are rejected separately.
 TEST_F(GNNTest, PropagationAtZeroHopsCopiesTheInputRatherThanAggregating) {
     auto graph = create_test_graph();
     std::vector<float> features = {1.0f, 2.0f, 3.0f};
@@ -269,8 +251,7 @@ TEST_F(GNNTest, PropagationRejectsANegativeHopCount) {
     EXPECT_THROW(mp.gcn_propagate(graph, features.data(), output.data(), -5), std::invalid_argument);
 }
 
-// One hop must still aggregate, so the hops==0 branch above cannot be satisfied by
-// copying unconditionally.
+// One hop must still aggregate, not copy unconditionally.
 TEST_F(GNNTest, PropagationAtOneHopActuallyAggregates) {
     auto graph = create_test_graph();
     std::vector<float> features = {1.0f, 2.0f, 3.0f};
@@ -286,17 +267,8 @@ TEST_F(GNNTest, PropagationAtOneHopActuallyAggregates) {
     EXPECT_NE(output[0], features[0]);
 }
 
-// ---------------------------------------------------------------------------
-// The aggregation's documented formula, pinned by value.
-//
-// gcn_aggregate is NOT the symmetric D^-1/2 (A+I) D^-1/2 normalisation that GCN is usually
-// introduced with. It divides by the receiving node's degree only and adds no self-loop, and
-// the header now says so. These cases lock in what it actually does, so a later change to the
-// arithmetic is a deliberate decision rather than a silent one.
-// ---------------------------------------------------------------------------
-
-// output[i] = sum(neighbours of i) / sqrt(degree(i) + 1).
-// The 3-node ring has degree 2 everywhere, so the divisor is sqrt(3) for all three nodes.
+// gcn_aggregate divides by the receiving node's degree only and adds no self-loop (not the
+// symmetric D^-1/2 (A+I) D^-1/2 form): output[i] = sum(neighbours of i) / sqrt(degree(i)+1).
 TEST_F(GNNTest, GCNAggregationDividesByTheReceivingNodesDegreeOnly) {
     auto graph = create_test_graph();
     std::vector<float> features = {1.0f, 2.0f, 3.0f};
@@ -311,8 +283,7 @@ TEST_F(GNNTest, GCNAggregationDividesByTheReceivingNodesDegreeOnly) {
     EXPECT_NEAR(output[2], (1.0f + 2.0f) / divisor, 1e-5f);  // neighbours of 2 are 0 and 1
 }
 
-// The divisor uses the receiving node's degree, not the sender's, so an edge is not
-// symmetric: the same impulse carries a different weight in each direction.
+// Divisor uses the receiving node's degree, so the aggregation is not symmetric.
 TEST_F(GNNTest, GCNAggregationIsNotSymmetricAcrossAnEdge) {
     // node 0 <-> node 1, node 0 <-> node 2. Degrees: 2, 1, 1.
     Graph graph({1.0f, 1.0f, 1.0f}, {0, 2, 3, 3}, {1, 2, 0}, 3, 3);
@@ -332,7 +303,6 @@ TEST_F(GNNTest, GCNAggregationIsNotSymmetricAcrossAnEdge) {
 }
 
 // No self-loop: a node with no neighbours aggregates nothing and loses its own feature.
-// The (A + I) form would return the feature unchanged, so this case pins the difference.
 TEST_F(GNNTest, GCNAggregationDiscardsTheFeatureOfAnIsolatedNode) {
     Graph graph({1.0f}, {0, 0, 0}, {0}, 2, 2);  // no edges at all
     std::vector<float> features = {7.0f, -3.0f};
@@ -345,8 +315,7 @@ TEST_F(GNNTest, GCNAggregationDiscardsTheFeatureOfAnIsolatedNode) {
     EXPECT_FLOAT_EQ(output[1], 0.0f);
 }
 
-// The first hop's values are the aggregate of the input, and they are exactly the numbers
-// quoted in the header's explanation of the formula.
+// First hop's values are the aggregate of the input, matching the header's formula.
 TEST_F(GNNTest, GCNPropagationOneHopMatchesTheDocumentedValues) {
     auto graph = create_test_graph();
     std::vector<float> features = {1.0f, 2.0f, 3.0f};
@@ -360,12 +329,7 @@ TEST_F(GNNTest, GCNPropagationOneHopMatchesTheDocumentedValues) {
     EXPECT_NEAR(output[2], 1.7320508f, 1e-5f);
 }
 
-// ---------------------------------------------------------------------------
-// The same out-of-range column defect GraphAttention had, in MessagePassing.
-// All three entry points index node_features with the graph's column index.
-// ASan with a 2-node graph whose entry points at column 5 and a feature buffer
-// of exactly num_rows() floats: stack-buffer-overflow.
-// ---------------------------------------------------------------------------
+// MessagePassing entry points must also reject out-of-range column indices.
 
 namespace {
 
@@ -405,8 +369,7 @@ TEST_F(GNNTest, GCNPropagationRejectsAColumnIndexOutsideTheNodes) {
     EXPECT_THROW(mp.gcn_propagate(graph, features.data(), output.data(), 2), std::out_of_range);
 }
 
-// The guard must not reject an ordinary rectangular matrix whose columns are simply fewer
-// than its rows, and it must not reject a graph with no edges.
+// The guard must accept rectangular matrices with fewer columns than rows and empty graphs.
 TEST_F(GNNTest, MessagePassingAcceptsValidGraphs) {
     Graph rectangular({1.0f, 1.0f}, {0, 1, 2}, {0, 1}, 2, 2);
     std::vector<float> features = {1.0f, 2.0f};
@@ -421,7 +384,7 @@ TEST_F(GNNTest, MessagePassingAcceptsValidGraphs) {
     EXPECT_NO_THROW(mp.gcn_aggregate(empty, features.data(), output.data()));
 }
 
-// Null inputs are rejected rather than dereferenced, consistently with GraphAttention.
+// Null inputs are rejected rather than dereferenced.
 TEST_F(GNNTest, MessagePassingRejectsNullPointers) {
     auto graph = create_test_graph();
     std::vector<float> features = {1.0f, 2.0f, 3.0f};

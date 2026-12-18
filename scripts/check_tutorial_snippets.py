@@ -1,20 +1,12 @@
 #!/usr/bin/env python3
-"""Compile every complete example that appears in docs/tutorials.
+"""Compile every standalone example in docs/tutorials.
 
-A tutorial's job is to be copied and run. Nothing was checking that, so
-docs/tutorials/01-quick-start.md shipped for a long time with an example that could not be built at
-all: it qualified types as nova::memory::Buffer when the real namespace is cuda::memory, and it called
-Buffer::host_data(), Buffer::sync_to_device() and algo::reduce(), none of which exist.
-
-Only fenced ```cpp blocks that contain both an #include and an int main are checked. The other blocks
-in these files are fragments -- a call, a declaration, a config snippet -- that are not translation
-units on their own and cannot be compiled in isolation without inventing surrounding code.
+Checks fenced ```cpp blocks containing both #include and int main.
 
 Usage:
     python3 scripts/check_tutorial_snippets.py [--include DIR ...] [--keep-build-dir DIR]
 
-Exits non-zero if any example fails to compile, listing each failure with the compiler's first
-diagnostic. Requires g++ and the CUDA headers; pass --include to add paths.
+Exits non-zero if any example fails to compile. Requires g++ and CUDA headers.
 """
 
 from __future__ import annotations

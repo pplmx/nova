@@ -27,23 +27,9 @@ namespace cuda::numeric {
     struct IntegrationResult {
         float value;
         float error_estimate;
-        /// The `n` the caller passed, NOT the number of subintervals evaluated.
-        ///
-        /// The two integrators below disagree on what `n` means, which is easy to miss
-        /// because both report it here under a name that reads like an interval count:
-        ///
-        ///     trapezoidal_integration(a, b, n)   h = (b - a) / n      -> n   subintervals
-        ///     simpson_integration(a, b, n)       h = (b - a) / (2n)   -> 2n  subintervals
-        ///
-        /// Simpson's `n` is the number of panels (pairs of subintervals), the usual way to
-        /// parameterise the composite rule. `simpson(1000)` therefore evaluates 2001 points
-        /// where `trapezoid(1000)` evaluates 1001 -- twice the work for the same argument.
-        /// That is why numeric_test.cpp pits simpson(100) against trapezoid(200) when it
-        /// wants "the same work".
-        ///
-        /// Kept as-is rather than redefined: the value is correct under this convention,
-        /// and changing what `n` means would silently double or halve the cost of every
-        /// existing call.
+        /// The `n` the caller passed, not the number of subintervals evaluated:
+        /// trapezoidal uses h = (b - a) / n (n subintervals); Simpson uses
+        /// h = (b - a) / (2n) (2n subintervals, where n is the panel count).
         size_t intervals;
         bool converged;
     };
@@ -51,9 +37,7 @@ namespace cuda::numeric {
     struct RootFindingResult {
         float root;
         size_t iterations;
-        /// |f(root)| at the reported root, for both root finders. Earlier newton_raphson
-        /// reported the size of its last Newton step instead, which agrees near a simple
-        /// root and diverges elsewhere.
+        /// |f(root)| at the reported root, for both root finders.
         float residual;
         bool converged;
     };
@@ -86,11 +70,6 @@ namespace cuda::numeric {
      * t = xv - x[i], so segment i is
      *
      *     coeffs[4i+0] * t^3 + coeffs[4i+1] * t^2 + coeffs[4i+2] * t + coeffs[4i+3]
-     *
-     * This layout is unchanged, but what fills it is not: the previous implementation put
-     * the linear form in the last two slots and left the cubic and quadratic at zero, so
-     * every segment was a straight line. Measured on sin over [0, pi] with five knots, the
-     * midpoint error went from 7.033e-02 to 1.064e-03 with the real spline.
      *
      * @param x Knot positions; must be strictly increasing. A repeated or decreasing knot is
      *        rejected with std::invalid_argument rather than solved for.

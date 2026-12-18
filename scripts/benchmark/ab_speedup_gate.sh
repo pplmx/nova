@@ -1,16 +1,9 @@
 #!/usr/bin/env bash
 #
-# Compare two builds of nova_benchmarks and fail when a claimed speedup is absent.
-#
-# Compare a baseline build with a current build on the same machine, alternating
-# the two so the driver, clocks and other tenants affect both.
-#
-# Thresholds are per benchmark on purpose. The sort improvement is algorithmic
-# (O(n) synchronised launches -> one launch) and is expected to stay above 100x.
-# The reduce improvement removes a per-call allocation; its ratio depends on how
-# slow the driver's cudaMalloc path is on the day, and the structural floor when
-# that path is fast is about 11x. Gating it at 100x would make the gate fail for
-# an environmental reason, not a code change.
+# Compare two nova_benchmarks builds on the same machine and fail when a
+# speedup threshold is absent. Alternating the binaries balances load changes.
+# Thresholds are per benchmark; reduce is gated lower because its ratio depends
+# on the driver's cudaMalloc path.
 #
 # Usage:
 #   scripts/benchmark/ab_speedup_gate.sh <baseline-bin> <current-bin> [sort-min-ratio]
@@ -19,15 +12,7 @@
 #   NOVA_GATE_SORT_MIN     default: the third argument, or 100
 #   NOVA_GATE_REDUCE_MIN   default: 10
 #
-# The baseline binary is built from the parent commit, for example:
-#   git worktree add /tmp/nova-baseline 03780bd^
-#   cmake -S /tmp/nova-baseline -B /tmp/nova-baseline/build-release -G Ninja \
-#       -DCMAKE_BUILD_TYPE=Release -DNOVA_ENABLE_NCCL=OFF -DNOVA_ENABLE_MPI=OFF
-#   cmake --build /tmp/nova-baseline/build-release --target nova_benchmarks --parallel
-#
-# The gate is deliberately separate from ctest: it needs two builds and a GPU,
-# and a wall-clock threshold on a shared machine is evidence to read, not a
-# green check to trust blindly.
+# Needs two builds and a GPU, so it is deliberately separate from ctest.
 
 set -euo pipefail
 

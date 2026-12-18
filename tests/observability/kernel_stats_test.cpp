@@ -36,11 +36,8 @@ namespace cuda::observability::test {
         cudaEventDestroy(end);
     }
 
-    // ScopedKernelTiming owns two cudaEvent_t and destroys both in its destructor, and declared no
-    // copy or move operations. The compiler-generated copy therefore made two objects own the same
-    // two events, and both destructors destroyed them -- the second on a handle that no longer
-    // exists. Its scope semantics also make a copy meaningless: the timing is recorded when the
-    // object dies, and two copies cannot both record it.
+    // ScopedKernelTiming owns two CUDA events; copies and moves must be deleted so each event is
+    // destroyed once.
     TEST_F(KernelStatsTest, ScopedTimingIsExclusiveToItsScope) {
         static_assert(!std::is_copy_constructible_v<ScopedKernelTiming>, "a copy would destroy the same events twice");
         static_assert(!std::is_copy_assignable_v<ScopedKernelTiming>, "a copy would destroy the same events twice");
@@ -149,13 +146,7 @@ namespace cuda::observability::test {
         cudaEventDestroy(end);
     }
 
-    // ScopedKernelTiming's constructor creates two events and then records the first. A throwing
-    // constructor does not run its destructor, so a failure on the second create leaves the first
-    // event with no owner -- and end_ is not initialised in the member list, so there is no safe
-    // value to destroy even if something tried.
-    //
-    // Reachable only through fail_event_after(): the event create count is what has to fail, and the
-    // wrapper ignored the allocation arm before that was added.
+    // A failure on the second event create must release the first event.
     TEST_F(KernelStatsTest, AFailedSecondEventCreateDoesNotLeakTheFirst) {
         cuda_test::reset_event_count();
 
@@ -177,14 +168,7 @@ namespace cuda::observability::test {
         EXPECT_EQ(cuda_test::live_event_count(), 0);
     }
 
-    // The default-constructed struct carries min_time_us = DBL_MAX so that the first real timing
-    // replaces it. get_stats() returned that default verbatim for a name it has never seen, so the
-    // caller received a record claiming a minimum time of 1.797e308 next to max_time_us == 0 and
-    // invocations == 0 -- min > max, for a kernel nobody measured.
-    //
-    // record_launch() eighteen lines up was already fixed for exactly this ("reporting DBL_MAX
-    // leaked that sentinel to callers ... Nothing has been measured, so nothing is minimal"); the
-    // unknown-name path kept it.
+    // Unknown kernels must report zeros, not the DBL_MAX minimum sentinel.
     TEST_F(KernelStatsTest, GetStatsReportsNoTimingForUnknown) {
         auto stats = collector_.get_stats("nonexistent");
         EXPECT_EQ(stats.invocations, 0);
@@ -194,15 +178,8 @@ namespace cuda::observability::test {
         EXPECT_LE(stats.min_time_us, stats.max_time_us) << "min > max is not a record any measurement could produce";
     }
 
-    // measure_occupancy() takes a device function pointer, and this file is compiled by the host
-    // compiler: a __global__ definition here is not something g++ accepts. So this case exercises
-    // the contract it can reach from a host translation unit -- the null-pointer path -- and pins
-    // the exact values it returns. It used to assert `>= 0.0` on two fields of that empty struct,
-    // which is true of the initialisers, of any real measurement, and of a broken computation
-    // alike; it could not have failed.
-    //
-    // The kernel-accepted path is covered by measure_occupancy()'s own CUDA_CHECKs at runtime and
-    // is not asserted here; saying so is better than a bound that looks like coverage.
+    // measure_occupancy() null-kernel path must return exact default values. The accepted-kernel
+    // path needs a __global__ function and is not assertable from this host TU.
     TEST_F(KernelStatsTest, OccupancyMetricsMeasure) {
         auto metrics = measure_occupancy(nullptr, 0, 0);
 

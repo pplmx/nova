@@ -108,14 +108,7 @@ namespace cuda::raytrace {
 
             float t1, t2, tnear, tfar;
 
-            // Which slab produced the current tmin, and on which side. The normal was
-            // previously derived from whichever tnear the loop variable happened to hold
-            // after the last iteration -- the Z slab -- and from comparing the reciprocal
-            // direction magnitudes, which selects the axis the ray is most nearly parallel
-            // to rather than the face it entered through. Measured on the unit cube with six
-            // axis-aligned rays: five of the six normals came back (0,0,0) and the sixth was
-            // wrong in sign. Tracking the axis as the slabs are clipped is what makes the
-            // normal the face that actually determined t_near.
+            // Track which slab set tmin so the normal matches the entry face.
             int hit_axis = -1;
             float hit_sign = 0.0f;
 
@@ -166,10 +159,8 @@ namespace cuda::raytrace {
                 result.t_near = tmin;
                 result.t_far = tmax;
 
-                // hit_axis stays -1 when the ray starts inside the box: tmin is then the
-                // ray's own t_min and no face was crossed, so there is no entry normal to
-                // report. That is the same (0,0,0) the old code returned for the inside case
-                // by accident; it is now the deliberate answer.
+                // hit_axis stays -1 when the ray starts inside the box; no face was crossed,
+                // so report no entry normal.
                 if (hit_axis == 0) {
                     result.hit_normal = Vec3(hit_sign, 0, 0);
                 } else if (hit_axis == 1) {
@@ -244,14 +235,7 @@ namespace cuda::raytrace {
                 }
             }
 
-            // The far root is only an answer when it lies ahead of the origin. A ray that
-            // starts outside the sphere and points away from it reaches neither root: both
-            // are behind it, so t is negative and the ray does not hit anything.
-            //
-            // The check above only tested the far root against t_max, so a ray pointing away
-            // reported hit = true with t_enter = -4 on a unit sphere centred at the origin
-            // (measured), which violates the Ray contract that t >= t_min >= 0 and hands a
-            // renderer a hit behind the camera.
+            // A ray pointing away from the sphere reaches neither root ahead of the origin.
             if (t < ray.t_min) {
                 return result;
             }
@@ -287,10 +271,6 @@ namespace cuda::raytrace {
 
     /**
      * @brief Test a batch of rays against a batch of boxes
-     *
-     * Defined in src/cuda/raytrace/primitives.cu but previously declared nowhere:
-     * the symbol was exported by the library while no translation unit could name
-     * it, so the entry point existed without being usable.
      *
      * For each ray, every box is tested and the nearest hit (smallest t_near) is
      * written to results[ray_index]. A ray that hits nothing gets hit == false.

@@ -195,11 +195,7 @@ namespace cuda::raytrace {
                 return next_node;
             }
 
-            // Default-construct with dim = -1, the value the branch below reads as "no SAH
-            // split available". Leaving SAHPartition uninitialised meant that with
-            // options.use_sah == false the code fell through to `partition.dim < 0` on
-            // indeterminate memory: usually a stray non-negative integer, which sent it
-            // down the SAH path with an uninitialised split position and left count.
+            // Default-construct with dim = -1 ("no SAH split") for the use_sah == false case.
             SAHPartition partition;
             if (options.use_sah) {
                 partition = find_best_sah_partition(prim_bounds, prim_indices, start, end, options);
@@ -207,11 +203,7 @@ namespace cuda::raytrace {
 
             int mid;
             if (partition.dim < 0) {
-                // No SAH split: fall back to a median split BY CENTROID, which requires the
-                // indices to actually be ordered along some axis. The old fallback divided
-                // the index range in half without touching prim_indices, so the two children
-                // were handed index ranges that had nothing to do with which primitives they
-                // contained -- every child then covered the whole set.
+                // No SAH split: fall back to a median split by centroid.
                 mid = start + prim_count / 2;
                 // Sort the index range by centroid along the axis with the largest spread, so
                 // the median split actually separates primitives that are far apart. A total
@@ -244,12 +236,7 @@ namespace cuda::raytrace {
                 const float split_pos = partition.pos;
                 const int split_dim = partition.dim;
 
-                // Partition in place: walk i over the whole range and swap anything that
-                // belongs on the right into the next right slot. `left_idx` used to be
-                // initialised and never advanced, so the `left_idx == start` test below was
-                // always true and every node fell back to the median path -- which, until the
-                // sort above was added, did not reorder anything either. Measured: the
-                // prim_indices array came back as 0 1 2 3 4 for five boxes, unchanged.
+                // Partition in place: swap primitives right of the split into the right half.
                 int right_idx = mid;
                 for (int i = start; i < end; ++i) {
                     const AABB& box = prim_bounds[prim_indices[i]];

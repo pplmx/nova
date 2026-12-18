@@ -3,23 +3,11 @@
 /**
  * @file training_transformer.h
  * @brief Deep multi-block transformer training driver on the parallel stack
- *        (v2.28)
  *
- * Milestone v2.28: MicroTrainer (v2.25) trains a single
- * unnormalized MLP; v2.26/27 added TP attention and device optimizers but the
- * trainable model is still one unnormalized block (attention -> MLP). This
- * driver turns the v2.28 TransformerBlock into a reusable deep training loop:
- * it owns N pre-LN residual blocks, a final LayerNorm (the hidden == classes
- * "head"), one AdamW per weight tensor (11 per block + 2 final-LN), and the
- * device scratch; train_step() chains
- *
- *     y = LN_final( Block_N( ... Block_1(X) ... ) )
- *     dlogits -> CE-logits backward -> per-block backward -> per-tensor AdamW
- *
- * and returns the mean CE loss. The acceptance (like MicroTrainer) is real
- * learning: loss descent + accuracy rise on single-GPU, and a K-step multi-GPU
- * sharded run reproducing the single-GPU full-weight training trajectory
- * (weights AND loss curve) on 2 & 4 GPUs.
+ * Owns N pre-LN residual blocks, a final LayerNorm (hidden == classes head),
+ * and one AdamW per weight tensor (11 per block + 2 final-LN). train_step()
+ * runs forward through the stack, backward, and per-tensor AdamW, returning the
+ * mean CE loss.
  */
 
 #include "cuda/neural/tensor_parallel_block.h"
@@ -40,12 +28,10 @@ namespace cuda::neural::training {
 
     /**
      * @class TransformerTrainer
-     * @brief Reusable deep N-block transformer training loop (v2.28)
+     * @brief Reusable deep N-block transformer training loop
      *
-     * Owns N TransformerBlocks + one final LayerNorm. Weights are uploaded per
-     * block (set_block_weight) and for the final LN (set_final_ln_weight); one
-     * AdamW per weight tensor (11N + 2) keeps moments private per tensor (v2.24
-     * cpp-review convention). train_step() returns the host mean CE loss.
+     * Owns N TransformerBlocks + one final LayerNorm, with one AdamW per weight
+     * tensor (11N + 2). train_step() returns the host mean CE loss.
      */
     class TransformerTrainer {
     public:
@@ -138,31 +124,22 @@ namespace cuda::neural::training {
         void copy_final_ln(float* gamma, float* beta) const;
 
         /**
-         * @brief Serialize the full trainer state to a binary stream (v2.32)
+         * @brief Serialize the full trainer state to a binary stream
          *
-         * Deterministic NSCK-v1 format: kind, dims, all 11N+2 weight tensors and
-         * every optimizer's m/v moment pair. The optimizer step counter is NOT
-         * part of the checkpoint — train_step() takes step_no from the caller —
-         * so a restored trainer resumes exactly only if stepping continues at the
-         * interrupted count (K+1 after a K-step run).
+         * NSCK-v1 format: kind, dims, all 11N+2 weight tensors, and each
+         * optimizer's m/v moment pair. The optimizer step counter is not stored;
+         * the caller must resume step_no at the interrupted count.
          */
         void save_state(std::ostream& out) const;
 
         /**
-         * @brief Restore trainer state from a save_state() stream (v2.32)
+         * @brief Restore trainer state from a save_state() stream
          *
-         * Read + validate every record (kind, TP degree, dims, per-tensor sizes,
-         * moment sizes) before applying anything: a geometry (incl. TP-degree)
-         * mismatch, corrupt magic or truncated stream throws std::runtime_error
-         * and leaves this trainer untouched (no partial restore). Only then are
-         * weights and moments set (via the block shard setters / copy_moments_
-         * from), so a successfully restored trainer resumes with byte-identical
-         * weights and m/v — the caller continues step_no at the interrupted
-         * count. Records are this rank's shards (full at tp == 1); the format
-         * stores the TP degree (mismatch rejected) AND the writer's rank id (v3,
-         * mismatch rejected), so only the same topology roundtrips and a
-         * same-topology file written by another rank is rejected instead of
-         * silently restoring its shard. Load this rank's OWN file back.
+         * Validates every record (kind, TP degree, dims, tensor and moment sizes,
+         * writer rank) before applying anything; mismatch, corrupt magic, or
+         * truncation throws std::runtime_error leaving this trainer untouched.
+         * Records are this rank's shards, so load only this rank's own file from
+         * the same topology.
          */
         void load_state(std::istream& in);
 
@@ -184,9 +161,7 @@ namespace cuda::neural::training {
     private:
         void ensure_scratch(int m);
 
-        // The NCCL context the block stack was built over (kept so save_state /
-        // load_state can resolve this trainer's shard rank via the v2.20
-        // active_rank convention — same non-owning reference the layers hold).
+        // Non-owning NCCL context used to resolve this trainer's shard rank.
         ::cuda::nccl::NcclContext& ctx_;
         int num_blocks_ = 0;
         int hidden_ = 0;
@@ -205,8 +180,7 @@ namespace cuda::neural::training {
         std::vector<std::array<std::unique_ptr<cuda::memory::Buffer<float>>, 11>> b_grads_;  // per-block full weight grads
         std::array<std::unique_ptr<cuda::memory::Buffer<float>>, 2> f_grads_;                // final-LN affine grads
         std::unique_ptr<cuda::memory::Buffer<int>> d_targets_;
-        // Device scalar for the reported loss (v2.30: read ONE float back instead
-        // of the whole logits buffer; also reused for the accuracy count).
+        // Device scalar for the reported loss and accuracy count.
         std::unique_ptr<cuda::memory::Buffer<float>> d_loss_;
         loss::CrossEntropyConfig ce_cfg_;
         int scratch_m_ = 0;

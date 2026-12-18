@@ -1,18 +1,6 @@
 /**
  * @file csr_from_edges_validation_test.cpp
  * @brief create_csr_from_edges must reject inputs that would corrupt the graph
- *
- * The function builds CSR arrays from caller-supplied edge lists and did no validation:
- *
- *   counts[src_vertices[i]]++          indexes a host array by vertex id with no bound
- *   graph->columns[pos] = dst_vertices[i]   stores a destination with no bound
- *
- * The adjacency overload in the same file validates its inputs and is documented; this one had
- * neither. A source id outside [0, num_vertices) corrupted the heap, and a destination outside
- * it silently produced a graph validate_csr would later call invalid.
- *
- * These cases pin the rejections. A valid call is included so the guards cannot pass by
- * refusing everything.
  */
 
 #include <cuda/graph/csr_graph.h>
@@ -41,13 +29,13 @@ namespace csr_from_edges_validation_test {
     }
 
     TEST(CsrFromEdgesValidationTest, NullArraysWithEdgesAreRejected) {
-        // Before the guard this dereferenced src_vertices[0] on a null pointer.
+        // Null input with a non-zero count must be rejected.
         auto call = [&] { return cuda::graph::create_csr_from_edges(nullptr, nullptr, nullptr, 2, 3); };
         EXPECT_THROW(call(), std::invalid_argument);
     }
 
     TEST(CsrFromEdgesValidationTest, ASourceOutsideTheVertexRangeIsRejected) {
-        // counts[5] on a 4-entry array: heap corruption, not an error, before the guard.
+        // Source vertex 5 is out of range for 4 vertices.
         const std::vector<int> src {0, 5};
         const std::vector<int> dst {1, 2};
 
@@ -56,8 +44,7 @@ namespace csr_from_edges_validation_test {
     }
 
     TEST(CsrFromEdgesValidationTest, ADestinationOutsideTheVertexRangeIsRejected) {
-        // Storing 9 in a graph of 4 vertices makes an invalid CSR structure that validate_csr
-        // would reject after the fact; the constructor should not produce it in the first place.
+        // Destination vertex 9 is out of range for 4 vertices; the constructor must reject it.
         const std::vector<int> src {0};
         const std::vector<int> dst {9};
 

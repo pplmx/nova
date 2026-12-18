@@ -1,19 +1,6 @@
 /**
  * @file activation_buffer_test.cpp
  * @brief Contracts for the double-buffered pipeline activation storage
- *
- * include/cuda/pipeline/activation_buffer.h backs the ping-pong activation
- * buffers that let pipeline parallelism overlap compute with communication. It
- * had no tests, and the constructor had two defects:
- *
- * - It allocated two buffers with two separate cudaMalloc calls and no cleanup
- *   between them. When the second failed, the constructor threw and the
- *   destructor never ran, leaking the first allocation. Reproduced by asking
- *   for ~70% of free memory per buffer: the first succeeded, the second failed,
- *   and 59 GB were stranded.
- *
- * - It called cudaSetDevice() and never restored, so constructing a buffer for
- *   another device silently migrated every later kernel on the calling thread.
  */
 
 #include <cuda/pipeline/activation_buffer.h>
@@ -78,9 +65,7 @@ namespace cuda::pipeline::test {
         });
     }
 
-    // Regression: the caller's selected device must survive construction and
-    // destruction. A buffer for device 0 used to leave device 0 selected even when
-    // the caller was somewhere else.
+    // Construction and destruction must preserve the caller's selected device.
     TEST(ActivationBufferTest, ConstructingDoesNotChangeTheCallersDevice) {
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
@@ -101,18 +86,9 @@ namespace cuda::pipeline::test {
         EXPECT_EQ(cudaSetDevice(original), cudaSuccess);
     }
 
-    // The constructor allocates two buffers with two separate cudaMalloc calls. If
-    // the second fails it must free the first, because a throwing constructor never
-    // runs the destructor.
-    //
-    // NOTE ON DETECTION: this behaviour cannot be observed through cudaMemGetInfo on
-    // this host — CUDA's allocator caches freed blocks, so a leak and a clean
-    // failure look identical from outside (verified: the pre-fix implementation
-    // passes a free-memory delta assertion even after four failed constructions).
-    // What IS observable is the documented contract: constructing a buffer whose
-    // two allocations cannot both fit throws, and the object does not come into
-    // existence half-allocated. The free-the-first-buffer path is covered by code
-    // inspection rather than a runtime assertion, and this test pins the rest.
+    // A failed second allocation must free the first because a throwing constructor never
+    // runs the destructor. Leak visibility is limited by CUDA's allocator cache, so this
+    // pins the throwing contract instead.
     TEST(ActivationBufferTest, ConstructionThatCannotFitBothBuffersThrows) {
         const size_t free_before = free_device_memory();
         ASSERT_GT(free_before, 0u);

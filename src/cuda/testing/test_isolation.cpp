@@ -19,20 +19,8 @@ namespace cuda::testing {
 
     namespace {
 
-        /// The registry and its mutex are reached through accessors, not file-scope
-        /// objects.
-        ///
-        /// register_singleton_resetter() is called from the constructors of static
-        /// registration objects in OTHER translation units (the convention documented in
-        /// the header is to register from the singleton's own TU). Those constructors can
-        /// run before this one does, and a std::map that has not been constructed yet is
-        /// not an empty map -- inserting into it dereferences an uninitialised tree.
-        /// Measured: registering one cache from src/cuda/distributed/matmul.cu crashed
-        /// every nova-tests invocation inside std::_Rb_tree_decrement before main() ran,
-        /// which also broke gtest test discovery and so the build itself.
-        ///
-        /// Function-local statics are constructed on first use, so whichever order the
-        /// translation units initialise in, the registry exists before it is touched.
+        /// Reached through accessors so function-local statics construct before use:
+        /// registration objects in other translation units may run before this one.
         std::map<std::string, std::function<void()>>& singleton_registry() {
             static auto* registry = new std::map<std::string, std::function<void()>>();
             return *registry;
@@ -72,14 +60,8 @@ namespace cuda::testing {
 
     void TestIsolationContext::execute_isolated(std::function<void()> fn) {
         auto context = create();
-        // Singletons FIRST. Their resetters release CUDA handles those singletons own
-        // (streams, events, cuBLAS/cuSPARSE handles), and cudaDeviceReset() destroys the
-        // context those handles live on. In the old order the resetters ran afterwards,
-        // on dead handles: libcuda dereferences them rather than returning an error, so
-        // the first singleton with a cached event crashed inside cuEventDestroy --
-        // measured as an AddressSanitizer SEGV in MeshStreams::reset() reached from this
-        // function. Every singleton that owns CUDA state has to be registered here for
-        // the order to help; MeshStreams was not, and is now.
+        // Reset singletons first: their resetters release CUDA handles before
+        // cudaDeviceReset() destroys the context those handles belong to.
         context->reset_singletons();
         context->reset_cuda_context();
 
@@ -95,11 +77,8 @@ namespace cuda::testing {
 
     namespace {
 
-        /// Registers the singletons whose state must not survive between isolated tests. This was
-        /// an empty registry: reset_all_singletons() walked nothing, so execute_isolated() reset the
-        /// CUDA context and left every singleton holding whatever the previous test put there. The
-        /// entry below is the first; further ones belong in their own translation units next to the
-        /// definition of their reset method.
+        /// Registers singletons whose state must not survive between isolated tests.
+        /// Further registrations belong next to each reset method's definition.
         struct SingletonRegistrations {
             SingletonRegistrations() {
                 register_singleton_resetter("Profiler", [] { cuda::performance::Profiler::instance().reset(); });
@@ -108,17 +87,11 @@ namespace cuda::testing {
                 register_singleton_resetter("BandwidthAnalyzer", [] { cuda::tools::BandwidthAnalyzer::instance().clear(); });
                 register_singleton_resetter("TimelineVisualizer", [] { cuda::tools::TimelineVisualizer::instance().clear(); });
                 register_singleton_resetter("TimelineExporter", [] { cuda::observability::TimelineExporter::instance().clear(); });
-                // Cached streams belong to the context that created them, and this reset runs BEFORE
-                // reset_cuda_context() -- which is the only moment destroying them is safe. Without
-                // the entry the manager keeps handles into a destroyed context and its destructor
-                // faults inside libcuda during exit. docs/ci.md's two rules cover this: a cache of
-                // CUDA handles registers a resetter, and no static destructor destroys them.
+                // Cached streams belong to the context; release before cudaDeviceReset().
                 register_singleton_resetter("StreamManager", [] { cuda::async::global_stream_manager().release(); });
                 register_singleton_resetter("timeout_manager", [] { nova::error::timeout_manager::instance().reset(); });
                 register_singleton_resetter("degradation_manager", [] { nova::error::degradation_manager::instance().reset(); });
-                // Owns a CUDA stream and event per device. Without an entry its handles were
-                // released after cudaDeviceReset() had already destroyed the context, which
-                // segfaults inside cuEventDestroy.
+                // Owns per-device streams/events; release before cudaDeviceReset().
                 register_singleton_resetter("MeshStreams", [] { cuda::distributed::MeshStreams::instance().reset(); });
             }
         } g_singleton_registrations;
@@ -126,12 +99,8 @@ namespace cuda::testing {
     }  // namespace
 
     void reset_all_singletons() {
-        // Copy the callbacks out and release the lock before running any of them.
-        //
-        // Calling them under the registry mutex meant a resetter that reaches back into the registry —
-        // registering another singleton, or anything that does — would re-enter a non-recursive
-        // mutex. Running user code while holding a lock that user code may need is the same
-        // mistake the profiler's stop_timer made with its own mutex.
+        // Copy callbacks and release the lock before running them, since resetters may
+        // re-enter the registry and the mutex is non-recursive.
         std::vector<std::function<void()>> callbacks;
         {
             auto& registry = singleton_registry();
@@ -184,19 +153,10 @@ namespace cuda::testing {
     }
 
     cudaError_t CUDAContextGuard::sync() const {
-        // Returns error code for the caller to handle
+        // Returns the error code for the caller to handle.
         return cudaDeviceSynchronize();
     }
 
-    // ScopedTestIsolation was declared in the header with a constructor, a destructor and a
-    // current() accessor, and none of the three was ever defined: using it produced
-    // "undefined reference to cuda::testing::ScopedTestIsolation::ScopedTestIsolation()" at link
-    // time. Nothing in the tree used it, which is why the gap went unnoticed.
-    //
-    // The documented behaviour comes from the declaration itself: it holds a TestIsolationContext
-    // for the duration of a scope. Construction reset the singletons and the CUDA context the same
-    // way execute_isolated() does -- that ordering is not incidental, see the comment there about
-    // MeshStreams crashing inside cuEventDestroy when the resetters ran after cudaDeviceReset().
     namespace {
         /// The guard whose scope is currently open, or nullptr.
         ScopedTestIsolation*& active_guard() {
@@ -226,8 +186,7 @@ namespace cuda::testing {
     ScopedTestIsolation& ScopedTestIsolation::current() {
         ScopedTestIsolation* const active = active_guard();
         if (active == nullptr) {
-            // Returning a reference to a freshly constructed instance would reset the context as a
-            // side effect of merely asking which guard is current, so say what happened instead.
+            // Do not construct an instance as a side effect of querying the current guard.
             throw std::logic_error("ScopedTestIsolation::current() called with no ScopedTestIsolation in scope");
         }
         return *active;

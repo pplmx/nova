@@ -6,8 +6,7 @@
  * @file nccl_ops.h
  * @brief Unified NCCL operations API
  *
- * Provides a unified interface for NCCL collective operations with
- * automatic fallback to P2P implementations when NCCL is unavailable.
+ * Unified NCCL collective interface with fallback to P2P when NCCL is unavailable.
  */
 
 #include "cuda/nccl/nccl_context.h"
@@ -21,11 +20,7 @@
 namespace cuda::nccl {
 
     /**
-     * @class NcclOps
-     * @brief Unified NCCL operations interface
-     *
-     * Provides a single entry point for all NCCL collective operations.
-     * Automatically handles NCCL availability and fallback paths.
+     * @brief Single entry point for NCCL collectives with fallback handling.
      *
      * @example
      * @code

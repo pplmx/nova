@@ -33,16 +33,9 @@
 namespace cuda::nccl {
 
     /**
-     * @class NcclCollective
-     * @brief Base class for NCCL collective operations
+     * @brief Base class for NCCL collectives: context, communicator, and stream access.
      *
-     * Provides common infrastructure for NCCL collectives:
-     * - NcclContext reference for communicator access
-     * - Helper methods for communicator and stream access
-     * - Integration with safe_nccl_call error handling
-     *
-     * @note Derived classes must ensure NcclContext is initialized
-     *       before use. Call has_nccl() to verify availability.
+     * Derived classes must ensure NcclContext is initialized; call has_nccl() to check.
      */
     class NcclCollective {
     public:
@@ -75,13 +68,10 @@ namespace cuda::nccl {
         [[nodiscard]] ncclComm_t get_comm(int device) const;
 
         /**
-         * @brief Get communicator for the currently-active device
+         * @brief Get the communicator for the currently active device.
          *
-         * NCCL collects are per-rank: each rank must issue the operation with its
-         * own communicator (the one owned by the device the caller's buffers and
-         * stream live on). Use this instead of hard-coding rank 0's communicator.
-         *
-         * @return NCCL communicator for the current device
+         * NCCL collectives are per-rank: use the communicator of the current
+         * device, not rank 0's.
          */
         [[nodiscard]] ncclComm_t current_comm() const;
 

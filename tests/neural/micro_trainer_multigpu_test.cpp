@@ -2,18 +2,8 @@
  * @file micro_trainer_multigpu_test.cpp
  * @brief Real thread-per-rank multi-GPU tests for the MicroTrainer driver
  *
- * Milestone v2.25: v2.24 verified one training step is
- * weight-exact; this milestone's acceptance is that a *full multi-step
- * sharded training run* reproduces a host fp64 full-weight training
- * trajectory end-to-end (gate/up/down assembled shards AND the per-step loss
- * curve), on real 2 & 4 GPUs — i.e. the parallel stack learns exactly like
- * the single-GPU/full-weight reference, not just steps.
- *
- * Methodology mirrors tensor_parallel_multigpu_test.cpp: one thread per
- * visible device pinned with cudaSetDevice, all entering the forward/backward
- * together (the MLP commits a row-layer AllReduce), each rank stepping its
- * own shards with per-rank AdamW instances (one per weight tensor — a shared
- * optimizer would corrupt moments, the v2.24 cpp-review finding).
+ * A full multi-step sharded run must match a host fp64 full-weight training
+ * trajectory, including assembled weight shards and the per-step loss curve.
  */
 
 #include <gtest/gtest.h>
@@ -107,9 +97,7 @@ namespace {
             }
             const double b1p = std::pow(static_cast<double>(beta1), step);
             const double b2p = std::pow(static_cast<double>(beta2), step);
-            // Plain lr: the bias correction is applied to m_hat/v_hat below. Scaling lr by
-            // sqrt(1-b2^t)/(1-b1^t) too applies it twice -- the same defect AdamWOptimizer::step
-            // had, copied into this oracle. Both were fixed together.
+            // Plain lr: bias correction is applied to m_hat/v_hat below.
             const double lr_t = static_cast<double>(lr);
             for (size_t i = 0; i < n; ++i) {
                 const double g = dw[i];
@@ -230,9 +218,9 @@ protected:
     }
 };
 
-// The milestone acceptance: a full K-step sharded MicroTrainer run on real
-// multi-GPU must reproduce the host fp64 full-weight training trajectory — the
-// assembled final gate/up/down shards AND the per-step loss curve.
+// Acceptance: a full K-step sharded MicroTrainer run on real multi-GPU must
+// reproduce the host fp64 full-weight training trajectory (assembled final shards
+// and per-step loss curve).
 TEST_F(MicroTrainerMultiGpuTest, MultiGpu_MicroTrainer_MatchesHostFullWeight) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -366,11 +354,8 @@ TEST_F(MicroTrainerMultiGpuTest, MultiGpu_MicroTrainer_MatchesHostFullWeight) {
     EXPECT_TRUE(near(rWu.data(), aWu.data(), h * inter, 2e-2f)) << "assembled up shards differ from the host full-weight reference";
     EXPECT_TRUE(near(rWd.data(), aWd.data(), inter * h, 2e-2f)) << "assembled down shards differ from the host full-weight reference";
 
-    // The loss curve must also reproduce the reference trajectory. The
-    // assembled-weight parity above (2e-2) is the strong claim; the loss curve
-    // is a trajectory shape check — fp32-vs-fp64 accumulation drift at the
-    // softmax boundary makes the per-step scalar modestly diverge late in the
-    // run, so use a coarser per-step bound (0.1) plus the descent assertions.
+    // Loss curve uses a coarser 0.1 per-step bound to absorb fp32-vs-fp64 drift;
+    // assembled-weight parity above is the strong claim.
     ASSERT_EQ(dev_loss.size(), static_cast<size_t>(K));
     for (int s = 0; s < K; ++s) {
         EXPECT_NEAR(ref_loss[s], dev_loss[s], 0.1f) << "loss curve diverged at step " << (s + 1);

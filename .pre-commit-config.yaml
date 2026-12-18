@@ -1,6 +1,4 @@
-# Run with prek (https://github.com/j178/prek), which implements this config
-# format plus the local `builtin` repo used below. Install the hooks once with
-# `make init`.
+# Run with prek (https://github.com/j178/prek). Install hooks with `make init`.
 fail_fast: true
 repos:
   - repo: builtin
@@ -21,12 +19,7 @@ repos:
 
   - repo: local
     hooks:
-      # Workflow YAML is not covered by check-yaml alone: the file parses and
-      # GitHub still refuses to run it. That is how this repository ended up
-      # with a testing-quality workflow that never started a single job (the
-      # container image used ${{ env.* }}, which is not available there) and
-      # two tag filters written as regex that never matched a tag. actionlint
-      # catches both.
+      # Catch workflow expression and filter errors that plain YAML parsing misses.
       - id: actionlint
         name: actionlint
         language: system
@@ -35,29 +28,13 @@ repos:
         pass_filenames: true
         require_serial: true
 
-      # `make fmt-check` covers the whole tree but nothing ran it: the hooks above
-      # do not check formatting, so a file that fails it commits cleanly and the gap
-      # only shows up if someone runs the target by hand. Measured before this hook
-      # existed: tests/wrap_selfcheck_test.cpp carried four statements on one line
-      # and two one-line if bodies through 6b99435, and `make fmt-check` failed on
-      # that file and only that file.
-      #
-      # `--dry-run --Werror` rather than `-i`: a commit hook that rewrites the
-      # staged file leaves the commit holding the pre-rewrite content, which is the
-      # same reason the rumdl hook runs `check` instead of `fmt`.
+      # Use --dry-run --Werror so the hook never rewrites staged content.
       - id: clang-format
         name: clang-format check
         language: system
         entry: clang-format --dry-run --Werror --style=file
         files: \.(cpp|cc|cxx|cu|cuh|h|hpp)$
-        # data/ holds test-pattern support files kept verbatim and outside the
-        # library source formatting scope.
-        #
-        # examples/ IS covered. `make fmt-check` scans SOURCE_DIRS
-        # (src include tests benchmark) and so misses it -- that inconsistency is why
-        # the four examples carried 398 violations unnoticed until this hook was
-        # added. They are formatted now and the directory is in scope here, so the
-        # two stay aligned on everything except the vendored headers.
+        # data/ holds vendored support files kept out of the formatting scope.
         exclude: ^data/
         pass_filenames: true
         require_serial: true
@@ -65,10 +42,7 @@ repos:
       - id: rumdl
         name: rumdl fmt & check
         language: system
-        # `entry` is a single command string; a shell metacharacter such as
-        # `&&` is passed to rumdl verbatim and read as a filename, which made
-        # every markdown commit fail with "File not found: &&". Run the check
-        # instead, since it reports the same problems without writing files.
+        # Use check (not fmt) so commits never hold pre-fix content.
         entry: rumdl check
         files: \.md$
         pass_filenames: true

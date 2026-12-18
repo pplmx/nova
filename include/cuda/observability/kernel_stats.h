@@ -17,16 +17,7 @@ namespace cuda::observability {
         double max_time_us = 0.0;
         double avg_time_us = 0.0;
 
-        /// Never written.
-        ///
-        /// record_kernel() -- the only function that fills a KernelStats -- sets every other field
-        /// in this struct and this one not at all, so a reported KernelStats always carries 0.0
-        /// here. Occupancy needs the kernel's function pointer, which this struct does not hold:
-        /// measure_occupancy() below takes it as an argument, which is why the two live apart.
-        ///
-        /// Either plumb the pointer through so record_kernel() can call measure_occupancy(), or
-        /// delete the field. Both are interface decisions; until one is made, do not read this as
-        /// measured data.
+        /// Not populated by record_kernel(); 0.0 does not mean measured occupancy.
         double achieved_occupancy = 0.0;
 
         size_t blocks_launched = 0;
@@ -59,17 +50,11 @@ namespace cuda::observability {
     public:
         ScopedKernelTiming(const char* name, KernelStatsCollector& collector, size_t blocks = 0, size_t threads_per_block = 0);
 
-        /// Records the timing on destruction.
-        ///
-        /// Declared noexcept because a destructor is. The body avoids CUDA_CHECK on its own event
-        /// calls, but record_kernel() throws when cudaEventElapsedTime fails, and that exception
-        /// would otherwise escape into std::terminate.
+        /// Records the timing on destruction. noexcept: record_kernel() failures are caught
+        /// rather than escaping a destructor.
         ~ScopedKernelTiming() noexcept;
 
-        /// Exclusive to its scope: the constructor creates two events and the destructor destroys
-        /// them, so a copy would have two objects destroying the same handles. Moving is refused for
-        /// a different reason -- the timing is recorded when the object dies, so relocating it would
-        /// move the record boundary somewhere the caller did not write.
+        /// Non-copyable and non-movable: owns two events and records at destruction.
         ScopedKernelTiming(const ScopedKernelTiming&) = delete;
         ScopedKernelTiming& operator=(const ScopedKernelTiming&) = delete;
         ScopedKernelTiming(ScopedKernelTiming&&) = delete;
@@ -93,17 +78,8 @@ namespace cuda::observability {
     public:
         double theoretical_occupancy = 0.0;
 
-        /// Never written, and the test that asserts on it cannot fail because of that.
-        ///
-        /// measure_occupancy() fills theoretical_occupancy, active_blocks_per_sm and
-        /// max_blocks_per_sm; achieved_occupancy stays at its initialiser. The case in
-        /// kernel_stats_test.cpp checks `EXPECT_GE(metrics.achieved_occupancy, 0.0)`, which holds
-        /// for the initialiser, for any real value, and for a NaN-free computation -- it cannot
-        /// distinguish a working computation from a missing one.
-        ///
-        /// Achieved occupancy is a runtime measurement (ncu reads it from hardware counters); the
-        /// occupancy API this function calls can only answer the theoretical ceiling. Recording
-        /// the difference here is the honest option until something actually measures it.
+        /// Not populated by measure_occupancy(), which only fills the theoretical ceiling;
+        /// achieved occupancy requires a hardware profiler. 0.0 does not mean measured.
         double achieved_occupancy = 0.0;
 
         size_t active_blocks_per_sm = 0;

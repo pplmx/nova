@@ -1,33 +1,20 @@
 /**
  * @file checkpoint_io.h
- * @brief Internal deterministic binary IO for trainer checkpoints (v2.32)
+ * @brief Internal deterministic binary IO for trainer checkpoints
  *
- * Private to the neural training sources (not installed): the NSCK-v1 stream
- * format shared by MicroTrainer::save_state/load_state and
- * TransformerTrainer::save_state/load_state. Layout is little-endian IEEE-754
- * floats and little-endian u32s written as native raw bytes. The library's
- * targets are little-endian CUDA hosts, so native writes coincide with the
- * documented layout; cross-endian file portability is not part of the format.
+ * Private to the neural training sources: NSCK-v1 format shared by
+ * MicroTrainer::save_state/load_state and TransformerTrainer::save_state/load_state.
+ * Little-endian IEEE-754 floats and u32s written as native raw bytes
+ * (cross-endian portability is not provided).
  *
- *   u32 magic  = 'N' 'S' 'C' 'K'  (0x4B43534E)
- *   u32 version = 3                (v2 adds the TP-degree field after kind; v3
- *                                   adds the writer's rank id after tp)
- *   u32 kind    = 1 (MicroTrainer) | 2 (TransformerTrainer)
- *   u32 tp      = TP degree of the trainer that wrote the file (load rejects
- *                 a mismatch, so only the same topology roundtrips and a
- *                 wrong-topology file fails up front, not by size luck)
- *   u32 rank    = rank id of the writer's shard (v3; load rejects a mismatch,
- *                 so a same-topology file written by another rank cannot
- *                 silently restore the wrong shard)
- *   ... trainer-specific dims, then per tensor a tagged record:
- *   u32 count; float[count]              (a weight tensor)
- *   and per optimizer a tagged moment pair:
- *   u32 count; float[count] m; float[count] v   (count 0 == fresh/zero moments)
+ *   u32 magic = 'N' 'S' 'C' 'K' (0x4B43534E), version = 3
+ *   u32 kind = 1 (MicroTrainer) | 2 (TransformerTrainer)
+ *   u32 tp, u32 rank: writer topology and shard rank (load rejects mismatches)
+ *   trainer dims, then per weight: u32 count; float[count]
+ *   per optimizer: u32 count; float[count] m; float[count] v (0 == fresh)
  *
- * Every read validates: a wrong magic/version/kind is a runtime_error, a
- * count that doesn't match the receiving trainer's tensor is a runtime_error,
- * and a short read (truncated or corrupt stream) is a runtime_error — never
- * silent garbage.
+ * Reads validate magic/version/kind, tensor counts, and truncation, throwing
+ * std::runtime_error instead of returning partial data.
  */
 
 #pragma once
@@ -47,17 +34,13 @@
 namespace cuda::neural::training::checkpoint {
 
     constexpr uint32_t kMagic = 0x4B43534Eu;  // 'N' 'S' 'C' 'K'
-    constexpr uint32_t kVersion = 3u;         // v2 adds TP degree; v3 adds the rank id
+    constexpr uint32_t kVersion = 3u;         // current stream format
     constexpr uint32_t kKindMicroTrainer = 1u;
     constexpr uint32_t kKindTransformerTrainer = 2u;
     constexpr uint32_t kMaxCount = 0xFFFFFFFFu;  // tensor/moment element cap (u32 field)
 
-    // The rank id that owns a checkpoint's shard set: the active thread's NCCL rank
-    // within ctx's group (the v2.20 verified active_rank convention — raw device
-    // indices are wrong for non-default NcclContextConfig groups) when the trainer
-    // is tensor-parallel, or 0 for the tp == 1 single-shard case (the only shard is
-    // shard 0; the context may be uninitialized there and rank_of_device throws on
-    // an uninitialized context).
+    // Active thread's NCCL rank within ctx's group for tp > 1, else 0 (the
+    // context may be uninitialized in the single-shard case).
     inline uint32_t shard_rank(::cuda::nccl::NcclContext& ctx, int tp) {
         if (tp <= 1) {
             return 0u;
@@ -164,10 +147,8 @@ namespace cuda::neural::training::checkpoint {
         w.floats(v.data(), cap);
     }
 
-    // A moment-pair read so far (no optimizer touched): used by the trainers' two
-    // phase load_state — every read validates before ANY state is applied, so a
-    // corrupt/truncated stream throws with the trainer untouched (no partial
-    // restore). m/v empty == the saved optimizer was fresh (count 0).
+    // Moment pair read before applying: load_state validates all records first
+    // so a corrupt stream leaves the trainer untouched. Empty m/v means fresh.
     struct AdamWMomentRecord {
         std::vector<float> m;
         std::vector<float> v;
@@ -194,8 +175,7 @@ namespace cuda::neural::training::checkpoint {
         return rec;
     }
 
-    // Applies a record read by read_adamw_moments to an optimizer (call only after
-    // every record in the checkpoint validated).
+    // Apply after every record in the checkpoint has validated.
     inline void apply_adamw_moments(optimizers::AdamWOptimizer& opt, const AdamWMomentRecord& rec) {
         if (rec.m.empty()) {
             opt.zero_momentum();

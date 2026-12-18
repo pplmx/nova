@@ -1,16 +1,8 @@
 """Bounded models of production error injection/health and PinnedMemory lifecycle.
 
-HEAD ce4762b sources:
-- src/cuda/production/error_injection.cu: ErrorInjector once/always/random,
-  enable/disable, should_inject counting, reset.
-- src/cuda/production/health_metrics.cu: used=total-free snapshot, error count,
-  memory pressure CAS limit.
-- include/cuda/async/pinned_memory.h: move-only pinned allocation, reset failure
-  leaves the object empty, release, destructor free.
-
-Only the PinnedMemory transition system and two health/pressure formulas remain.
-The injector/health literal and raw rows were removed by the AUDIT_4 remediation;
-PinnedMemory stays transition-based. No CUDA calls occur.
+Models two health/pressure formulas and PinnedMemory transitions (move-only,
+reset failure empties, release/destructor free). Injector launching is not
+modelled. Source: health_metrics.cu, pinned_memory.h.
 """
 
 from __future__ import annotations
@@ -120,7 +112,7 @@ def _inv_pinned(state: State, _step: int) -> Any:
 
 
 def _inj_checks() -> list[Check]:
-    """Only the two health formulas remain; injector raw/history rows removed."""
+    """Health and memory-pressure formulas."""
     r: list[Check] = []
     total, free = z3.Ints("health_total health_free")
     used = total - free

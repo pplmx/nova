@@ -6,9 +6,7 @@ on:
   pull_request:
     branches: [main]
 
-# Pin ubuntu-26.04 rather than ubuntu-latest so the toolchain moves only when
-# this workflow changes (clang-format 18.1.8, GCC 15.2), matching the
-# Dockerfile's Ubuntu 26.04 base.
+# Pin ubuntu-26.04 so the toolchain matches the Dockerfile's base image.
 jobs:
   # -------------------------------------------------------------------------
   # Format Check (clang-format)
@@ -17,10 +15,7 @@ jobs:
     name: Format Check
     runs-on: ubuntu-26.04
     env:
-      # Pinned: `apt install clang-format` picks whatever the runner image
-      # happens to prefer, so a runner upgrade could change the expected
-      # output without any code change. Delegate the file list and flags to
-      # `make fmt-check` so CI and local runs cannot drift apart.
+      # Pinned clang-format version; `make fmt-check` shares flags with local runs.
       CLANG_FORMAT_VERSION: '18'
     steps:
       - uses: actions/checkout@v7
@@ -34,22 +29,12 @@ jobs:
         run: make fmt-check
 
   # -------------------------------------------------------------------------
-  # Fuzz Corpus Baseline Check
-  # -------------------------------------------------------------------------
-  # -------------------------------------------------------------------------
   # Tutorial Examples Must Compile
   # -------------------------------------------------------------------------
   tutorial-snippets:
     name: Tutorial Examples Compile
-    # docs/tutorials/01-quick-start.md shipped for a long time with an example that could not be
-    # built: it qualified types as nova::memory::Buffer when the real namespace is cuda::memory, and
-    # it called Buffer::host_data(), Buffer::sync_to_device() and algo::reduce(), none of which
-    # exist. Nothing compiled the tutorials, so nothing noticed. This job extracts every fenced cpp
-    # block that is a standalone program (#include and int main) and syntax-checks it.
-    #
-    # -fsyntax-only, so no GPU, no device linking and no second build tree: the CUDA headers are
-    # enough. That keeps the job at well under a minute while still catching wrong namespaces,
-    # renamed or removed members, and call signatures that no longer match.
+    # Extract each standalone fenced cpp block from docs/tutorials and
+    # syntax-check it with nvcc -fsyntax-only (no GPU needed).
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
@@ -61,9 +46,7 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          # The tutorials pull in device/error.h (which includes cublas_v2.h) and
-          # cuda_runtime.h (which includes crt/host_config.h from cuda-nvcc), so
-          # install both the CUDA library headers and the CRT headers.
+          # Tutorials need both CUDA library headers and nvcc CRT headers.
           sudo apt-get install -y cuda-nvcc-13-3 cuda-libraries-dev-13-3
 
       - name: Compile the tutorial examples
@@ -71,10 +54,7 @@ jobs:
 
   readme-facts:
     name: README Facts Match The Tree
-    # README's Testing section said "505 tests ... 99%+ passing" while `ctest -N` reported 2668 --
-    # a factor of five, and nothing compared the two. A reader had no way to tell which number was
-    # current without running ctest. This job configures a build without a GPU (ctest -N only needs
-    # the test registry, not a device) and checks the count in README.md against it.
+    # Configure without a GPU and check README test counts against `ctest -N`.
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
@@ -86,17 +66,13 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          # Configure needs nvcc and the CUDA::* imported targets (cublas,
-          # cusparse, cusolver, curand, cufft), and the header check and doc
-          # example compile need their headers. The dev packages install nvcc
-          # under /usr/local/cuda/bin without adding it to PATH.
+          # Need nvcc, CUDA headers and the CUDA::* targets; add nvcc to PATH.
           sudo apt-get install -y cuda-nvcc-13-3 cuda-libraries-dev-13-3
           echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
 
       - name: Install CMake 4
         run: |
-          # Pin CMake through the pip wheel like ci.yml so configure does not
-          # depend on the runner image's default CMake version.
+          # Pin CMake through the pip wheel like ci.yml.
           python -m pip install --disable-pip-version-check "cmake>=4.0"
           cmake_bin_dir="$(python -c 'import cmake; print(cmake.CMAKE_BIN_DIR)')"
           echo "$cmake_bin_dir" >> "$GITHUB_PATH"
@@ -107,93 +83,48 @@ jobs:
       - name: Check README against ctest
         run: python3 scripts/check_readme_facts.py build-ninja
 
-      # The blocks in README are fragments and cannot be compiled, but the bug that prompted this
-      # was a block that used cuda::memory::MemoryPool while including only buffer.h. Checking that
-      # every include resolves catches that class without needing a translation unit.
+      # Check that every include named in README blocks resolves.
       - name: Check README includes resolve
         run: python3 scripts/check_readme_includes.py
 
-      # tests/sparse/header_self_containment_test.cpp covers the five headers that once failed to
-      # compile alone. The other ~170 had no such check, so a header that named a type without
-      # including what declares it would compile inside the library (something else pulled the
-      # dependency in first) and fail for the first user who included it directly. This walks every
-      # header, compiles each as the sole include of a translation unit, and confirms with nvcc that
-      # the ones using CUDA built-ins really are device headers rather than host headers with a
-      # missing include.
+      # Compile every header as the sole include of a translation unit.
       - name: Check every header is self-contained
         run: python3 scripts/check_headers_self_contained.py
 
-      # Nine rounds of checking these blocks by hand found nine defects, none of them visible by
-      # reading: a nonexistent cg() function, a nine-argument call to a six-argument forward(),
-      # a private CheckpointManager constructor used as if public. This runs the same check.
-      #
-      # --strict also fails on a missing STANDARD header, which the default mode treats as a
-      # fragment it cannot judge. That leniency let docs/SPARSE.md's ConjugateGradient block use
-      # std::cout while including only cuda/sparse/krylov.hpp: a reader copying it got
-      # "'cout' is not a member of 'std'". The tree is now at 0 missing standard headers, so the
-      # stricter reading can be enforced rather than described.
+      # Compile doc code blocks. --strict also requires standard headers to be included.
       - name: Check doc examples compile
         run: python3 scripts/check_doc_examples.py --strict
 
-      # The other two gates look inside a page -- one resolves #include directives, the other
-      # compiles code blocks. Neither looks at links BETWEEN pages, so an anchor can point at a
-      # section that was deleted and both stay green. That happened: include-order.md linked to
-      # build-performance.md#the-ci-preset-currently-fails-to-build long after the section was
-      # gone.
+      # Check links and anchors between doc pages.
       - name: Check doc links resolve
         run: python3 scripts/check_doc_links.py
 
-      # ```cmake blocks are not compiled by check_doc_examples.py, which only handles
-      # ```cpp. PERFORMANCE_TOOLING.md linked a bare `cuda_impl` -- an installed package
-      # exports under Nova:: -- and nothing read the block for as long as the page existed.
+      # Check that ```cmake doc blocks name real targets.
       - name: Check doc cmake blocks name real targets
         run: python3 scripts/check_doc_cmake.py
 
-      # check_doc_examples.py and check_tutorial_snippets.py both compile code, but
-      # only blocks that form a whole translation unit. Most blocks in docs/ are
-      # fragments -- a call, a declaration -- and are skipped, so an API error inside
-      # one is invisible. Four such errors shipped: Buffer::host_data and friends in
-      # the quick start, CheckpointManager::save/load, Buffer::device_data in the
-      # multi-GPU page, and mesh.enable_peer_access/peer_copy/disable_peer_access.
-      # This checks the member names a fragment calls against the class's declared
-      # members, which needs no compiler.
+      # Check member names called in doc fragments against declared members.
       - name: Check doc fragments call members that exist
         run: python3 scripts/check_doc_members.py
 
-      # An option nothing reads is a promise the build does not keep.
-      # NOVA_ENABLE_NVBLOX defaulted ON and described itself as enabling profiling
-      # integration while no CMakeLists read it and nvblox_metrics.cpp compiled
-      # unconditionally: setting it made the build succeed and did nothing.
+      # Check every CMake option is read by some CMakeLists.
       - name: Check every CMake option is read
         run: python3 scripts/check_cmake_options.py
 
   fuzz-corpus-baseline:
     name: Fuzz Corpus Baseline
-    # Pure file inspection, no GPU, but it ran on a self-hosted runner and
-    # none is registered. ubuntu-26.04 runs it unchanged.
+    # Pure file inspection; requires no GPU.
     runs-on: ubuntu-26.04
     steps:
-      # Full history: the check below diffs against the base commit, and
-      # actions/checkout defaults to a shallow single-commit clone where that
-      # commit is absent. `git diff` against a missing object exits non-zero,
-      # and with `|| true` the deletion check would have silently passed —
-      # the same kind of gate that cannot fail as the one being replaced.
+      # Full history: the check diffs against the base commit.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      # This job used to compare the corpus against a baseline directory it
-      # created from that same corpus a step earlier, then filter the copied
-      # files by "*<corpus>*" — but the copies are named seed1.bin,
-      # seed_reduce.bin and so on, so that filter matched nothing, BASELINE_SIZE
-      # was always 0 and the threshold was always 0. The job could not fail no
-      # matter what happened to the corpus. Compare against git instead: the
-      # committed corpus is the baseline, and the diff against the base commit
-      # names the seeds a change deletes.
+      # Compare against the committed corpus via git: fail on deleted seeds.
       - name: Compare Corpus To The Committed Baseline
         run: |
-          # The base commit is what the pull request targets, or the previous
-          # push on main. For a first push the `before` field is all zeroes.
+          # Base is the PR target or previous push; `before` is zeroes on first push.
           base="${{ github.event.pull_request.base.sha || github.event.before }}"
           case "$base" in
             ""|0000000000000000000000000000000000000000)
@@ -210,9 +141,7 @@ jobs:
             exit 1
           fi
 
-          # Seeds that were committed and are now gone are a real regression:
-          # libFuzzer loses the coverage those inputs reached. Added seeds are
-          # fine, so only deletions are fatal.
+          # Deleted seeds lose libFuzzer coverage; only deletions are fatal.
           deleted=$(git diff --name-only --diff-filter=D "$base" HEAD -- 'tests/fuzz/corpus')
           if [ -n "$deleted" ]; then
             echo "::error::fuzz seeds were deleted from the corpus:"
@@ -247,12 +176,7 @@ jobs:
           echo "| Format Check (clang-format) | ${{ needs.format-check.result }} |"
           echo "| Fuzz Corpus Baseline | ${{ needs.fuzz-corpus-baseline.result }} |"
           echo ""
-          # Only jobs that can actually run on a GitHub-hosted runner are
-          # listed here. Everything that needs a GPU (clang-tidy, sanitizers,
-          # unit/property/fuzz tests, coverage) was removed from this workflow
-          # because the project has no self-hosted runner and GitHub-hosted
-          # runners have none. Those checks are run locally; see
-          # docs/ci.md.
+          # Only GPU-free jobs run here; GPU checks run locally (see docs/ci.md).
           FAILED=0
           for result in \
             "${{ needs.format-check.result }}" \

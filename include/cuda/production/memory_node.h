@@ -42,13 +42,7 @@ namespace cuda::production {
     public:
         GraphMemoryManager() = default;
 
-        /// Allocate and anchor a node in @p cuda_graph, tracked by this manager.
-        ///
-        /// The no-op node is what keeps the allocation associated with the graph; the graph handle
-        /// is all that is needed for that, which is why there is no GraphExecutor parameter. All
-        /// three of these used to take one and never read it -- the caller had to obtain the handle
-        /// via executor.end_capture() and pass it separately, so the executor argument was pure
-        /// ceremony. Removed rather than documented since only the two tests below called them.
+        /// Allocate and anchor a no-op node in @p cuda_graph, tracked by this manager.
         [[nodiscard]] MemoryNode add_device_allocation(cudaGraph_t cuda_graph, size_t size);
 
         [[nodiscard]] MemoryNode add_host_allocation(cudaGraph_t cuda_graph, size_t size);
@@ -64,15 +58,7 @@ namespace cuda::production {
         [[nodiscard]] size_t total_allocated() const { return total_allocated_; }
         [[nodiscard]] size_t allocation_count() const { return allocations_.size(); }
 
-        /// How many allocations this manager has released.
-        ///
-        /// Exists so a failed add_*_allocation can be checked from outside. The three entry points
-        /// allocate first and register afterwards, and the registration is what can throw, so a buffer
-        /// that is correctly released on that path never reaches total_allocated_ or allocations_ --
-        /// both read the same whether or not the release happened. Measuring cudaMemGetInfo() instead
-        /// works only when nothing else is using the device: it was reproducible to make the
-        /// exception-safety case fail by running another GPU workload alongside, and a net change of
-        /// 1.2 GB from an unrelated process is indistinguishable from a leak.
+        /// How many allocations this manager has released; lets callers observe exception-safe cleanup.
         [[nodiscard]] size_t released_count() const { return released_count_; }
 
     private:

@@ -1,28 +1,6 @@
 /**
  * @file activations_edge_test.cpp
  * @brief Contracts for activation edge cases and their maths
- *
- * src/cuda/neural/activations.cu has nineteen functions, of which six were
- * referenced from any test. Two problems were found.
- *
- * - All ten host entry points computed a grid from the element count and launched
- *   unconditionally. A zero-element tensor therefore produced a zero-sized grid,
- *   which CUDA rejects:
- *
- *       relu(nullptr, nullptr, 0) -> "invalid configuration argument"
- *
- *   An empty tensor is a legal input in every tensor library, so all ten now
- *   return without launching.
- *
- * - transpose computed `const int total = rows * cols`, which overflows int for a
- *   large matrix, wrapping the element count negative and producing a nonsense
- *   grid. The product is now computed in a wider type and rejected when it cannot
- *   be expressed.
- *
- * The maths themselves were checked and are correct: silu(x)*up with
- * silu'(x) = sigmoid(x)*(1 + x*(1 - sigmoid(x))), leaky relu's slope, the
- * transpose index arithmetic out[c*rows + r] = in[r*cols + c], and elementwise
- * add.
  */
 
 #include <cuda/neural/activations.h>
@@ -95,7 +73,7 @@ namespace cuda::neural::test {
 
     }  // namespace
 
-    // Regression: every one of these threw "invalid configuration argument".
+    // Zero-element tensors must be no-ops, not launch zero-sized grids.
     TEST(ActivationEdgeTest, EmptyTensorsDoNotLaunchAGrid) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
@@ -252,7 +230,7 @@ namespace cuda::neural::test {
         }
     }
 
-    // Regression: rows * cols was computed in int and could wrap negative.
+    // transpose must reject a rows * cols product that overflows int.
     TEST(ActivationEdgeTest, TransposeRejectsAnUnlaunchableElementCount) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

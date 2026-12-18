@@ -1,18 +1,6 @@
 /**
  * @file fft_types_test.cpp
  * @brief Contracts for the FFT type definitions
- *
- * include/cuda/fft/fft_types.h holds the enums and helpers every FFT caller
- * uses. It had no tests, and two defects lived in it:
- *
- * - is_power_of_two(0) returned true. 0 & (0-1) wraps to 0, so the bare bit
- *   trick reports zero as a power of two; callers sizing a plan or a buffer from
- *   it then asked for a zero-length transform.
- *
- * - Result::NotSupported was defined as CUFFT_UNALIGNED_DATA (0x9), while the
- *   real CUFFT_NOT_SUPPORTED is 0x10. A genuine "this configuration is not
- *   supported" answer was therefore reported as "the data is unaligned", and
- *   nine real cufftResult codes had no enumerator at all.
  */
 
 #include <cuda/fft/fft_types.h>
@@ -25,7 +13,7 @@
 namespace cuda::fft::test {
 
     TEST(IsPowerOfTwoTest, ZeroIsNotAPowerOfTwo) {
-        // Regression: this returned true and made a zero-sized FFT look valid.
+        // is_power_of_two(0) must be false.
         EXPECT_FALSE(is_power_of_two(0));
     }
 
@@ -53,15 +41,14 @@ namespace cuda::fft::test {
         SUCCEED();
     }
 
-    // Regression: NotSupported pointed at the unaligned-data code.
+    // Result::NotSupported must match CUFFT_NOT_SUPPORTED, not an unrelated code.
     TEST(ResultTest, NotSupportedIsItsOwnCode) {
         EXPECT_EQ(static_cast<int>(Result::NotSupported), static_cast<int>(CUFFT_NOT_SUPPORTED));
         EXPECT_NE(static_cast<int>(Result::NotSupported), static_cast<int>(CUFFT_UNALIGNED_DATA)) << "a supported/unsupported answer is not an alignment complaint";
     }
 
     TEST(ResultTest, EveryMemberMatchesItsCufftCode) {
-        // Pinning each member to the real constant is what stops the table drifting
-        // again; the previous bug was a single mis-wired entry.
+        // Pin each Result member to its real cuFFT constant.
         EXPECT_EQ(static_cast<int>(Result::Success), static_cast<int>(CUFFT_SUCCESS));
         EXPECT_EQ(static_cast<int>(Result::InvalidPlan), static_cast<int>(CUFFT_INVALID_PLAN));
         EXPECT_EQ(static_cast<int>(Result::AllocFailed), static_cast<int>(CUFFT_ALLOC_FAILED));

@@ -1,16 +1,6 @@
 /**
  * @file mpi_context_thread_safety_test.cpp
  * @brief MpiContext's thread-safety note covers initialization, not every reader
- *
- * include/cuda/mpi/mpi_context.h said "Thread-safe singleton ensures single initialization
- * across the program". That is true and narrowly scoped: initialize() and finalize() take a
- * mutex, so two threads cannot both run MPI_Init. It does not make the class safe to read
- * while it is being written — local_rank_ is written under that mutex and read without it by
- * get_local_device_id(), which is public.
- *
- * The header now states the boundary. These cases pin what is observable without MPI present,
- * which is the singleton identity and the rank accessor's contract; the race itself is not
- * provoked, because a data race that happens to pass proves nothing.
  */
 
 #include <cuda/mpi/mpi_context.h>

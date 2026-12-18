@@ -12,17 +12,8 @@ namespace cuda::stream {
      * @class Stream
      * @brief Move-only owner of a cudaStream_t
      *
-     * Creates in the constructor and destroys in the destructor. Copying is deleted; moving
-     * leaves the source holding nullptr so its destructor does nothing. Moving onto an
-     * existing Stream destroys that one's stream first, so no handle is dropped.
-     *
-     * The file carried no documentation, which for the type every other module uses is worth
-     * correcting: a reader who assumed copyability or that the source stays valid after a
-     * move would be wrong on both counts.
-     *
-     * query() reports cudaErrorNotReady as false and rethrows any other error; its result is
-     * advisory — a stream that reports idle has finished enqueueing work, not necessarily
-     * finished running it on the device.
+     * Moving onto an existing Stream destroys its stream first. query() reports
+     * cudaErrorNotReady as false and rethrows other errors; its result is advisory.
      */
     class Stream {
     public:
@@ -70,9 +61,7 @@ namespace cuda::stream {
             if (err == cudaErrorNotReady) {
                 return false;
             }
-            // Don't pass `err` through the CUDA_CHECK macro: it expands to
-            // `cudaError_t err = err;`, shadowing this variable and
-            // self-initializing from an uninitialized value (UB). Throw directly.
+            // Throw directly: CUDA_CHECK(err) declares its own err, shadowing this one (UB).
             throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
             return false;
         }

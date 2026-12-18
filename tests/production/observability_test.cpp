@@ -88,9 +88,7 @@ TEST_F(AsyncErrorTrackerTest, ScopedErrorTracking) {
 
     {
         cuda::production::ScopedErrorTracking scope(tracker);
-        // Force a real CUDA error inside the scope. The previous version relied
-        // on some stray sticky error left by an earlier test, which made this
-        // test pass or fail depending on process order (it failed standalone).
+        // Force a real CUDA error inside the scope rather than relying on stale state.
         int* p = nullptr;
         (void)cudaMalloc(&p, static_cast<size_t>(-1));
     }  // scope dtor -> tracker.check() records the failed allocation
@@ -118,38 +116,17 @@ TEST_F(HealthMonitorTest, GetHealthSnapshot) {
 
     auto metrics = monitor.get_health_snapshot();
 
-    // device_id is uint32_t, so the `>= 0u` this replaced could never fail. Assert it names a
-    // device that actually exists instead.
+    // device_id must name an existing device, not merely be non-negative.
     int device_count = 0;
     ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
     EXPECT_LT(metrics.device_id, static_cast<uint32_t>(device_count)) << "device_id names the device the snapshot was taken on";
     EXPECT_GE(metrics.memory_total_mb, 0.0f);
-    // The case never looked at memory_used_mb, which is how it stayed wrong.
     EXPECT_GE(metrics.memory_used_mb, 0.0f);
     EXPECT_LE(metrics.memory_used_mb, metrics.memory_total_mb) << "used memory cannot exceed the device total";
 }
 
-// Regression: memory_used_mb was assigned three times -- (total - free), then total, then
-// `memory_total_mb - memory_used_mb`, which evaluates to FREE. The field reported free memory
-// under a name that says used. Measured on an 8xA100 host holding a 2 GiB allocation: the driver
-// reported used=2472.8 MiB / free=78679.9 MiB, and the snapshot returned 78680.0 -- matching free
-// to 0.1 MiB and differing from used by 76207.
-//
-// Two earlier versions of this case tried to compare against absolute figures and both failed in
-// full-suite runs while passing alone. The first used a fixed 64 MiB tolerance; the second
-// asserted the reported value was under half the device total, which breaks down because other
-// GPU cases hold memory concurrently -- measured, six concurrent 6 GiB allocations put the real
-// used figure at 46% of the device, close enough to the threshold that the seventh crosses it.
-//
-// This version measures the thing the defect actually gets wrong. It records the reported figure,
-// takes a large allocation, records it again, and requires the reported figure to have moved by
-// roughly the amount allocated. A snapshot reporting FREE memory moves the wrong way -- it goes
-// down as memory is consumed -- so the sign of the change distinguishes the two implementations
-// regardless of what the rest of the machine is doing.
-// Moved out of HealthMonitorTest into a serial suite: this case reads device-wide memory
-// snapshots, and cudaMemGetInfo aggregates every process on the device, so a concurrent test's
-// allocation is indistinguishable from the counter it is checking. See the RUN_SERIAL
-// registration in tests/CMakeLists.txt.
+// memory_used_mb must track used memory (total - free), not free memory. Run serially
+// because snapshots are device-wide and concurrent allocations shift them.
 TEST_F(HealthMonitorSerialTest, MemoryUsedTracksAllocationRatherThanMovingWithFreeMemory) {
     cuda::production::HealthMonitor monitor;
 
@@ -180,8 +157,7 @@ TEST_F(HealthMonitorSerialTest, MemoryUsedTracksAllocationRatherThanMovingWithFr
     EXPECT_GT(delta, hold_mb * 0.5f) << "memory_used_mb went from " << before << " to " << after << " MiB while this case allocated " << hold_mb
                                      << " MiB; a field reporting USED memory must rise by about that much";
 
-    // And the direction is the giveaway: reporting free memory means the figure FALLS when memory
-    // is consumed. This assertion is the one that fails against the original bug.
+    // Reporting free memory would make the figure FALL as memory is consumed.
     EXPECT_GE(delta, 0.0f) << "memory_used_mb fell from " << before << " to " << after << " MiB when memory was consumed, which is what a field reporting FREE memory does";
 }
 
@@ -190,9 +166,8 @@ TEST_F(HealthMonitorTest, GetMemorySnapshot) {
 
     auto mem = monitor.get_memory_snapshot();
 
-    // Both fields are size_t, so `EXPECT_GE(x, 0u)` could never fail and this case proved nothing.
-    // Compare them against the device instead: allocated is memory in use (so it must be positive
-    // on a running process and cannot exceed the card) and reserved must cover it.
+    // allocated must be positive in a running process and no more than device total; reserved
+    // must cover it.
     size_t free_mem = 0, total_mem = 0;
     ASSERT_EQ(cudaMemGetInfo(&free_mem, &total_mem), cudaSuccess);
 
@@ -214,11 +189,7 @@ TEST_F(HealthMonitorTest, ToJSON) {
     EXPECT_TRUE(json.find("timestamp_ns") != std::string::npos);
 }
 
-// `EXPECT_TRUE(csv.find(",") != npos)` was the whole case: a single comma anywhere in the output
-// satisfied it, which the separator between any two of the nine fields produces. It could not see
-// that the row had no header -- the other three to_csv() implementations in this tree
-// (RooflineModel, NVBloxMetricsCollector, DashboardExporter) all start with one -- or that the
-// row ended without a newline, which made appending a second record run them together.
+// CSV output must have a header row matching the field count and end with a newline.
 TEST_F(HealthMonitorTest, ToCSVNamesItsColumnsAndEndsItsRow) {
     cuda::production::HealthMonitor monitor;
 
@@ -253,12 +224,7 @@ TEST_F(HealthMonitorTest, RecordError) {
     EXPECT_EQ(monitor.error_count_24h(), 0u);
 }
 
-// The string overload of record() stores cudaErrorUnknown as the code and a caller-supplied
-// message, while the cudaError_t overload stores the code and derives the message from it. The
-// two are meant to be the same event with different provenance, so they must agree on everything
-// the class exposes.
-//
-// Nothing tested the string overload at all: every existing case calls record(cudaError_t, ...).
+// The string and cudaError_t overloads of record() must agree on what the class exposes.
 TEST_F(AsyncErrorTrackerTest, TheStringOverloadRecordsTheSameEventShape) {
     cuda::production::AsyncErrorTracker tracker;
 
@@ -293,8 +259,7 @@ TEST_F(AsyncErrorTrackerTest, ClearResetsBothOverloads) {
     EXPECT_FALSE(tracker.get_last_error().has_value()) << "after clear() there is no last error, whichever overload recorded it";
 }
 
-// The disabled flag gates both overloads: a tracker that is off must not accumulate anything, and
-// the previous case only proved that for the coded one.
+// The disabled flag must gate both record() overloads.
 TEST_F(AsyncErrorTrackerTest, TheDisabledFlagGatesTheStringOverloadToo) {
     cuda::production::AsyncErrorTracker tracker;
     tracker.set_enabled(false);
@@ -306,18 +271,8 @@ TEST_F(AsyncErrorTrackerTest, TheDisabledFlagGatesTheStringOverloadToo) {
     EXPECT_FALSE(tracker.get_last_error().has_value());
 }
 
-// get_memory_snapshot() filled only two of its five fields, and one of those was mislabelled:
-//
-//     snapshot.reserved_bytes  = total_mem;          // the WHOLE device, not anything reserved
-//     snapshot.allocated_bytes = total_mem - free;   // correct
-//     // peak_allocated_bytes, pool_size_bytes, fragmentation_percent left at 0 by {}
-//
-// The existing case asserted only `EXPECT_GE(mem.allocated_bytes, 0u)` and the same for
-// reserved_bytes. Both are size_t, so both are always true: the case could not fail.
-//
-// "reserved" in every memory-manager vocabulary means what this process has taken for itself, not
-// the size of the device. Reporting the device total under that name makes reserved >= allocated
-// trivially true and tells a caller nothing about the pool.
+// get_memory_snapshot() must fill reserved_bytes, allocated_bytes, and the other fields
+// meaningfully; reserved is this process's reservation, not device capacity.
 TEST_F(HealthMonitorTest, TheMemorySnapshotReportsWhatItsNamesSay) {
     cuda::production::HealthMonitor monitor;
 
@@ -337,22 +292,13 @@ TEST_F(HealthMonitorTest, TheMemorySnapshotReportsWhatItsNamesSay) {
     EXPECT_LE(mem.reserved_bytes, total_mem) << "a reservation cannot exceed the device";
     EXPECT_GE(mem.reserved_bytes, mem.allocated_bytes) << "what is reserved must cover what is allocated";
 
-    // A fragmentation percentage is a percentage. Zero is a legal value but it has to be a real
-    // answer, not an unset field, so it must at least stay in range if it is ever computed.
+    // fragmentation_percent must stay in range if computed.
     EXPECT_GE(mem.fragmentation_percent, 0.0f);
     EXPECT_LE(mem.fragmentation_percent, 100.0f);
 }
 
-// HealthMetrics and MemorySnapshot both carry fields that nothing ever computes, and to_json()
-// emits them next to the ones that are real, so a reader of the payload cannot tell which is
-// which. Measured with no allocation held: utilization_percent, temperature_celsius and
-// power_usage_watts read 0 because the code assigns those literals, not because the numbers are
-// factually zero, and peak_allocated_bytes, pool_size_bytes and fragmentation_percent are left at
-// the `MemorySnapshot snapshot {}` initialisers.
-//
-// This pins the current contract rather than asserting a behaviour: when one of these is filled
-// in for real, this case has to change deliberately. The maintained fields are asserted non-zero
-// (or non-trivial) first, so the case cannot pass because nothing was measured at all.
+// Uncomputed JSON fields are pinned at their zero/initial values; maintained fields are
+// asserted to be real.
 TEST_F(HealthMonitorSerialTest, TheUncomputedHealthFieldsStayAtTheirInitialisers) {
     cuda::production::HealthMonitor monitor;
 

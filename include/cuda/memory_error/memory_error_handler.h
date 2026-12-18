@@ -14,24 +14,7 @@ namespace nova::memory {
     enum class MemoryErrorSeverity { Warning, Recoverable, Critical, Fatal };
 
     struct MemoryError {
-        // Default-initialised, because handle_error() reads every field unconditionally.
-        //
-        // None of these had an initialiser, so `MemoryError e;` left them holding whatever was on
-        // the stack, and handle_error() reads all of them: it branches on severity, calls
-        // should_reduce_parallelism(), invokes every registered callback, and ends with
-        //
-        //     std::cerr << ... << error.get_cuda_error_string() ...
-        //
-        // which passes cuda_error straight to cudaGetErrorString(). A caller that fills in the two
-        // fields it cares about -- the natural thing to do with a plain struct -- therefore read
-        // an indeterminate cudaError_t. UBSan reports it as
-        //
-        //     memory_error_handler.h:26:54: runtime error: load of value 1084227584,
-        //     which is not a valid value for type 'cudaError'
-        //
-        // that being the bit pattern of 5.0f left on the stack. The values were not merely
-        // unspecified: reading an indeterminate enum is undefined behaviour, and the message
-        // printed afterwards was garbage.
+        // Default-initialised because handle_error() reads every field.
         MemoryErrorCategory category {MemoryErrorCategory::Unknown};
         MemoryErrorSeverity severity {MemoryErrorSeverity::Warning};
         cudaError_t cuda_error {cudaSuccess};
@@ -68,18 +51,14 @@ namespace nova::memory {
         /**
          * @brief Last measured health for a device
          *
-         * Returns a default-constructed record with status_message "Unknown" when the monitor
-         * has not measured that device -- including any id outside the device count.
+         * Returns a record with status_message "Unknown" for unmeasured or out-of-range ids.
          */
         DeviceHealth get_health(int device_id);
 
         /**
          * @brief Whether the monitor has measured this device as healthy
          *
-         * False when nothing is known about the id, because "not measured" is not "healthy":
-         * a caller gating work on this must not proceed on a device the monitor has never
-         * seen. This used to return true for every unknown id, contradicting get_health(),
-         * which reports the same id as "Unknown".
+         * False when nothing is known about the id; "not measured" is not "healthy".
          */
         bool is_device_healthy(int device_id) const;
 

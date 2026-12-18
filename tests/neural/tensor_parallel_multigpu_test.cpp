@@ -1,28 +1,11 @@
 /**
  * @file tensor_parallel_multigpu_test.cpp
  * @brief Real thread-per-rank multi-GPU execution tests for TensorParallelMatmul
+ *        and TensorParallelLayers
  *
- * Milestone v2.19 P1: TensorParallelMatmul's multi-GPU execution paths
- * (matmul / matmul_async, ColumnParallel and RowParallel) have never been
- * driven from real per-rank threads. tests/neural/tensor_parallel_test.cpp
- * checks only buffer-size formulas and profiler math; the sequence-parallel
- * tests pass comm = nullptr and never touch a real NCCL collective.
- *
- * The R15-R18 pattern is that every never-run multi-GPU surface hides real
- * bugs (NCCL collectives, distributed ops, MeshBarrier, distributed matmul).
- * These tests follow the same thread-per-rank harness the verified suites use
- * (distributed_test_common.h): one thread per visible device pinned with
- * cudaSetDevice, all entering the operation together, and the result asserted
- * against a single-GPU reference.
- *
- * P1 (round 19) shipped bug-finding variants of these as DISABLED_MultiGpu_*
- * and proved them RED: the ColumnParallel partition math
- * (contiguous-slice B/C offsets) produced wrong output against a row-major
- * matmul, n % tp != 0 was silently dropped instead of rejected, and RowParallel
- * ignored the rank index. P2 converged the implementation onto the corrected
- * partition math (zero-padded strided block compute + a single AllReduce;
- * per-rank row blocks; explicit shape rejection) — these renamed MultiGpu_*
- * tests are the green acceptance gate.
+ * Uses the thread-per-rank harness (distributed_test_common.h): one thread per
+ * visible device, all entering the operation together, results checked against a
+ * single-GPU reference.
  */
 
 #include <gtest/gtest.h>
@@ -55,10 +38,7 @@ using cuda::distributed::test::run_per_rank;
 
 namespace {
 
-    // Multi-GPU readiness for the shared NCCL singleton, self-healing a broken
-    // context (milestone v2.18 P3): after a genuine timeout/async abort the
-    // singleton is broken and would otherwise turn every later test into a silent
-    // skip. Same shape as the distributed suites' gate.
+    // Multi-GPU readiness for the shared NCCL singleton; self-heal a broken context.
     bool multigpu_nccl_ready() {
         auto& ctx = cuda::nccl::NcclContext::instance();
         try {
@@ -371,15 +351,11 @@ TEST_F(TensorParallelMultiGpuTest, MultiGpu_TensorParallelRowParallel) {
 }
 
 // ============================================================================
-// v2.21 weight-managed layer acceptance — TensorParallelLayers on real multi-GPU
-// (replacing the fail-fast stubs)
+// Weight-managed layer acceptance — TensorParallelLayers on real multi-GPU
 // ============================================================================
 
-// ColumnParallelLayer shards its weight along the output dimension: each rank
-// owns columns [r*n_local, +n_local) and computes A @ W_rank locally (no comm).
-// The column-wise concatenation of the per-rank sharded outputs must equal the
-// single-GPU full-weight reference. This pins the shard slice math that v2.19's
-// RED tests proved the pre-v2.20 code got wrong.
+// ColumnParallelLayer shards weight along output; each rank computes A @ W_rank
+// locally and concatenated outputs must equal the single-GPU full-weight reference.
 TEST_F(TensorParallelMultiGpuTest, MultiGpu_ColumnParallelLayer_ShardConcatMatchesReference) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -539,10 +515,8 @@ TEST_F(TensorParallelMultiGpuTest, MultiGpu_RowParallelLayer_RejectsNonDivisible
            "the shape at construction";
 }
 
-// The full SiLU-gated TensorParallelMLP on real multi-GPU: gate/up are
-// column-parallel (sharded intermediate), silu_and_mul, then the row-parallel
-// down projection AllReduces to the replicated hidden-width output. Every
-// rank's output must equal the single-GPU full-weight gated MLP reference.
+// TensorParallelMLP on multi-GPU: gate/up column-parallel, silu_and_mul, down
+// row-parallel AllReduce; every rank matches the single-GPU reference.
 TEST_F(TensorParallelMultiGpuTest, MultiGpu_TensorParallelMLP_GatedMatchesReference) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -626,12 +600,8 @@ TEST_F(TensorParallelMultiGpuTest, MultiGpu_TensorParallelRowParallelNonDivisibl
            "shape explicitly instead of silently dropping rows";
 }
 
-// ============================================================================
-// v2.23 backward acceptance — milestone v2.23 P1 (RED against the
-// provisional throw-stub; GREEN with the P2 implementation). The row layer's
-// grad-input is local (matches the sharded-input layout); the column layer's
-// grad-input is the AllReduce of the per-rank dY W^T.
-// ============================================================================
+// Backward acceptance: row layer grad-input is local; column layer grad-input is
+// the AllReduce of per-rank dY W^T.
 
 // ColumnParallelLayer backward on real multi-GPU: each rank writes its grad
 // weight column slice and contributes dY_r W_r^T to the grad-input; the
@@ -791,9 +761,8 @@ TEST_F(TensorParallelMultiGpuTest, MultiGpu_RowParallelLayer_Backward_MatchesRef
     EXPECT_TRUE(arrays_near(ref_dW.data(), assembled_dW.data(), k * n, kTolerance)) << "assembled row-layer grad-weight slices differ from X^T dY";
 }
 
-// The full SiLU-gated TensorParallelMLP backward on real multi-GPU: grad-input
-// is the AllReduce of the gate+up per-rank contributions; grad weights assemble
-// to the full analytic gradients. Money test for the whole backward chain.
+// TensorParallelMLP backward on multi-GPU: grad-input is the AllReduce of gate+up
+// contributions; assembled grad weights equal the full analytic gradients.
 TEST_F(TensorParallelMultiGpuTest, MultiGpu_TensorParallelMLP_Backward_MatchesReference) {
     const int device_count = DeviceMesh::instance().device_count();
     if (device_count < 2) {
@@ -916,17 +885,8 @@ TEST_F(TensorParallelMultiGpuTest, MultiGpu_TensorParallelMLP_Backward_MatchesRe
     EXPECT_TRUE(arrays_near(ref_dWd.data(), assembled_dWd.data(), inter * h, kTolerance)) << "assembled MLP down grad-weight slices differ from the reference";
 }
 
-// ============================================================================
-// v2.24 end-to-end training-step acceptance (milestone P1). The
-// tensor-parallel stack has forward+backward but no way to train it: the loss
-// layer is host-side with no grad (its device kernels are dead code) and no
-// layer method steps the private weight shards. This test runs K identical
-// AdamW training steps on the sharded TensorParallelMLP on real multi-GPU —
-// forward -> cross_entropy_logits_backward (seed) -> MLP backward (full grad
-// buffers) -> step() (AdamW on each rank shard) — then assembles the per-rank
-// weight shards and compares against a host double-precision full-weight
-// reference trained over the same steps. RED against the throw-stubs.
-// ============================================================================
+// End-to-end training step: K AdamW steps on the sharded MLP, compared against a
+// host fp64 full-weight reference trained over the same steps.
 
 namespace {
 
@@ -940,9 +900,7 @@ namespace {
             }
             const double b1p = std::pow(static_cast<double>(beta1), step);
             const double b2p = std::pow(static_cast<double>(beta2), step);
-            // Plain lr: the bias correction is applied to m_hat/v_hat below. Scaling lr by
-            // sqrt(1-b2^t)/(1-b1^t) too applies it twice -- the same defect AdamWOptimizer::step
-            // had, copied into this oracle. Both were fixed together.
+            // Plain lr: bias correction is applied to m_hat/v_hat below.
             const double lr_t = static_cast<double>(lr);
             for (size_t i = 0; i < n; ++i) {
                 const double g = dw[i];
@@ -1042,11 +1000,8 @@ TEST_F(TensorParallelMultiGpuTest, MultiGpu_TrainingStep_MatchesHostFullWeight) 
     auto& ctx = cuda::nccl::NcclContext::instance();
 
     const int m = 8, h = 16;
-    // inter is sharded by the TP degree, which is the device count, so it must be
-    // divisible by it. A flat 32 only holds on device counts that divide 32: with
-    // three visible devices the layer constructor rejected the shape and the
-    // comparison this case exists for never ran. The neighbouring multi-GPU cases in
-    // this file already derive the dimension from the device count.
+    // inter is sharded by TP degree (device count), so derive it from device_count;
+    // a flat 32 fails on counts that do not divide it.
     const int inter = 8 * device_count;
     const int K = 3;  // a few identical AdamW steps
     std::vector<float> X(static_cast<size_t>(m) * h);

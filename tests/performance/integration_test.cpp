@@ -70,9 +70,7 @@ namespace cuda::performance::test {
         bandwidth::CacheAnalyzer analyzer;
         auto metrics = analyzer.analyze(0);
 
-        // The original assertion was `EXPECT_TRUE(metrics.available || !metrics.available)`,
-        // which is true regardless. What this pipeline can actually promise is that its two
-        // reporting paths agree and that an unavailable analysis explains itself.
+        // The two reporting paths must agree and an unavailable analysis must explain itself.
         EXPECT_EQ(analyzer.is_available(), metrics.available) << "is_available() and analyze().available must report the same thing";
         if (!metrics.available) {
             EXPECT_FALSE(metrics.error_message.empty()) << "an unavailable analyzer must say why";

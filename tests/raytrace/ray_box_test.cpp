@@ -117,17 +117,8 @@ TEST_F(RayBoxTest, MultipleBoxesWithRay) {
     EXPECT_LT(hit1.t_near, hit2.t_near);
 }
 
-// ---------------------------------------------------------------------------
-// The hit normal was (0,0,0) for five of the six faces. It was derived from
-// whichever tnear the clipping loop happened to hold after its last iteration --
-// the Z slab -- and from comparing the reciprocal direction magnitudes, which
-// picks the axis the ray is most nearly parallel to rather than the face it
-// entered through. Nothing in this file asserted on hit_normal, so it went
-// unnoticed.
-//
-// The convention these cases pin: hit_normal points OUT of the box and therefore
-// against the incoming ray, so dot(normal, direction) < 0.
-// ---------------------------------------------------------------------------
+// hit_normal points out of the box, opposite the incoming ray, so
+// dot(normal, direction) < 0.
 
 TEST_F(RayBoxTest, ReportsTheEntryFaceNormalForEveryAxis) {
     const AABB box = create_unit_box();
@@ -163,8 +154,7 @@ TEST_F(RayBoxTest, ReportsTheEntryFaceNormalForEveryAxis) {
     }
 }
 
-// The normal must agree with the face the hit point actually lies on, including when the
-// ray enters off-centre so that the other two slabs do not clip at t_near.
+// The normal must match the face containing the hit point, including off-centre entries.
 TEST_F(RayBoxTest, NormalMatchesTheFaceOfTheHitPoint) {
     const AABB box = create_unit_box();
     Ray ray(Vec3(-5, 0.3f, 0.2f), Vec3(1, 0, 0));
@@ -177,9 +167,7 @@ TEST_F(RayBoxTest, NormalMatchesTheFaceOfTheHitPoint) {
     EXPECT_FLOAT_EQ(hit.hit_normal.x, -1.0f) << "and the normal must name that same face";
 }
 
-// A ray that starts inside was never clipped by an entry face, so there is no entry normal
-// to report. That is the one case where (0,0,0) is the honest answer, and it must not be
-// confused with the failures above.
+// A ray starting inside was never clipped by an entry face, so (0,0,0) is the honest normal.
 TEST_F(RayBoxTest, NoEntryNormalWhenTheRayStartsInside) {
     const AABB box = create_unit_box();
     Ray ray(Vec3(0.5f, 0.5f, 0.5f), Vec3(1, 0, 0));

@@ -48,36 +48,15 @@ namespace nova {
                     if (SYMMETRIC) {
                         dequantized = static_cast<float>(val) * scale;
                     } else {
-                        // This must invert the quantize kernel, which computes
-                        // q = round((v - zero_point) / scale). The old form was
-                        // (q + zero_point) * scale, which is the inverse of q = v/scale + zero_point
-                        // -- a different scheme. Composing the two did not return the input:
-                        //   v' = ((v - zp)/scale + zp) * scale = v + zp*scale - zp
-                        // so every asymmetric round trip was offset by zp*(scale-1). Measured on
-                        // data spanning [0, 1] with the calibrator's parameters (scale 0.003937,
-                        // zp -127): every sample quantized to code 127 and dequantized to 0.0,
-                        // a relative error of 1.0.
+                        // Inverse of q = round((v - zero_point) / scale): v = q * scale + zero_point.
                         dequantized = static_cast<float>(val) * scale + zero_point;
                     }
 
                     dst[idx] = dequantized;
                 }
 
-                // A `quantize_f32_to_int8_vectorized_kernel` used to live here. It was never
-                // launched from anywhere, and it could not have been: it took `int4* dst` and
-                // wrote `make_int4(qx, qy, qz, qw)` -- 16 bytes -- for the 4 int8 codes that one
-                // float4 of input produces, which occupy 4 bytes. Measured for n = 1024: the
-                // destination needs 1024 bytes and that write pattern spans 4096, so wiring it up
-                // would have run 3072 bytes past the end of the buffer and stored int32 codes
-                // where packed int8 was expected. Removed rather than fixed because there is no
-                // caller to serve; a vectorised path should be added together with a test that
-                // compares it against the scalar kernel.
                 __global__ void build_histogram_kernel(const float* __restrict__ data, uint32_t* __restrict__ histogram, size_t n, float min_val, float max_val, int num_bins) {
-                    // Dynamic shared memory sized to num_bins at launch: the old
-                    // fixed __shared__ uint32_t[256] wrote smem[bin] for bin up to num_bins-1
-                    // (the HistogramCalibrator default num_bins is 2048) — an out-of-bounds
-                    // shared-memory write, and bins >= 256 were never flushed to the host
-                    // histogram, so calibration produced a wrong threshold.
+                    // Dynamic shared memory sized to num_bins at launch.
                     extern __shared__ uint32_t smem[];
 
                     const int tid = static_cast<int>(threadIdx.x);
@@ -141,20 +120,6 @@ namespace nova {
                 }
 
                 /// Calibrated quantization: maps [min_val, max_val] onto the int8 span.
-                ///
-                /// The last parameter used to be a `percentile` that the body never read -- it was
-                /// hard-coded to 99.99f at the launch site and silently ignored here. Clipping at a
-                /// percentile means computing the scale from a trimmed range, which requires a
-                /// histogram; this kernel receives only the range, so it cannot do that. The
-                /// percentile belongs to HistogramCalibrator, which does build the histogram, and it
-                /// is not a parameter of the public quantize_f32_to_int8_with_calibration either --
-                /// so the argument was both unreachable and unused, and is gone.
-                ///
-                /// Note the arithmetic is the same mapping the calibrated QuantizationParams
-                /// produce (zero_point = centre of the range), not a third convention: verified by
-                /// round-tripping four ranges through this kernel and dequantize_int8_to_f32 with
-                /// scale = range/254, zero_point = (min+max)/2, giving 0.0020 relative error for all
-                /// of them.
                 __global__ void quantize_with_scale_from_histogram_kernel(const float* __restrict__ src, int8_t* __restrict__ dst, size_t n, float min_val, float max_val) {
                     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
                     if (idx >= n) {
@@ -178,9 +143,7 @@ namespace nova {
             }  // namespace detail
 
             void quantize_f32_to_int8(const float* src, int8_t* dst, size_t n, QuantizationParams params, cudaStream_t stream) {
-                // Nothing to convert. Both siblings compute_minmax and build_histogram already
-                // return early for an empty input; without it the zero-sized grid produced
-                // "invalid configuration argument" — measured for both quantize and dequantize.
+                // Empty input: skip the rejected zero-sized grid launch.
                 if (n == 0) {
                     return;
                 }
@@ -201,9 +164,7 @@ namespace nova {
             }
 
             void dequantize_int8_to_f32(const int8_t* src, float* dst, size_t n, QuantizationParams params, cudaStream_t stream) {
-                // Nothing to convert. Both siblings compute_minmax and build_histogram already
-                // return early for an empty input; without it the zero-sized grid produced
-                // "invalid configuration argument" — measured for both quantize and dequantize.
+                // Empty input: skip the rejected zero-sized grid launch.
                 if (n == 0) {
                     return;
                 }
@@ -232,9 +193,7 @@ namespace nova {
             }
 
             void quantize_f32_to_int8_with_calibration(const float* src, int8_t* dst, size_t n, float min_val, float max_val, cudaStream_t stream) {
-                // Nothing to convert. Both siblings compute_minmax and build_histogram already
-                // return early for an empty input; without it the zero-sized grid produced
-                // "invalid configuration argument" — measured for both quantize and dequantize.
+                // Empty input: skip the rejected zero-sized grid launch.
                 if (n == 0) {
                     return;
                 }
@@ -251,10 +210,7 @@ namespace nova {
             }
 
             void build_histogram(const float* data, uint32_t* histogram, size_t n, float min_val, float max_val, int num_bins, cudaStream_t stream) {
-                // An empty sample set has no histogram, and a zero-bin histogram has no output.
-                // Both used to fall through to cudaMalloc(0) / cudaMemset(..., 0) and fail with a
-                // bare "invalid argument" that named neither the parameter nor the cause — measured
-                // for n == 0 and num_bins == 0.
+                // Reject zero bins; an empty sample set has no histogram.
                 if (n == 0) {
                     return;
                 }
@@ -269,9 +225,7 @@ namespace nova {
                 }
 
                 const float* d_data = data;
-                // Owned by unique_ptr so the throwing calls below release it. This was a raw pointer
-                // freed near the end of the function: cudaMalloc succeeding and then cudaMemcpy or one of
-                // the CUDA_CHECKs below failing left the allocation with no owner.
+                // Owned by unique_ptr so throwing calls release it.
                 ::cuda::memory::unique_ptr<float> d_data_owned(data_needs_copy ? n : 0);
                 if (data_needs_copy) {
                     CUDA_CHECK(cudaMemcpy(d_data_owned.get(), data, n * sizeof(float), cudaMemcpyHostToDevice));
@@ -283,20 +237,8 @@ namespace nova {
                 constexpr size_t block_size = 256;
                 size_t grid_size = (n + block_size - 1) / block_size;
 
-                // Dynamic shared memory must cover every possible bin: the
-                // calibrator's default num_bins=2048 previously overran a fixed 256-entry
-                // shared buffer.
-                //
-                // The old note here claimed 2048 bins were "comfortably within the 48KB static
-                // shared-memory limit", which understated the boundary: this is DYNAMIC shared
-                // memory, whose per-block ceiling is 48KB unless raised with
-                // cudaFuncSetAttribute, and it is allocated per block as num_bins * 4 bytes. At
-                // num_bins = 16384 that is 64KB, the launch is rejected with "invalid argument",
-                // and the failure was invisible: the error only reached stderr, the function
-                // returned normally, and the destination histogram stayed all zero. Measured:
-                // with n = 4096 samples, num_bins = 12288 (48KB) sums to 4096 as expected, while
-                // num_bins = 16384 and 32768 both sum to 0. A calibrator reading that histogram
-                // computes its threshold from nothing.
+                // Dynamic shared memory holds all bins (num_bins * 4 bytes); reject sizes above
+                // the default 48 KiB per-block limit.
                 const size_t shared_bytes = static_cast<size_t>(num_bins) * sizeof(uint32_t);
                 constexpr size_t kMaxDynamicShared = 48u * 1024u;
                 if (shared_bytes > kMaxDynamicShared) {
@@ -314,9 +256,7 @@ namespace nova {
                     cudaStreamSynchronize(stream);
                 }
 
-                // A launch can also fail for reasons this function cannot predict, so the error is
-                // still reported -- but it is now raised rather than printed, because returning
-                // successfully with a histogram that was never written is worse than failing.
+                // Raise launch errors rather than returning with an unwritten histogram.
                 CUDA_CHECK(cudaGetLastError());
             }
 
@@ -337,9 +277,7 @@ namespace nova {
                 }
 
                 const float* d_data = data;
-                // All three buffers are owned by unique_ptr: the CUDA_CHECKs below throw, and the frees sat
-                // past every one of them, so a failure left whichever buffers had been allocated with no
-                // owner.
+                // Owned by unique_ptr so throwing calls release them.
                 ::cuda::memory::unique_ptr<float> d_data_owned(data_needs_copy ? n : 0);
                 if (data_needs_copy) {
                     CUDA_CHECK(cudaMemcpy(d_data_owned.get(), data, n * sizeof(float), cudaMemcpyHostToDevice));
@@ -383,9 +321,8 @@ namespace nova {
                     CUDA_CHECK(cudaMemcpy(max_val, &local_max, sizeof(float), cudaMemcpyHostToDevice));
                 }
 
-                // The buffers are released by their unique_ptr destructors. A synchronisation is still
-                // wanted before returning: freeing while the kernel is in flight would leave the driver
-                // reading memory that has been returned to the pool.
+                // Synchronize before the unique_ptr buffers are freed while work may still be in
+                // flight.
                 if (d_data_owned.get() != nullptr) {
                     CUDA_CHECK(cudaStreamSynchronize(stream == 0 ? 0 : stream));
                 }

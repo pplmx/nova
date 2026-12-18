@@ -9,17 +9,8 @@ namespace cuda::memory {
     class StreamingCacheTest : public ::testing::Test {
     protected:
         void SetUp() override {
-            // Unit-test-sized KV geometry, not the production shape. At 32 heads, head_dim 128 and
-            // 32 layers, 256 blocks back
-            //     256 * 16 * 32 * 128 * 32 * 2 * 4B = 4.3 GiB
-            // which the allocator takes up front in SetUp(). On a host where another process holds
-            // most of the cards that throws "CUDA error: out of memory" from buffer-inl.h and every
-            // case in this suite fails before reaching its subject. Nothing here depends on the
-            // geometry: the tests exercise prefetch bookkeeping and eviction ordering, which are
-            // per-block and per-sequence, not per-head.
-            //
-            // 4 heads, head_dim 64, 1 layer, 256 blocks is about 8 MiB. This is the same reduction
-            // block_manager_edge_test.cpp and speculative_decoding_test.cpp already carry.
+            // Use small KV geometry (4 heads, 64 head_dim, 1 layer, 256 blocks ~ 8 MiB); full
+            // production geometry backs ~4.3 GiB and can OOM. These cases test per-block bookkeeping.
             KVCacheAllocatorConfig config {
                 .num_heads = 4,
                 .head_dim = 64,
@@ -128,9 +119,7 @@ namespace cuda::memory {
         };
         auto local_manager = std::make_unique<StreamingCacheManager>(allocator.get(), config);
 
-        // 232 allocations of 1 block each leave 24/256 free (~9.4% < 10%), which
-        // crosses should_evict_async()'s threshold. (230 left ~10.2% free, just
-        // above it, so the assertion was previously unattainable.)
+        // 232 allocations leave 24/256 free (~9.4% < 10%), crossing should_evict_async()'s threshold.
         for (int i = 0; i < 232; ++i) {
             allocator->allocate(i, 16);
         }
@@ -138,19 +127,8 @@ namespace cuda::memory {
         EXPECT_TRUE(local_manager->should_evict_async());
     }
 
-    // This case used to pick its own assertion from the quantity under test:
-    //
-    //     auto free_ratio = ...;
-    //     if (free_ratio < 0.1f) { EXPECT_TRUE(...); } else { EXPECT_FALSE(...); }
-    //
-    // and should_evict_async() is exactly `free_ratio < 0.1f`. Whichever way the implementation
-    // answered, the case took the branch that agreed with it, so it could not fail. Measured with
-    // the 200 allocations below: 56 of 256 free is 21.9%, the else branch ran, and the
-    // "near threshold" state the name describes was never exercised.
-    //
-    // The threshold is a free ratio of 0.1, so pin a state on each side and read the same
-    // get_stats() numbers the implementation reads. 0.1 * 256 = 25.6 blocks, so 25 free (9.8%)
-    // must ask for eviction and 26 free (10.2%) must not.
+    // Pin states on each side of the 0.1 free-ratio threshold (25/256 ask for eviction,
+    // 26/256 do not) using the same get_stats() numbers the implementation reads.
     TEST_F(StreamingCacheTest, ShouldEvictAsyncCrossesAtTenPercentFree) {
         auto config = StreamingCacheConfig {
             .enable_prefetch = true,
@@ -302,19 +280,8 @@ namespace cuda::memory {
         EXPECT_GE(blocks3.size(), 1);
     }
 
-    // ---------------------------------------------------------------------------
-    // Importance-weighted eviction only ever saw the sequences its caller had scored.
-    //
-    // It ranked a snapshot of importance_weights_ and freed the sequences found there, so a
-    // sequence holding blocks but never passed to update_importance() was invisible. With no
-    // weights recorded at all -- a manager that starts with the default config, or a caller
-    // that scores only some requests -- evict_importance_weighted() freed nothing and returned
-    // as if it had. Measured on a full 32-block pool: it reported success with allocated=32
-    // and free=0, while KVCacheAllocator::evict(8) freed 8 blocks from the same state.
-    //
-    // The allocator now exposes get_sequence_ids() so the manager can rank what actually
-    // holds memory; an unweighted sequence sorts at the documented default importance.
-    // ---------------------------------------------------------------------------
+    // Importance-weighted eviction must rank all sequences holding blocks, using the documented
+    // default importance for unscored ones, not only those in importance_weights_.
 
     TEST_F(StreamingCacheTest, EvictImportanceWeightedWithNoWeightsRecordedFreesBlocks) {
         KVCacheAllocatorConfig config {
@@ -342,9 +309,8 @@ namespace cuda::memory {
         EXPECT_GT(local_allocator->get_num_free_blocks(), 0) << "a weighted eviction that frees nothing is not a successful eviction";
     }
 
-    // The complement: a sequence that holds blocks but was never scored must not be treated
-    // as unreachable, and one that was scored but holds nothing must not be the only one
-    // considered.
+    // Unscored sequences holding blocks must be considered; scored empty ones must not crowd
+    // them out.
     TEST_F(StreamingCacheTest, EvictImportanceWeightedSeesUnscoredSequences) {
         KVCacheAllocatorConfig config {
             .num_heads = 4,
@@ -374,18 +340,14 @@ namespace cuda::memory {
         EXPECT_GT(local_allocator->get_num_free_blocks(), 0) << "the unscored sequence holding the blocks was not considered";
     }
 
-    // Regression: the loop tested `evicted >= num_blocks` with `evicted` starting at 0, so a
-    // negative count was already satisfied and the call returned having freed nothing -- the
-    // same observable result as a legitimate no-op, from an argument that cannot mean one.
+    // A negative num_blocks must be rejected, not treated as already satisfied.
     TEST_F(StreamingCacheTest, EvictRejectsANegativeBlockCount) {
         EXPECT_THROW(manager->evict_importance_weighted(-8), std::invalid_argument) << "a negative count is not a smaller request";
         EXPECT_NO_THROW(manager->evict_importance_weighted(0)) << "zero is a legal no-op";
     }
 
-    // Regression: eviction_policy selects a strategy by number. Any value other than 1 fell
-    // through to plain LRU, so a caller setting 7 got an eviction it had not asked for while
-    // believing a policy was in effect. prefetch_ahead_blocks = 0 is likewise not a
-    // configuration, it is the absence of one.
+    // Invalid eviction_policy or prefetch_ahead_blocks = 0 must be rejected, not fall back to
+    // LRU/default semantics.
     TEST_F(StreamingCacheTest, ConfigurationIsValidatedAtConstruction) {
         const auto rejection = [this](StreamingCacheConfig config) {
             try {

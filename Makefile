@@ -6,14 +6,8 @@ DEFAULT_GOAL := help
 APP_NAME := nova
 NINJA_BUILD := build-ninja
 
-# Every source file clang-format and clang-tidy cover. Shared by the fmt and
-# fmt-check targets so the two can never drift apart.
-#
-# examples/ is here because it is built and shipped as the worked example of the
-# public API. It was missing, and the four examples accumulated 398 clang-format
-# violations that nothing reported -- the pre-commit hook covered them, `make
-# fmt-check` did not, so the two gates disagreed about what "formatted" means.
-# data/ is deliberately absent: it holds third-party headers kept verbatim.
+# Source directories covered by clang-format and clang-tidy, shared by fmt and
+# fmt-check. data/ is omitted because it holds third-party headers verbatim.
 SOURCE_DIRS := src include tests benchmark examples
 SOURCE_GLOBS := -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.cu' -o -name '*.cuh'
 
@@ -123,17 +117,10 @@ help:
 	@echo "    make test-ninja"
 	@echo ""
 
-# Run clang-tidy static analysis
+# Run clang-tidy static analysis.
 #
-# The config path is absolute on purpose: CMAKE_CXX_CLANG_TIDY is a command line,
-# and clang-tidy resolves --config-file relative to the COMPILER WORKING DIRECTORY,
-# which for a Ninja build is the build directory. A relative ".clang-tidy" made
-# every translation unit fail with
-#
-#     Error: can't read config-file '.clang-tidy': No such file or directory
-#
-# so the target never reached the project's checks. $(CURDIR) is the Makefile's
-# directory, which is where .clang-tidy actually lives.
+# The config path is absolute because clang-tidy resolves --config-file relative
+# to the compiler working directory, which for a Ninja build is the build dir.
 lint:
 	@cmake -G Ninja -B build-tidy \
 		-DCMAKE_CXX_CLANG_TIDY="clang-tidy;--config-file=$(CURDIR)/.clang-tidy" \
@@ -145,8 +132,7 @@ fmt-check:
 	@find $(SOURCE_DIRS) \( $(SOURCE_GLOBS) \) -type f -print0 \
 		| xargs -0 clang-format --dry-run --Werror --style=file && echo "Format: OK"
 
-# Apply clang-format in place. `fmt` was listed in .PHONY with no rule, so
-# `make fmt` exited 0 having done nothing.
+# Apply clang-format in place.
 fmt:
 	@find $(SOURCE_DIRS) \( $(SOURCE_GLOBS) \) -type f -print0 \
 		| xargs -0 clang-format -i --style=file && echo "Format: applied"
@@ -155,25 +141,15 @@ fmt:
 prek:
 	@prek run --all-files
 
-# Build and test with AddressSanitizer + UndefinedBehaviorSanitizer
+# Build and test with AddressSanitizer + UndefinedBehaviorSanitizer.
 #
-# protect_shadow_gap=0 is required on CUDA hosts. ASan reserves a large shadow
-# region by default, and the driver's context setup cannot find room for it:
-# cudaGetDeviceCount returns cudaErrorMemoryAllocation, so every test that touches
-# a device either skips itself (reading as a green run that checked nothing) or
-# fails at the first cudaMalloc with "out of memory". Measured here with
-# ASAN_OPTIONS=detect_leaks=1 only: BufferTest.ConstructionWithSize failed at
-# buffer-inl.h:43, and 9 of 9 DeviceInfoTest cases failed. With the flag added,
-# the same binary reports a device and the suite runs; see docs/ci.md.
-#
-# NOVA_SANITIZE_ASAN_OPTIONS is overridable so a host that does not need the
-# workaround can drop it without editing the target.
+# protect_shadow_gap=0 is required on CUDA hosts: ASan's default shadow reservation
+# leaves no room for the driver context (cudaGetDeviceCount returns
+# cudaErrorMemoryAllocation). Overridable for hosts that do not need it.
 NOVA_SANITIZE_ASAN_OPTIONS ?= protect_shadow_gap=0:detect_leaks=1:detect_stack_use_after_return=1
 
-# Third-party allocations this project cannot free. libnccl.so keeps 480 bytes of
-# calloc'd bookkeeping per communicator until process exit, with no nova frame in
-# the stack; without the suppression every NCCL test process fails on it and the
-# run's failures stop meaning "something nova did".
+# Suppress leaks from third-party allocations this project cannot free (libnccl.so
+# keeps per-communicator bookkeeping until process exit).
 NOVA_SANITIZE_LSAN_OPTIONS ?= suppressions=$(CURDIR)/scripts/sanitize/lsan.supp
 
 sanitize:
@@ -187,12 +163,8 @@ sanitize:
 		UBSAN_OPTIONS=print_stacktrace=1 \
 		ctest --test-dir build-san --output-on-failure -j8
 
-# ThreadSanitizer. Separate from `sanitize` because TSan cannot be combined with ASan in one build.
-#
-# Note on scope: TSan only reports races in code it instruments. Linking a test against
-# libcuda_impl.a checks the test body and nothing else, which is why a race inside MemoryPool went
-# unnoticed for a while even with a concurrency case exercising it. The TSan build instruments the
-# library too, so races inside it are visible here.
+# ThreadSanitizer. Separate from `sanitize` because TSan cannot be combined with
+# ASan. The library is instrumented too, so races inside it are reported.
 tsan:
 	@cmake -G Ninja -B build-tsan \
 		-DCMAKE_BUILD_TYPE=Debug \
@@ -200,12 +172,7 @@ tsan:
 		-DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
 		-DNOVA_ENABLE_NCCL=OFF -DNOVA_ENABLE_MPI=OFF
 	@cmake --build build-tsan --parallel
-# -j2 rather than the -j8 the other targets use. ResetLikeExecuteIsolated in
-# context_reset_recovery_test.cu calls cudaDeviceReset() on purpose -- destroying the process's
-# CUDA context is the condition it exists to exercise -- and running that beside other cases lets
-# the reset land on their device. (This used to name MemoryPoolMetricsTest, whose context-gone case
-# did the same thing; that case now fails cudaFree through the test injection layer instead, so the
-# hazard moved to the test that still resets.)
-# Serial runs are clean: 99/99 for MemoryPool* and TimeoutTest at -j1.
+# -j2 rather than -j8: ResetLikeExecuteIsolated calls cudaDeviceReset() on purpose,
+# and running it beside other cases lets the reset land on their device.
 	@TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" \
 		ctest --test-dir build-tsan --output-on-failure -j2

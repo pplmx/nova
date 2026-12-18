@@ -13,22 +13,8 @@ namespace cuda::multinode {
 
         MultiNodeContext* global_instance = nullptr;
 
-        // Byte size of one element for the ncclDataType_t enum values used across the
-        // codebase. Used by the single-rank/null-comm fallback to copy the right
-        // number of bytes (the previous copy used `count` bytes, truncating non-char
-        // buffers).
-        // The labels here disagreed with the values in the rest of the tree, and the switch followed
-        // the labels rather than the numbers. Comparing against include/cuda/nccl/nccl_types.h:
-        //
-        //     case 1: // "ncclInt32"     -- 1 is ncclUint8   (returned 4, should be 1)
-        //     case 2: // "ncclHalf"      -- 2 is ncclInt32   (returned 2, should be 4)
-        //     case 4: // "ncclFloat64"   -- 4 is ncclInt64   (returned 8, correct by luck)
-        //     case 6: // "ncclUint64"    -- 6 is ncclFloat16 (returned 8, should be 2)
-        //     case 8: // "ncclInt8"      -- 8 is ncclFloat64 (returned 1, should be 8)
-        //
-        // Five of the nine entries were wrong. float16 was copied as 8 bytes -- a four-fold overrun
-        // of the destination -- and float64 as 1 byte, a silent truncation. Written against the
-        // names so the two cannot drift apart again.
+        // Byte size of one element for ncclDataType_t, used by the null-comms
+        // fallback. Switches on the names so values cannot drift apart.
         size_t nccl_type_size(int dtype) {
             switch (dtype) {
                 case ::ncclInt8:   // 0
@@ -46,19 +32,13 @@ namespace cuda::multinode {
                 case ::ncclFloat64:  // 8
                     return 8;
                 default:
-                    // A dtype this function does not know is not something to guess a width for.
+                    // Unknown dtypes have no safe width to guess.
                     throw ::std::invalid_argument("all_reduce: unknown ncclDataType_t value " + ::std::to_string(dtype));
             }
         }
 
-        /// Copies send into recv for the null-comms fallback, choosing the right arm for where the
-        /// buffers actually live.
-        ///
-        /// The fallback used std::memcpy unconditionally. That is a host function: handing it a
-        /// cudaMalloc'd pointer is an immediate illegal access (measured as a core dump), and the
-        /// comment calling this "single-rank or test stubs" was never a statement about the buffer
-        /// location -- a single-rank device all_reduce is exactly the case that has device buffers.
-        /// Host buffers must keep working too, so the choice is made by asking the driver.
+        /// Copies send into recv for the null-comms fallback, using memcpy for
+        /// host or unregistered pointers and a D2D copy for device pointers.
         void copy_for_identity(void* recv_buf, const void* send_buf, size_t bytes) {
             cudaPointerAttributes recv_attr {};
             const bool recv_known = cudaPointerGetAttributes(&recv_attr, recv_buf) == cudaSuccess;
@@ -89,11 +69,8 @@ namespace cuda::multinode {
             return;
         }
 
-        // num_nodes_ is the quotient of these two, so local_size 0 is an integer division by
-        // zero. That is not an exception anything can catch: measured, initialize() with
-        // world_size 4 and local_size 0 aborted the process with SIGFPE (floating point
-        // exception, core dumped, exit 136) before the caller could react. Validate here, where
-        // the mistake is still attributable, and name it.
+        // local_size divides world_size, so zero would cause integer division by
+        // zero (SIGFPE); validate here.
         if (config.local_size <= 0) {
             throw std::invalid_argument("MultiNodeContext::initialize: local_size must be positive (it divides world_size to yield the node count)");
         }
@@ -124,11 +101,8 @@ namespace cuda::multinode {
 
         CUDA_CHECK(cudaSetDevice(local_rank_));
 
-        // Both streams and the NCCL communicators below are released only by shutdown(), which
-        // begins `if (!initialized_) return;`. A failure before initialized_ is set therefore left
-        // whatever had been created with no way to reach it -- measured: failing the second stream
-        // creation leaked global_stream_ permanently, and a later initialize() overwrote the handle
-        // instead of reusing it. The acquisitions run without throwing and are released here.
+        // shutdown() returns early unless initialized_, so release partial
+        // acquisitions on a failed initialize().
         auto release_streams = [this] {
             if (local_stream_) {
                 cudaStreamDestroy(local_stream_);
