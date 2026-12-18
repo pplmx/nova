@@ -818,6 +818,7 @@ target_link_libraries(cuda_impl PUBLIC
 )
 set_target_properties(cuda_impl PROPERTIES
         CUDA_SEPARABLE_COMPILATION ON
+        CUDA_RESOLVE_DEVICE_SYMBOLS ON
         VERSION ${PROJECT_VERSION}
         SOVERSION ${PROJECT_VERSION_MAJOR}
 )
