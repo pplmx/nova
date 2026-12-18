@@ -6,7 +6,7 @@
 // allocation_map_.size() with no lock held. A count sampled that way races the map's element-count
 // updates, and the ordinary build shows nothing -- the count is a correct-looking integer either
 // way -- while property_fixes is not instrumented for it. The observation point is this
-// ThreadSanitizer executable, which compiles src/memory/memory_pool.cpp into itself: linking the
+// ThreadSanitizer executable, which compiles src/cuda/memory/memory_pool.cpp into itself: linking the
 // ordinary library would leave the racing map accesses uninstrumented and report nothing.
 //
 // Two threads allocate and release one small buffer at a time while two others sample

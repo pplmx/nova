@@ -11,8 +11,8 @@
  *   cuda/distributed/sequence_parallel.h  called detail::check_comm_healthy outside the
  *                                      #if NOVA_NCCL_ENABLED block that defines detail, so
  *                                      the header did not compile without NCCL
- *   image/gaussian_blur.h              used uint8_t with no <cstdint>
- *   image/types.h                      included cuda/device/device_utils.h for the CUDA_CHECK
+ *   cuda/image/gaussian_blur.h         used uint8_t with no <cstdint>
+ *   cuda/image/types.h                 included cuda/device/device_utils.h for the CUDA_CHECK
  *                                      macro it supplied transitively, but device_utils.h uses
  *                                      threadIdx and __syncthreads, so a host translation unit
  *                                      could not compile it at all
@@ -27,8 +27,8 @@
 #include <cuda/async/stream_manager.h>
 #include <cuda/benchmark/nvtx.h>
 #include <cuda/distributed/sequence_parallel.h>
-#include <image/gaussian_blur.h>
-#include <image/types.h>
+#include <cuda/image/gaussian_blur.h>
+#include <cuda/image/types.h>
 
 #include <gtest/gtest.h>
 
@@ -38,13 +38,15 @@
 
 namespace header_self_containment_test {
 
+    using namespace cuda::image;
+
     TEST(HeaderSelfContainmentTest, TheFiveHeadersCanBeIncludedTogether) {
         // Reaching this point is the check.
         SUCCEED();
     }
 
     TEST(HeaderSelfContainmentTest, ImageTypesStaysAHostHeader) {
-        // image/types.h is included by host translation units, so it must not depend on headers that
+        // cuda/image/types.h is included by host translation units, so it must not depend on headers that
         // use CUDA built-ins. It used to reach CUDA_CHECK through cuda/device/device_utils.h, which
         // declares block_reduce() with threadIdx and __syncthreads inside -- constructs only nvcc
         // accepts. Including the header that actually defines the macro (cuda/device/error.h) is
@@ -70,7 +72,7 @@ namespace header_self_containment_test {
     TEST(HeaderSelfContainmentTest, GaussianBlurTakesAnEightBitBuffer) {
         // The signature uses uint8_t; taking its address forces the parameter types to be
         // complete rather than merely parsed. The exact arity is not the point here.
-        auto fn = &cuda::algo::gaussianBlur;
+        auto fn = &cuda::image::gaussianBlur;
         (void)fn;
         EXPECT_TRUE((std::is_pointer_v<decltype(fn)>));
     }

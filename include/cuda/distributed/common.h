@@ -15,6 +15,7 @@
  * @endcode
  */
 
+#include "cuda/nccl/nccl_types.h"
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -24,11 +25,7 @@
 
 namespace cuda::distributed {
 
-    /**
-     * @enum ReductionOp
-     * @brief Supported reduction operations for collective primitives
-     */
-    enum class ReductionOp { Sum, Min, Max, Product };
+    using ::cuda::nccl::ReductionOp;
 
     /**
      * @class MeshStreams

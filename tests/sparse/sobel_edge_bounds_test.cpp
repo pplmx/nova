@@ -2,7 +2,7 @@
  * @file sobel_edge_bounds_test.cpp
  * @brief Contracts for the Sobel edge kernel's output bounds
  *
- * src/image/sobel_edge.cu launches a 16x16 grid rounded up from the image size, so
+ * src/cuda/image/sobel_edge.cu launches a 16x16 grid rounded up from the image size, so
  * threads outside the image exist. Its boundary branch wrote through an index derived
  * from x and y WITHOUT first rejecting those out-of-range threads:
  *
@@ -28,7 +28,7 @@
  * operators in x and y, the perceptual luma weights, and the threshold comparison.
  */
 
-#include <image/sobel_edge.h>
+#include <cuda/image/sobel_edge.h>
 
 #include <gtest/gtest.h>
 
@@ -37,6 +37,8 @@
 #include <vector>
 
 namespace sobel_edge_bounds_test {
+
+    using namespace cuda::image;
 
     namespace {
 

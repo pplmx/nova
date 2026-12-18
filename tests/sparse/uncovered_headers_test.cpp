@@ -1,33 +1,13 @@
 /**
  * @file uncovered_headers_test.cpp
- * @brief Contracts for two small headers that had no test coverage
+ * @brief Contracts for the sparse solver error codes
  *
- * Two headers were the last in include/cuda without any reference from the test
- * tree:
- *
- * - cuda/sparse/solver_errors.hpp: the SolverError codes shared by the iterative
- *   solvers and the workspace helpers. The enum itself is correct; this pins the
- *   values the solvers compare against so a reordering cannot silently change
- *   what a caller sees.
- *
- * - cuda/benchmark/nvbench_integration.h: an optional NVBench glue header that is
- *   not part of the build. Its previous version did not compile under any
- *   configuration: it included <nvbench/nvbench.h>, which does not exist (the
- *   real umbrella header is nvbench.cuh), and every call it made named an API
- *   absent from released NVBench:
- *
- *       .set_timeout_ms(5000)        -> set_timeout() takes SECONDS as float64
- *       .add_device_memory(...)      -> does not exist (real call: add_device)
- *       collect_keeps_bandwidth_throughput_true(...) -> does not exist
- *       add_float64_metric("GFLOPS") -> does not exist
- *
- *   The header is now guarded so that including it without NVBench is a no-op,
- *   and the helpers it keeps use only APIs NVBench actually has. The enabled
- *   branch is verified separately by compiling a translation unit against the
- *   real nvbench sources; the test binary builds the disabled branch.
+ * cuda/sparse/solver_errors.hpp defines the SolverError codes shared by the
+ * iterative solvers and the workspace helpers. The enum itself is correct; this
+ * pins the values the solvers compare against so a reordering cannot silently
+ * change what a caller sees.
  */
 
-#include <cuda/benchmark/nvbench_integration.h>
 #include <cuda/cpp_level.hpp>
 #include <cuda/sparse/solver_errors.hpp>
 
@@ -101,37 +81,6 @@ namespace nova::test {
 
         EXPECT_EQ(describe(sparse::SolverError::SUCCESS), "converged");
         EXPECT_NE(describe(sparse::SolverError::BREAKDOWN), "unknown");
-    }
-
-    // ------------------------------------------------- nvbench_integration.h --
-
-    TEST(NvbenchIntegrationTest, IncludesWithoutNvbenchPresent) {
-        // The whole point of the guard: this header is listed in include/cuda but
-        // nvbench is not a build dependency, so including it must be harmless.
-        SUCCEED();
-    }
-
-    TEST(NvbenchBytesTest, ReportsTheBytesMovedByALaunch) {
-        // The one helper that works in both configurations, so a benchmark can print
-        // a throughput figure whether or not NVBench is available.
-        EXPECT_DOUBLE_EQ(cuda::benchmark::bytes_processed<float>(1024), 1024.0 * 4.0);
-        EXPECT_DOUBLE_EQ(cuda::benchmark::bytes_processed<double>(1024), 1024.0 * 8.0);
-        EXPECT_DOUBLE_EQ(cuda::benchmark::bytes_processed<std::uint8_t>(512), 512.0);
-        EXPECT_DOUBLE_EQ(cuda::benchmark::bytes_processed<float>(0), 0.0);
-    }
-
-    TEST(NvbenchBytesTest, IsAConstantExpression) {
-        static_assert(cuda::benchmark::bytes_processed<float>(1) == 4.0);
-        static_assert(cuda::benchmark::bytes_processed<double>(2) == 16.0);
-        SUCCEED();
-    }
-
-    TEST(NvbenchMacroTest, MacrosExpandWithoutNvbench) {
-        // A source file that mentions the macros has to stay compilable when the
-        // benchmark is not built.
-        NOVA_BENCHMARK_KERNEL(unused_benchmark);
-        NOVA_BENCHMARK_MEMORY_BANDWIDTH(unused_bandwidth, 5.0);
-        SUCCEED();
     }
 
     // ------------------------------------------------------- cpp_level.hpp --

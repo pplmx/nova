@@ -2,12 +2,14 @@
 #include <cublas_v2.h>
 
 #include <gtest/gtest.h>
-#include "parallel/scan.h"
+#include "cuda/algo/scan.h"
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
 #include <vector>
 #include <numeric>
 
+using cuda::algo::MAX_SCAN_SIZE;
+using cuda::algo::ScanSizeException;
 using cuda::memory::Buffer;
 
 class ScanTest : public ::testing::Test {

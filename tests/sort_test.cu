@@ -2,7 +2,7 @@
 #include <cublas_v2.h>
 
 #include <gtest/gtest.h>
-#include "parallel/sort.h"
+#include "cuda/algo/parallel_sort.h"
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
 #include <algorithm>
@@ -41,7 +41,7 @@ protected:
 
     void runSort(size_t size) {
         d_input_.copy_from(h_input_.data(), size);
-        cuda::parallel::bitonicSort(d_input_, d_output_, size);
+        cuda::algo::bitonicSort(d_input_, d_output_, size);
         d_output_.copy_to(h_output_.data(), size);
     }
 };
@@ -211,7 +211,7 @@ protected:
 
     void runAndDownload(size_t size) {
         d_input_.copy_from(h_input_.data(), size);
-        cuda::parallel::oddEvenSort(d_input_, d_output_, size);
+        cuda::algo::oddEvenSort(d_input_, d_output_, size);
         d_output_.copy_to(h_output_.data(), size);
     }
 };

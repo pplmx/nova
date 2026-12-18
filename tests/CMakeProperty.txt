@@ -713,7 +713,7 @@ endif()
 # get_metrics() already took that lock for the state it reports. Like the races above it is
 # invisible to a normal run -- a count sampled during a resize is still a plausible number -- and
 # property_fixes is not instrumented for it. The observation point is a ThreadSanitizer executable
-# that compiles src/memory/memory_pool.cpp into itself; linking the ordinary library would leave the
+# that compiles src/cuda/memory/memory_pool.cpp into itself; linking the ordinary library would leave the
 # racing map accesses uninstrumented and report nothing. The probe allocates and releases from two
 # threads while two others sample num_allocations(); the property execs it and requires a clean
 # exit. The target needs the TSan runtime, which is Linux with GCC (or Clang) here; elsewhere the
@@ -721,7 +721,7 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(memory_pool_tsan_probe
         ${PROPERTY_TESTS_DIR}/memory_pool_tsan_probe.cpp
-        ${CMAKE_SOURCE_DIR}/src/memory/memory_pool.cpp
+        ${CMAKE_SOURCE_DIR}/src/cuda/memory/memory_pool.cpp
     )
     target_include_directories(memory_pool_tsan_probe PRIVATE
         ${CMAKE_SOURCE_DIR}/include

@@ -3,9 +3,11 @@
 
 #include <gtest/gtest.h>
 #include <array>
-#include "parallel/histogram.h"
+#include "cuda/algo/histogram.h"
 #include "cuda/device/device_utils.h"
 #include <vector>
+
+using namespace cuda::algo;
 
 class HistogramTest : public ::testing::Test {
 protected:
@@ -53,7 +55,7 @@ protected:
 // configuration argument" from the launch line rather than from anything the caller passed.
 // computeHistogram and computeHistogramPerChannel use a constant grid of 256 and are unaffected,
 // and the image layer next door documents zero extents as a no-op ("A zero width or height is a
-// no-op rather than a launch failure", include/image/morphology.h) with sobel_edge and brightness
+// no-op rather than a launch failure", include/cuda/image/morphology.h) with sobel_edge and brightness
 // doing exactly that.
 TEST_F(HistogramTest, EqualizeHistogramTreatsAZeroExtentAsANoOp) {
     // No allocation is needed: the entry point must return before it touches any pointer.

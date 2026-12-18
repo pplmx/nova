@@ -2,7 +2,7 @@
  * @file device_bandwidth_formula_test.cpp
  * @brief Contracts for the theoretical memory-bandwidth calculation
  *
- * src/observability/bandwidth_tracker.cpp derived peak bandwidth as
+ * src/cuda/observability/bandwidth_tracker.cpp derived peak bandwidth as
  *
  *     clock_ghz * bus_width_bytes
  *

@@ -2,7 +2,7 @@
  * @file singleton_reset_registry_test.cpp
  * @brief The singleton reset registry must actually contain something
  *
- * src/testing/test_isolation.cpp exposes register_singleton_resetter() and
+ * src/cuda/testing/test_isolation.cpp exposes register_singleton_resetter() and
  * reset_all_singletons(), and reset_all_singletons() simply walks the registry. Measured
  * before this change: no translation unit in the tree ever called the register function, so
  * the walk iterated an empty map. execute_isolated() reset the CUDA context and left every

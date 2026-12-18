@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-#include "convolution/conv2d.h"
+#include "cuda/algo/conv2d.h"
 #include "cuda/algo/kernel_launcher.h"
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"

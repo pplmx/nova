@@ -2,9 +2,11 @@
 #include <cublas_v2.h>
 
 #include <gtest/gtest.h>
-#include "image/types.h"
+#include "cuda/image/types.h"
 #include "test_patterns.cuh"
 #include <vector>
+
+using namespace cuda::image;
 
 class ImageBufferTest : public ::testing::Test {
 protected:

@@ -9,7 +9,7 @@
  * Including the .cpp here does two things. It keeps the file compiling as part of every build,
  * and the case below drives LLVMFuzzerTestOneInput directly, so all three branches execute in
  * the ordinary test run. Both branches were rewritten to call cuda::algo::inclusiveScan and
- * cuda::parallel::bitonicSort after this file was found to be exercising only itself.
+ * cuda::algo::bitonicSort after this file was found to be exercising only itself.
  *
  * This is not a substitute for fuzzing, which needs a libFuzzer driver and a clang build.
  *
@@ -19,7 +19,7 @@
  * whether a branch reaches into the library. I checked that by stashing the rewrite and
  * re-running — both passed. What fixes that distinction is code review of the branch bodies,
  * not a test, and the branches now visibly call cuda::algo::inclusiveScan and
- * cuda::parallel::bitonicSort.
+ * cuda::algo::bitonicSort.
  */
 
 #include "../fuzz/algorithm_fuzz.cpp"

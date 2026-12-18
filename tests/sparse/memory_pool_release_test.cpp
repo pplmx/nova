@@ -2,7 +2,7 @@
  * @file memory_pool_release_test.cpp
  * @brief Contracts for what MemoryPool does with a fully released block
  *
- * src/memory/memory_pool.cpp's deallocate() marks a block reusable once its offset
+ * src/cuda/memory/memory_pool.cpp's deallocate() marks a block reusable once its offset
  * returns to zero — that is the point of pooling — but it used to clear the pointer at
  * the same time:
  *

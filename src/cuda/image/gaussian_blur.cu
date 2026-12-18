@@ -6,7 +6,7 @@
 #include "cuda/algo/kernel_launcher.h"
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
-#include "image/gaussian_blur.h"
+#include "cuda/image/gaussian_blur.h"
 
 namespace {
 
@@ -60,7 +60,7 @@ namespace {
 
 }  // namespace
 
-namespace cuda::algo {
+namespace cuda::image {
 
     void gaussianBlur(const memory::Buffer<uint8_t>& input, memory::Buffer<uint8_t>& output, size_t width, size_t height, float sigma, int kernel_size) {
         // Neither argument was checked, and both have a way to produce a kernel of NaNs that silently
@@ -113,4 +113,4 @@ namespace cuda::algo {
         launcher.synchronize();
     }
 
-}  // namespace cuda::algo
+}  // namespace cuda::image

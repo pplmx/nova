@@ -41,8 +41,8 @@ Demonstrates CUDA image kernels with embedded PGM (P5 binary) IO:
 
 - Sobel edge detection (`cuda::image::sobelEdgeDetection`, RGB; a grayscale PGM
   is adapted via the R channel)
-- Gaussian blur (`cuda::algo::gaussianBlur`)
-- Morphological dilation (`dilateImage`)
+- Gaussian blur (`cuda::image::gaussianBlur`)
+- Morphological dilation (`cuda::image::dilateImage`)
 
 ```bash
 # Write a synthetic test pattern first -- there is no bundled input image:

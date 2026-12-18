@@ -93,10 +93,10 @@ namespace cuda::nccl {
 
         /**
          * @brief Convert ReductionOp to NCCL op
-         * @param op cuda::distributed ReductionOp
+         * @param op cuda::nccl::ReductionOp
          * @return ncclRedOp_t
          */
-        static ncclRedOp_t to_nccl_op(::cuda::distributed::ReductionOp op);
+        static ncclRedOp_t to_nccl_op(ReductionOp op);
 
         /**
          * @brief Convert CUDA dtype to NCCL dtype

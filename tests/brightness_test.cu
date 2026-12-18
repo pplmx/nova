@@ -10,8 +10,10 @@
 #include <cstdint>
 
 #include "cuda/device/device_utils.h"
-#include "image/brightness.h"
+#include "cuda/image/brightness.h"
 #include "test_patterns.cuh"
+
+using cuda::image::adjustBrightnessContrast;
 
 class BrightnessTest : public ::testing::Test {
 protected:

@@ -3,11 +3,13 @@
 
 #include <gtest/gtest.h>
 #include <stdexcept>
-#include "image/morphology.h"
-#include "image/types.h"
+#include "cuda/image/morphology.h"
+#include "cuda/image/types.h"
 #include "cuda/device/device_utils.h"
 #include <vector>
 #include <algorithm>
+
+using namespace cuda::image;
 
 class MorphologyTest : public ::testing::Test {
 protected:
@@ -92,7 +94,7 @@ TEST_F(MorphologyTest, ErodeSolidImage) {
     }
 }
 
-// The four morphology entry points in src/image/morphology.cu take kernel_size with no validation:
+// The four morphology entry points in src/cuda/image/morphology.cu take kernel_size with no validation:
 //
 //     int half = kernel_size / 2;          // -3 -> -1
 //     for (int dy = -half; dy <= half; ...) // never runs

@@ -2,7 +2,7 @@
  * @file cublas_gemm_test.cpp
  * @brief Contracts for the row-major cuBLAS matrix multiply
  *
- * src/cuda/device/cublas_context.cu implements cuda::algo::matrixMultiply, which
+ * src/cuda/algo/cublas_matmul.cu implements cuda::algo::matrixMultiply, which
  * multiplies two ROW-MAJOR buffers via cuBLAS. It had no test coverage at all,
  * and the call was wrong:
  *
@@ -21,7 +21,8 @@
  * These tests compare against a direct row-major product computed on the host.
  */
 
-#include <cuda/device/cublas_context.h>
+#include <cuda/algo/cublas_matmul.h>
+#include <cuda/memory/buffer-inl.h>
 
 #include <gtest/gtest.h>
 

@@ -10,7 +10,7 @@
 
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
-#include "image/gaussian_blur.h"
+#include "cuda/image/gaussian_blur.h"
 #include "test_patterns.cuh"
 #include "cuda/device/error.h"
 
@@ -35,7 +35,7 @@ protected:
 
     void runAndDownload(float sigma = 1.0f, int kernel_size = 3) {
         d_input_.copy_from(h_input_.data(), size_);
-        cuda::algo::gaussianBlur(d_input_, d_output_, width_, height_, sigma, kernel_size);
+        cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, sigma, kernel_size);
         d_output_.copy_to(h_output_.data(), size_);
     }
 
@@ -101,7 +101,7 @@ TEST_F(GaussianBlurTest, SinglePixel) {
     cuda::memory::Buffer<uint8_t> d_output(size);
 
     d_input.copy_from(input.data(), size);
-    cuda::algo::gaussianBlur(d_input, d_output, 1, 1, 1.0f, 3);
+    cuda::image::gaussianBlur(d_input, d_output, 1, 1, 1.0f, 3);
     d_output.copy_to(output.data(), size);
 
     EXPECT_NEAR(output[0], 128, 5);
@@ -149,16 +149,16 @@ TEST_F(GaussianBlurTest, LargeKernel) {
 // every weight becomes 0, the normaliser sums to 0, and 0/0 gives NaN weights -- the image comes back
 // as NaN rounded to bytes with no error. kernel_size 0 leaves the kernel empty and does nothing.
 TEST_F(GaussianBlurTest, AZeroSigmaIsRejected) {
-    EXPECT_THROW(cuda::algo::gaussianBlur(d_input_, d_output_, width_, height_, 0.0f, 5), std::invalid_argument);
-    EXPECT_THROW(cuda::algo::gaussianBlur(d_input_, d_output_, width_, height_, -1.0f, 5), std::invalid_argument);
+    EXPECT_THROW(cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, 0.0f, 5), std::invalid_argument);
+    EXPECT_THROW(cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, -1.0f, 5), std::invalid_argument);
 }
 
 TEST_F(GaussianBlurTest, AnEmptyOrEvenKernelSizeIsRejected) {
-    EXPECT_THROW(cuda::algo::gaussianBlur(d_input_, d_output_, width_, height_, 1.0f, 0), std::invalid_argument);
-    EXPECT_THROW(cuda::algo::gaussianBlur(d_input_, d_output_, width_, height_, 1.0f, 4), std::invalid_argument);
-    EXPECT_THROW(cuda::algo::gaussianBlur(d_input_, d_output_, width_, height_, 1.0f, -3), std::invalid_argument);
+    EXPECT_THROW(cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, 1.0f, 0), std::invalid_argument);
+    EXPECT_THROW(cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, 1.0f, 4), std::invalid_argument);
+    EXPECT_THROW(cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, 1.0f, -3), std::invalid_argument);
 }
 
 TEST_F(GaussianBlurTest, TheOrdinaryArgumentsStillWork) {
-    EXPECT_NO_THROW(cuda::algo::gaussianBlur(d_input_, d_output_, width_, height_, 1.0f, 5));
+    EXPECT_NO_THROW(cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, 1.0f, 5));
 }

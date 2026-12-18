@@ -3,7 +3,7 @@
 // This translation unit includes <cooperative_groups.h>, which pulls in libcu++. Nova declares
 // its types in namespace cuda::, so any Nova header parsed after that include resolves
 // unqualified std:: to cuda::std and fails (docs/include-order.md). Keeping the cooperative
-// kernel here, behind a header with no libcu++ or Nova dependency, lets src/parallel/sort.cu
+// kernel here, behind a header with no libcu++ or Nova dependency, lets src/cuda/algo/parallel_sort.cu
 // keep Nova's include order intact.
 
 #include <cooperative_groups.h>
@@ -13,7 +13,7 @@
 
 #include "sort_cooperative.cuh"
 
-namespace cuda::parallel::detail {
+namespace cuda::algo::detail {
 
     namespace {
 
@@ -90,4 +90,4 @@ namespace cuda::parallel::detail {
     template auto try_bitonic_sort_cooperative<int>(int*, size_t, size_t, int) -> bool;
     template auto try_bitonic_sort_cooperative<float>(float*, size_t, size_t, float) -> bool;
 
-}  // namespace cuda::parallel::detail
+}  // namespace cuda::algo::detail

@@ -2,7 +2,7 @@
  * @file boundary_testing_test.cpp
  * @brief Contracts for the CUDA boundary-condition harness
  *
- * src/testing/boundary_testing.cpp enumerates the hardware and API limits a
+ * src/cuda/testing/boundary_testing.cpp enumerates the hardware and API limits a
  * kernel must respect and checks each one. Three of its seventeen functions had
  * any test reference, and two defects made its verdicts meaningless:
  *

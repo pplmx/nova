@@ -56,15 +56,15 @@ namespace cuda::nccl {
         return result;
     }
 
-    ncclRedOp_t NcclAllReduce::to_nccl_op(::cuda::distributed::ReductionOp op) {
+    ncclRedOp_t NcclAllReduce::to_nccl_op(ReductionOp op) {
         switch (op) {
-            case ::cuda::distributed::ReductionOp::Sum:
+            case ReductionOp::Sum:
                 return ncclSum;
-            case ::cuda::distributed::ReductionOp::Min:
+            case ReductionOp::Min:
                 return ncclMin;
-            case ::cuda::distributed::ReductionOp::Max:
+            case ReductionOp::Max:
                 return ncclMax;
-            case ::cuda::distributed::ReductionOp::Product:
+            case ReductionOp::Product:
                 return ncclProd;
             default:
                 return ncclSum;

@@ -29,7 +29,7 @@ namespace cuda::performance::bandwidth {
         // 1019.5 GB/s against a published 2039 GB/s.
         //
         // This is the same omission that was found and fixed in
-        // src/observability/bandwidth_tracker.cpp (see device_bandwidth_formula_test.cpp);
+        // src/cuda/observability/bandwidth_tracker.cpp (see device_bandwidth_formula_test.cpp);
         // device_info.h's get_device_properties and the sparse roofline.hpp both carry the
         // factor, so this file was the last one halving the number. It matters here because
         // ridge_point() divides the FP64 peak by this bandwidth and every

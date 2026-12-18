@@ -7,10 +7,10 @@ later removed outright; see "Dead" below.
 
 ## Fixed
 
-| File                              | Was                                                                                            | Now                                                                     |
-| --------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `tests/fuzz/algorithm_fuzz.cpp`   | `cuda/algo/reduce.hpp`, `cuda/algo/scan.hpp`, `cuda/algo/sort.hpp` — none of those paths exist | corrected to `cuda/algo/reduce.h`, `parallel/scan.h`, `parallel/sort.h` |
-| `tests/fuzz/memory_pool_fuzz.cpp` | `cuda/memory/memory_pool.hpp` — the header is `.h`                                             | corrected                                                               |
+| File                              | Was                                                                                            | Now                                                                                |
+| --------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `tests/fuzz/algorithm_fuzz.cpp`   | `cuda/algo/reduce.hpp`, `cuda/algo/scan.hpp`, `cuda/algo/sort.hpp` — none of those paths exist | corrected to `cuda/algo/reduce.h`, `cuda/algo/scan.h`, `cuda/algo/parallel_sort.h` |
+| `tests/fuzz/memory_pool_fuzz.cpp` | `cuda/memory/memory_pool.hpp` — the header is `.h`                                             | corrected                                                                          |
 
 Both now compile.
 

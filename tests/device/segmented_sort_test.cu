@@ -2,7 +2,7 @@
  * @file segmented_sort_test.cu
  * @brief Contracts for segmented (within-group) sorting
  *
- * include/cuda/algo/segmented_sort.h is implemented in src/algo/
+ * include/cuda/algo/segmented_sort.h is implemented in src/cuda/algo/
  * segmented_sort.cu. A .cu test executable is needed because the header pulls in
  * cuda_runtime.h and the implementation is device code.
  *

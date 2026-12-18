@@ -1,4 +1,4 @@
-#include "cuda/algo/sort.h"
+#include "cuda/algo/sort_ops.h"
 
 #include <cub/cub.cuh>
 #include <cstdlib>
@@ -8,7 +8,7 @@
 #include "cuda/device/error.h"
 #include "cuda/memory/unique_ptr.h"
 
-namespace cuda::sort {
+namespace cuda::algo {
 
     namespace detail {
 
@@ -213,4 +213,4 @@ namespace cuda::sort {
     template BinarySearchResult<double> binary_search<double>(const double*, size_t, const double&, cudaStream_t);
     template BinarySearchResult<int> binary_search<int>(const int*, size_t, const int&, cudaStream_t);
 
-}  // namespace cuda::sort
+}  // namespace cuda::algo

@@ -2,7 +2,7 @@
 #include <cublas_v2.h>
 
 #include <gtest/gtest.h>
-#include "cuda/algo/sort.h"
+#include "cuda/algo/sort_ops.h"
 #include "cuda_alloc_injection.h"
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
@@ -10,14 +10,14 @@
 #include <random>
 #include <vector>
 
+using cuda::algo::binary_search;
+using cuda::algo::BinarySearchResult;
+using cuda::algo::Order;
+using cuda::algo::radix_sort_keys;
+using cuda::algo::radix_sort_pair;
+using cuda::algo::SearchResult;
+using cuda::algo::select_top_k;
 using cuda::memory::Buffer;
-using cuda::sort::binary_search;
-using cuda::sort::BinarySearchResult;
-using cuda::sort::Order;
-using cuda::sort::radix_sort_keys;
-using cuda::sort::radix_sort_pair;
-using cuda::sort::SearchResult;
-using cuda::sort::select_top_k;
 
 namespace {
 

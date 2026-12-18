@@ -126,16 +126,6 @@ option(NOVA_BUILD_TESTS_AND_BENCHMARKS
 # Unity build for faster compilation (CMake 3.16+)
 option(NOVA_ENABLE_UNITY_BUILD "Enable unity build to speed up compilation" ON)
 
-# NVBlox support (optional)
-#
-# Declares an intent that nothing implements: no CMakeLists reads this variable and
-# nvblox_metrics.cpp is compiled unconditionally at line 611, so the option changes
-# nothing whether it is ON or OFF. Left in place rather than deleted because removing
-# a documented variable is a decision about whether the integration is still planned;
-# what it should not do in the meantime is read as though turning it on enables
-# something.
-option(NOVA_ENABLE_NVBLOX "Enable NVBlox for kernel-level profiling (nothing reads this yet)" OFF)
-
 # ccache support for faster rebuilds
 #
 # ON by default: ccache is a pure cache in front of the compiler and produces
@@ -361,14 +351,12 @@ set(CUDA_ALGO_DIR ${CMAKE_SOURCE_DIR}/include/cuda/algo)
 set(CUDA_LINALG_DIR ${CMAKE_SOURCE_DIR}/include/cuda/linalg)
 set(CUDA_NUMERIC_DIR ${CMAKE_SOURCE_DIR}/include/cuda/numeric)
 set(CUDA_SIGNAL_DIR ${CMAKE_SOURCE_DIR}/include/cuda/signal)
-set(CUDA_API_DIR ${CMAKE_SOURCE_DIR}/include/cuda/api)
 set(CUDA_SRC_DEVICE ${CMAKE_SOURCE_DIR}/src/cuda/device)
 set(CUDA_SRC_ALGO ${CMAKE_SOURCE_DIR}/src/cuda/algo)
-
-set(IMAGE_DIR ${CMAKE_SOURCE_DIR}/src/image)
-set(PARALLEL_DIR ${CMAKE_SOURCE_DIR}/src/parallel)
-set(CONVOLUTION_DIR ${CMAKE_SOURCE_DIR}/src/convolution)
-set(MEMORY_DIR ${CMAKE_SOURCE_DIR}/src/memory)
+set(SRC_CUDA_IMAGE ${CMAKE_SOURCE_DIR}/src/cuda/image)
+set(SRC_CUDA_MEMORY ${CMAKE_SOURCE_DIR}/src/cuda/memory)
+set(SRC_CUDA_OBSERVABILITY ${CMAKE_SOURCE_DIR}/src/cuda/observability)
+set(SRC_CUDA_TESTING ${CMAKE_SOURCE_DIR}/src/cuda/testing)
 set(CUDA_FFT_DIR ${CMAKE_SOURCE_DIR}/src/cuda/fft)
 set(CUDA_RAYTRACE_DIR ${CMAKE_SOURCE_DIR}/src/cuda/raytrace)
 set(CUDA_GRAPH_DIR ${CMAKE_SOURCE_DIR}/src/cuda/graph)
@@ -404,7 +392,6 @@ set(SRC_CUDA_ERROR ${CMAKE_SOURCE_DIR}/src/cuda/error)
 add_library(cuda_memory INTERFACE)
 target_include_directories(cuda_memory INTERFACE
         $<BUILD_INTERFACE:${CUDA_MEMORY_DIR}>
-        $<BUILD_INTERFACE:${MEMORY_DIR}>
 )
 target_link_libraries(cuda_memory INTERFACE CUDA::cudart)
 
@@ -433,25 +420,35 @@ target_link_libraries(cuda_algo INTERFACE
 
 add_library(cuda_api INTERFACE)
 target_include_directories(cuda_api INTERFACE
-        $<BUILD_INTERFACE:${CUDA_API_DIR}>
         $<BUILD_INTERFACE:${CUDA_ALGO_DIR}>
 )
 target_link_libraries(cuda_api INTERFACE cuda_algo)
 
 set(DEVICE_SOURCES
         ${CUDA_SRC_DEVICE}/reduce_kernels.cu
-        ${CUDA_SRC_DEVICE}/cublas_context.cu
 )
 
 set(ALGO_SOURCES
         ${CUDA_SRC_ALGO}/reduce.cu
-        ${CUDA_SRC_ALGO}/sort.cu
-        ${CMAKE_SOURCE_DIR}/src/algo/spmv.cu
-        ${CMAKE_SOURCE_DIR}/src/algo/segmented_sort.cu
-        ${CMAKE_SOURCE_DIR}/src/algo/sample_sort.cu
-        ${CMAKE_SOURCE_DIR}/src/algo/sssp.cu
-        ${CMAKE_SOURCE_DIR}/src/algo/flash_attention.cpp
+        ${CUDA_SRC_ALGO}/sort_ops.cu
+        ${CUDA_SRC_ALGO}/cublas_matmul.cu
+        ${CUDA_SRC_ALGO}/scan.cu
+        ${CUDA_SRC_ALGO}/histogram.cu
+        ${CUDA_SRC_ALGO}/conv2d.cu
+        ${CUDA_SRC_ALGO}/parallel_sort.cu
+        ${CUDA_SRC_ALGO}/sort_cooperative.cu
+        ${CUDA_SRC_ALGO}/spmv.cu
+        ${CUDA_SRC_ALGO}/segmented_sort.cu
+        ${CUDA_SRC_ALGO}/sample_sort.cu
+        ${CUDA_SRC_ALGO}/sssp.cu
+        ${CUDA_SRC_ALGO}/flash_attention.cpp
 )
+
+# sort_cooperative.cu is the one translation unit that includes <cooperative_groups.h>, which
+# pulls in libcu++. In a unity build its include would land in front of other Nova headers in
+# the same batch and turn unqualified std:: into cuda::std (docs/include-order.md), so keep it
+# out of unity batches and compile it on its own.
+set_source_files_properties(${CUDA_SRC_ALGO}/sort_cooperative.cu PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 set(SRC_CUDA_LINALG ${CMAKE_SOURCE_DIR}/src/cuda/linalg)
 set(LINALG_SOURCES
@@ -485,35 +482,16 @@ set(PRODUCTION_SOURCES
 )
 
 set(IMAGE_SOURCES
-        ${IMAGE_DIR}/brightness.cu
-        ${IMAGE_DIR}/gaussian_blur.cu
-        ${IMAGE_DIR}/morphology.cu
-        ${IMAGE_DIR}/sobel_edge.cu
-        ${IMAGE_DIR}/types.cu
+        ${SRC_CUDA_IMAGE}/brightness.cu
+        ${SRC_CUDA_IMAGE}/gaussian_blur.cu
+        ${SRC_CUDA_IMAGE}/morphology.cu
+        ${SRC_CUDA_IMAGE}/sobel_edge.cu
+        ${SRC_CUDA_IMAGE}/types.cu
 )
-
-set(PARALLEL_SOURCES
-        ${PARALLEL_DIR}/histogram.cu
-        ${PARALLEL_DIR}/scan.cu
-        ${PARALLEL_DIR}/sort.cu
-        ${PARALLEL_DIR}/sort_cooperative.cu
-)
-
-# sort_cooperative.cu is the one translation unit that includes <cooperative_groups.h>, which
-# pulls in libcu++. In a unity build its include would land in front of other Nova headers in
-# the same batch and turn unqualified std:: into cuda::std (docs/include-order.md), so keep it
-# out of unity batches and compile it on its own.
-set_source_files_properties(${PARALLEL_DIR}/sort_cooperative.cu PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
-
-set(CONVOLUTION_SOURCES
-        ${CONVOLUTION_DIR}/conv2d.cu
-)
-
-set(SRC_CUDA_MEMORY ${CMAKE_SOURCE_DIR}/src/cuda/memory)
 
 set(MEMORY_SOURCES
-        ${MEMORY_DIR}/buffer.cpp
-        ${MEMORY_DIR}/memory_pool.cpp
+        ${SRC_CUDA_MEMORY}/buffer.cpp
+        ${SRC_CUDA_MEMORY}/memory_pool.cpp
         ${SRC_CUDA_MEMORY}/streaming_cache_manager.cpp
 )
 
@@ -679,7 +657,6 @@ set(TOOLS_SOURCES
 )
 
 set(TESTING_DIR ${CMAKE_SOURCE_DIR}/include/cuda/testing)
-set(SRC_CUDA_TESTING ${CMAKE_SOURCE_DIR}/src/testing)
 
 set(TESTING_SOURCES
         ${SRC_CUDA_TESTING}/memory_safety.cpp
@@ -691,7 +668,6 @@ set(TESTING_SOURCES
 )
 
 set(OBSERVABILITY_DIR ${CMAKE_SOURCE_DIR}/include/cuda/observability)
-set(SRC_CUDA_OBSERVABILITY ${CMAKE_SOURCE_DIR}/src/observability)
 
 set(OBSERVABILITY_SOURCES
         ${SRC_CUDA_OBSERVABILITY}/timeline.cpp
@@ -721,8 +697,6 @@ set(ALL_CUDA_SOURCES
         ${SIGNAL_SOURCES}
         ${PRODUCTION_SOURCES}
         ${IMAGE_SOURCES}
-        ${PARALLEL_SOURCES}
-        ${CONVOLUTION_SOURCES}
         ${MEMORY_SOURCES}
         ${MEMORY_DISTRIBUTED_SOURCES}
         ${FFT_SOURCES}
@@ -941,7 +915,6 @@ target_include_directories(${PROJECT_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/data
         ${CUDA_DEVICE_DIR}
         ${CUDA_ALGO_DIR}
-        ${CUDA_API_DIR}
         ${CUDA_MEMORY_DIR}
 )
 

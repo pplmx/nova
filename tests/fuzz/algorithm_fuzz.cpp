@@ -1,8 +1,8 @@
 #include "fuzz_utils.hpp"
 #include <cuda/memory/buffer.h>
 #include <cuda/algo/reduce.h>
-#include <parallel/scan.h>
-#include <parallel/sort.h>
+#include <cuda/algo/scan.h>
+#include <cuda/algo/parallel_sort.h>
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -68,7 +68,7 @@ namespace nova {
                         // Calls the library. The previous body ran its own host-side prefix-sum
                         // loop, so this branch exercised the fuzz file rather than the tree.
                         //
-                        // scan.h lives in cuda::algo; sort.h is in cuda::parallel. Both take
+                        // scan and parallel sort live in cuda::algo. Both take
                         // memory::Buffer, which is why the data is staged on the device first.
                         cuda::memory::Buffer<float> d_in(input.size());
                         cuda::memory::Buffer<float> d_out(input.size());
@@ -106,7 +106,7 @@ namespace nova {
                         cuda::memory::Buffer<float> d_in(input.size());
                         cuda::memory::Buffer<float> d_out(input.size());
                         d_in.copy_from(input.data(), input.size());
-                        cuda::parallel::bitonicSort(d_in, d_out, count);
+                        cuda::algo::bitonicSort(d_in, d_out, count);
 
                         std::vector<float> sorted(count);
                         d_out.copy_to(sorted.data(), count);

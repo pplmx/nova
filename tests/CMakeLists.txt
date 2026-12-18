@@ -290,7 +290,6 @@ set(CUDA_PRODUCTION_DIR ${CMAKE_SOURCE_DIR}/include/cuda/production)
 set(CUDA_BENCHMARK_DIR ${CMAKE_SOURCE_DIR}/include/cuda/benchmark)
 set(CUDA_OBSERVABILITY_DIR ${CMAKE_SOURCE_DIR}/include/cuda/observability)
 set(CUDA_ERROR_DIR ${CMAKE_SOURCE_DIR}/include/cuda/error)
-set(CUDA_TIMEOUT_DIR ${CMAKE_SOURCE_DIR}/include/cuda/timeout)
 set(CUDA_SPARSE_DIR ${CMAKE_SOURCE_DIR}/include/cuda/sparse)
 set(CUDA_QUANTIZE_DIR ${CMAKE_SOURCE_DIR}/include/cuda/quantize)
 set(CUDA_GNN_DIR ${CMAKE_SOURCE_DIR}/include/cuda/gnn)
@@ -420,7 +419,7 @@ add_test(NAME reduce_kernels COMMAND reduce_kernels-tests)
 # its test is a .cu executable.
 add_executable(segmented_sort-tests
     device/segmented_sort_test.cu
-    ${CMAKE_SOURCE_DIR}/src/algo/segmented_sort.cu
+    ${CMAKE_SOURCE_DIR}/src/cuda/algo/segmented_sort.cu
 )
 target_link_libraries(segmented_sort-tests
     PRIVATE

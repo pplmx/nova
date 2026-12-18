@@ -18,7 +18,7 @@
 #include <cuda/algo/segmented_sort.h>
 #include <cuda/algo/sssp.h>
 #include <cuda/algo/spmv.h>
-#include <cuda/algo/sort.h>
+#include <cuda/algo/sort_ops.h>
 #include <cuda/async/async_copy.h>
 #include <cuda/async/pinned_memory.h>
 #include <cuda/async/stream_manager.h>
@@ -27,6 +27,7 @@
 #include <cuda/comm/comm_error_recovery.h>
 #include <cuda/device/error.h>
 #include <cuda/device/cublas_context.h>
+#include <cuda/algo/cublas_matmul.h>
 #include <cuda/distributed/sequence_parallel.h>
 #include <cuda/distributed/common.h>
 #include <cuda/distributed/matmul.h>
@@ -85,7 +86,7 @@
 #include <cuda/numeric/numeric.h>
 #include <cuda/observability/bandwidth_tracker.h>
 #include <cuda/observability/kernel_stats.h>
-#include <cuda/observability/logger.hpp>
+#include <cuda/logging/logger.hpp>
 #include <cuda/observability/occupancy_analyzer.h>
 #include <cuda/observability/timeline.h>
 #include <cuda/performance/autotuner.h>
@@ -132,18 +133,23 @@
 #include <cuda/tools/bank_conflict_analyzer.h>
 #include <cuda/tools/timeline_visualizer.h>
 #include <cuda/topology/topology_map.h>
-#include <convolution/conv2d.h>
-#include <image/brightness.h>
-#include <image/gaussian_blur.h>
-#include <image/morphology.h>
-#include <image/sobel_edge.h>
-#include <parallel/histogram.h>
-#include <parallel/sort.h>
-#include <parallel/scan.h>
+#include <cuda/algo/conv2d.h>
+#include <cuda/algo/histogram.h>
+#include <cuda/algo/parallel_sort.h>
+#include <cuda/algo/scan.h>
+#include <cuda/image/brightness.h>
+#include <cuda/image/gaussian_blur.h>
+#include <cuda/image/morphology.h>
+#include <cuda/image/sobel_edge.h>
 #include <cuda/raytrace/primitives.h>
 
 // After the NCCL context header: heal_and_ready() names cuda::nccl::NcclContext.
 #include "distributed_test_common.h"
+
+using namespace cuda::image;
+using cuda::algo::equalizeHistogram;
+using cuda::algo::MAX_SCAN_SIZE;
+using cuda::algo::ScanSizeException;
 
 #include <algorithm>
 #include <atomic>
@@ -377,7 +383,7 @@ namespace {
         cuda::memory::Buffer<int> device_input(size);
         cuda::memory::Buffer<int> device_output(size);
         device_input.copy_from(input.data(), size);
-        cuda::parallel::bitonicSort(device_input, device_output, size);
+        cuda::algo::bitonicSort(device_input, device_output, size);
 
         std::vector<int> actual(size);
         device_output.copy_to(actual.data(), size);
@@ -398,7 +404,7 @@ namespace {
         cuda::memory::Buffer<int> device_input(size);
         cuda::memory::Buffer<int> device_output(size);
         device_input.copy_from(input.data(), size);
-        cuda::parallel::oddEvenSort(device_input, device_output, size);
+        cuda::algo::oddEvenSort(device_input, device_output, size);
 
         std::vector<int> actual(size);
         device_output.copy_to(actual.data(), size);
@@ -422,7 +428,7 @@ namespace {
         cuda::memory::Buffer<float> device_input(size);
         cuda::memory::Buffer<float> device_output(size);
         device_input.copy_from(input.data(), size);
-        cuda::parallel::bitonicSort(device_input, device_output, size);
+        cuda::algo::bitonicSort(device_input, device_output, size);
 
         std::vector<float> actual(size);
         device_output.copy_to(actual.data(), size);
@@ -2803,7 +2809,7 @@ namespace {
         {
             FailAsyncCopies arm(failing_copy);
             try {
-                (void)cuda::sort::binary_search(device.data(), count, host[gen.Uniform<size_t>(0, count - 1)]);
+                (void)cuda::algo::binary_search(device.data(), count, host[gen.Uniform<size_t>(0, count - 1)]);
             } catch (...) {
                 threw = true;
             }
@@ -3676,7 +3682,7 @@ namespace {
 
         const float sigma = (gen.Uniform<int>(0, 1) == 0) ? 0.0f : -gen.UniformFloat<float>(0.01f, 4.0f);
         try {
-            cuda::algo::gaussianBlur(input, output, width, height, sigma, 3);
+            cuda::image::gaussianBlur(input, output, width, height, sigma, 3);
             return false;
         } catch (const std::invalid_argument&) {
         } catch (...) {
@@ -3685,7 +3691,7 @@ namespace {
 
         const int bad_kernel = (gen.Uniform<int>(0, 1) == 0) ? 2 * gen.Uniform<int>(1, 4) : -gen.Uniform<int>(1, 5);
         try {
-            cuda::algo::gaussianBlur(input, output, width, height, 1.0f, bad_kernel);
+            cuda::image::gaussianBlur(input, output, width, height, 1.0f, bad_kernel);
             return false;
         } catch (const std::invalid_argument&) {
         } catch (...) {
@@ -3693,7 +3699,7 @@ namespace {
         }
 
         try {
-            cuda::algo::gaussianBlur(input, output, width, height, gen.UniformFloat<float>(0.2f, 2.0f), 2 * gen.Uniform<int>(1, 3) + 1);
+            cuda::image::gaussianBlur(input, output, width, height, gen.UniformFloat<float>(0.2f, 2.0f), 2 * gen.Uniform<int>(1, 3) + 1);
         } catch (...) {
             return false;
         }
@@ -3719,7 +3725,7 @@ namespace {
         cuda::memory::Buffer<int> output(size);
         input.copy_from(host.data(), host.size());
         try {
-            cuda::parallel::bitonicSort<int>(input, output, size);
+            cuda::algo::bitonicSort<int>(input, output, size);
         } catch (...) {
             return false;
         }
@@ -4362,7 +4368,7 @@ namespace {
         const int bad_bins = gen.Uniform<int>(1, 255);
         bool threw = false;
         try {
-            ::computeHistogram(input.data(), histogram.data(), width, height, bad_bins);
+            cuda::algo::computeHistogram(input.data(), histogram.data(), width, height, bad_bins);
         } catch (const std::invalid_argument&) {
             threw = true;
         }
@@ -4370,7 +4376,7 @@ namespace {
             return false;
         }
 
-        ::computeHistogram(input.data(), histogram.data(), width, height, 256);
+        cuda::algo::computeHistogram(input.data(), histogram.data(), width, height, 256);
         std::vector<uint32_t> host_histogram(256);
         histogram.copy_to(host_histogram.data(), host_histogram.size());
         const uint64_t total = std::accumulate(host_histogram.begin(), host_histogram.end(), uint64_t {0});
@@ -5424,7 +5430,7 @@ namespace {
         {
             FailAsyncCopies arm(1);
             try {
-                cuda::sort::TopKResult<float> result = cuda::sort::select_top_k<float, float>(device_keys.data(), device_values.data(), count, k, cuda::sort::Order::Descending);
+                cuda::algo::TopKResult<float> result = cuda::algo::select_top_k<float, float>(device_keys.data(), device_values.data(), count, k, cuda::algo::Order::Descending);
                 (void)result;
             } catch (...) {
                 threw = true;
@@ -9622,7 +9628,7 @@ namespace {
         cuda::memory::Buffer<float> d_values(count);
         d_keys.copy_from(keys.data(), count);
         d_values.copy_from(values.data(), count);
-        const cuda::sort::TopKResult<float> result = cuda::sort::select_top_k<float, float>(d_keys.data(), d_values.data(), count, k, cuda::sort::Order::Descending);
+        const cuda::algo::TopKResult<float> result = cuda::algo::select_top_k<float, float>(d_keys.data(), d_values.data(), count, k, cuda::algo::Order::Descending);
         if (result.actual_k != k || result.keys.size() != k || result.values.size() != k) {
             return false;
         }
@@ -10804,7 +10810,7 @@ namespace {
 
     // f1f4c025b574: adjustBrightnessContrast derived its grid from the caller's dimensions and
     // launched it unconditionally, so a zero width or height made a zero-sized grid, which CUDA
-    // rejects with "invalid configuration argument"; every sibling in src/image/ already returned
+    // rejects with "invalid configuration argument"; every sibling in src/cuda/image/ already returned
     // early. Adjusting nothing is an ordinary request.
     bool BrightnessAdjustmentAcceptsAnEmptyExtent(RandomGenerator& gen) {
         if (!CudaDeviceIsPresent()) {
@@ -13416,9 +13422,9 @@ namespace {
         cuda::memory::Buffer<int> device(static_cast<size_t>(count));
         device.copy_from(host.data(), host.size());
         const int position = gen.Uniform<int>(0, count - 1);
-        const cuda::sort::BinarySearchResult<int> result = cuda::sort::binary_search<int>(device.data(), static_cast<size_t>(count), host[static_cast<size_t>(position)]);
+        const cuda::algo::BinarySearchResult<int> result = cuda::algo::binary_search<int>(device.data(), static_cast<size_t>(count), host[static_cast<size_t>(position)]);
         (void)cudaGetLastError();
-        return result.status == cuda::sort::SearchResult::Found && result.index == static_cast<size_t>(position);
+        return result.status == cuda::algo::SearchResult::Found && result.index == static_cast<size_t>(position);
     }
 
     bool BinarySearchFindsADeviceValue(RandomGenerator& gen) {
@@ -18357,7 +18363,7 @@ namespace {
     // mutex that allocate() and deallocate() hold while they insert into and erase from that map.
     // The ordinary build shows nothing -- the count is a plausible integer either way -- and
     // property_fixes itself is not instrumented for it. The observation point is a separate
-    // ThreadSanitizer executable that compiles src/memory/memory_pool.cpp into itself, has two
+    // ThreadSanitizer executable that compiles src/cuda/memory/memory_pool.cpp into itself, has two
     // threads allocate and release small buffers while two others sample num_allocations(), and
     // reports the unlocked read against the map's insert/erase traffic; on the pre-fix accessor it
     // exits 66. This property execs it and requires a normal exit with status 0 and no terminating

@@ -2,7 +2,7 @@
  * @file scan_race_test.cpp
  * @brief Contracts for the optimised exhaustive-scan kernel's shared-memory accesses
  *
- * src/parallel/scan.cu implements a Hillis-Steele inclusive scan. The optimised
+ * src/cuda/algo/scan.cu implements a Hillis-Steele inclusive scan. The optimised
  * variant fused the read and the write of each step into one guarded block:
  *
  *     for (int offset = 1; offset < size; offset *= 2) {
@@ -27,7 +27,7 @@
  * racecheck can see the defect, and it reports 0 hazards afterwards.
  */
 
-#include <parallel/scan.h>
+#include <cuda/algo/scan.h>
 
 #include <cuda/memory/buffer.h>
 

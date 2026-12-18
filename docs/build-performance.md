@@ -235,11 +235,11 @@ them internal to a translation unit, which is enough when every .cpp is its own 
 when unity builds merge those units.
 
 Behind those, unity also surfaced missing includes that the per-file build was masking:
-`src/matrix/add.cu` and `src/convolution/conv2d.cu` used `cuda::algo::detail::KernelLauncher` and
+`src/matrix/add.cu` and `src/cuda/algo/conv2d.cu` used `cuda::algo::detail::KernelLauncher` and
 `calc_grid_2d` without including `cuda/algo/kernel_launcher.h`, which compiled only because some other
 file in the same unity blob supplied it.
 
-`src/convolution/conv2d.cu` now includes that header directly (line 5). `src/matrix/add.cu` no longer
+`src/cuda/algo/conv2d.cu` now includes that header directly (line 5). `src/matrix/add.cu` no longer
 exists: the whole of `src/matrix` was the project's original demo and was removed once nothing outside
 its own tests referenced it.
 

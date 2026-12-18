@@ -200,7 +200,7 @@ namespace cuda::tools::test {
     // Both exporters wrote the event name straight into the JSON string. A name holding a quote
     // ended the string early, a backslash started an escape JSON never asked for, and a newline
     // split the object -- the file then does not parse, and the writer reported nothing because
-    // it returned void. The sibling exporter in src/observability/timeline.cpp escapes every
+    // it returned void. The sibling exporter in src/cuda/observability/timeline.cpp escapes every
     // string it writes; this one escaped none of the three it writes.
     TEST_F(ToolsTest, TimelineExportEscapesTheEventName) {
         TimelineVisualizer& visualizer = TimelineVisualizer::instance();

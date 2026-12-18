@@ -2,7 +2,7 @@
  * @file logger_test.cpp
  * @brief Contracts for the structured logging helpers
  *
- * include/cuda/observability/logger.hpp is the structured logging entry point
+ * include/cuda/logging/logger.hpp is the structured logging entry point
  * every other module uses. It had no tests, and three defects lived in it:
  *
  * - The documented usage at the top of the file is
@@ -20,7 +20,7 @@
  *   both wrong for ISO 8601 and breaks ordering a log by string.
  */
 
-#include <cuda/observability/logger.hpp>
+#include <cuda/logging/logger.hpp>
 
 #include <gtest/gtest.h>
 

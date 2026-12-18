@@ -7,8 +7,10 @@
 #include <cstdint>
 
 #include "cuda/device/device_utils.h"
-#include "image/sobel_edge.h"
+#include "cuda/image/sobel_edge.h"
 #include "test_patterns.cuh"
+
+using cuda::image::sobelEdgeDetection;
 
 class SobelTest : public ::testing::Test {
 protected:

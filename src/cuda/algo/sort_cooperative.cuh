@@ -2,7 +2,7 @@
 
 #include <cstddef>
 
-namespace cuda::parallel::detail {
+namespace cuda::algo::detail {
 
     /// Run the whole bitonic network in one cooperative launch, if the device can keep every
     /// needed block resident.
@@ -14,4 +14,4 @@ namespace cuda::parallel::detail {
     template <typename T>
     auto try_bitonic_sort_cooperative(T* data, size_t size, size_t padded_size, T max_value) -> bool;
 
-}  // namespace cuda::parallel::detail
+}  // namespace cuda::algo::detail

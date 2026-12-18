@@ -4,10 +4,10 @@
 #include "cuda/algo/kernel_launcher.h"
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
-#include "parallel/sort.h"
+#include "cuda/algo/parallel_sort.h"
 #include "sort_cooperative.cuh"
 
-namespace cuda::parallel {
+namespace cuda::algo {
 
     namespace {
 
@@ -160,4 +160,4 @@ namespace cuda::parallel {
     template void oddEvenSort<int>(const memory::Buffer<int>&, memory::Buffer<int>&, size_t);
     template void oddEvenSort<float>(const memory::Buffer<float>&, memory::Buffer<float>&, size_t);
 
-}  // namespace cuda::parallel
+}  // namespace cuda::algo

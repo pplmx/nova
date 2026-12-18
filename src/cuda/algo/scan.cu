@@ -1,5 +1,5 @@
 #include "cuda/algo/kernel_launcher.h"
-#include "parallel/scan.h"
+#include "cuda/algo/scan.h"
 
 namespace cuda::algo {
 

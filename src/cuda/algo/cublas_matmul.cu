@@ -1,4 +1,5 @@
 #include "cuda/device/cublas_context.h"
+#include "cuda/algo/cublas_matmul.h"
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
 

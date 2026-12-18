@@ -292,9 +292,7 @@ targets under the namespace its `install(EXPORT ...)` names, and linking the bar
 fails with "the target was not found". `find_package(nova REQUIRED)` is what makes the
 name available at all.
 
-This block also used to open with `set(NOVA_ENABLE_NVBLOX ON)`, which does nothing --
-that option has no reader anywhere in the build. It is not the switch that turns
-performance tooling on.
+Performance tooling is built with the library; no extra CMake option is required.
 
 ## NVTX Domains
 
@@ -321,7 +319,6 @@ New performance domains added in v2.11:
 | DASH-01      | DashboardExporter           | 96    |
 | DASH-02      | Roofline export             | 96    |
 | DASH-03      | FlameGraphGenerator         | 96    |
-| INT-01       | nvbench integration         | 96    |
 | INT-02       | NVTX domains                | 93    |
 
 ## See Also

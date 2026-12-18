@@ -7,7 +7,7 @@
 #include <sstream>
 
 #include "cuda/device/error.h"
-#include "cuda/observability/logger.hpp"
+#include "cuda/logging/logger.hpp"
 
 namespace cuda::memory {
 

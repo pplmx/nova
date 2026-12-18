@@ -90,13 +90,15 @@ gemm.forward(fp8_weights, d_x, d_y, config);
 
 | Module                  | Description                                                          | Documentation                                              |
 | ----------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------- |
-| **cuda::sparse**        | Sparse matrix formats (CSR, ELL, SELL, HYB), SpMV, iterative solvers | [docs/SPARSE.md](docs/SPARSE.md)                           |
-| **cuda::quantize**      | INT8/FP8 quantization, calibration, QAT support                      | [docs/QUANTIZATION.md](docs/QUANTIZATION.md)               |
-| **cuda::gnn**           | Graph sampling, message passing, graph attention                     | See `include/cuda/gnn`                                     |
+| **nova::sparse**        | Sparse matrix formats (CSR, ELL, SELL, HYB), SpMV, iterative solvers | [docs/SPARSE.md](docs/SPARSE.md)                           |
+| **nova::quantize**      | INT8/FP8 quantization, calibration, QAT support                      | [docs/QUANTIZATION.md](docs/QUANTIZATION.md)               |
+| **nova::gnn**           | Graph sampling, message passing, graph attention                     | See `include/cuda/gnn`                                     |
 | **cuda::memory**        | Buffer, unique_ptr, MemoryPool, DistributedMemoryPool                | See `include/cuda/memory`                                  |
-| **cuda::error**         | Error handling, timeout management, retry logic                      | See `include/cuda/error`                                   |
-| **cuda::observability** | Logging, NVTX, performance analysis                                  | [docs/PERFORMANCE_TOOLING.md](docs/PERFORMANCE_TOOLING.md) |
-| **cuda::algo**          | Parallel primitives (reduce, scan, sort)                             | See `include/cuda/algo`                                    |
+| **nova::error**         | Error handling, timeout management, retry logic                      | See `include/cuda/error`                                   |
+| **cuda::observability** | Timeline, bandwidth, occupancy and kernel statistics                 | [docs/PERFORMANCE_TOOLING.md](docs/PERFORMANCE_TOOLING.md) |
+| **nova::logging**       | Structured logging (`include/cuda/logging`)                          | See `include/cuda/logging`                                 |
+| **cuda::image**         | Image filters (`include/cuda/image`)                                 | See `include/cuda/image`                                   |
+| **cuda::algo**          | Reduce, scan, histogram, sort, conv2d, SpMV, SSSP, FlashAttention    | See `include/cuda/algo`                                    |
 | **cuda::device**        | CUDA kernels, warp primitives                                        | See `include/cuda/device`                                  |
 
 Layer-level design is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -108,7 +110,7 @@ Layer-level design is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │  Layer 3: High-Level API (STL-style)                        │
-│  cuda::reduce(), cuda::sort()                              │
+│  cuda::algo::reduce_sum(), cuda::algo::bitonicSort()       │
 └─────────────────────────────────────────────────────────────┘
                               ▲
 ┌─────────────────────────────────────────────────────────────┐
@@ -133,35 +135,26 @@ Layer-level design is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 include/cuda/
 ├── memory/               # Layer 0: Memory Foundation
 ├── device/               # Layer 1: Device Kernels
-├── algo/                 # Layer 2: Algorithm Wrappers
+├── algo/                 # Layer 2: Algorithms (reduce, scan, histogram, sort, conv2d, spmv, fft-facing)
 ├── stream/               # Layer 3: Stream and event wrappers
-├── sparse/               # Sparse matrices, solvers, preconditioners
-├── quantize/             # INT8/FP8 quantization and GEMM
+├── image/                # Image filters (cuda::image)
+├── logging/              # Structured logging (nova::logging)
+├── sparse/               # Sparse matrices, solvers, preconditioners (nova::sparse)
+├── quantize/             # INT8/FP8 quantization and GEMM (nova::quantize)
 ├── neural/               # Neural layers, attention, loss, optimizers
-├── gnn/                  # Graph neural network primitives
+├── gnn/                  # Graph neural network primitives (nova::gnn)
 ├── graph/                # BFS, PageRank, CSR graphs
 ├── inference/            # KV cache, scheduler, speculative decoding
 ├── performance/          # Profiling, roofline, dashboards
 ├── production/           # Graph executor, persistence, health metrics
 ├── distributed/          # Multi-GPU collectives and memory pools
 ├── nccl/                 # NCCL context and collectives
-├── error/                # Error handling and retries
-├── observability/        # Logging, timeline, bandwidth metrics
+├── error/                # Error handling and retries (nova::error)
+├── observability/        # Timeline, bandwidth, occupancy and kernel statistics
 └── ...                   # Other domain modules (fft, linalg, signal, ...)
 
-include/
-├── image/                # Image processing filters
-├── parallel/             # cuda::parallel scan, sort, histogram
-└── convolution/          # Generic 2D convolution
-
-src/
-├── cuda/                 # Implementations mirroring include/cuda
-├── image/
-├── parallel/
-├── convolution/
-├── memory/
-├── algo/
-└── observability/
+src/cuda/                 # Implementations mirror include/cuda/<module>
+src/main.cpp              # Demo executable
 ```
 
 ### Layer Responsibilities
@@ -290,13 +283,15 @@ and a length, and the "optimized" variants are separate functions
 
 | Module                  | Description                                                          |
 | ----------------------- | -------------------------------------------------------------------- |
-| **cuda::sparse**        | Sparse matrix formats (CSR, ELL, SELL, HYB), SpMV, iterative solvers |
-| **cuda::quantize**      | INT8/FP8 quantization, calibration, QAT support                      |
-| **cuda::gnn**           | Graph sampling, message passing, graph attention                     |
+| **nova::sparse**        | Sparse matrix formats (CSR, ELL, SELL, HYB), SpMV, iterative solvers |
+| **nova::quantize**      | INT8/FP8 quantization, calibration, QAT support                      |
+| **nova::gnn**           | Graph sampling, message passing, graph attention                     |
 | **cuda::memory**        | Buffer, unique_ptr, MemoryPool, DistributedMemoryPool                |
-| **cuda::error**         | Error handling, timeout management, retry logic                      |
-| **cuda::observability** | Logging, NVTX, performance analysis                                  |
-| **cuda::algo**          | Parallel primitives (reduce, scan, sort)                             |
+| **nova::error**         | Error handling, timeout management, retry logic                      |
+| **cuda::observability** | Timeline, bandwidth, occupancy and kernel statistics                 |
+| **nova::logging**       | Structured logging                                                   |
+| **cuda::image**         | Image filters                                                        |
+| **cuda::algo**          | Parallel primitives (reduce, scan, histogram, sort, SpMV)            |
 | **cuda::device**        | CUDA kernels, warp primitives                                        |
 
 ## v2.x Additions

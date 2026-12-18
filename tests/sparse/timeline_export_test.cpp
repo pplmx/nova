@@ -2,7 +2,7 @@
  * @file timeline_export_test.cpp
  * @brief Contracts for the Chrome-trace exporter
  *
- * src/observability/timeline.cpp writes a Chrome trace JSON file. Two of its
+ * src/cuda/observability/timeline.cpp writes a Chrome trace JSON file. Two of its
  * seven functions had any test reference, and two defects made the output wrong:
  *
  * - The metadata key was written as " exporter" with a leading space. JSON

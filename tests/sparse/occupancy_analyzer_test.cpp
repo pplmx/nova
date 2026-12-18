@@ -2,7 +2,7 @@
  * @file occupancy_analyzer_test.cpp
  * @brief Contracts for the occupancy and block-size analyser
  *
- * src/observability/occupancy_analyzer.cpp queries CUDA occupancy limits. Two of
+ * src/cuda/observability/occupancy_analyzer.cpp queries CUDA occupancy limits. Two of
  * its functions had any test reference, and one defect was found in three places:
  *
  *   int old_device;

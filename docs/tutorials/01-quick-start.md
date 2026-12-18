@@ -109,18 +109,19 @@ NOVA_CHECK(cudaMemcpy(dst, src, size, cudaMemcpyDeviceToDevice));
 
 ### Algorithms
 
-Available algorithms, with the header each one actually lives in:
+Available algorithms live under `include/cuda/algo/` and expose the `cuda::algo`
+namespace:
 
 - `cuda::algo::reduce_sum` / `reduce_max` -- `include/cuda/algo/reduce.h`
-- `cuda::algo::scan` -- `include/parallel/scan.h`
-- `cuda::sort` -- `include/cuda/algo/sort.h` (namespace `cuda::sort`, not
-  `cuda::algo::sort`)
-- `computeHistogram` / `equalizeHistogram` -- `include/parallel/histogram.h`, in
-  the global namespace
-
-The previous list gave all four as `cuda::algo::*`, which matched the header
-path of none of them: `scan` and `histogram` are not under `include/cuda/algo/`
-at all, and `sort.h` opens `namespace cuda::sort`.
+- `cuda::algo::exclusiveScan` / `inclusiveScan` / `exclusiveScanOptimized` --
+  `include/cuda/algo/scan.h`
+- `cuda::algo::bitonicSort` / `oddEvenSort` --
+  `include/cuda/algo/parallel_sort.h`
+- `cuda::algo::radix_sort_pair` / `select_top_k` / `binary_search` --
+  `include/cuda/algo/sort_ops.h`
+- `cuda::algo::computeHistogram` / `equalizeHistogram` --
+  `include/cuda/algo/histogram.h`
+- `cuda::algo::convolve2D` -- `include/cuda/algo/conv2d.h`
 
 ## Next Steps
 

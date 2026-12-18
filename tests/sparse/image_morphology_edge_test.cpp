@@ -2,7 +2,7 @@
  * @file image_morphology_edge_test.cpp
  * @brief Contracts for the image filters' extents and channel layout
  *
- * src/image/morphology.cu provides sharpen, threshold, erode and dilate. Two things
+ * src/cuda/image/morphology.cu provides sharpen, threshold, erode and dilate. Two things
  * were wrong.
  *
  * - Every launcher derived its grid from width and height without checking them, so a
@@ -22,8 +22,8 @@
  *   silent over-read is worse than a crash, so the header now documents the packing.
  */
 
-#include <image/brightness.h>
-#include <image/morphology.h>
+#include <cuda/image/brightness.h>
+#include <cuda/image/morphology.h>
 
 #include <gtest/gtest.h>
 
@@ -32,6 +32,8 @@
 #include <vector>
 
 namespace image_morphology_edge_test {
+
+    using namespace cuda::image;
 
     namespace {
 
@@ -266,7 +268,7 @@ namespace image_morphology_edge_test {
     // properly needs a tool that tracks allocations, not a device-wide snapshot, and that
     // measurement belongs in a dedicated leak-check suite rather than here.
 
-    // Regression: this was the one function in src/image/ without an empty-extent guard.
+    // Regression: this was the one function in src/cuda/image/ without an empty-extent guard.
     TEST(ImageMorphologyEdgeTest, BrightnessAcceptsEmptyExtents) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

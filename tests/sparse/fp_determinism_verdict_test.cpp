@@ -2,7 +2,7 @@
  * @file fp_determinism_verdict_test.cpp
  * @brief Contracts for what a determinism check actually establishes
  *
- * src/testing/fp_determinism.cpp compares floating-point outputs across iterations.
+ * src/cuda/testing/fp_determinism.cpp compares floating-point outputs across iterations.
  * Its early return claimed a verdict it never reached:
  *
  *     DeterminismResult result;

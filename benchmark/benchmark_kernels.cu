@@ -27,8 +27,8 @@
 #include "cuda/memory/buffer.h"
 #include "cuda/quantize/fp8_gemm.hpp"
 #include "cuda/sparse/matrix.hpp"
-#include "parallel/scan.h"
-#include "parallel/sort.h"
+#include "cuda/algo/scan.h"
+#include "cuda/algo/parallel_sort.h"
 
 namespace {
 
@@ -833,7 +833,7 @@ static void BM_FFTInverse(benchmark::State& state) {
 static void BM_AlgoScanInclusive(benchmark::State& state) {
     const size_t n = state.range(0);
 
-    if (n > MAX_SCAN_SIZE) {
+    if (n > cuda::algo::MAX_SCAN_SIZE) {
         state.SkipWithError("Scan size exceeds maximum supported size");
         return;
     }
@@ -857,7 +857,7 @@ static void BM_AlgoScanInclusive(benchmark::State& state) {
 static void BM_AlgoScanExclusive(benchmark::State& state) {
     const size_t n = state.range(0);
 
-    if (n > MAX_SCAN_SIZE) {
+    if (n > cuda::algo::MAX_SCAN_SIZE) {
         state.SkipWithError("Scan size exceeds maximum supported size");
         return;
     }
@@ -893,7 +893,7 @@ static void BM_SortOddEven(benchmark::State& state) {
 
     for (auto _ : state) {
         NOVA_NVTX_SCOPED_RANGE("sort_odd_even");
-        cuda::parallel::oddEvenSort(input, output, n);
+        cuda::algo::oddEvenSort(input, output, n);
     }
     cudaDeviceSynchronize();
 
@@ -916,7 +916,7 @@ static void BM_SortBitonic(benchmark::State& state) {
 
     for (auto _ : state) {
         NOVA_NVTX_SCOPED_RANGE("sort_bitonic");
-        cuda::parallel::bitonicSort(input, output, n);
+        cuda::algo::bitonicSort(input, output, n);
     }
     cudaDeviceSynchronize();
 

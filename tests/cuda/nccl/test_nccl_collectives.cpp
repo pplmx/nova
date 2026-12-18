@@ -298,7 +298,7 @@ namespace cuda::nccl {
         EXPECT_EQ(NcclAllReduce::to_nccl_dtype(CUDA_R_32U), ncclUint32);
 
         // Test to_nccl_op conversion
-        using RedOp = ::cuda::distributed::ReductionOp;
+        using RedOp = ::cuda::nccl::ReductionOp;
         EXPECT_EQ(NcclAllReduce::to_nccl_op(RedOp::Sum), ncclSum);
         EXPECT_EQ(NcclAllReduce::to_nccl_op(RedOp::Min), ncclMin);
         EXPECT_EQ(NcclAllReduce::to_nccl_op(RedOp::Max), ncclMax);

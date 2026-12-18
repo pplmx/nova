@@ -2,7 +2,7 @@
  * @file robustness_profile_test.cpp
  * @brief Contracts for the end-to-end robustness profile and its safety report
  *
- * src/testing/integration.cpp runs a small device-robustness profile and a
+ * src/cuda/testing/integration.cpp runs a small device-robustness profile and a
  * per-algorithm memory-safety report. Two defects were found.
  *
  * - The three device probes returned the creation status and dropped the handle:

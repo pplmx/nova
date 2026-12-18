@@ -1,7 +1,7 @@
 /**
  * @file image_processing.cpp
  * @brief Image processing example: Sobel edge, Gaussian blur, morphology
- *        dilation — ported to the current cuda::* / plain image APIs. The
+ *        dilation — ported to the current cuda::image APIs. The
  *        the nova::image::* API and PGMImage/load_pgm/save_pgm this example
  *        used no longer exist).
  * @example
@@ -13,9 +13,9 @@
  *   ./build/bin/image_processing --input image.pgm --output result.pgm --kernel sobel
  */
 
-#include <image/sobel_edge.h>
-#include <image/gaussian_blur.h>
-#include <image/morphology.h>
+#include <cuda/image/sobel_edge.h>
+#include <cuda/image/gaussian_blur.h>
+#include <cuda/image/morphology.h>
 #include <cuda/memory/buffer.h>
 #include <cuda/memory/buffer-inl.h>
 #include <cuda/device/error.h>
@@ -223,7 +223,7 @@ int main(int argc, char** argv) {
             cuda::memory::Buffer<unsigned char> d_rgb_out(npix3);
             d_rgb_in.copy_from(h_rgb.data(), npix3);
             for (int i = 0; i < iterations; ++i) {
-                sobelEdgeDetection(d_rgb_in.data(), d_rgb_out.data(), in_img.width, in_img.height);
+                cuda::image::sobelEdgeDetection(d_rgb_in.data(), d_rgb_out.data(), in_img.width, in_img.height);
                 if (i < iterations - 1) {
                     CUDA_CHECK(cudaMemcpy(d_rgb_in.data(), d_rgb_out.data(), npix3, cudaMemcpyDeviceToDevice));
                 }
@@ -237,14 +237,14 @@ int main(int argc, char** argv) {
             // Apply the (grayscale) kernel `iterations` times, swapping in/out.
             for (int i = 0; i < iterations; ++i) {
                 if (kernel == "blur") {
-                    cuda::algo::gaussianBlur(d_in,
-                                             d_out,
-                                             in_img.width,
-                                             in_img.height,
-                                             /*sigma=*/1.0f,
-                                             /*kernel_size=*/3);
+                    cuda::image::gaussianBlur(d_in,
+                                              d_out,
+                                              in_img.width,
+                                              in_img.height,
+                                              /*sigma=*/1.0f,
+                                              /*kernel_size=*/3);
                 } else {
-                    dilateImage(d_in.data(), d_out.data(), in_img.width, in_img.height);
+                    cuda::image::dilateImage(d_in.data(), d_out.data(), in_img.width, in_img.height);
                 }
                 if (i < iterations - 1) {
                     CUDA_CHECK(cudaMemcpy(d_in.data(), d_out.data(), npix, cudaMemcpyDeviceToDevice));

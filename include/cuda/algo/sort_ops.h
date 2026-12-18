@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file sort.h
+ * @file sort_ops.h
  * @brief GPU sorting algorithms: radix sort, top-k selection, and binary search
  * @author Nova CUDA Library
  * @version 2.3
@@ -13,7 +13,7 @@
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
 
-namespace cuda::sort {
+namespace cuda::algo {
 
     enum class Order { Ascending, Descending };
 
@@ -51,4 +51,4 @@ namespace cuda::sort {
     template <typename T>
     BinarySearchResult<T> binary_search(const T* sorted_data, size_t count, const T& target, cudaStream_t stream = nullptr);
 
-}  // namespace cuda::sort
+}  // namespace cuda::algo

@@ -2,7 +2,7 @@
  * @file histogram_bins_test.cpp
  * @brief Contracts for the histogram bucket count
  *
- * src/parallel/histogram.cu accumulates a 256-entry histogram of uint8_t pixel
+ * src/cuda/algo/histogram.cu accumulates a 256-entry histogram of uint8_t pixel
  * values: the pixel value IS the bucket index, and HIST_BINS is a compile-time
  * 256 that the kernel's shared array and its `tid < HIST_BINS` guard both use.
  *
@@ -24,7 +24,7 @@
  * than answered incorrectly.
  */
 
-#include <parallel/histogram.h>
+#include <cuda/algo/histogram.h>
 
 #include <gtest/gtest.h>
 
@@ -34,7 +34,7 @@
 #include <string>
 #include <vector>
 
-namespace cuda::parallel::test {
+namespace cuda::algo::test {
 
     namespace {
 
@@ -220,4 +220,4 @@ namespace cuda::parallel::test {
         EXPECT_EQ(host_blue[0], width * height);
     }
 
-}  // namespace cuda::parallel::test
+}  // namespace cuda::algo::test

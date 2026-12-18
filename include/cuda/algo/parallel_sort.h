@@ -1,14 +1,14 @@
 #pragma once
 
 /**
- * @file sort.h
+ * @file parallel_sort.h
  * @brief Device sorting primitives (bitonic and odd-even transposition).
  */
 
 #include "cuda/memory/buffer.h"
 #include <cstddef>
 
-namespace cuda::parallel {
+namespace cuda::algo {
 
     /**
      * @brief Sort by the odd-even transposition method
@@ -46,4 +46,4 @@ namespace cuda::parallel {
     template <typename T>
     void bitonicSort(const memory::Buffer<T>& input, memory::Buffer<T>& output, size_t size);
 
-}  // namespace cuda::parallel
+}  // namespace cuda::algo

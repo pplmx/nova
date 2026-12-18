@@ -128,7 +128,7 @@ namespace cuda::nccl::test {
     // ---------------------------------------------------------------- to_nccl_op ----
 
     TEST(ToNcclOpTest, MapsEveryReductionOperation) {
-        using ::cuda::distributed::ReductionOp;
+        using ::cuda::nccl::ReductionOp;
 
         EXPECT_EQ(to_nccl_op(ReductionOp::Sum), ncclSum);
         EXPECT_EQ(to_nccl_op(ReductionOp::Product), ncclProd);
@@ -138,7 +138,7 @@ namespace cuda::nccl::test {
 
     // Regression: with the swapped stubs, Max resolved to ncclMin's value.
     TEST(ToNcclOpTest, MaxAndMinResolveToDifferentOperations) {
-        using ::cuda::distributed::ReductionOp;
+        using ::cuda::nccl::ReductionOp;
 
         const ncclRedOp_t max_op = to_nccl_op(ReductionOp::Max);
         const ncclRedOp_t min_op = to_nccl_op(ReductionOp::Min);

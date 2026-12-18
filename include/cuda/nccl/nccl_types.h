@@ -19,8 +19,6 @@
  * @endcode
  */
 
-#include "cuda/distributed/common.h"
-
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -99,6 +97,12 @@ inline int ncclGroupEnd() {
 namespace cuda::nccl {
 
     /**
+     * @enum ReductionOp
+     * @brief Reduction operations shared by distributed collectives and NCCL mappings
+     */
+    enum class ReductionOp { Sum, Min, Max, Product };
+
+    /**
      * @brief Map CUDA data type to NCCL data type
      *
      * @param cuda_dtype CUDA data type (cudaDataType_t)
@@ -166,18 +170,18 @@ namespace cuda::nccl {
      * @endcode
      */
     [[nodiscard]]
-    inline constexpr ncclRedOp_t to_nccl_op(::cuda::distributed::ReductionOp op) {
+    inline constexpr ncclRedOp_t to_nccl_op(ReductionOp op) {
         // No #if, for the same reason as to_nccl_dtype: the stub constants match
         // nccl.h. The old non-NCCL branch returned 0 (ncclSum) for every input, so
         // a Max reduction on such a build computed a sum.
         switch (op) {
-            case ::cuda::distributed::ReductionOp::Sum:
+            case ReductionOp::Sum:
                 return ncclSum;
-            case ::cuda::distributed::ReductionOp::Product:
+            case ReductionOp::Product:
                 return ncclProd;
-            case ::cuda::distributed::ReductionOp::Min:
+            case ReductionOp::Min:
                 return ncclMin;
-            case ::cuda::distributed::ReductionOp::Max:
+            case ReductionOp::Max:
                 return ncclMax;
             default:
                 return ncclSum;
