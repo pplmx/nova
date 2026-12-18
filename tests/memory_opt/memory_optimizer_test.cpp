@@ -492,4 +492,33 @@ namespace cuda::memory_opt::test {
         EXPECT_GE(reentrant_reads, 0);
     }
 
+    // A callback may move one block onto another block's original address. All result indexes
+    // must be resolved against the pre-update snapshot before any pointer is overwritten.
+    TEST_F(MemoryOptimizerTest, DefragmentWritesBackWithoutAliasingMovedBlocks) {
+        MemoryDefragmenter defragmenter(0);
+        std::vector<char> slab(10000);
+        void* const p0 = slab.data();
+        void* const p1 = slab.data() + 4000;
+        void* const p2 = slab.data() + 8000;
+        defragmenter.register_allocation(p0, 100);
+        defragmenter.register_allocation(p1, 100);
+
+        defragmenter.set_reallocate_callback([&](void* old_ptr, size_t old_size, void*& new_ptr, size_t& new_size) {
+            (void)old_size;
+            if (old_ptr == p0) {
+                new_ptr = p1;
+                new_size = 1000;
+            } else if (old_ptr == p1) {
+                new_ptr = p2;
+                new_size = 100;
+            }
+        });
+
+        defragmenter.defragment();
+
+        EXPECT_EQ(defragmenter.get_fragment_count(), 1);
+        EXPECT_EQ(defragmenter.get_total_fragmentation(), 3000u) << "blocks must land at p1[1000] and p2[100]";
+        EXPECT_EQ(defragmenter.get_largest_free_block(), 3000u);
+    }
+
 }  // namespace cuda::memory_opt::test

@@ -290,6 +290,9 @@ namespace nova::error {
         void watchdog_loop();
         void check_timeouts();
 
+        /// Serializes watchdog start/stop and joins. Lock order: lifecycle_mutex_ then mutex_.
+        /// Never taken by watchdog_loop(), so joining while holding it cannot self-deadlock.
+        std::mutex lifecycle_mutex_;
         mutable std::mutex mutex_;
         std::unordered_map<operation_id, operation_context> operations_;
         operation_id next_id_ {1};

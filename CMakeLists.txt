@@ -101,6 +101,10 @@ endif()
 # Enable NCCL for optimized multi-GPU collectives with P2P fallback when unavailable
 option(NOVA_ENABLE_NCCL "Enable NCCL for optimized multi-GPU collectives" ON)
 
+if(NOVA_ENABLE_NCCL)
+    find_package(NCCL 2.25)
+endif()
+
 # MPI support (optional)
 # Enable multi-node training with MPI-based NCCL bootstrapping.
 option(NOVA_ENABLE_MPI "Enable MPI for multi-node support" OFF)
@@ -330,6 +334,7 @@ set(SRC_CUDA_ERROR ${CMAKE_SOURCE_DIR}/src/cuda/error)
 add_library(cuda_memory INTERFACE)
 target_include_directories(cuda_memory INTERFACE
         $<BUILD_INTERFACE:${CUDA_MEMORY_DIR}>
+        $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(cuda_memory INTERFACE CUDA::cudart)
 
@@ -337,6 +342,7 @@ add_library(cuda_device INTERFACE)
 target_include_directories(cuda_device INTERFACE
         $<BUILD_INTERFACE:${CUDA_DEVICE_DIR}>
         $<BUILD_INTERFACE:${CUDA_SRC_DEVICE}>
+        $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(cuda_device INTERFACE CUDA::cudart cuda_memory)
 set_target_properties(cuda_device PROPERTIES
@@ -349,6 +355,7 @@ target_include_directories(cuda_algo INTERFACE
         $<BUILD_INTERFACE:${CUDA_DEVICE_DIR}>
         $<BUILD_INTERFACE:${CUDA_SRC_DEVICE}>
         $<BUILD_INTERFACE:${CUDA_MEMORY_DIR}>
+        $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(cuda_algo INTERFACE
         cuda_device
@@ -359,6 +366,7 @@ target_link_libraries(cuda_algo INTERFACE
 add_library(cuda_api INTERFACE)
 target_include_directories(cuda_api INTERFACE
         $<BUILD_INTERFACE:${CUDA_ALGO_DIR}>
+        $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(cuda_api INTERFACE cuda_algo)
 
@@ -656,20 +664,14 @@ target_link_libraries(cuda_nccl PUBLIC
         CUDA::cudart
         cuda_device
 )
-# Honor -DNOVA_ENABLE_NCCL=OFF. Detection uses the find_library fallback;
-# cmake/FindNCCL.cmake is not currently invoked.
+# FindNCCL.cmake (cmake/) validates NCCL >= 2.25 and defines NCCL::nccl.
 if(NOVA_ENABLE_NCCL)
         if(NCCL_FOUND AND TARGET NCCL::nccl)
                 target_link_libraries(cuda_nccl PUBLIC NCCL::nccl)
                 target_compile_definitions(cuda_nccl PUBLIC NOVA_NCCL_ENABLED=1)
         else()
-                find_library(NCCL_LIB nccl)
-                if(NCCL_LIB)
-                        target_link_libraries(cuda_nccl PUBLIC ${NCCL_LIB})
-                        target_compile_definitions(cuda_nccl PUBLIC NOVA_NCCL_ENABLED=1)
-                else()
-                        target_compile_definitions(cuda_nccl PUBLIC NOVA_NCCL_ENABLED=0)
-                endif()
+                message(STATUS "Nova: NCCL 2.25+ not found; building with NCCL stubs")
+                target_compile_definitions(cuda_nccl PUBLIC NOVA_NCCL_ENABLED=0)
         endif()
 else()
         message(STATUS "Nova: NCCL explicitly disabled (NOVA_ENABLE_NCCL=OFF)")
@@ -773,8 +775,9 @@ if(NOVA_USE_ZSTD)
                 message(FATAL_ERROR "NOVA_USE_ZSTD=ON but zstd was not found (need zstd.h and libzstd)")
         endif()
         target_include_directories(cuda_impl PRIVATE ${ZSTD_INCLUDE_DIR})
-        target_link_libraries(cuda_impl PRIVATE ${ZSTD_LIBRARY})
-        target_compile_definitions(cuda_impl PRIVATE NOVA_USE_ZSTD=1)
+        target_link_libraries(cuda_impl PUBLIC ${ZSTD_LIBRARY})
+        # Public header selects the codec with these macros; consumers must match.
+        target_compile_definitions(cuda_impl PUBLIC NOVA_USE_ZSTD=1)
 elseif(NOVA_USE_LZ4)
         find_path(LZ4_INCLUDE_DIR lz4.h)
         find_library(LZ4_LIBRARY NAMES lz4)
@@ -782,8 +785,9 @@ elseif(NOVA_USE_LZ4)
                 message(FATAL_ERROR "NOVA_USE_LZ4=ON but lz4 was not found (need lz4.h and liblz4)")
         endif()
         target_include_directories(cuda_impl PRIVATE ${LZ4_INCLUDE_DIR})
-        target_link_libraries(cuda_impl PRIVATE ${LZ4_LIBRARY})
-        target_compile_definitions(cuda_impl PRIVATE NOVA_USE_LZ4=1)
+        target_link_libraries(cuda_impl PUBLIC ${LZ4_LIBRARY})
+        # Public header selects the codec with these macros; consumers must match.
+        target_compile_definitions(cuda_impl PUBLIC NOVA_USE_LZ4=1)
 endif()
 # BUILD_INTERFACE for source-tree paths, INSTALL_INTERFACE for the installed
 # tree. include/cuda subdirectories are listed for the build tree only, since the
@@ -876,7 +880,7 @@ message(STATUS "For faster builds, use: cmake -G Ninja -B build-ninja && cmake -
 
 include(CMakePackageConfigHelpers)
 
-# Install and export the library, public headers and targets so NovaConfig.cmake
+# Install and export the library, public headers and targets so novaConfig.cmake
 # refers only to files this install writes.
 install(TARGETS cuda_impl cuda_api cuda_device cuda_algo cuda_nccl cuda_memory
         cuda_checkpoint cuda_comm cuda_memory_error cuda_mpi cuda_multinode
@@ -894,14 +898,16 @@ install(EXPORT NovaTargets
         NAMESPACE Nova::
         DESTINATION lib/cmake/nova)
 
+# The installed config uses find_dependency(NCCL), which needs this module.
+install(FILES ${CMAKE_SOURCE_DIR}/cmake/FindNCCL.cmake
+        DESTINATION lib/cmake/nova)
+
 # What the installed package config should report. Derived from the same facts the
 # build uses, recorded as a variable because the compile definitions above are
 # target properties and invisible to configure_file().
 set(NOVA_NCCL_ENABLED_AT_CONFIGURE OFF)
-if(NOVA_ENABLE_NCCL)
-    if((NCCL_FOUND AND TARGET NCCL::nccl) OR NCCL_LIB)
-        set(NOVA_NCCL_ENABLED_AT_CONFIGURE ON)
-    endif()
+if(NOVA_ENABLE_NCCL AND NCCL_FOUND AND TARGET NCCL::nccl)
+    set(NOVA_NCCL_ENABLED_AT_CONFIGURE ON)
 endif()
 set(NOVA_MPI_ENABLED_AT_CONFIGURE OFF)
 if(NOVA_ENABLE_MPI AND MPI_FOUND AND TARGET MPI::MPI_CXX)
@@ -913,8 +919,10 @@ configure_package_config_file(
     ${CMAKE_CURRENT_BINARY_DIR}/novaConfig.cmake
     INSTALL_DESTINATION lib/cmake/nova
 )
+# find_package(nova <version>) looks for novaConfigVersion.cmake beside
+# novaConfig.cmake on case-sensitive filesystems.
 write_basic_package_version_file(
-    ${CMAKE_CURRENT_BINARY_DIR}/NovaConfigVersion.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/novaConfigVersion.cmake
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion
 )
@@ -924,7 +932,7 @@ write_basic_package_version_file(
 install(
     FILES
         ${CMAKE_CURRENT_BINARY_DIR}/novaConfig.cmake
-        ${CMAKE_CURRENT_BINARY_DIR}/NovaConfigVersion.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/novaConfigVersion.cmake
     DESTINATION lib/cmake/nova
 )
 

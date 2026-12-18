@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <stdexcept>
 
 #include "cuda/neural/tensor_parallel_matmul.h"
@@ -106,6 +107,16 @@ TEST_F(TensorParallelTest, AvailableMemoryRestoresTheActiveDevice) {
     ASSERT_EQ(err, cudaSuccess);
     EXPECT_EQ(restored, probe) << "available_memory must restore the caller's active device";
     EXPECT_GT(available, 0u);
+}
+
+TEST_F(TensorParallelTest, LargeDimensionsRejectOrReturnZeroOnOverflow) {
+    EXPECT_EQ(TensorParallelProfiler::estimate_memory_per_gpu(std::numeric_limits<int>::max(), 1), 0u);
+    EXPECT_EQ(TensorParallelProfiler::estimate_memory_per_gpu(std::numeric_limits<int>::max() / 2, 1), 0u);
+    EXPECT_GT(TensorParallelProfiler::estimate_memory_per_gpu(4096, 4), 0u);
+
+    EXPECT_THROW((void)TensorParallelProfiler::profile(1, 1, std::numeric_limits<int>::max(), 1), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::profile(2000000000, 2000000000, 4096, 1), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::profile(2000000, 2000000, 2000000, 1), std::invalid_argument);
 }
 
 TEST_F(TensorParallelTest, StrategyEnumValues) {

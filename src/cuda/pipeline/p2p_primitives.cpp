@@ -43,43 +43,44 @@ namespace cuda::pipeline {
           dst_device_(dst_device),
           peer_access_(false) {
         // Event creation and peer enabling act on the current device, so select
-        // src_device_ first and restore the caller's device at the end.
-        int previous_device = -1;
-        const bool had_previous = cudaGetDevice(&previous_device) == cudaSuccess;
+        // src_device_ first; DeviceRestore restores the caller's device on every exit.
+        DeviceRestore restore;
         CUDA_CHECK(cudaSetDevice(src_device_));
 
         // Release acquired events if a later constructor step fails; the
-        // destructor does not run when the constructor throws.
+        // destructor does not run when the constructor throws. Each event is
+        // destroyed on the device that created it.
         CUDA_CHECK(cudaEventCreate(&send_event_));
-
-        // send_event_ belongs to src_device_ and recv_event_ to dst_device_;
-        // a cudaEvent_t must be used on the device that created it.
-        auto release_events_and_rethrow = [this](cudaError_t err) {
-            // send_event_ belongs to src_device_, the current device here.
+        auto release_events = [this]() noexcept {
             if (recv_event_) {
-                cudaEventDestroy(recv_event_);
+                (void)cudaSetDevice(dst_device_);
+                (void)cudaEventDestroy(recv_event_);
                 recv_event_ = nullptr;
             }
             if (send_event_) {
-                cudaEventDestroy(send_event_);
+                (void)cudaSetDevice(src_device_);
+                (void)cudaEventDestroy(send_event_);
                 send_event_ = nullptr;
             }
-            // Thrown directly: CUDA_CHECK declares an inner `err` that shadows
-            // this parameter.
-            throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
         };
 
+        // send_event_ belongs to src_device_ and recv_event_ to dst_device_;
+        // a cudaEvent_t must be used on the device that created it.
         cudaError_t err = cudaSetDevice(dst_device_);
         if (err == cudaSuccess) {
             err = cudaEventCreate(&recv_event_);
         }
         if (err != cudaSuccess) {
-            release_events_and_rethrow(err);
+            release_events();
+            // Thrown directly: CUDA_CHECK declares an inner `err` that shadows
+            // this variable.
+            throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
         }
 
         err = cudaSetDevice(src_device_);
         if (err != cudaSuccess) {
-            release_events_and_rethrow(err);
+            release_events();
+            throw ::cuda::device::CudaException(err, __FILE__, __LINE__);
         }
 
         int can_access = 0;
@@ -101,24 +102,20 @@ namespace cuda::pipeline {
                 (void)cudaGetLastError();
             }
         }
-
-        if (had_previous) {
-            cudaSetDevice(previous_device);
-        }
     }
 
     P2PSendRecv::~P2PSendRecv() {
         // Not using CUDA_CHECK: throwing from a noexcept destructor terminates.
-        // Destroy each event on the device that created it, then restore the
-        // caller's device.
-        int previous_device = -1;
-        const bool had_previous = cudaGetDevice(&previous_device) == cudaSuccess;
-        cudaSetDevice(src_device_);
-        cudaEventDestroy(send_event_);
-        cudaSetDevice(dst_device_);
-        cudaEventDestroy(recv_event_);
-        if (had_previous) {
-            cudaSetDevice(previous_device);
+        // Destroy each event on the device that created it; DeviceRestore puts
+        // the caller's device back afterwards.
+        DeviceRestore restore;
+        if (send_event_) {
+            (void)cudaSetDevice(src_device_);
+            (void)cudaEventDestroy(send_event_);
+        }
+        if (recv_event_) {
+            (void)cudaSetDevice(dst_device_);
+            (void)cudaEventDestroy(recv_event_);
         }
     }
 

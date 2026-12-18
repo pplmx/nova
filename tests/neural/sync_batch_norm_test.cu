@@ -744,6 +744,97 @@ namespace cuda::neural {
         EXPECT_EQ(cuda_test::live_allocation_count(), 0) << "buffers taken before the failure must be released, not left with no owner";
     }
 
+    TEST(SyncBatchNormFreeWrapperTest, BackwardRejectsInvalidArgumentsBeforeDeviceCopies) {
+        float placeholder = 0.0f;
+        float* ptr = &placeholder;
+
+        EXPECT_THROW(sync_batch_norm_backward(ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, 0, 4, 8, 1e-5f, nullptr), std::invalid_argument);
+        EXPECT_THROW(sync_batch_norm_backward(ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, 2, 4, 0, 1e-5f, nullptr), std::invalid_argument);
+        EXPECT_THROW(sync_batch_norm_backward(ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, 2, 0, 8, 1e-5f, nullptr), std::invalid_argument);
+        EXPECT_THROW(sync_batch_norm_backward(ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, 2, 4, 8, 0.0f, nullptr), std::invalid_argument);
+        EXPECT_THROW(sync_batch_norm_backward(nullptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, 2, 4, 8, 1e-5f, nullptr), std::invalid_argument);
+        EXPECT_THROW(sync_batch_norm_backward(ptr, ptr, ptr, ptr, ptr, nullptr, ptr, ptr, 2, 4, 8, 1e-5f, nullptr), std::invalid_argument);
+        EXPECT_THROW(sync_batch_norm_backward(ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, 2, 2, 1073741824, 1e-5f, nullptr), std::invalid_argument);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "refused calls must not issue device copies";
+    }
+
+    namespace {
+
+        __global__ void delayed_bn_state_kernel(float* mean, float* var, float* gamma, int n) {
+            const long long start = clock64();
+            while (clock64() - start < 4000000LL) {}
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) {
+                mean[i] = 0.0f;
+                var[i] = 1.0f;
+                gamma[i] = 1.0f;
+            }
+        }
+
+    }  // namespace
+
+    TEST_F(SyncBatchNormTest, FreeBackwardOrdersStateCopiesOnCallerStream) {
+        auto& mesh = mesh::DeviceMesh::instance();
+        mesh.initialize();
+        if (mesh.device_count() != 1) {
+            GTEST_SKIP() << "single-rank stream ordering case";
+        }
+
+        const int batch_size = 1;
+        const int num_features = 2;
+        const int spatial_size = 4;
+        const int n = batch_size * num_features * spatial_size;
+
+        std::vector<float> input(n, 1.0f);
+        std::vector<float> d_output(n, 1.0f);
+        std::vector<float> sentinel_mean(num_features, 100.0f);
+        std::vector<float> sentinel_var(num_features, 0.0001f);
+        std::vector<float> sentinel_gamma(num_features, 0.0f);
+
+        cuda::memory::Buffer<float> d_input(n), d_output_dev(n), d_input_grad(n), d_gamma(num_features), d_beta(num_features);
+        cuda::memory::Buffer<float> d_saved_mean(num_features), d_saved_var(num_features), d_gamma_state(num_features);
+        d_input.copy_from(input.data(), n);
+        d_output_dev.copy_from(d_output.data(), n);
+        d_saved_mean.copy_from(sentinel_mean.data(), num_features);
+        d_saved_var.copy_from(sentinel_var.data(), num_features);
+        d_gamma_state.copy_from(sentinel_gamma.data(), num_features);
+
+        cudaStream_t stream = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+        delayed_bn_state_kernel<<<1, 32, 0, stream>>>(d_saved_mean.data(), d_saved_var.data(), d_gamma_state.data(), num_features);
+        ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+
+        ASSERT_NO_THROW(sync_batch_norm_backward(d_input.data(),
+                                                 d_output_dev.data(),
+                                                 d_input_grad.data(),
+                                                 d_gamma.data(),
+                                                 d_beta.data(),
+                                                 d_saved_mean.data(),
+                                                 d_saved_var.data(),
+                                                 d_gamma_state.data(),
+                                                 batch_size,
+                                                 num_features,
+                                                 spatial_size,
+                                                 1e-5f,
+                                                 stream));
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+        std::vector<float> d_gamma_out(num_features), d_beta_out(num_features), d_input_out(n);
+        d_gamma.copy_to(d_gamma_out.data(), num_features);
+        d_beta.copy_to(d_beta_out.data(), num_features);
+        d_input_grad.copy_to(d_input_out.data(), n);
+
+        const float expected_gamma = 4.0f / std::sqrt(1.0f + 1e-5f);
+        for (int f = 0; f < num_features; ++f) {
+            EXPECT_NEAR(d_gamma_out[f], expected_gamma, 2e-3f) << "state copies were not ordered after the stream's kernel";
+            EXPECT_NEAR(d_beta_out[f], 4.0f, 2e-3f);
+        }
+        for (float value : d_input_out) {
+            EXPECT_TRUE(std::isfinite(value));
+        }
+        ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    }
+
     // Host allocation or copy failures in the constructor must also release the nine device
     // buffers.
     TEST(SyncBatchNormAllocationFailureTest, HostScratchFailureReleasesTheDeviceBuffers) {

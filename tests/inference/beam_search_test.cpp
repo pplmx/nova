@@ -526,6 +526,77 @@ namespace cuda::inference {
         EXPECT_EQ(block_manager->get_num_free_blocks(), free_before) << "beam search leaked KV blocks";
     }
 
+    TEST_F(BeamSearchTest, ReuseForksGeneratedPrefixAndAllocatesRemainingCapacity) {
+        BeamSearchConfig config;
+        config.max_beams = 2;
+        config.max_length = 20;
+        config.top_k = 1;
+        config.temperature = 1.0f;
+        config.length_penalty = 1.0f;
+        config.eos_token_id = -1;
+        config.enable_reuse = true;
+        beam_manager->configure(config);
+
+        const int block_size = 16;
+        const int capacity_blocks = (config.max_length + block_size - 1) / block_size;
+        memory::Buffer<float> embeddings(16);
+        stream::Stream stream;
+        int forward_calls = 0;
+
+        auto forward_fn = [&](memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, const stream::Stream&) {
+            ++forward_calls;
+            const int vocab = 8;
+            std::vector<float> h(static_cast<size_t>(vocab) * seq_ids.size(), -10.0f);
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                const Sequence* seq = block_manager->get_sequence(seq_ids[i]);
+                ASSERT_NE(seq, nullptr);
+                EXPECT_EQ(seq->max_tokens, config.max_length);
+                EXPECT_EQ(seq->block_table.size(), static_cast<size_t>(capacity_blocks));
+                for (int block_id : seq->block_table) {
+                    EXPECT_GE(block_id, 0);
+                }
+                h[i * static_cast<size_t>(vocab) + static_cast<size_t>(i % 8)] = 0.0f;
+            }
+            logits.copy_from(h.data(), h.size());
+        };
+
+        const auto result = beam_manager->search(embeddings, 1, 8, stream, forward_fn);
+        ASSERT_FALSE(result.empty());
+        EXPECT_GE(forward_calls, 17) << "the decode must run past a full block boundary";
+        EXPECT_TRUE(block_manager->get_active_sequences().empty());
+    }
+
+    TEST_F(BeamSearchTest, NonBlockingStreamLogitsAreStagedAfterWorkCompletes) {
+        BeamSearchConfig config;
+        config.max_beams = 1;
+        config.max_length = 2;
+        config.top_k = 1;
+        config.temperature = 1.0f;
+        config.eos_token_id = -1;
+        config.enable_reuse = false;
+        beam_manager->configure(config);
+
+        memory::Buffer<float> embeddings(16);
+        stream::Stream stream(cudaStreamNonBlocking);
+        std::vector<float> host_source(8, -10.0f);
+        host_source[6] = 5.0f;
+        memory::Buffer<float> source(8);
+        source.copy_from(host_source.data(), 8);
+
+        auto forward_fn = [&](memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, const stream::Stream& s) {
+            for (size_t i = 0; i < seq_ids.size(); ++i) {
+                ASSERT_EQ(cudaMemcpyAsync(logits.data() + i * 8, source.data(), 8 * sizeof(float), cudaMemcpyDeviceToDevice, s.get()), cudaSuccess);
+            }
+        };
+
+        const auto result = beam_manager->search(embeddings, 1, 8, stream, forward_fn);
+        ASSERT_FALSE(result.empty());
+        for (const auto& hyp : result) {
+            ASSERT_FALSE(hyp.tokens.empty());
+            EXPECT_EQ(hyp.tokens[0], 6) << "host sampling read logits before the nonblocking stream copy completed";
+        }
+    }
+
     TEST_F(BeamSearchTest, ConfigurationPersistence) {
         BeamSearchConfig original_config;
         original_config.max_beams = 16;

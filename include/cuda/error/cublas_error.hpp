@@ -13,6 +13,12 @@
 #include <system_error>
 #include <string_view>
 
+// CUBLAS_CHECK has one definition, in cuda/device/error.h; include it when absent so the
+// macro and its exception type do not depend on include order.
+#ifndef CUBLAS_CHECK
+#include <cuda/device/error.h>
+#endif
+
 namespace nova::error {
 
     /**
@@ -177,20 +183,7 @@ namespace nova::error {
         bool ok_ {true};
     };
 
-/**
- * @brief Check a cuBLAS call and throw on error
- * @param call cuBLAS API call to check
- * @def CUBLAS_CHECK
- * @ingroup cublas_error
- */
-// device/error.h defines CUBLAS_CHECK with different semantics; yield to it when present.
-#ifndef CUBLAS_CHECK
-#define CUBLAS_CHECK(call)                                                                 \
-    do {                                                                                   \
-        static_assert(sizeof(#call) > 0, "CUBLAS_CHECK requires a cuBLAS call");           \
-        nova::error::cublas_error_guard nova_cublas_err_guard {#call, __FILE__, __LINE__}; \
-        nova_cublas_err_guard.check(call);                                                 \
-    } while (0)
-#endif
+    // CUBLAS_CHECK is defined once in cuda/device/error.h (included above) so its exception
+    // type does not depend on which header a translation unit includes first.
 
 }  // namespace nova::error

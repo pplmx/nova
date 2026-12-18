@@ -596,6 +596,9 @@ TEST_F(TransformerBlockTest, BackwardRejectsMissingOrSmallerForwardScratch) {
     EXPECT_THROW(block.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m + 1, 1),
                  std::invalid_argument)
         << "rows beyond the forward scratch cannot be differentiated";
+    EXPECT_THROW(block.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m - 1, 1),
+                 std::invalid_argument)
+        << "a smaller geometry must not reuse a slice of the saved forward activations";
 }
 
 // Device block backward == host fp64 block reference (grad-input + 11 grads).

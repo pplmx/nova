@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <limits>
 
 namespace cuda::neural {
 
@@ -95,11 +96,35 @@ namespace cuda::neural {
             }
 
             constexpr size_t BYTES_PER_FLOAT = sizeof(float);
+            constexpr size_t MAX_SIZE = std::numeric_limits<size_t>::max();
+            const size_t h = static_cast<size_t>(hidden_dim);
+            const size_t tp = static_cast<size_t>(tp_degree);
+            if (h > MAX_SIZE / h) {
+                return 0;
+            }
+            const size_t h2 = h * h;
 
-            size_t qkv_weight = static_cast<size_t>(hidden_dim) * static_cast<size_t>(hidden_dim) * 3 * BYTES_PER_FLOAT / static_cast<size_t>(tp_degree);
+            if (h2 > MAX_SIZE / 3) {
+                return 0;
+            }
+            const size_t qkv_elements = h2 * 3;
+            if (qkv_elements > MAX_SIZE / BYTES_PER_FLOAT) {
+                return 0;
+            }
+            const size_t qkv_weight = (qkv_elements * BYTES_PER_FLOAT) / tp;
 
-            size_t mlp_weight = static_cast<size_t>(hidden_dim) * static_cast<size_t>(hidden_dim) * 8 * BYTES_PER_FLOAT / static_cast<size_t>(tp_degree);
+            if (h2 > MAX_SIZE / 8) {
+                return 0;
+            }
+            const size_t mlp_elements = h2 * 8;
+            if (mlp_elements > MAX_SIZE / BYTES_PER_FLOAT) {
+                return 0;
+            }
+            const size_t mlp_weight = (mlp_elements * BYTES_PER_FLOAT) / tp;
 
+            if (qkv_weight > MAX_SIZE - mlp_weight) {
+                return 0;
+            }
             return qkv_weight + mlp_weight;
         }
 

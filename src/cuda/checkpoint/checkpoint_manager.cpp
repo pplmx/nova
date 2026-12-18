@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <iomanip>
 #include <limits>
@@ -34,6 +35,17 @@ namespace nova::checkpoint {
             return static_cast<long>(::getpid());
         }
 #endif
+
+        /// Manifest checksum lines are "<section>/<name> <hex>", so names containing
+        /// whitespace or control characters could inject or split entries.
+        bool has_disallowed_tensor_name_chars(const std::string& name) {
+            for (const unsigned char c : name) {
+                if (std::isspace(c) != 0 || std::iscntrl(c) != 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }  // namespace
 
     struct FileStorageBackend::Impl {
@@ -121,9 +133,25 @@ namespace nova::checkpoint {
     }
 
     void FileStorageBackend::remove(const std::string& path) {
+        if (path.empty()) {
+            throw std::invalid_argument("Refusing to remove the storage backend root");
+        }
         // Checkpoints are directories; remove recursively.
         auto full_path = impl_->resolve_path(path);
         std::error_code ec;
+        fs::path full_canonical = fs::weakly_canonical(full_path, ec);
+        if (ec) {
+            ec.clear();
+            full_canonical = fs::path(full_path).lexically_normal();
+        }
+        fs::path base_canonical = fs::weakly_canonical(impl_->base_path, ec);
+        if (ec) {
+            ec.clear();
+            base_canonical = fs::path(impl_->base_path).lexically_normal();
+        }
+        if (full_canonical == base_canonical) {
+            throw std::invalid_argument("Refusing to remove the storage backend root: " + path);
+        }
         fs::remove_all(full_path, ec);
         if (ec) {
             throw std::runtime_error("Failed to remove " + full_path + ": " + ec.message());
@@ -174,6 +202,9 @@ namespace nova::checkpoint {
     }
 
     void CheckpointManager::initialize(std::shared_ptr<StorageBackend> backend, cudaStream_t stream) {
+        if (!backend) {
+            throw std::invalid_argument("CheckpointManager::initialize: backend must not be null");
+        }
         impl_->backend = std::move(backend);
         impl_->stream = stream;
         impl_->last_checkpoint_step = -1;
@@ -230,6 +261,22 @@ namespace nova::checkpoint {
                                             const std::map<std::string, std::vector<float>>& model_params,
                                             const std::map<std::string, std::vector<float>>& optimizer_states) {
         auto& impl = *impl_;
+        if (!impl.backend) {
+            throw std::runtime_error("CheckpointManager::save_checkpoint: backend is not initialized");
+        }
+
+        for (const auto& [name, data] : model_params) {
+            (void)data;
+            if (has_disallowed_tensor_name_chars(name)) {
+                throw std::invalid_argument("CheckpointManager::save_checkpoint: model tensor name contains whitespace or control characters");
+            }
+        }
+        for (const auto& [name, data] : optimizer_states) {
+            (void)data;
+            if (has_disallowed_tensor_name_chars(name)) {
+                throw std::invalid_argument("CheckpointManager::save_checkpoint: optimizer tensor name contains whitespace or control characters");
+            }
+        }
 
         std::string ckpt_dir = "ckpt_" + std::to_string(step);
         impl.backend->create_directory(ckpt_dir);
@@ -245,9 +292,11 @@ namespace nova::checkpoint {
             tensor.dtype = CUDA_R_32F;
             tensor.size_bytes = data.size() * sizeof(float);
             tensor.data.resize(tensor.size_bytes);
-            std::memcpy(tensor.data.data(), data.data(), tensor.size_bytes);
+            if (tensor.size_bytes > 0) {
+                std::memcpy(tensor.data.data(), data.data(), tensor.size_bytes);
+            }
 
-            std::string checksum = compute_hash(tensor.data.data(), tensor.size_bytes);
+            std::string checksum = compute_hash(tensor.size_bytes > 0 ? tensor.data.data() : static_cast<const void*>(""), tensor.size_bytes);
             manifest.checksums["model/" + name] = checksum;
 
             manifest.model_tensors.push_back(std::move(tensor));
@@ -260,8 +309,10 @@ namespace nova::checkpoint {
             tensor.dtype = CUDA_R_32F;
             tensor.size_bytes = data.size() * sizeof(float);
             tensor.data.resize(tensor.size_bytes);
-            std::memcpy(tensor.data.data(), data.data(), tensor.size_bytes);
-            manifest.checksums["optimizer/" + name] = compute_hash(tensor.data.data(), tensor.size_bytes);
+            if (tensor.size_bytes > 0) {
+                std::memcpy(tensor.data.data(), data.data(), tensor.size_bytes);
+            }
+            manifest.checksums["optimizer/" + name] = compute_hash(tensor.size_bytes > 0 ? tensor.data.data() : static_cast<const void*>(""), tensor.size_bytes);
             manifest.optimizer_tensors.push_back(std::move(tensor));
         }
 
@@ -291,7 +342,9 @@ namespace nova::checkpoint {
             offset += sizeof(size_t);
 
             model_file.resize(model_file.size() + shape_size);
-            std::memcpy(model_file.data() + offset, tensor.shape.data(), shape_size);
+            if (shape_size > 0) {
+                std::memcpy(model_file.data() + offset, tensor.shape.data(), shape_size);
+            }
             offset += shape_size;
 
             model_file.resize(model_file.size() + sizeof(int));
@@ -299,7 +352,9 @@ namespace nova::checkpoint {
             offset += sizeof(int);
 
             model_file.resize(model_file.size() + tensor.size_bytes);
-            std::memcpy(model_file.data() + offset, tensor.data.data(), tensor.size_bytes);
+            if (tensor.size_bytes > 0) {
+                std::memcpy(model_file.data() + offset, tensor.data.data(), tensor.size_bytes);
+            }
             offset += tensor.size_bytes;
         }
 
@@ -330,7 +385,9 @@ namespace nova::checkpoint {
             offset += sizeof(size_t);
 
             optimizer_file.resize(optimizer_file.size() + shape_size);
-            std::memcpy(optimizer_file.data() + offset, tensor.shape.data(), shape_size);
+            if (shape_size > 0) {
+                std::memcpy(optimizer_file.data() + offset, tensor.shape.data(), shape_size);
+            }
             offset += shape_size;
 
             optimizer_file.resize(optimizer_file.size() + sizeof(int));
@@ -338,7 +395,9 @@ namespace nova::checkpoint {
             offset += sizeof(int);
 
             optimizer_file.resize(optimizer_file.size() + tensor.size_bytes);
-            std::memcpy(optimizer_file.data() + offset, tensor.data.data(), tensor.size_bytes);
+            if (tensor.size_bytes > 0) {
+                std::memcpy(optimizer_file.data() + offset, tensor.data.data(), tensor.size_bytes);
+            }
             offset += tensor.size_bytes;
         }
 
@@ -360,8 +419,14 @@ namespace nova::checkpoint {
 
     namespace {
 
+        struct ManifestChecksums {
+            std::map<std::string, std::string> checksums;
+            size_t declared_tensors = 0;
+        };
+
         /// Parse the "<key> <hex>" checksum lines save_checkpoint() appends to the manifest.
-        std::map<std::string, std::string> read_manifest_checksums(StorageBackend& backend, const std::string& path) {
+        ManifestChecksums read_manifest_checksums(StorageBackend& backend, const std::string& path) {
+            ManifestChecksums result;
             std::string text;
             const size_t bytes = backend.size(path);
             if (bytes > 0) {
@@ -370,28 +435,39 @@ namespace nova::checkpoint {
                     backend.read(path, buffer.data(), buffer.size());
                     text.assign(buffer.begin(), buffer.end());
                 } catch (const std::exception&) {
-                    return {};
+                    return result;
                 }
             }
             if (text.empty()) {
-                return {};
+                return result;
             }
 
-            std::map<std::string, std::string> checksums;
             std::istringstream lines(text);
             std::string line;
             int index = 0;
             while (std::getline(lines, line)) {
-                if (index++ < 5) {
+                const int line_index = index++;
+                if (line_index < 5) {
+                    if (line_index == 3 || line_index == 4) {
+                        try {
+                            size_t pos = 0;
+                            const long long count = std::stoll(line, &pos);
+                            if (pos == line.size() && count >= 0) {
+                                result.declared_tensors += static_cast<size_t>(count);
+                            }
+                        } catch (const std::exception&) {
+                            // Leave this declared count unread; checksum rows still gate validation.
+                        }
+                    }
                     continue;  // version, step, timestamp, model count, optimizer count
                 }
                 const auto space = line.find(' ');
                 if (space == std::string::npos || space + 1 >= line.size()) {
                     continue;
                 }
-                checksums[line.substr(0, space)] = line.substr(space + 1);
+                result.checksums[line.substr(0, space)] = line.substr(space + 1);
             }
-            return checksums;
+            return result;
         }
 
         /// True when `count` bytes at `offset` are inside `blob`.
@@ -487,6 +563,9 @@ namespace nova::checkpoint {
                                             std::map<std::string, std::vector<float>>& model_params,
                                             std::map<std::string, std::vector<float>>& optimizer_states) {
         auto& impl = *impl_;
+        if (!impl.backend) {
+            return false;
+        }
 
         if (!impl.backend->exists(path + "/model.bin") || !impl.backend->exists(path + "/optimizer.bin")) {
             return false;
@@ -525,19 +604,29 @@ namespace nova::checkpoint {
             return false;
         }
 
-        // Verify checksums when present; manifests without checksum lines are accepted.
-        const auto expected = read_manifest_checksums(*impl.backend, path + "/manifest.txt");
-        if (!expected.empty()) {
+        // Verify checksums when the manifest records tensors or checksum rows; empty manifests
+        // without tensors remain loadable.
+        const auto manifest = read_manifest_checksums(*impl.backend, path + "/manifest.txt");
+        const auto& expected = manifest.checksums;
+        if (!expected.empty() || manifest.declared_tensors > 0) {
             const auto matches = [&](const std::map<std::string, std::vector<float>>& tensors, const char* section) {
                 for (const auto& [name, values] : tensors) {
                     const auto it = expected.find(std::string(section) + "/" + name);
-                    if (it != expected.end() && compute_hash(values.data(), values.size() * sizeof(float)) != it->second) {
+                    if (it == expected.end()) {
+                        return false;
+                    }
+                    const void* data = values.empty() ? static_cast<const void*>("") : static_cast<const void*>(values.data());
+                    if (compute_hash(data, values.size() * sizeof(float)) != it->second) {
                         return false;
                     }
                 }
                 return true;
             };
-            if (!matches(decoded_model, "model") || !matches(decoded_optimizer, "optimizer")) {
+            const size_t decoded_count = decoded_model.size() + decoded_optimizer.size();
+            // The manifest must cover exactly the decoded tensor set: reject missing or extra
+            // tensors instead of silently skipping tensors that lack a checksum entry.
+            if (expected.size() != decoded_count || (manifest.declared_tensors > 0 && manifest.declared_tensors != decoded_count) || !matches(decoded_model, "model")
+                || !matches(decoded_optimizer, "optimizer")) {
                 return false;
             }
         }
@@ -550,7 +639,7 @@ namespace nova::checkpoint {
     bool CheckpointManager::load_latest_checkpoint(std::map<std::string, std::vector<float>>& model_params, std::map<std::string, std::vector<float>>& optimizer_states) {
         auto& impl = *impl_;
 
-        if (impl.latest_checkpoint_path.empty()) {
+        if (!impl.backend || impl.latest_checkpoint_path.empty()) {
             return false;
         }
 
@@ -618,6 +707,9 @@ namespace nova::checkpoint {
 
     std::optional<CheckpointInfo> CheckpointManager::get_checkpoint_info(int step) const {
         auto& impl = *impl_;
+        if (!impl.backend) {
+            return std::nullopt;
+        }
 
         std::string ckpt_dir = "ckpt_" + std::to_string(step);
         if (!impl.backend->exists(ckpt_dir)) {
@@ -656,32 +748,57 @@ namespace nova::checkpoint {
                 }
             }
         }
-        // Size comes from the length prefix, independent of the backend.
-        size_t model_size = 0;
-        if (impl.backend->exists(ckpt_dir + "/model.bin")) {
-            impl.backend->read(ckpt_dir + "/model.bin", &model_size, sizeof(size_t));
-        }
-        size_t optimizer_size = 0;
-        if (impl.backend->exists(ckpt_dir + "/optimizer.bin")) {
-            impl.backend->read(ckpt_dir + "/optimizer.bin", &optimizer_size, sizeof(size_t));
-        }
-        info.size_bytes = model_size + optimizer_size;
+        // Size comes from the validated length prefix; malformed or unreadable blobs report 0.
+        const auto read_declared_size = [&](const std::string& blob_path) -> size_t {
+            try {
+                if (!impl.backend->exists(blob_path)) {
+                    return 0;
+                }
+                const size_t actual = impl.backend->size(blob_path);
+                if (actual < sizeof(size_t)) {
+                    return 0;
+                }
+                size_t declared = 0;
+                impl.backend->read(blob_path, &declared, sizeof(size_t));
+                if (declared != actual - sizeof(size_t)) {
+                    return 0;
+                }
+                return declared;
+            } catch (const std::exception&) {
+                return 0;
+            }
+        };
+        const size_t model_size = read_declared_size(ckpt_dir + "/model.bin");
+        const size_t optimizer_size = read_declared_size(ckpt_dir + "/optimizer.bin");
+        info.size_bytes = model_size > std::numeric_limits<size_t>::max() - optimizer_size ? 0 : model_size + optimizer_size;
         return info;
     }
 
     std::vector<int> CheckpointManager::available_checkpoints() const {
         auto& impl = *impl_;
+        if (!impl.backend) {
+            return {};
+        }
         std::vector<int> checkpoints;
 
         auto entries = impl.backend->list("");
         for (const auto& entry : entries) {
-            if (entry.rfind("ckpt_", 0) == 0) {
-                try {
-                    int step = std::stoi(entry.substr(5));
-                    checkpoints.push_back(step);
-                } catch (...) {
-                    // Skip entries beginning with "ckpt_" that are not checkpoint numbers.
+            if (entry.rfind("ckpt_", 0) != 0) {
+                continue;
+            }
+            const std::string suffix = entry.substr(5);
+            if (suffix.empty()) {
+                continue;
+            }
+            try {
+                size_t pos = 0;
+                const int step = std::stoi(suffix, &pos);
+                if (pos != suffix.size() || entry != "ckpt_" + std::to_string(step)) {
+                    continue;  // Ignore malformed or non-canonical names.
                 }
+                checkpoints.push_back(step);
+            } catch (...) {
+                // Skip entries beginning with "ckpt_" that are not checkpoint numbers.
             }
         }
 
@@ -691,6 +808,9 @@ namespace nova::checkpoint {
 
     void CheckpointManager::cleanup_old_checkpoints() {
         auto& impl = *impl_;
+        if (!impl.backend) {
+            return;
+        }
 
         auto checkpoints = available_checkpoints();
         while (static_cast<int>(checkpoints.size()) > impl.max_checkpoints_to_keep) {
@@ -703,6 +823,9 @@ namespace nova::checkpoint {
 
     bool CheckpointManager::validate_checkpoint(const std::string& path) {
         auto& impl = *impl_;
+        if (!impl.backend) {
+            return false;
+        }
 
         return impl.backend->exists(path + "/manifest.txt") && impl.backend->exists(path + "/model.bin") && impl.backend->exists(path + "/optimizer.bin");
     }

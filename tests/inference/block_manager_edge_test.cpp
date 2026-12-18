@@ -2,6 +2,8 @@
 #include <cuda/inference/block_manager.h>
 #include <cuda/stream/stream.h>
 #include <cuda/device/error.h>
+#include <algorithm>
+#include <limits>
 #include <string>
 
 namespace cuda::inference::test {
@@ -81,6 +83,20 @@ namespace cuda::inference::test {
         config.block_size = -8;
 
         EXPECT_THROW((void)BlockManager(config), std::invalid_argument);
+    }
+
+    TEST(BlockManagerConfigValidationTest, AllocatorBlockSizeIsTheSingleSourceOfTruth) {
+        BlockManagerConfig config = small_block_manager_config();
+        config.max_model_len = 256;
+        config.block_size = 16;
+        config.num_cpu_blocks = 16;
+        config.kv_cache_config.block_size_tokens = 32;
+        config.kv_cache_config.num_blocks = 32;
+
+        BlockManager manager(config);
+        auto* seq = manager.create_sequence(1, 64);
+        ASSERT_NE(seq, nullptr);
+        EXPECT_EQ(seq->block_table.size(), 2u) << "block geometry must follow kv_cache_config.block_size_tokens";
     }
 
     TEST_F(BlockManagerEdgeTest, CreateSequenceWithMaxTokens) {
@@ -493,6 +509,87 @@ namespace cuda::inference::test {
         }
 
         EXPECT_NO_THROW(manager->maybe_evict());
+    }
+
+    TEST_F(BlockManagerEdgeTest, AppendTokensRejectsNegativeAndOverflowingCounts) {
+        auto manager = std::make_unique<BlockManager>(config_);
+        auto* seq = manager->create_sequence(1, 64);
+        ASSERT_NE(seq, nullptr);
+
+        EXPECT_THROW(manager->append_tokens(1, -1), std::invalid_argument);
+        EXPECT_EQ(seq->num_tokens, 0);
+
+        manager->append_tokens(1, 1);
+        EXPECT_THROW(manager->append_tokens(1, std::numeric_limits<int>::max()), std::runtime_error);
+        EXPECT_EQ(seq->num_tokens, 1);
+    }
+
+    TEST_F(BlockManagerEdgeTest, AllocatorEvictionReconcilesLiveSequenceTables) {
+        BlockManagerConfig config = config_;
+        config.max_model_len = 256;
+        config.num_cpu_blocks = 16;
+        config.num_gpu_blocks = 16;
+        config.kv_cache_config =
+            memory::KVCacheAllocatorConfig {.num_heads = 1, .head_dim = 8, .block_size_tokens = 16, .num_blocks = 16, .num_layers = 1, .eviction_threshold_pct = 10};
+        config.attention_config =
+            algo::FlashAttentionConfig {.num_heads = 1, .num_kv_heads = 1, .head_dim = 8, .seq_len = 32, .batch_size = 1, .dropout_rate = 0.0f, .causal = true, .is_fp16 = false};
+        auto manager = std::make_unique<BlockManager>(config);
+
+        auto* first = manager->create_sequence(1, 10 * config.block_size);
+        ASSERT_NE(first, nullptr);
+        manager->append_tokens(1, 10 * config.block_size);
+
+        // Allocating the second sequence needs 8 blocks while 6 are free, forcing the
+        // allocator to evict two tail blocks from the oldest live sequence.
+        auto* second = manager->create_sequence(2, 8 * config.block_size);
+        ASSERT_NE(second, nullptr);
+
+        auto valid_ids = [](const Sequence& seq) {
+            std::vector<int> ids;
+            for (int id : seq.block_table) {
+                if (id != -1) {
+                    ids.push_back(id);
+                }
+            }
+            return ids;
+        };
+        const auto first_ids = valid_ids(*first);
+        const auto second_ids = valid_ids(*second);
+        EXPECT_EQ(first_ids.size(), 8u);
+        EXPECT_EQ(second_ids.size(), 8u);
+        EXPECT_EQ(first->block_table.size(), 8u);
+        EXPECT_EQ(first->num_tokens, 8 * config.block_size);
+        for (int id : first_ids) {
+            EXPECT_EQ(std::find(second_ids.begin(), second_ids.end(), id), second_ids.end()) << "stale block id " << id << " was reused";
+        }
+        EXPECT_EQ(manager->get_kv_cache()->get_blocks(1).size(), first_ids.size());
+        EXPECT_EQ(manager->get_kv_cache()->get_blocks(2).size(), second_ids.size());
+    }
+
+    TEST_F(BlockManagerEdgeTest, MaybeEvictReconcilesLiveSequenceTables) {
+        BlockManagerConfig config = config_;
+        config.max_model_len = 256;
+        config.num_cpu_blocks = 16;
+        config.num_gpu_blocks = 16;
+        config.kv_cache_config = memory::KVCacheAllocatorConfig {
+            .num_heads = 1, .head_dim = 8, .block_size_tokens = 16, .num_blocks = 16, .num_layers = 1, .eviction_threshold_pct = 50, .enable_prefix_caching = false};
+        config.attention_config =
+            algo::FlashAttentionConfig {.num_heads = 1, .num_kv_heads = 1, .head_dim = 8, .seq_len = 32, .batch_size = 1, .dropout_rate = 0.0f, .causal = true, .is_fp16 = false};
+        auto manager = std::make_unique<BlockManager>(config);
+
+        auto* seq = manager->create_sequence(1, 10 * config.block_size);
+        ASSERT_NE(seq, nullptr);
+        manager->append_tokens(1, 10 * config.block_size);
+
+        manager->maybe_evict();
+
+        const auto blocks = manager->get_kv_cache()->get_blocks(1);
+        ASSERT_EQ(blocks.size(), 8u);
+        EXPECT_EQ(seq->num_tokens, 8 * config.block_size);
+        ASSERT_EQ(seq->block_table.size(), 8u);
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            EXPECT_EQ(seq->block_table[i], blocks[i]->block_id);
+        }
     }
 
     TEST_F(BlockManagerEdgeTest, KVCacheAccessAfterSequenceCreation) {
@@ -932,6 +1029,9 @@ namespace cuda::inference::test {
         config.block_size = 16;
         config.num_gpu_blocks = 256;
         config.max_model_len = 8192;
+        // 16384 + 8192 + 4096 tokens need 1024 + 512 + 256 blocks; size the pool so
+        // allocator eviction does not reclaim live sequences mid-test.
+        config.kv_cache_config.num_blocks = 2048;
 
         auto manager = std::make_unique<BlockManager>(config);
 

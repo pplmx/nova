@@ -10,6 +10,13 @@ find_dependency(Threads)
 if(@NOVA_MPI_ENABLED_AT_CONFIGURE@)
     find_dependency(MPI 3.1)
 endif()
+if(@NOVA_NCCL_ENABLED_AT_CONFIGURE@)
+    set(_nova_saved_module_path "${CMAKE_MODULE_PATH}")
+    list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+    find_dependency(NCCL 2.25)
+    set(CMAKE_MODULE_PATH "${_nova_saved_module_path}")
+    unset(_nova_saved_module_path)
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/NovaTargets.cmake")
 

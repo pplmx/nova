@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <cuda_runtime.h>
 #include "cuda/error/timeout.hpp"
@@ -297,6 +299,139 @@ TEST_F(TimeoutTest, TwoConfigReadsDoNotAliasTheSameObject) {
     // Restore a sane config for the rest of the suite.
     timeout_config defaults;
     manager.set_config(defaults);
+}
+
+// Extending or changing a deadline opens a fresh timeout window, so a previously
+// notified operation can be reported again once the new deadline passes.
+TEST_F(TimeoutTest, UpdatingDeadlineRearmsTimeoutNotification) {
+    auto& manager = timeout_manager::instance();
+
+    std::atomic<int> calls {0};
+    manager.set_callback([&](operation_id, std::error_code) { calls.fetch_add(1); });
+
+    timeout_config config;
+    config.watchdog_enabled = true;
+    config.watchdog_interval = std::chrono::milliseconds {5};
+    manager.set_config(config);
+
+    const operation_id id = manager.start_operation("rearm", std::chrono::milliseconds {5});
+    const auto wait_for_calls = [&](int target) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+        while (calls.load() < target && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {2});
+        }
+        return calls.load() >= target;
+    };
+
+    ASSERT_TRUE(wait_for_calls(1)) << "the initial deadline should notify once";
+    manager.update_timeout(id, std::chrono::milliseconds {5});
+    EXPECT_TRUE(wait_for_calls(2)) << "a changed deadline must be allowed to notify again";
+    manager.end_operation(id);
+}
+
+TEST_F(TimeoutTest, TimeoutGuardExtendRearmsTimeoutNotification) {
+    auto& manager = timeout_manager::instance();
+
+    std::atomic<int> calls {0};
+    manager.set_callback([&](operation_id, std::error_code) { calls.fetch_add(1); });
+
+    timeout_config config;
+    config.watchdog_enabled = true;
+    config.watchdog_interval = std::chrono::milliseconds {5};
+    manager.set_config(config);
+
+    timeout_guard guard("extend_rearm", std::chrono::milliseconds {5});
+    const auto wait_for_calls = [&](int target) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+        while (calls.load() < target && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {2});
+        }
+        return calls.load() >= target;
+    };
+
+    ASSERT_TRUE(wait_for_calls(1)) << "the initial deadline should notify once";
+    guard.extend(std::chrono::milliseconds {20});
+    EXPECT_TRUE(wait_for_calls(2)) << "extending a guard must re-arm the notification";
+}
+
+// Lifecycle calls are serialized across joins: an operation started while reset() is joining
+// the old watchdog must not start a second watchdog and revive the exiting loop.
+TEST_F(TimeoutTest, ResetCompletesWhileANewOperationWaitsForTheOldWatchdog) {
+    auto& manager = timeout_manager::instance();
+
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool callback_entered = false;
+    bool release_callback = false;
+
+    manager.set_callback([&](operation_id, std::error_code) {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        callback_entered = true;
+        gate_cv.notify_all();
+        gate_cv.wait(lock, [&] { return release_callback; });
+    });
+
+    timeout_config config;
+    config.watchdog_enabled = true;
+    config.watchdog_interval = std::chrono::milliseconds {1};
+    manager.set_config(config);
+
+    const operation_id id = manager.start_operation("lifecycle", std::chrono::milliseconds {1});
+    ASSERT_NE(id, 0u);
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::seconds {5}, [&] { return callback_entered; })) << "the watchdog never entered the timeout callback";
+    }
+
+    std::atomic<bool> reset_done {false};
+    std::thread resetter([&] {
+        manager.reset();
+        reset_done.store(true);
+    });
+
+    // Give reset() time to stop the old watchdog and block joining its callback.
+    std::this_thread::sleep_for(std::chrono::milliseconds {50});
+
+    std::atomic<bool> start_done {false};
+    std::thread starter([&] {
+        const operation_id started = manager.start_operation("after_reset", std::chrono::milliseconds {1000});
+        if (started != 0) {
+            manager.end_operation(started);
+        }
+        start_done.store(true);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds {50});
+    EXPECT_FALSE(start_done.load()) << "start_operation must wait while reset joins the old watchdog";
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        release_callback = true;
+    }
+    gate_cv.notify_all();
+
+    const auto wait_done = [](std::atomic<bool>& done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+        while (!done.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {2});
+        }
+        return done.load();
+    };
+
+    const bool reset_finished = wait_done(reset_done);
+    const bool start_finished = wait_done(start_done);
+    if (reset_finished) {
+        resetter.join();
+    } else {
+        resetter.detach();
+    }
+    if (start_finished) {
+        starter.join();
+    } else {
+        starter.detach();
+    }
+    EXPECT_TRUE(reset_finished) << "reset() deadlocked joining a watchdog revived by a new operation";
+    EXPECT_TRUE(start_finished) << "start_operation() never completed after reset()";
 }
 
 TEST_F(TimeoutTest, ConcurrentOperationsAreHandled) {

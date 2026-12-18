@@ -11,6 +11,7 @@
 #include <cstring>
 #include <set>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -659,6 +660,132 @@ namespace nova::checkpoint::test {
         // the earlier checkpoint at step 1000 still being on disk.
         EXPECT_NE(std::find(after.begin(), after.end(), 100), after.end()) << "step 100 after the counter went backwards wrote no checkpoint";
         EXPECT_NE(std::find(after.begin(), after.end(), 200), after.end()) << "step 200 after the counter went backwards wrote no checkpoint";
+    }
+
+    TEST(CheckpointManagerTest, EmptyTensorValuesRoundTripWithoutNullCopies) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(10);
+
+        const std::map<std::string, std::vector<float>> model {{"empty", {}}, {"full", {1.0f, 2.0f}}};
+        const std::map<std::string, std::vector<float>> optimizer {{"m0", {}}};
+
+        EXPECT_NO_THROW(manager.save_checkpoint(41, model, optimizer));
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        ASSERT_TRUE(manager.load_checkpoint("ckpt_41", loaded_model, loaded_optimizer));
+        EXPECT_EQ(loaded_model, model);
+        EXPECT_EQ(loaded_optimizer, optimizer);
+    }
+
+    TEST(CheckpointManagerTest, TensorNamesWithWhitespaceOrControlCharactersAreRejected) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(10);
+
+        const auto blobs_before = backend->blob_count();
+        EXPECT_THROW(manager.save_checkpoint(50, {{"bad name", {1.0f}}}, {}), std::invalid_argument);
+        EXPECT_THROW(manager.save_checkpoint(50, {{"bad\nname", {1.0f}}}, {}), std::invalid_argument);
+        EXPECT_THROW(manager.save_checkpoint(50, {}, {{"bad\tname", {1.0f}}}), std::invalid_argument);
+        EXPECT_EQ(backend->blob_count(), blobs_before) << "a rejected name must not write a partial checkpoint";
+    }
+
+    TEST(CheckpointManagerTest, MalformedCheckpointNamesAreIgnoredDuringCleanup) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(2);
+
+        const auto model = sample_tensors();
+        const auto optimizer = sample_tensors();
+        manager.save_checkpoint(5, model, optimizer);
+        manager.save_checkpoint(10, model, optimizer);
+
+        backend->create_directory("ckpt_5junk");
+        backend->create_directory("ckpt_");
+        backend->create_directory("ckpt_abc");
+        backend->create_directory("ckpt_5extra");
+
+        EXPECT_EQ(manager.available_checkpoints(), (std::vector<int> {5, 10}));
+        EXPECT_NO_THROW(manager.cleanup_old_checkpoints());
+        EXPECT_TRUE(backend->exists("ckpt_5")) << "malformed names must not make cleanup delete a real checkpoint";
+        EXPECT_TRUE(backend->exists("ckpt_10"));
+    }
+
+    TEST(CheckpointManagerTest, LoadRejectsPayloadMissingATensor) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(10);
+
+        const std::map<std::string, std::vector<float>> model {{"a", {1.0f}}, {"b", {2.0f, 3.0f}}};
+        const std::map<std::string, std::vector<float>> optimizer {{"m", {0.5f}}};
+        manager.save_checkpoint(7, model, optimizer);
+
+        const std::string blob_path = "ckpt_7/model.bin";
+        auto blob = backend->read_all(blob_path);
+        ASSERT_GT(blob.size(), sizeof(size_t));
+        const size_t payload = blob.size() - sizeof(size_t);
+        const size_t last_record = sizeof(size_t) + 1 + sizeof(size_t) + sizeof(int64_t) + sizeof(int) + 2 * sizeof(float);
+        ASSERT_GT(payload, last_record);
+        const size_t new_payload = payload - last_record;
+        std::vector<char> trimmed(sizeof(size_t) + new_payload);
+        std::memcpy(trimmed.data(), &new_payload, sizeof(size_t));
+        std::memcpy(trimmed.data() + sizeof(size_t), blob.data() + sizeof(size_t), new_payload);
+        backend->write(blob_path, trimmed.data(), trimmed.size());
+
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        EXPECT_FALSE(manager.load_checkpoint("ckpt_7", loaded_model, loaded_optimizer)) << "a payload missing a tensor whose checksum the manifest records must be refused";
+        EXPECT_TRUE(loaded_model.empty());
+        EXPECT_TRUE(loaded_optimizer.empty());
+    }
+
+    TEST(CheckpointManagerTest, CheckpointInfoSurvivesMalformedBlobSizes) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(10);
+
+        manager.save_checkpoint(9, sample_tensors(), sample_tensors());
+        backend->truncate("ckpt_9/model.bin", backend->size("ckpt_9/model.bin"));
+        backend->truncate("ckpt_9/optimizer.bin", backend->size("ckpt_9/optimizer.bin"));
+
+        std::optional<CheckpointInfo> info;
+        EXPECT_NO_THROW(info = manager.get_checkpoint_info(9));
+        ASSERT_TRUE(info.has_value());
+        EXPECT_EQ(info->step, 9);
+        EXPECT_EQ(info->size_bytes, 0u);
+
+        manager.save_checkpoint(10, sample_tensors(), sample_tensors());
+        backend->overwrite_length("ckpt_10/model.bin", 0, std::numeric_limits<size_t>::max());
+        EXPECT_NO_THROW(info = manager.get_checkpoint_info(10));
+        ASSERT_TRUE(info.has_value());
+        EXPECT_EQ(info->size_bytes, backend->size("ckpt_10/optimizer.bin") - sizeof(size_t));
+    }
+
+    TEST(CheckpointManagerTest, InitializeRejectsANullBackend) {
+        auto& manager = CheckpointManager::instance();
+        EXPECT_THROW(manager.initialize(nullptr, nullptr), std::invalid_argument);
+    }
+
+    TEST(FileStorageBackendTest, RemoveRejectsEmptyAndRootResolvingPaths) {
+        const auto path = std::filesystem::temp_directory_path() / "nova_ckpt_remove_root_test";
+        std::filesystem::remove_all(path);
+        FileStorageBackend backend(path.string());
+        const std::string payload = "keep";
+        backend.write("child.txt", payload.data(), payload.size());
+
+        EXPECT_THROW(backend.remove(""), std::invalid_argument);
+        EXPECT_THROW(backend.remove("."), std::invalid_argument);
+        EXPECT_TRUE(std::filesystem::exists(path)) << "removing the root path must not delete the backend directory";
+        EXPECT_TRUE(std::filesystem::exists(path / "child.txt"));
+
+        EXPECT_NO_THROW(backend.remove("child.txt"));
+        EXPECT_FALSE(std::filesystem::exists(path / "child.txt"));
+        std::filesystem::remove_all(path);
     }
 
 }  // namespace nova::checkpoint::test

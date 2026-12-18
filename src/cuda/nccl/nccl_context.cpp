@@ -84,6 +84,26 @@ namespace cuda::nccl {
 
     namespace {
 
+        /// Restores the caller's device on scope exit, including exceptional exits.
+        class DeviceRestore {
+        public:
+            DeviceRestore()
+                : had_previous_(cudaGetDevice(&previous_) == cudaSuccess) {}
+
+            ~DeviceRestore() {
+                if (had_previous_) {
+                    (void)cudaSetDevice(previous_);
+                }
+            }
+
+            DeviceRestore(const DeviceRestore&) = delete;
+            DeviceRestore& operator=(const DeviceRestore&) = delete;
+
+        private:
+            int previous_ = -1;
+            bool had_previous_ = false;
+        };
+
         /// Resets the singleton when the test harness resets the CUDA context so
         /// initialize() rebuilds streams and communicators on the new context.
         struct NcclContextRegistration {
@@ -144,6 +164,7 @@ namespace cuda::nccl {
     }
 
     void NcclContext::create_streams_and_comms() {
+        DeviceRestore restore;
         streams_.resize(device_count_);
         communicators_.resize(device_count_);
 

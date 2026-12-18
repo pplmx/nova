@@ -84,4 +84,25 @@ namespace cuda::memory {
         EXPECT_FALSE(blocks[0]->is_attention_sink);
     }
 
+    TEST_F(AttentionSinkTest, PromoteRejectsFreeBlockAndReuseDoesNotLeaveStaleSink) {
+        auto blocks = allocator->allocate(1, 16);
+        ASSERT_EQ(blocks.size(), 1u);
+        const int block_id = blocks[0]->block_id;
+
+        allocator->promote_to_sink(block_id, 0);
+        ASSERT_TRUE(allocator->is_sink_block(block_id));
+        allocator->free(1);
+        EXPECT_TRUE(allocator->get_sink_blocks().empty());
+
+        allocator->promote_to_sink(block_id, 0);
+        EXPECT_FALSE(allocator->is_sink_block(block_id)) << "a free block cannot be an attention sink";
+        EXPECT_TRUE(allocator->get_sink_blocks().empty());
+
+        auto reused = allocator->allocate(2, 16);
+        ASSERT_EQ(reused.size(), 1u);
+        EXPECT_EQ(reused[0]->block_id, block_id);
+        EXPECT_FALSE(reused[0]->is_attention_sink);
+        EXPECT_TRUE(allocator->get_sink_blocks().empty()) << "reusing a block must not leave a stale sink pointer";
+    }
+
 }  // namespace cuda::memory

@@ -169,7 +169,8 @@ jobs:
   # -------------------------------------------------------------------------
   summary:
     name: Integration Summary
-    needs: [format-check, fuzz-corpus-baseline]
+    needs: [format-check, tutorial-snippets, readme-facts, fuzz-corpus-baseline]
+    if: always()
     runs-on: ubuntu-26.04
     steps:
       - name: Summary
@@ -179,12 +180,16 @@ jobs:
           echo "| Job | Status |"
           echo "|-----|--------|"
           echo "| Format Check (clang-format) | ${{ needs.format-check.result }} |"
+          echo "| Tutorial Examples Compile | ${{ needs.tutorial-snippets.result }} |"
+          echo "| README Facts Match The Tree | ${{ needs.readme-facts.result }} |"
           echo "| Fuzz Corpus Baseline | ${{ needs.fuzz-corpus-baseline.result }} |"
           echo ""
           # Only GPU-free jobs run here; GPU checks run locally (see docs/ci.md).
           FAILED=0
           for result in \
             "${{ needs.format-check.result }}" \
+            "${{ needs.tutorial-snippets.result }}" \
+            "${{ needs.readme-facts.result }}" \
             "${{ needs.fuzz-corpus-baseline.result }}"; do
             case "$result" in
               success|skipped) ;;

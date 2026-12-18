@@ -6,6 +6,7 @@
  */
 
 #include <cstddef>
+#include <limits>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <vector>
@@ -35,8 +36,12 @@ namespace cuda::memory {
 
     template <typename T>
     Buffer<T>::Buffer(size_t count)
-        : size_(count) {
+        : size_(0) {
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw ::std::length_error("Buffer: element count overflows byte size");
+        }
         NOVA_CUDA_MEM_CHECK(cudaMalloc(&data_, count * sizeof(T)));
+        size_ = count;
     }
 
     template <typename T>
@@ -70,11 +75,17 @@ namespace cuda::memory {
 
     template <typename T>
     void Buffer<T>::copy_from(const T* host_data, size_t count) {
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw ::std::length_error("Buffer::copy_from: element count overflows byte size");
+        }
         NOVA_CUDA_MEM_CHECK(cudaMemcpy(data_, host_data, count * sizeof(T), cudaMemcpyHostToDevice));
     }
 
     template <typename T>
     void Buffer<T>::copy_to(T* host_data, size_t count) const {
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw ::std::length_error("Buffer::copy_to: element count overflows byte size");
+        }
         NOVA_CUDA_MEM_CHECK(cudaMemcpy(host_data, data_, count * sizeof(T), cudaMemcpyDeviceToHost));
     }
 
@@ -94,6 +105,9 @@ namespace cuda::memory {
 
     template <typename T>
     void Buffer<T>::resize(size_t new_size) {
+        if (new_size > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::length_error("Buffer::resize: element count overflows byte size");
+        }
         if (new_size == size_) {
             return;
         }

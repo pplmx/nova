@@ -8,6 +8,19 @@
 
 namespace cuda::observability {
 
+    namespace {
+
+        struct OpenEvent {
+            size_t index;
+            uint64_t generation;
+        };
+
+        /// Open begin_event() records per thread, so concurrent threads cannot pop each
+        /// other's events. Each entry remembers the clear() generation that created it.
+        thread_local std::vector<OpenEvent> tls_event_stack;
+
+    }  // namespace
+
     TimelineExporter::TimelineExporter(ProcessIdTag) {
         pid_ = detail::current_process_id();
     }
@@ -35,23 +48,37 @@ namespace cuda::observability {
         event.ph = 'B';
         event.args_empty = true;
         events_.push_back(event);
-        event_stack_.push_back(events_.size() - 1);
+        tls_event_stack.push_back(OpenEvent {events_.size() - 1, generation_});
     }
 
     void TimelineExporter::end_event(const char* name, const char* category) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (event_stack_.empty()) {
+        if (tls_event_stack.empty()) {
             return;
         }
         // name/category are unused here; the stack record identifies the event.
         (void)name;
         (void)category;
 
-        const size_t idx = event_stack_.back();
-        event_stack_.pop_back();
+        const OpenEvent open = tls_event_stack.back();
+        tls_event_stack.pop_back();
+        // A clear() from another thread may have dropped the record this scope opened.
+        if (open.generation != generation_ || open.index >= events_.size()) {
+            return;
+        }
+        const size_t idx = open.index;
         // Complete 'X' event carries both start and duration, so no B/E pairing is needed.
         events_[idx].dur = get_timestamp_ns() - events_[idx].ts;
         events_[idx].ph = 'X';
+    }
+
+    void TimelineExporter::clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        events_.clear();
+        ++generation_;
+        tls_event_stack.clear();
+        // Restore the default pid, discarding any set_process_id() override.
+        pid_ = detail::current_process_id();
     }
 
     void TimelineExporter::record_event(const char* name, const char* category, int64_t duration_ns) {

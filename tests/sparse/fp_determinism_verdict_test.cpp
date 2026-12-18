@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace cuda::testing::test {
@@ -83,6 +84,26 @@ namespace cuda::testing::test {
             const auto result = check(values, values.size());
             ASSERT_TRUE(result.verified) << "a list of " << values.size() << " samples is comparable";
             EXPECT_EQ(result.deterministic, result.max_difference == 0.0) << "the verdict must follow the measured difference";
+        }
+    }
+
+    TEST(FpDeterminismVerdictTest, NonFiniteDifferencesAreNotDeterministic) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const std::vector<std::vector<double>> cases = {
+            {nan, nan},
+            {1.0, nan},
+            {nan, 1.0},
+            {inf, inf},
+            {1.0, inf},
+        };
+
+        for (const auto& values : cases) {
+            const auto result = check(values, values.size());
+            ASSERT_TRUE(result.verified);
+            EXPECT_FALSE(result.deterministic) << "a non-finite difference cannot establish determinism";
+            EXPECT_TRUE(std::isinf(result.max_difference));
+            EXPECT_GT(result.max_difference, 0.0);
         }
     }
 

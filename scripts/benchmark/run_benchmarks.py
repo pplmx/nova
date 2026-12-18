@@ -141,6 +141,15 @@ def run_benchmark(
 
     # Device selection uses CUDA_VISIBLE_DEVICES; Google Benchmark has no --cuda_device.
     results_path = binary.parent / "benchmark_results.json"
+    # Never read an earlier run's JSON if this binary fails before writing.
+    try:
+        results_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"Error removing stale results for {binary.name}: {e}", file=sys.stderr)
+        return None
+
     args = [
         str(binary),
         f"--benchmark_filter={filter_pattern}",
@@ -166,17 +175,23 @@ def run_benchmark(
             env=env,
         )
 
-        if result.stdout:
-            if verbose:
-                print(result.stdout[:500])
+        if verbose and result.stdout:
+            print(result.stdout[:500])
 
-        results_file = binary.parent / "benchmark_results.json"
-        if results_file.exists():
-            with open(results_file) as f:
+        if result.returncode != 0:
+            detail = result.stderr.strip()[:200]
+            print(f"Error running {binary.name}: exit {result.returncode}: {detail}", file=sys.stderr)
+            return None
+
+        if not results_path.exists():
+            print(f"Error running {binary.name}: no results written to {results_path}", file=sys.stderr)
+            return None
+
+        try:
+            with open(results_path) as f:
                 return json.load(f)
-        else:
-            if result.returncode != 0:
-                print(f"Error running {binary.name}: {result.stderr[:200]}", file=sys.stderr)
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"Error reading results from {binary.name}: {e}", file=sys.stderr)
             return None
 
     except subprocess.TimeoutExpired:
@@ -376,13 +391,14 @@ def main():
         print("No benchmark results collected.", file=sys.stderr)
         return 1
 
-    baseline_results = None
     comparison = None
     if args.baseline:
         print(f"\nLoading baseline: {args.baseline}")
         baseline_results = load_baseline(args.baseline)
-        if baseline_results:
-            comparison = compare_results(all_results, baseline_results, args.tolerance)
+        if baseline_results is None:
+            print(f"Error: could not load baseline '{args.baseline}'", file=sys.stderr)
+            return 1
+        comparison = compare_results(all_results, baseline_results, args.tolerance)
 
     output_file = save_results(args.output_dir, all_results, args.config)
     print(f"\nResults saved to: {output_file}")

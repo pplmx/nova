@@ -28,7 +28,8 @@ namespace cuda::testing {
 
         void inject_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target, cudaError_t error);
 
-        void inject_once_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target, cudaError_t error);
+        /// Returns false when the layer is disabled and nothing was injected.
+        bool inject_once_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target, cudaError_t error);
 
         void inject_random_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target, cudaError_t error, double probability);
 

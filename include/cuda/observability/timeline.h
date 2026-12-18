@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -61,18 +62,18 @@ namespace cuda::observability {
         void end_event(const char* name, const char* category);
         void record_event(const char* name, const char* category, int64_t duration_ns);
 
-        void set_process_id(int pid) { pid_ = pid; }
-        void set_thread_id(int tid) { tid_ = tid; }
+        void set_process_id(int pid) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pid_ = pid;
+        }
+        void set_thread_id(int tid) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tid_ = tid;
+        }
 
         bool export_to_file(const std::string& filepath);
 
-        void clear() {
-            std::lock_guard<std::mutex> lock(mutex_);
-            events_.clear();
-            event_stack_.clear();
-            // Restore the default pid, discarding any set_process_id() override.
-            pid_ = detail::current_process_id();
-        }
+        void clear();
 
         size_t event_count() const {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -92,7 +93,8 @@ namespace cuda::observability {
 
         mutable std::mutex mutex_;
         std::vector<ChromeTraceEvent> events_;
-        std::vector<int64_t> event_stack_;
+        /// Incremented by clear() so stale per-thread open-event indices are ignored.
+        uint64_t generation_ {0};
         int pid_ = 0;
         int tid_ = 1;
     };

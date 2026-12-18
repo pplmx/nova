@@ -76,6 +76,38 @@ namespace cuda::testing::test {
         EXPECT_FALSE(harness.test_alignment(0));
     }
 
+    TEST_F(LayerErrorInjectionTest, ResetAllRestoresDisabledLayers) {
+        auto& injector = LayerAwareErrorInjector::instance();
+        injector.reset_all();
+        injector.disable_layer(LayerBoundary::Memory);
+        injector.inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation, cudaErrorMemoryAllocation);
+        EXPECT_FALSE(injector.should_inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation));
+
+        injector.reset_all();
+        injector.inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation, cudaErrorMemoryAllocation);
+        EXPECT_TRUE(injector.should_inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation))
+            << "reset_all must restore layers disabled by an earlier test";
+        injector.reset_all();
+    }
+
+    TEST_F(LayerErrorInjectionTest, ScopedInjectionOnDisabledLayerLeavesTargetConfigIntact) {
+        auto& injector = LayerAwareErrorInjector::instance();
+        injector.reset_all();
+        injector.inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation, cudaErrorMemoryAllocation);
+        injector.disable_layer(LayerBoundary::Memory);
+
+        {
+            ScopedLayerErrorInjection scope(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation, cudaErrorLaunchFailure);
+            // The injection is ignored while the layer is disabled.
+        }
+
+        injector.enable_layer(LayerBoundary::Memory);
+        EXPECT_TRUE(injector.should_inject_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation))
+            << "an ignored scoped injection must not clear the target's existing configuration";
+        EXPECT_EQ(injector.get_error_at_layer(LayerBoundary::Memory, cuda::production::ErrorTarget::Allocation), cudaErrorMemoryAllocation);
+        injector.reset_all();
+    }
+
     TEST_F(LayerErrorInjectionTest, ScopedInjectionResetsOnlyItsTarget) {
         auto& injector = LayerAwareErrorInjector::instance();
         injector.reset_all();

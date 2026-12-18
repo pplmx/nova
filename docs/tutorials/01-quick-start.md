@@ -39,11 +39,34 @@ int main() {
 }
 ```
 
-Link against the built library with CUDA device linking (for example via CMake):
+Install the library and build the program with CMake so the static library's
+device code is linked and its transitive CUDA dependencies are resolved (a bare
+`g++` command does not perform CUDA device linking):
 
 ```sh
-g++ -std=c++23 -I include -I /usr/local/cuda/include \
-    hello_nova.cpp -L build/lib -lcuda_impl -lcudart -o hello_nova
+cmake --install build --prefix "$PWD/install"
+```
+
+Put the program in `hello_nova/hello_nova.cpp` and add
+`hello_nova/CMakeLists.txt`:
+
+```cmake
+cmake_minimum_required(VERSION 4.0)
+project(hello_nova LANGUAGES CXX CUDA)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CUDA_STANDARD 20)
+
+find_package(nova REQUIRED)
+add_executable(hello_nova hello_nova.cpp)
+target_link_libraries(hello_nova PRIVATE Nova::cuda_impl)
+set_target_properties(hello_nova PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+```
+
+Configure and build the consumer:
+
+```sh
+cmake -G Ninja -S hello_nova -B build-hello -DCMAKE_PREFIX_PATH="$PWD/install"
+cmake --build build-hello --parallel
 ```
 
 ## Core Concepts

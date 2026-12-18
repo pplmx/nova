@@ -424,6 +424,7 @@ namespace cuda::neural {
         std::unique_ptr<cuda::memory::Buffer<float>> up_buf_;
         std::unique_ptr<cuda::memory::Buffer<float>> sub_buf_;
         int scratch_m_ = 0;
+        int forward_m_ = 0;
     };
 
 }  // namespace cuda::neural

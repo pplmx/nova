@@ -73,24 +73,40 @@ if ! lcov --remove "$COVERAGE_DIR/lcov/app.info" \
     cp "$COVERAGE_DIR/lcov/app.info" "$COVERAGE_DIR/lcov/filtered.info"
 fi
 
-# Extract project coverage using the repository source root, not the build dir.
+# Extract both public headers and implementation sources; extracting only
+# include/ would discard every line in src/cuda.
 if ! lcov --extract "$COVERAGE_DIR/lcov/filtered.info" \
     "$REPO_ROOT/include/cuda/*" \
+    "$REPO_ROOT/src/cuda/*" \
     --output-file "$COVERAGE_DIR/lcov/total.info"; then
-    echo "Error: lcov found no coverage data under $REPO_ROOT/include/cuda" >&2
+    echo "Error: lcov found no coverage data under $REPO_ROOT/include/cuda or $REPO_ROOT/src/cuda" >&2
     exit 1
 fi
 
-# Generate per-module coverage; module list is derived from include/cuda/*/.
+# Generate per-module coverage from both header and source trees.
+declare -A SEEN_MODULES=()
 MODULES=()
-for module_dir in "$REPO_ROOT"/include/cuda/*/; do
-    [ -d "$module_dir" ] || continue
-    MODULES+=("$(basename "$module_dir")")
+for root in "$REPO_ROOT/include/cuda" "$REPO_ROOT/src/cuda"; do
+    for module_dir in "$root"/*/; do
+        [ -d "$module_dir" ] || continue
+        module=$(basename "$module_dir")
+        if [ -z "${SEEN_MODULES[$module]:-}" ]; then
+            SEEN_MODULES[$module]=1
+            MODULES+=("$module")
+        fi
+    done
 done
 
 for module in "${MODULES[@]}"; do
+    patterns=()
+    if [ -d "$REPO_ROOT/include/cuda/$module" ]; then
+        patterns+=("$REPO_ROOT/include/cuda/$module/*")
+    fi
+    if [ -d "$REPO_ROOT/src/cuda/$module" ]; then
+        patterns+=("$REPO_ROOT/src/cuda/$module/*")
+    fi
     lcov --extract "$COVERAGE_DIR/lcov/filtered.info" \
-        "$REPO_ROOT/include/cuda/$module/*" \
+        "${patterns[@]}" \
         --output-file "$COVERAGE_DIR/module/${module}.info" \
         2>/dev/null || true
 done

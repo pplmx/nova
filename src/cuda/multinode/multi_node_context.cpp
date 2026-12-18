@@ -245,8 +245,12 @@ namespace cuda::multinode {
 
             CUDA_CHECK(cudaStreamSynchronize(local_stream_));
 
-            NCCL_CHECK(
-                ncclAllReduce(recv_buf, recv_buf, count, static_cast<ncclDataType_t>(dtype), static_cast<ncclRedOp_t>(op), static_cast<ncclComm_t>(global_comm_), global_stream_));
+            // In single-node mode the local and global communicators span the same
+            // ranks; reducing over it twice would double-reduce sum/product.
+            if (local_comm_ != global_comm_) {
+                NCCL_CHECK(ncclAllReduce(
+                    recv_buf, recv_buf, count, static_cast<ncclDataType_t>(dtype), static_cast<ncclRedOp_t>(op), static_cast<ncclComm_t>(global_comm_), global_stream_));
+            }
             return;
         }
         // Null comms (e.g. single-rank or test stubs): all_reduce is the identity,
@@ -264,7 +268,10 @@ namespace cuda::multinode {
 
     void HierarchicalAllReduce::synchronize() {
 #if NOVA_NCCL_ENABLED
-        if (global_stream_) {
+        if (local_stream_) {
+            CUDA_CHECK(cudaStreamSynchronize(local_stream_));
+        }
+        if (global_stream_ && global_stream_ != local_stream_) {
             CUDA_CHECK(cudaStreamSynchronize(global_stream_));
         }
 #endif

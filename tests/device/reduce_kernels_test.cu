@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <climits>
 #include <limits>
 #include <vector>
@@ -30,9 +31,9 @@ namespace cuda::device::test {
             return count > 0;
         }
 
-        // Grid size the header documents for these kernels.
-        size_t blocks_for(size_t n) {
-            return (n + 2 * REDUCE_BLOCK_SIZE - 1) / (2 * REDUCE_BLOCK_SIZE);
+        // Grid size needed to cover n elements with 2*block_size elements per block.
+        size_t blocks_for(size_t n, size_t block_size = REDUCE_BLOCK_SIZE) {
+            return (n + 2 * block_size - 1) / (2 * block_size);
         }
 
         __global__ void block_reduce_kernel_probe(const float* input, float* output, int count, ReduceOp op) {
@@ -76,20 +77,20 @@ namespace cuda::device::test {
          * Every case is small enough to finish in a single block.
          */
         template <typename T>
-        T reduce(const std::vector<T>& values, ReduceOp op, bool optimized) {
+        T reduce(const std::vector<T>& values, ReduceOp op, bool optimized, size_t block_size = REDUCE_BLOCK_SIZE) {
             T* device_in = nullptr;
             T* device_out = nullptr;
             const size_t bytes = values.size() * sizeof(T);
             cudaMalloc(&device_in, bytes);
             cudaMemcpy(device_in, values.data(), bytes, cudaMemcpyHostToDevice);
 
-            const size_t grid = blocks_for(values.size());
+            const size_t grid = blocks_for(values.size(), block_size);
             cudaMalloc(&device_out, grid * sizeof(T));
 
             if (optimized) {
-                reduce_optimized_kernel<T><<<grid, REDUCE_BLOCK_SIZE>>>(device_in, device_out, values.size(), op);
+                reduce_optimized_kernel<T><<<grid, block_size>>>(device_in, device_out, values.size(), op);
             } else {
-                reduce_basic_kernel<T><<<grid, REDUCE_BLOCK_SIZE>>>(device_in, device_out, values.size(), op);
+                reduce_basic_kernel<T><<<grid, block_size>>>(device_in, device_out, values.size(), op);
             }
             cudaDeviceSynchronize();
 
@@ -212,6 +213,35 @@ namespace cuda::device::test {
         const std::vector<int> values = {-4, 8, -2, 16, 0, -32};
         for (const ReduceOp op : {ReduceOp::SUM, ReduceOp::MAX, ReduceOp::MIN}) {
             EXPECT_EQ(reduce(values, op, true), reduce(values, op, false)) << "the two kernels must agree for op " << static_cast<int>(op);
+        }
+    }
+
+    // Both kernels must reduce correctly when blockDim is non-power-of-two (192, 48) or a
+    // partial warp (16), which previously dropped shared-memory tails or used a full mask.
+    TEST(ReduceKernelBlockSizeTest, HandlesNonPowerOfTwoAndSubWarpBlocks) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        for (const size_t block_size : {size_t {192}, size_t {48}, size_t {16}}) {
+            const size_t count = 2 * block_size - 3;
+            std::vector<int> values(count);
+            int expected_sum = 0;
+            int expected_max = std::numeric_limits<int>::min();
+            int expected_min = std::numeric_limits<int>::max();
+            for (size_t i = 0; i < count; ++i) {
+                const int value = static_cast<int>((i * 7) % 23) - 11;
+                values[i] = value;
+                expected_sum += value;
+                expected_max = std::max(expected_max, value);
+                expected_min = std::min(expected_min, value);
+            }
+
+            for (const bool optimized : {false, true}) {
+                EXPECT_EQ(reduce(values, ReduceOp::SUM, optimized, block_size), expected_sum) << "block_size=" << block_size << " optimized=" << optimized;
+                EXPECT_EQ(reduce(values, ReduceOp::MAX, optimized, block_size), expected_max) << "block_size=" << block_size << " optimized=" << optimized;
+                EXPECT_EQ(reduce(values, ReduceOp::MIN, optimized, block_size), expected_min) << "block_size=" << block_size << " optimized=" << optimized;
+            }
         }
     }
 

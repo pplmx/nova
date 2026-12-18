@@ -6,6 +6,7 @@
 #include "cuda/memory/unique_ptr.h"
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <new>
 #include <numeric>
 #include <thread>
@@ -122,6 +123,24 @@ TEST_F(BufferTest, MoveToSelf) {
     EXPECT_EQ(buffer.size(), 10);
 }
 
+TEST_F(BufferTest, OverflowingCountsAreRejectedBeforeByteMultiplication) {
+    const size_t huge = std::numeric_limits<size_t>::max();
+
+    EXPECT_THROW({ cuda::memory::Buffer<int> rejected(huge); }, std::length_error);
+
+    cuda::memory::Buffer<int> buffer(8);
+    ASSERT_NE(buffer.data(), nullptr);
+    int* const original = buffer.data();
+    std::vector<int> host(8, 7);
+
+    EXPECT_THROW(buffer.resize(huge), std::length_error);
+    EXPECT_EQ(buffer.data(), original) << "a rejected resize must not disturb the existing buffer";
+    EXPECT_EQ(buffer.size(), 8u);
+
+    EXPECT_THROW(buffer.copy_from(host.data(), huge), std::length_error);
+    EXPECT_THROW(buffer.copy_to(host.data(), huge), std::length_error);
+}
+
 TEST_F(BufferTest, CopyFromHost) {
     cuda::memory::Buffer<int> buffer(10);
     std::vector<int> host(10);
@@ -196,26 +215,12 @@ TEST_F(BufferTest, Release) {
 }
 
 TEST_F(BufferSerialTest, DestructorFrees) {
-    // Verify destruction via cudaMemGetInfo: a freed device pointer must not be dereferenced
-    // (UB that can fault the driver). Cases use RUN_SERIAL because cudaMemGetInfo aggregates
-    // all processes; a warm-up allocation absorbs the driver's 64 KiB allocator pool.
-    void* warmup = nullptr;
-    ASSERT_EQ(cudaMalloc(&warmup, 4096), cudaSuccess);
-    ASSERT_EQ(cudaFree(warmup), cudaSuccess);
-
-    size_t free_before = 0, total = 0;
-    ASSERT_EQ(cudaMemGetInfo(&free_before, &total), cudaSuccess);
-
+    cuda_test::reset_allocation_count();
     {
         cuda::memory::Buffer<int> buffer(100);
-        size_t free_in_use = 0;
-        ASSERT_EQ(cudaMemGetInfo(&free_in_use, &total), cudaSuccess);
-        EXPECT_LT(free_in_use, free_before) << "Allocating the buffer must consume device memory";
+        EXPECT_EQ(cuda_test::live_allocation_count(), 1);
     }
-
-    size_t free_after = 0;
-    ASSERT_EQ(cudaMemGetInfo(&free_after, &total), cudaSuccess);
-    EXPECT_GE(free_after, free_before) << "Destructor must release the buffer's device memory";
+    EXPECT_EQ(cuda_test::live_allocation_count(), 0) << "Destructor must release the buffer's device memory";
 }
 
 TEST_F(BufferTest, VoidBufferConstruction) {
@@ -517,6 +522,11 @@ TEST_F(UniquePtrTest, DefaultConstruction) {
     EXPECT_FALSE(ptr);
 }
 
+TEST_F(UniquePtrTest, OverflowingCountIsRejectedBeforeByteMultiplication) {
+    EXPECT_THROW({ cuda::memory::unique_ptr<int> rejected(std::numeric_limits<size_t>::max()); }, std::length_error);
+    EXPECT_THROW({ cuda::memory::unique_ptr<double> rejected(std::numeric_limits<size_t>::max() / 2 + 1); }, std::length_error);
+}
+
 TEST_F(UniquePtrTest, ConstructionWithSize) {
     cuda::memory::unique_ptr<int> ptr(100);
     EXPECT_NE(ptr.get(), nullptr);
@@ -582,25 +592,12 @@ TEST_F(UniquePtrTest, BoolOperator) {
 }
 
 TEST_F(UniquePtrSerialTest, DestructorFrees) {
-    // Verify destruction via cudaMemGetInfo without dereferencing the freed pointer. Warm-up and
-    // RUN_SERIAL are required for the same reasons as BufferSerialTest.DestructorFrees.
-    void* warmup = nullptr;
-    ASSERT_EQ(cudaMalloc(&warmup, 4096), cudaSuccess);
-    ASSERT_EQ(cudaFree(warmup), cudaSuccess);
-
-    size_t free_before = 0, total = 0;
-    ASSERT_EQ(cudaMemGetInfo(&free_before, &total), cudaSuccess);
-
+    cuda_test::reset_allocation_count();
     {
         cuda::memory::unique_ptr<int> ptr(100);
-        size_t free_in_use = 0;
-        ASSERT_EQ(cudaMemGetInfo(&free_in_use, &total), cudaSuccess);
-        EXPECT_LT(free_in_use, free_before) << "Allocating the unique_ptr must consume device memory";
+        EXPECT_EQ(cuda_test::live_allocation_count(), 1);
     }
-
-    size_t free_after = 0;
-    ASSERT_EQ(cudaMemGetInfo(&free_after, &total), cudaSuccess);
-    EXPECT_GE(free_after, free_before) << "Destructor must release the unique_ptr's device memory";
+    EXPECT_EQ(cuda_test::live_allocation_count(), 0) << "Destructor must release the unique_ptr's device memory";
 }
 
 class ErrorHandlingTest : public ::testing::Test {

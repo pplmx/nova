@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <cmath>
+#include <limits>
 #include <thread>
 #include "cuda/error/retry.hpp"
 
@@ -37,6 +39,31 @@ TEST_F(RetryTest, BackoffRejectsAnAttemptBelowOne) {
 TEST_F(RetryTest, BackoffRejectsACapThatDoesNotFitTheResultType) {
     const auto huge = std::chrono::milliseconds {static_cast<int64_t>(std::numeric_limits<int>::max()) + 1};
     EXPECT_THROW((void)calculate_backoff(1, std::chrono::milliseconds {100}, 2.0, huge), std::invalid_argument);
+}
+
+TEST_F(RetryTest, BackoffRejectsInvalidBaseMaxAndMultiplier) {
+    const auto too_large = std::chrono::milliseconds {static_cast<int64_t>(std::numeric_limits<int>::max()) + 1};
+
+    EXPECT_THROW((void)calculate_backoff(1, std::chrono::milliseconds {-1}, 2.0, std::chrono::milliseconds {100}), std::invalid_argument);
+    EXPECT_THROW((void)calculate_backoff(1, too_large, 2.0, std::chrono::milliseconds {100}), std::invalid_argument);
+    EXPECT_THROW((void)calculate_backoff(1, std::chrono::milliseconds {100}, 2.0, std::chrono::milliseconds {-1}), std::invalid_argument);
+
+    EXPECT_THROW((void)calculate_backoff(1, std::chrono::milliseconds {100}, 0.0, std::chrono::milliseconds {1000}), std::invalid_argument);
+    EXPECT_THROW((void)calculate_backoff(1, std::chrono::milliseconds {100}, -2.0, std::chrono::milliseconds {1000}), std::invalid_argument);
+    EXPECT_THROW((void)calculate_backoff(1, std::chrono::milliseconds {100}, std::numeric_limits<double>::quiet_NaN(), std::chrono::milliseconds {1000}), std::invalid_argument);
+    EXPECT_THROW((void)calculate_backoff(1, std::chrono::milliseconds {100}, std::numeric_limits<double>::infinity(), std::chrono::milliseconds {1000}), std::invalid_argument);
+
+    // Zero base stays zero even when the power overflows, and an overflowing product caps.
+    EXPECT_EQ(calculate_backoff(1, std::chrono::milliseconds {0}, 2.0, std::chrono::milliseconds {1000}).count(), 0);
+    EXPECT_EQ(calculate_backoff(1000000, std::chrono::milliseconds {1}, 2.0, std::chrono::milliseconds {1000}).count(), 1000);
+}
+
+TEST_F(RetryTest, FullJitterClampsInvalidAndHugeRanges) {
+    EXPECT_EQ(full_jitter(std::chrono::milliseconds {-5}).count(), 0);
+
+    const auto huge = full_jitter(std::chrono::milliseconds {static_cast<int64_t>(std::numeric_limits<int>::max()) + 100});
+    EXPECT_GE(huge.count(), 0);
+    EXPECT_LE(huge.count(), std::numeric_limits<int>::max());
 }
 
 TEST_F(RetryTest, FullJitterReturnsValueInRange) {

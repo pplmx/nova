@@ -6,10 +6,20 @@
  */
 
 #include <cuda/testing/test_isolation.h>
+#include <cuda/testing/fp_determinism.h>
+#include <cuda/testing/layer_error_injection.h>
+#include <cuda/testing/memory_safety.h>
+#include <cuda/memory_opt/memory_optimizer.h>
 #include <cuda/observability/timeline.h>
 #include <cuda/performance/profiler.h>
 
 #include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #include <cuda_runtime.h>
 
@@ -92,6 +102,115 @@ namespace singleton_isolation_order_test {
         }
 
         EXPECT_THROW(cuda::testing::ScopedTestIsolation::current(), std::logic_error) << "after the scope closes, current() must report again";
+    }
+
+    TEST(SingletonIsolationOrderTest, ResettingRestoresTestingAndMemoryOptSingletons) {
+        auto& fp = cuda::testing::FPDeterminismControl::instance();
+        fp.set_level(cuda::testing::DeterminismLevel::GpuToGpu);
+        fp.enable_flush_to_zero();
+        fp.enable_denormals_are_zero();
+
+        auto& validator = cuda::testing::MemorySafetyValidator::instance();
+        validator.enable();
+        (void)validator.validate_allocation(nullptr);
+        ASSERT_GT(validator.error_count(), 0u);
+        validator.disable();
+
+        auto& layer = cuda::testing::LayerAwareErrorInjector::instance();
+        layer.disable_layer(cuda::testing::LayerBoundary::Algorithm);
+
+        auto& optimizer = cuda::memory_opt::MemoryOptimizationManager::instance();
+        optimizer.enable_checkpoint_compression(false);
+        optimizer.enable_defragmentation(false);
+        optimizer.set_gradient_accumulation_steps(7);
+        optimizer.record_checkpoint_size(100, 50);
+        optimizer.record_defragmentation();
+
+        auto& tuner = cuda::memory_opt::AdaptiveMemoryPoolTuner::instance();
+        cuda::memory_opt::PoolTuningConfig custom;
+        custom.initial_pool_size = 12345;
+        tuner.set_config(custom);
+        tuner.disable_adaptive_tuning();
+        tuner.record_allocation(123);
+        tuner.record_allocation_failure();
+
+        auto& compressor = cuda::memory_opt::CheckpointCompressor::instance();
+        cuda::memory_opt::CompressionConfig compression;
+        compression.enable_compression = false;
+        compressor.set_config(compression);
+
+        cuda::testing::reset_all_singletons();
+
+        EXPECT_EQ(fp.level(), cuda::testing::DeterminismLevel::NotGuaranteed);
+        EXPECT_FALSE(fp.is_flush_to_zero_enabled());
+        EXPECT_FALSE(fp.is_denormals_are_zero_enabled());
+
+        EXPECT_TRUE(validator.is_enabled());
+        EXPECT_EQ(validator.tool(), cuda::testing::MemorySafetyTool::PoisonPattern);
+        EXPECT_EQ(validator.error_count(), 0u);
+        EXPECT_EQ(validator.validation_count(), 0u);
+
+        layer.inject_at_layer(cuda::testing::LayerBoundary::Algorithm, cuda::production::ErrorTarget::Launch, cudaErrorLaunchFailure);
+        EXPECT_TRUE(layer.should_inject_at_layer(cuda::testing::LayerBoundary::Algorithm, cuda::production::ErrorTarget::Launch))
+            << "reset_all_singletons must restore disabled layers";
+        layer.reset_all();
+
+        const auto opt_stats = optimizer.get_stats();
+        EXPECT_EQ(opt_stats.original_bytes, 0u);
+        EXPECT_EQ(opt_stats.compressed_bytes, 0u);
+        EXPECT_EQ(opt_stats.num_defragmentations, 0);
+        EXPECT_EQ(opt_stats.gradient_accumulation_buffers, 1u);
+        EXPECT_TRUE(opt_stats.compression_enabled);
+        EXPECT_TRUE(opt_stats.defragmentation_enabled);
+
+        EXPECT_TRUE(tuner.is_adaptive_enabled());
+        const cuda::memory_opt::PoolTuningConfig default_tuning;
+        EXPECT_EQ(tuner.suggest_pool_size(), default_tuning.initial_pool_size);
+        const auto tuner_stats = tuner.get_stats();
+        EXPECT_EQ(tuner_stats.total_allocations, 0u);
+        EXPECT_EQ(tuner_stats.num_failures, 0u);
+
+        EXPECT_TRUE(compressor.get_config().enable_compression);
+    }
+
+    TEST(ScopedTestIsolationTest, ActiveGuardIsThreadLocal) {
+        EXPECT_THROW(cuda::testing::ScopedTestIsolation::current(), std::logic_error);
+
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool worker_has_guard = false;
+        bool release_worker = false;
+        bool worker_saw_itself = false;
+
+        std::thread worker([&] {
+            cuda::testing::ScopedTestIsolation guard;
+            const bool matched = &cuda::testing::ScopedTestIsolation::current() == &guard;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                worker_saw_itself = matched;
+                worker_has_guard = true;
+            }
+            cv.notify_all();
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&] { return release_worker; });
+        });
+
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds {5}, [&] { return worker_has_guard; }));
+        }
+
+        EXPECT_THROW(cuda::testing::ScopedTestIsolation::current(), std::logic_error) << "a guard active on another thread must not be visible here";
+
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            release_worker = true;
+        }
+        cv.notify_all();
+        worker.join();
+
+        EXPECT_TRUE(worker_saw_itself);
+        EXPECT_THROW(cuda::testing::ScopedTestIsolation::current(), std::logic_error);
     }
 
     TEST(ScopedTestIsolationTest, NestedGuardsRestoreTheOuterGuard) {

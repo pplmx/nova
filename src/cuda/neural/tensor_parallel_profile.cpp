@@ -6,6 +6,7 @@
 #include "cuda/neural/tensor_parallel_profile.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -19,6 +20,20 @@ namespace cuda::neural {
             }
         }
 
+        size_t checked_mul(const char* function, const char* what, size_t a, size_t b) {
+            if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+                throw std::invalid_argument(std::string("TensorParallelProfiler::") + function + ": " + what + " overflows size_t");
+            }
+            return a * b;
+        }
+
+        size_t checked_add(const char* function, const char* what, size_t a, size_t b) {
+            if (a > std::numeric_limits<size_t>::max() - b) {
+                throw std::invalid_argument(std::string("TensorParallelProfiler::") + function + ": " + what + " overflows size_t");
+            }
+            return a + b;
+        }
+
     }  // namespace
 
     TensorParallelProfile TensorParallelProfiler::profile(int batch, int seq, int hidden_dim, int tp_degree) {
@@ -27,17 +42,24 @@ namespace cuda::neural {
         require_positive("profile", "hidden_dim", hidden_dim);
         require_positive("profile", "tp_degree", tp_degree);
         constexpr size_t BYTES_PER_FLOAT = sizeof(float);
+        const size_t h = static_cast<size_t>(hidden_dim);
+        const size_t tp = static_cast<size_t>(tp_degree);
+        const size_t h2 = checked_mul("profile", "hidden_dim * hidden_dim", h, h);
 
-        size_t qkv_weight = static_cast<size_t>(hidden_dim) * static_cast<size_t>(hidden_dim) * 3 * BYTES_PER_FLOAT / tp_degree;
+        const size_t qkv_elements = checked_mul("profile", "qkv elements", h2, 3);
+        const size_t qkv_weight = checked_mul("profile", "qkv weight bytes", qkv_elements, BYTES_PER_FLOAT) / tp;
 
-        size_t mlp_weight = static_cast<size_t>(hidden_dim) * static_cast<size_t>(hidden_dim) * 8 * BYTES_PER_FLOAT / tp_degree;
+        const size_t mlp_elements = checked_mul("profile", "mlp elements", h2, 8);
+        const size_t mlp_weight = checked_mul("profile", "mlp weight bytes", mlp_elements, BYTES_PER_FLOAT) / tp;
 
-        size_t activation = static_cast<size_t>(batch) * static_cast<size_t>(seq) * static_cast<size_t>(hidden_dim) * BYTES_PER_FLOAT;
+        const size_t batch_seq = checked_mul("profile", "batch * seq", static_cast<size_t>(batch), static_cast<size_t>(seq));
+        const size_t activation_elements = checked_mul("profile", "batch * seq * hidden_dim", batch_seq, h);
+        const size_t activation = checked_mul("profile", "activation bytes", activation_elements, BYTES_PER_FLOAT);
 
-        size_t gradient = activation * 2;
+        const size_t gradient = checked_mul("profile", "gradient bytes", activation, 2);
 
-        size_t weight_shard = qkv_weight + mlp_weight;
-        size_t total = weight_shard + activation + gradient;
+        const size_t weight_shard = checked_add("profile", "weight shard bytes", qkv_weight, mlp_weight);
+        const size_t total = checked_add("profile", "total bytes", checked_add("profile", "working set bytes", weight_shard, activation), gradient);
 
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
@@ -122,8 +144,8 @@ namespace cuda::neural {
         }
 
         for (int tp = device_count; tp >= 1; --tp) {
-            size_t required = estimate_memory_per_gpu(hidden_dim, tp);
-            if (required <= memory_budget_bytes) {
+            const size_t required = estimate_memory_per_gpu(hidden_dim, tp);
+            if (required != 0 && required <= memory_budget_bytes) {
                 return tp;
             }
         }

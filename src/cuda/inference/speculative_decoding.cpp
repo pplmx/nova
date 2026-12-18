@@ -1,6 +1,9 @@
 #include "cuda/inference/speculative_decoding.h"
 #include "cuda/inference/beam_search.h"
 #include "cuda/device/error.h"
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <algorithm>
 #include <cmath>
 #include <random>
@@ -27,6 +30,29 @@ namespace cuda::inference {
             }
             if (config.enable_xgrammar) {
                 throw_unimplemented("xgrammar grammar constraints", "enable_xgrammar");
+            }
+        }
+
+        void validate_config(const SpeculativeDecodingConfig& config) {
+            validate_implemented_features(config);
+            if (config.max_draft_depth < 0) {
+                throw std::invalid_argument("SpeculativeDecodingRunner: max_draft_depth must not be negative, got " + std::to_string(config.max_draft_depth));
+            }
+            if (config.draft_depth < 0) {
+                throw std::invalid_argument("SpeculativeDecodingRunner: draft_depth must not be negative, got " + std::to_string(config.draft_depth));
+            }
+            if (config.draft_depth > config.max_draft_depth) {
+                throw std::invalid_argument("SpeculativeDecodingRunner: draft_depth (" + std::to_string(config.draft_depth) + ") exceeds max_draft_depth ("
+                                            + std::to_string(config.max_draft_depth) + ")");
+            }
+        }
+
+        void validate_prompt_length(const char* entry_point, int prompt_length, int max_draft_depth) {
+            if (prompt_length < 0) {
+                throw std::invalid_argument(std::string(entry_point) + ": prompt_length must not be negative, got " + std::to_string(prompt_length));
+            }
+            if (static_cast<int64_t>(prompt_length) + static_cast<int64_t>(max_draft_depth) > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument(std::string(entry_point) + ": prompt_length + max_draft_depth overflows int");
             }
         }
 
@@ -170,11 +196,18 @@ namespace cuda::inference {
         : block_manager_(block_manager),
           config_(config),
           logprob_tracker_() {
-        validate_implemented_features(config_);
+        validate_config(config_);
+    }
+
+    SpeculativeDecodingRunner::~SpeculativeDecodingRunner() {
+        kv_snapshot_.reset();
+        try {
+            release_owned_sequences();
+        } catch (...) {}
     }
 
     void SpeculativeDecodingRunner::configure(const SpeculativeDecodingConfig& config) {
-        validate_implemented_features(config);
+        validate_config(config);
         config_ = config;
     }
 
@@ -211,12 +244,18 @@ namespace cuda::inference {
     void SpeculativeDecodingRunner::release_owned_sequences() {
         std::vector<int64_t> owned;
         owned.swap(owned_sequences_);
+        if (block_manager_ == nullptr) {
+            return;
+        }
         for (const int64_t seq_id : owned) {
             block_manager_->free_sequence(seq_id);
         }
     }
 
     int64_t SpeculativeDecodingRunner::acquire_sequence_id() {
+        if (block_manager_ == nullptr) {
+            throw std::runtime_error("SpeculativeDecodingRunner: a BlockManager is required to run speculative decoding");
+        }
         // Scan bounded negative ids so scratch sequences never collide with caller ids.
         static constexpr int64_t FIRST_SCRATCH_ID = -2;
         static constexpr int64_t LAST_SCRATCH_ID = FIRST_SCRATCH_ID - 1'000'000;
@@ -234,31 +273,40 @@ namespace cuda::inference {
         int prompt_length,
         const stream::Stream& stream,
         std::function<void(memory::Buffer<float>&, const std::vector<int64_t>&, bool, const stream::Stream&)> forward_fn) {
+        (void)prompt_embeddings;
+        validate_prompt_length("SpeculativeDecodingRunner::generate_draft_tokens", prompt_length, config_.max_draft_depth);
         std::vector<int> draft_tokens;
+        if (config_.draft_depth == 0) {
+            return draft_tokens;
+        }
         draft_tokens.reserve(config_.draft_depth);
 
         const int64_t seq_id = acquire_sequence_id();
         block_manager_->create_sequence(seq_id, prompt_length + config_.max_draft_depth);
+        try {
+            const int vocab_size = config_.vocab_size > 0 ? config_.vocab_size : 32000;
+            memory::Buffer<float> logits(vocab_size);
 
-        const int vocab_size = config_.vocab_size > 0 ? config_.vocab_size : 32000;
-        memory::Buffer<float> logits(vocab_size);
-
-        std::mt19937 rng(static_cast<unsigned int>(seq_id));
-        const float temperature = config_.temperature;
-
-        for (int step = 0; step < config_.draft_depth; ++step) {
-            std::vector<int64_t> seq_ids = {seq_id};
-            forward_fn(logits, seq_ids, false, stream);
-
-            // Stage device logits on host for host-side sampling.
+            std::mt19937 rng(static_cast<unsigned int>(seq_id));
+            const float temperature = config_.temperature;
             std::vector<float> h_logits(vocab_size);
-            logits.copy_to(h_logits.data(), vocab_size);
-            uint64_t seed = static_cast<uint64_t>(step) * 1000 + rng();
 
-            int token = sample_from_logits(h_logits.data(), vocab_size, temperature, seed);
-            draft_tokens.push_back(token);
+            for (int step = 0; step < config_.draft_depth; ++step) {
+                std::vector<int64_t> seq_ids = {seq_id};
+                forward_fn(logits, seq_ids, false, stream);
+                // Host sampling reads logits, so wait for the caller stream's work.
+                stream.synchronize();
+                logits.copy_to(h_logits.data(), vocab_size);
+                uint64_t seed = static_cast<uint64_t>(step) * 1000 + rng();
 
-            block_manager_->append_tokens(seq_id, 1);
+                int token = sample_from_logits(h_logits.data(), vocab_size, temperature, seed);
+                draft_tokens.push_back(token);
+
+                block_manager_->append_tokens(seq_id, 1);
+            }
+        } catch (...) {
+            block_manager_->free_sequence(seq_id);
+            throw;
         }
 
         // Release scratch sequence before any snapshot is taken.
@@ -271,7 +319,6 @@ namespace cuda::inference {
                                                                       const memory::Buffer<float>& draft_logits,
                                                                       const memory::Buffer<float>& target_logits,
                                                                       const stream::Stream& stream) {
-        (void)stream;
         apply_tree_attention_mask(static_cast<int>(draft_tokens.size()), stream);
 
         // Reset the tracker so the result describes only this call's tokens.
@@ -288,8 +335,12 @@ namespace cuda::inference {
         // config_.vocab_size (which defaults to a large value), and reading or
         // copying beyond the buffer is out-of-bounds.
         const size_t n = std::min(static_cast<size_t>(vocab_size), std::min(draft_logits.size(), target_logits.size()));
+        if (n == 0) {
+            return result;
+        }
 
-        // Stage device logits on host for softmax math.
+        // Stage device logits on host for softmax math after the producer stream completes.
+        stream.synchronize();
         std::vector<float> h_draft(n);
         std::vector<float> h_target(n);
         draft_logits.copy_to(h_draft.data(), n);
@@ -297,16 +348,14 @@ namespace cuda::inference {
         const float* draft_data = h_draft.data();
         const float* target_data = h_target.data();
 
-        if (n == 0) {
-            return result;
-        }
-
         // Both models share one logits row per verify at the configured sampling temperature.
         const float sampling_temperature = config_.temperature;
         constexpr float epsilon = 1e-8f;
+        bool prefix_open = true;
         for (size_t i = 0; i < draft_tokens.size(); ++i) {
             int token_id = draft_tokens[i];
             if (token_id < 0 || static_cast<size_t>(token_id) >= n) {
+                prefix_open = false;
                 continue;
             }
 
@@ -320,7 +369,10 @@ namespace cuda::inference {
                 acceptance = 0.0f;
             }
 
-            bool accepted = acceptance >= config_.acceptance_threshold;
+            bool accepted = prefix_open && (acceptance >= config_.acceptance_threshold);
+            if (!accepted) {
+                prefix_open = false;
+            }
 
             DraftToken dt {.token_id = token_id, .draft_prob = draft_prob, .target_prob = target_prob, .accepted = accepted};
             result.tokens.push_back(dt);
@@ -369,80 +421,101 @@ namespace cuda::inference {
                                                        int prompt_length,
                                                        const stream::Stream& stream,
                                                        std::function<void(memory::Buffer<float>&, const std::vector<int64_t>&, bool, const stream::Stream&)> forward_fn) {
+        validate_prompt_length("SpeculativeDecodingRunner::decode", prompt_length, config_.max_draft_depth);
         logprob_tracker_.clear();
-        draft_tokens_ = generate_draft_tokens(prompt_embeddings, prompt_length, stream, forward_fn);
+        try {
+            draft_tokens_ = generate_draft_tokens(prompt_embeddings, prompt_length, stream, forward_fn);
 
-        const int k = static_cast<int>(draft_tokens_.size());
-        const int vocab_size = config_.vocab_size > 0 ? config_.vocab_size : 32000;
+            const int k = static_cast<int>(draft_tokens_.size());
+            const int vocab_size = config_.vocab_size > 0 ? config_.vocab_size : 32000;
 
-        // No drafted tokens: nothing to verify. Commit (nothing changed) and
-        // return empty rather than forwarding on an empty verify sequence.
-        if (k == 0) {
-            commit_kv_state();
-            return {};
-        }
+            // No drafted tokens: nothing to verify. Commit (nothing changed) and
+            // return empty rather than forwarding on an empty verify sequence.
+            if (k == 0) {
+                commit_kv_state();
+                return {};
+            }
 
-        // Replay the draft pass on a verify sequence: at step j both models predict t_j
-        // from prompt + t_1..t_{j-1}.
-        const int64_t verify_seq_id = acquire_sequence_id();
-        block_manager_->create_sequence(verify_seq_id, prompt_length + k);
-        owned_sequences_.push_back(verify_seq_id);
+            // Replay the draft pass on a verify sequence: at step j both models predict t_j
+            // from prompt + t_1..t_{j-1}. Only accepted tokens are appended, so a partial
+            // rejection leaves the accepted prefix's KV state without the rejected tail.
+            const int64_t verify_seq_id = acquire_sequence_id();
+            block_manager_->create_sequence(verify_seq_id, prompt_length + k);
+            try {
+                owned_sequences_.push_back(verify_seq_id);
+            } catch (...) {
+                block_manager_->free_sequence(verify_seq_id);
+                throw;
+            }
 
-        // Snapshot after the verify sequence exists so rollback covers it.
-        snapshot_kv_state();
+            // Snapshot after the verify sequence exists so rollback covers it.
+            snapshot_kv_state();
 
-        std::vector<int64_t> seq_ids = {verify_seq_id};
+            std::vector<int64_t> seq_ids = {verify_seq_id};
+            memory::Buffer<float> draft_logits(vocab_size);
+            memory::Buffer<float> target_logits(vocab_size);
+            std::vector<float> h_draft(vocab_size);
+            std::vector<float> h_target(vocab_size);
 
-        memory::Buffer<float> draft_logits(vocab_size);
-        memory::Buffer<float> target_logits(vocab_size);
-        std::vector<std::vector<float>> h_draft(static_cast<size_t>(k));
-        std::vector<std::vector<float>> h_target(static_cast<size_t>(k));
-        for (int j = 0; j < k; ++j) {
-            forward_fn(draft_logits, seq_ids, true, stream);
-            forward_fn(target_logits, seq_ids, false, stream);
-            h_draft[static_cast<size_t>(j)].resize(vocab_size);
-            h_target[static_cast<size_t>(j)].resize(vocab_size);
-            draft_logits.copy_to(h_draft[static_cast<size_t>(j)].data(), vocab_size);
-            target_logits.copy_to(h_target[static_cast<size_t>(j)].data(), vocab_size);
-            block_manager_->append_tokens(verify_seq_id, 1);
-        }
+            std::vector<int> output_tokens;
+            bool prefix_open = true;
+            int num_accepted = 0;
+            int verified_positions = 0;
+            // Same temperature as generate_draft_tokens() and verify_draft_tokens().
+            const float sampling_temperature = config_.temperature;
+            constexpr float epsilon = 1e-8f;
+            for (int j = 0; j < k && prefix_open; ++j) {
+                forward_fn(draft_logits, seq_ids, true, stream);
+                forward_fn(target_logits, seq_ids, false, stream);
+                stream.synchronize();
+                draft_logits.copy_to(h_draft.data(), vocab_size);
+                target_logits.copy_to(h_target.data(), vocab_size);
 
-        // Verify each draft token against the logits of its own position.
-        std::vector<int> output_tokens;
-        int num_accepted = 0;
-        // Same temperature as generate_draft_tokens() and verify_draft_tokens().
-        const float sampling_temperature = config_.temperature;
-        constexpr float epsilon = 1e-8f;
-        for (int j = 0; j < k; ++j) {
-            const int token_id = draft_tokens_[static_cast<size_t>(j)];
-            const float draft_prob = softmax_prob(h_draft[static_cast<size_t>(j)].data(), vocab_size, token_id, sampling_temperature);
-            const float target_prob = softmax_prob(h_target[static_cast<size_t>(j)].data(), vocab_size, token_id, sampling_temperature);
+                const int token_id = draft_tokens_[static_cast<size_t>(j)];
+                const float draft_prob = softmax_prob(h_draft.data(), vocab_size, token_id, sampling_temperature);
+                const float target_prob = softmax_prob(h_target.data(), vocab_size, token_id, sampling_temperature);
 
-            float acceptance;
-            if (draft_prob > epsilon) {
-                acceptance = std::fmin(1.0f, target_prob / draft_prob);
+                float acceptance;
+                if (draft_prob > epsilon) {
+                    acceptance = std::fmin(1.0f, target_prob / draft_prob);
+                } else {
+                    acceptance = 0.0f;
+                }
+
+                const bool accepted = acceptance >= config_.acceptance_threshold;
+                if (accepted) {
+                    num_accepted++;
+                    output_tokens.push_back(token_id);
+                    block_manager_->append_tokens(verify_seq_id, 1);
+                } else {
+                    prefix_open = false;
+                }
+                logprob_tracker_.record(token_id, std::log(target_prob + epsilon), std::log(draft_prob + epsilon), accepted);
+                verified_positions = j + 1;
+            }
+            // Tail after the first rejection is rejected without running more forwards.
+            for (int j = verified_positions; j < k; ++j) {
+                const int token_id = draft_tokens_[static_cast<size_t>(j)];
+                logprob_tracker_.record(token_id, std::log(epsilon), std::log(epsilon), false);
+            }
+
+            if (num_accepted < k) {
+                rollback_kv_state();
             } else {
-                acceptance = 0.0f;
+                commit_kv_state();
             }
 
-            const bool accepted = acceptance >= config_.acceptance_threshold;
-            if (accepted) {
-                num_accepted++;
-                output_tokens.push_back(token_id);
-            }
-            logprob_tracker_.record(token_id, std::log(target_prob + epsilon), std::log(draft_prob + epsilon), accepted);
+            // Release the scratch verify sequence on the commit path too.
+            release_owned_sequences();
+
+            return output_tokens;
+        } catch (...) {
+            kv_snapshot_.reset();
+            try {
+                release_owned_sequences();
+            } catch (...) {}
+            throw;
         }
-
-        if (num_accepted < k) {
-            rollback_kv_state();
-        } else {
-            commit_kv_state();
-        }
-
-        // Release the scratch verify sequence on the commit path too.
-        release_owned_sequences();
-
-        return output_tokens;
     }
 
 }  // namespace cuda::inference

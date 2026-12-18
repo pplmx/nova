@@ -8,11 +8,13 @@
 namespace nova::error {
 
     timeout_manager::timeout_manager() {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         std::lock_guard<std::mutex> lock(mutex_);
         start_watchdog_locked();
     }
 
     timeout_manager::~timeout_manager() {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         std::vector<std::jthread> threads_to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -27,6 +29,8 @@ namespace nova::error {
     }
 
     operation_id timeout_manager::start_operation(std::string_view name, std::chrono::milliseconds timeout) {
+        // Serialized with stop/join so a new watchdog cannot start while old threads are exiting.
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (operations_.size() >= max_concurrent_) {
@@ -59,6 +63,8 @@ namespace nova::error {
         if (it != operations_.end()) {
             it->second.deadline = std::chrono::steady_clock::now() + new_timeout;
             it->second.timeout_duration = new_timeout;
+            // A changed deadline is a fresh timeout window, so allow the callback to fire again.
+            it->second.notified = false;
         }
     }
 
@@ -128,7 +134,9 @@ namespace nova::error {
     }
 
     void timeout_manager::set_config(const timeout_config& config) {
-        // Join watchdog threads after releasing mutex_; check_timeouts() needs that lock.
+        // Hold the lifecycle lock across the join: check_timeouts() only needs mutex_, which
+        // is released before joining, and no new watchdog may start until the old one is gone.
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         std::vector<std::jthread> threads_to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -166,10 +174,18 @@ namespace nova::error {
     }
 
     void timeout_manager::reset() {
+        // Hold the lifecycle lock so the default enabled flag is not exposed and no new
+        // watchdog starts until the old thread has exited and been joined.
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         std::vector<std::jthread> threads_to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stop_watchdog_locked(threads_to_join);
+        }
+        // Join after releasing mutex_; check_timeouts() takes it before exiting.
+        threads_to_join.clear();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
             operations_.clear();
             callback_ = nullptr;
             const timeout_config defaults;
@@ -178,8 +194,6 @@ namespace nova::error {
             max_concurrent_ = defaults.max_concurrent_operations;
             watchdog_enabled_ = defaults.watchdog_enabled;
         }
-        // Join watchdog threads after releasing mutex_ so check_timeouts() can finish.
-        threads_to_join.clear();
     }
 
     void timeout_manager::start_watchdog_locked() {

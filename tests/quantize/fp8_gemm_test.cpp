@@ -143,6 +143,27 @@ namespace nova {
                 (void)cudaGetLastError();
             }
 
+            // backward() launches two kernels; an invalid launch grid must be reported at
+            // the call instead of left pending.
+            TEST_F(FP8GEMMTest, BackwardReportsKernelLaunchFailure) {
+                int device_count = 0;
+                if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+                    (void)cudaGetLastError();
+                    GTEST_SKIP() << "no CUDA device";
+                }
+                (void)cudaGetLastError();
+
+                FP8GEMM::Config config;
+                auto* null_fp8 = static_cast<const FP8E4M3*>(nullptr);
+                auto* null_out = static_cast<float*>(nullptr);
+                // gridDim.y exceeds 65535 for the first gradient launch, so it is rejected
+                // before running.
+                constexpr int kHugeM = 1 << 24;
+
+                EXPECT_THROW(FP8GEMM::backward(null_fp8, null_fp8, null_fp8, null_out, null_out, kHugeM, 1, 1, config, nullptr), std::runtime_error);
+                EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "the launch failure must be reported at the call, not left pending";
+            }
+
             // FP8E5M2GEMM::forward must apply the same dimension checks.
             TEST_F(FP8GEMMTest, E5M2RejectsNonPositiveDimensions) {
                 int device_count = 0;

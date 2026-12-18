@@ -6,6 +6,11 @@ DEFAULT_GOAL := help
 APP_NAME := nova
 NINJA_BUILD := build-ninja
 
+# Feature defaults match CMakeLists.txt; override on the make command line, e.g.
+# make configure-ninja NOVA_ENABLE_NCCL=OFF.
+NOVA_ENABLE_NCCL ?= ON
+NOVA_ENABLE_MPI ?= OFF
+
 # Source directories covered by clang-format and clang-tidy, shared by fmt and
 # fmt-check. data/ is omitted because it holds test-pattern support headers verbatim.
 SOURCE_DIRS := src include tests benchmark examples
@@ -17,11 +22,15 @@ init:
 
 # configure (Make generator)
 configure:
-	@cmake -S . -B build
+	@cmake -S . -B build \
+		-DNOVA_ENABLE_NCCL=$(NOVA_ENABLE_NCCL) \
+		-DNOVA_ENABLE_MPI=$(NOVA_ENABLE_MPI)
 
 # configure (Ninja generator - faster)
 configure-ninja:
-	@cmake -G Ninja -S . -B $(NINJA_BUILD)
+	@cmake -G Ninja -S . -B $(NINJA_BUILD) \
+		-DNOVA_ENABLE_NCCL=$(NOVA_ENABLE_NCCL) \
+		-DNOVA_ENABLE_MPI=$(NOVA_ENABLE_MPI)
 
 # build (Make generator - uses all CPU cores)
 build: configure
@@ -107,9 +116,9 @@ help:
 	@echo "    make sanitize           Build & test with ASan+UBSan"
 	@echo "    make tsan               Build & test with ThreadSanitizer"
 	@echo ""
-	@echo "Options:"
-	@echo "    NOVA_ENABLE_NCCL=OFF     Disable NCCL (no GPU required)"
-	@echo "    NOVA_ENABLE_MPI=OFF      Disable MPI (single node only)"
+	@echo "Options (forwarded by configure/configure-ninja):"
+	@echo "    NOVA_ENABLE_NCCL=ON|OFF  Enable NCCL (default: ON)"
+	@echo "    NOVA_ENABLE_MPI=ON|OFF   Enable MPI (default: OFF)"
 	@echo ""
 	@echo "Example (fastest build):"
 	@echo "    make configure-ninja NOVA_ENABLE_NCCL=OFF"

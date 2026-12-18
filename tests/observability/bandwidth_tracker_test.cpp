@@ -99,6 +99,27 @@ namespace cuda::observability::test {
         EXPECT_EQ(cuda_test::live_event_count(), 0);
     }
 
+    TEST_F(BandwidthTrackerTest, FailedSecondDeviceAllocationReturnsDefaultWithoutUpdatingTotals) {
+        BandwidthTracker tracker;
+        (void)cudaGetLastError();
+        cuda_test::reset_allocation_count();
+
+        // Let the first device buffer through, fail the second one used by the D2D copy.
+        cuda_test::fail_allocation_after(1);
+        BandwidthResult result {};
+        EXPECT_NO_THROW(result = tracker.measure_device_to_device(1024 * 1024));
+        cuda_test::stop_failing_allocations();
+
+        EXPECT_EQ(result.bandwidth_gbps, 0.0);
+        EXPECT_EQ(result.elapsed_ms, 0.0);
+        EXPECT_EQ(result.bytes_transferred, 1024u * 1024u);
+        EXPECT_EQ(result.type, MemoryTransferType::DeviceToDevice);
+        EXPECT_EQ(tracker.total_bytes_transferred(), 0u) << "a failed measurement must not be counted";
+        EXPECT_EQ(tracker.total_time_ns(), 0u);
+        EXPECT_EQ(cuda_test::live_allocation_count(), 0) << "the first buffer must still be released";
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "the failed allocation must not leave a sticky error";
+    }
+
     TEST_F(BandwidthTrackerTest, ResetClearsAccumulation) {
         BandwidthTracker tracker;
 

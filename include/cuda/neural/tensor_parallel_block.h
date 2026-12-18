@@ -231,6 +231,7 @@ namespace cuda::neural {
         std::unique_ptr<cuda::memory::Buffer<float>> d_attn_gi_;
         std::unique_ptr<cuda::memory::Buffer<float>> d_xln_;
         int scratch_m_ = 0;
+        int forward_m_ = 0;
     };
 
 }  // namespace cuda::neural

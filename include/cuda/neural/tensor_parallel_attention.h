@@ -159,6 +159,7 @@ namespace cuda::neural {
         std::unique_ptr<cuda::memory::Buffer<float>> q_buf_, k_buf_, v_buf_;
         std::unique_ptr<cuda::memory::Buffer<float>> qkv_out_;
         int scratch_m_ = 0;
+        int forward_m_ = 0;
     };
 
     /**

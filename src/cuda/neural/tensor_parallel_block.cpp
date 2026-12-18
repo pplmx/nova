@@ -113,6 +113,7 @@ namespace cuda::neural {
         // Validate both products before ensure_scratch() allocates scratch.
         const int m = checked_row_count(batch, seq);
         const int total = checked_element_count(m, hidden_);
+        forward_m_ = 0;
         ensure_scratch(m);
         ln1_->forward(input, h1_->data(), m);
         attn_->forward(h1_->data(), a_->data(), batch, seq);
@@ -120,6 +121,7 @@ namespace cuda::neural {
         ln2_->forward(h2_->data(), h3_->data(), m);
         mlp_->forward(h3_->data(), m_out_->data(), batch, seq);
         cuda::neural::elementwise_add(h2_->data(), m_out_->data(), output, total);
+        forward_m_ = m;
     }
 
     void TransformerBlock::backward(const float* input,
@@ -146,9 +148,9 @@ namespace cuda::neural {
                 "TransformerBlock::backward called before forward: the forward "
                 "activations are required to compute the gradients");
         }
-        if (scratch_m_ < m) {
-            throw std::invalid_argument("TransformerBlock::backward: batch * seq = " + std::to_string(m) + " exceeds the forward scratch capacity of " + std::to_string(scratch_m_)
-                                        + " rows");
+        if (m != forward_m_) {
+            throw std::invalid_argument("TransformerBlock::backward: batch * seq = " + std::to_string(m) + " does not match the saved forward row count "
+                                        + std::to_string(forward_m_));
         }
         // out = h2 + m_out with m_out = MLP(h3), h3 = LN2(h2):
         //   MLP backward consumes dout (dL/dm_out), giving dL/dh3 (MLP grad-input)

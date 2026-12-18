@@ -1,6 +1,7 @@
 #include "cuda/memory/streaming_cache_manager.h"
 #include "cuda/device/error.h"
 #include <algorithm>
+#include <cmath>
 
 namespace cuda::memory {
 
@@ -40,7 +41,10 @@ namespace cuda::memory {
     }
 
     void StreamingCacheManager::prefetch_async(int64_t sequence_id, int num_tokens_ahead) {
-        if (!config_.enable_prefetch) {
+        if (num_tokens_ahead < 0) {
+            throw std::invalid_argument("StreamingCacheManager::prefetch_async: num_tokens_ahead must not be negative, got " + std::to_string(num_tokens_ahead));
+        }
+        if (!config_.enable_prefetch || num_tokens_ahead == 0) {
             return;
         }
 
@@ -48,6 +52,9 @@ namespace cuda::memory {
         const int prefetch_blocks = std::min(num_tokens_ahead / allocator_->get_block_size_tokens() + 1,
                                              config_.prefetch_ahead_blocks  // Cap at configured maximum
         );
+        if (prefetch_blocks <= 0) {
+            return;
+        }
 
         std::lock_guard<std::mutex> lock(prefetch_mutex_);
         PrefetchRequest request {.sequence_id = sequence_id, .num_tokens_ahead = prefetch_blocks * allocator_->get_block_size_tokens(), .completed = false};
@@ -77,8 +84,11 @@ namespace cuda::memory {
         }
 
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-            if (a.importance != b.importance) {
-                return a.importance < b.importance;
+            if (a.importance < b.importance) {
+                return true;
+            }
+            if (b.importance < a.importance) {
+                return false;
             }
             return a.sequence_id < b.sequence_id;  // deterministic order for equal weights
         });
@@ -128,6 +138,9 @@ namespace cuda::memory {
 
     // Higher importance means less likely to be evicted.
     void StreamingCacheManager::update_importance(int64_t sequence_id, float importance) {
+        if (!std::isfinite(importance)) {
+            throw std::invalid_argument("StreamingCacheManager::update_importance: importance must be finite");
+        }
         std::lock_guard<std::mutex> lock(prefetch_mutex_);
         importance_weights_[sequence_id] = importance;
     }
@@ -145,7 +158,9 @@ namespace cuda::memory {
 
         for (auto& request : pending_prefetch_) {
             if (!request.completed) {
-                allocator_->append(request.sequence_id, request.num_tokens_ahead);
+                if (request.num_tokens_ahead > 0) {
+                    allocator_->append(request.sequence_id, request.num_tokens_ahead);
+                }
                 request.completed = true;
             }
         }

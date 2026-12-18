@@ -4,6 +4,31 @@
 
 namespace cuda::testing {
 
+    namespace {
+
+        /// Computes block.x * block.y * block.z in size_t without unsigned overflow.
+        /// Returns false for any zero dimension or a product that overflows size_t.
+        bool checked_block_total(dim3 block, size_t& total) {
+            if (block.x == 0 || block.y == 0 || block.z == 0) {
+                return false;
+            }
+            size_t product = static_cast<size_t>(block.x);
+            const auto multiply = [&product](unsigned int dim) {
+                if (product > std::numeric_limits<size_t>::max() / static_cast<size_t>(dim)) {
+                    return false;
+                }
+                product *= static_cast<size_t>(dim);
+                return true;
+            };
+            if (!multiply(block.y) || !multiply(block.z)) {
+                return false;
+            }
+            total = product;
+            return total > 0;
+        }
+
+    }  // namespace
+
     std::vector<BoundaryCondition> BoundaryConditionTest::get_cuda_boundaries() {
         std::vector<BoundaryCondition> boundaries;
 
@@ -67,8 +92,8 @@ namespace cuda::testing {
     }
 
     bool BoundaryConditionTest::test_block_size(dim3 block) {
-        size_t total_threads = block.x * block.y * block.z;
-        return total_threads <= CUDA_MAX_THREADS_PER_BLOCK && block.x > 0 && block.y > 0 && block.z > 0;
+        size_t total_threads = 0;
+        return checked_block_total(block, total_threads) && total_threads <= CUDA_MAX_THREADS_PER_BLOCK;
     }
 
     bool BoundaryConditionTest::test_shared_memory(size_t bytes) {
@@ -178,8 +203,8 @@ namespace cuda::testing {
     }
 
     bool is_valid_block_size(dim3 block) {
-        size_t total_threads = block.x * block.y * block.z;
-        return total_threads > 0 && total_threads <= CUDA_MAX_THREADS_PER_BLOCK;
+        size_t total_threads = 0;
+        return checked_block_total(block, total_threads) && total_threads <= CUDA_MAX_THREADS_PER_BLOCK;
     }
 
 }  // namespace cuda::testing

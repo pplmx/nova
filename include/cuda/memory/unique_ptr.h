@@ -3,6 +3,8 @@
 #include <cuda/device/error.h>
 #include <cuda_runtime.h>
 
+#include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace cuda::memory {
@@ -22,6 +24,9 @@ namespace cuda::memory {
         /// Allocates count elements of T on the current device. Throws via CUDA_CHECK if the
         /// allocation fails; a count of zero leaves the pointer null.
         explicit unique_ptr(size_t count) {
+            if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+                throw ::std::length_error("unique_ptr: element count overflows byte size");
+            }
             if (count > 0) {
                 CUDA_CHECK(cudaMalloc(&ptr_, count * sizeof(T)));
             }

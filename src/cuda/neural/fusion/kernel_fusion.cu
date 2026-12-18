@@ -69,6 +69,9 @@ namespace cuda::neural::fusion {
                 return;
             }
 
+            if (hidden_size <= 0) {
+                return;
+            }
             int idx = b * seq_len + i;
             int offset = idx * hidden_size;
 
@@ -87,10 +90,17 @@ namespace cuda::neural::fusion {
             variance /= hidden_size;
             const T std_dev = sqrtf(variance + eps);
 
+            T row_max = gamma[0] * ((input[offset] - mean) / std_dev) + beta[0];
+            for (int j = 1; j < hidden_size; ++j) {
+                const T normalized = (input[offset + j] - mean) / std_dev;
+                const T affine = gamma[j] * normalized + beta[j];
+                row_max = affine > row_max ? affine : row_max;
+            }
+
             T local_sum = 0;
             for (int j = 0; j < hidden_size; ++j) {
                 const T normalized = (input[offset + j] - mean) / std_dev;
-                local_sum += expf(gamma[j] * normalized + beta[j]);
+                local_sum += expf(gamma[j] * normalized + beta[j] - row_max);
             }
 
             if (threadIdx.x == 0) {
@@ -107,6 +117,9 @@ namespace cuda::neural::fusion {
                 return;
             }
 
+            if (hidden_size <= 0) {
+                return;
+            }
             int b = idx / (seq_len * hidden_size);
             int i = (idx / hidden_size) % seq_len;
             int j = idx % hidden_size;
@@ -126,9 +139,15 @@ namespace cuda::neural::fusion {
 
             T std = sqrtf(variance + eps);
             T normalized = (input[idx] - mean) / std;
+            T row_max = gamma[0] * ((input[(b * seq_len + i) * hidden_size] - mean) / std) + beta[0];
+            for (int k = 1; k < hidden_size; ++k) {
+                const T k_normalized = (input[(b * seq_len + i) * hidden_size + k] - mean) / std;
+                const T affine = gamma[k] * k_normalized + beta[k];
+                row_max = affine > row_max ? affine : row_max;
+            }
             T layernormed = gamma[j] * normalized + beta[j];
 
-            output[idx] = expf(layernormed) / row_sum[b * seq_len + i];
+            output[idx] = expf(layernormed - row_max) / row_sum[b * seq_len + i];
         }
 
     }  // anonymous namespace

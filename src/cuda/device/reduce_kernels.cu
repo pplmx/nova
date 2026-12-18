@@ -8,6 +8,39 @@ namespace cuda::device {
 
     namespace {
 
+        template <typename T>
+        __device__ T combine_reduce_value(T a, T b, ReduceOp op) {
+            if (op == ReduceOp::SUM) {
+                return a + b;
+            }
+            if (op == ReduceOp::MAX) {
+                return max(a, b);
+            }
+            return min(a, b);
+        }
+
+        /// Warp reduction for any active lane count in [1, WARP_SIZE]. The offset grows
+        /// from 1 so a non-power-of-two lane count never overlaps the ranges it combines,
+        /// and the mask covers only the active lanes instead of assuming a full warp.
+        template <typename T>
+        __device__ T warp_reduce_lanes(T val, ReduceOp op, int lanes) {
+            if (lanes <= 1) {
+                return val;
+            }
+            if (lanes > WARP_SIZE) {
+                lanes = WARP_SIZE;
+            }
+            const unsigned mask = lanes == WARP_SIZE ? 0xffffffffu : ((1u << lanes) - 1u);
+            const int lane = static_cast<int>(threadIdx.x) & (WARP_SIZE - 1);
+            for (int offset = 1; offset < lanes; offset <<= 1) {
+                const T other = __shfl_down_sync(mask, val, offset);
+                if (lane + offset < lanes) {
+                    val = combine_reduce_value(val, other, op);
+                }
+            }
+            return val;
+        }
+
         /// Identity element for a reduction operation: neutral for out-of-range slots.
         /// Bounds use bit operations because numeric_limits members are host-only
         /// without --expt-relaxed-constexpr.
@@ -62,39 +95,23 @@ namespace cuda::device {
         // covering every index exactly once while the caller caps the grid.
         const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x * 2;
         for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x * 2 + tid; i < size; i += stride) {
-            if (op == ReduceOp::SUM) {
-                val += input[i];
-            } else if (op == ReduceOp::MAX) {
-                val = max(val, input[i]);
-            } else {
-                val = min(val, input[i]);
-            }
+            val = combine_reduce_value(val, input[i], op);
 
             const size_t paired = i + blockDim.x;
             if (paired < size) {
-                if (op == ReduceOp::SUM) {
-                    val += input[paired];
-                } else if (op == ReduceOp::MAX) {
-                    val = max(val, input[paired]);
-                } else {
-                    val = min(val, input[paired]);
-                }
+                val = combine_reduce_value(val, input[paired], op);
             }
         }
 
         sdata[tid] = val;
         __syncthreads();
 
-        // Tree reduction in shared memory; each step halves active threads.
-        for (size_t s = blockDim.x / 2; s > 0; s >>= 1) {
-            if (tid < s) {
-                if (op == ReduceOp::SUM) {
-                    sdata[tid] += sdata[tid + s];
-                } else if (op == ReduceOp::MAX) {
-                    sdata[tid] = max(sdata[tid], sdata[tid + s]);
-                } else {
-                    sdata[tid] = min(sdata[tid], sdata[tid + s]);
-                }
+        // The stride-doubling fold works for power-of-two and non-power-of-two block sizes;
+        // halving the active count would drop the tail of a non-power-of-two block.
+        const unsigned int block_size = blockDim.x;
+        for (unsigned int stride = 1; stride < block_size; stride <<= 1) {
+            if ((tid & ((stride << 1) - 1)) == 0 && tid + stride < block_size) {
+                sdata[tid] = combine_reduce_value(sdata[tid], sdata[tid + stride], op);
             }
             __syncthreads();
         }
@@ -116,41 +133,34 @@ namespace cuda::device {
         T val = reduce_identity<T>(op);
         const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x * 2;
         for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x * 2 + tid; i < size; i += stride) {
-            if (op == ReduceOp::SUM) {
-                val += input[i];
-            } else if (op == ReduceOp::MAX) {
-                val = max(val, input[i]);
-            } else {
-                val = min(val, input[i]);
-            }
+            val = combine_reduce_value(val, input[i], op);
 
             const size_t paired = i + blockDim.x;
             if (paired < size) {
-                if (op == ReduceOp::SUM) {
-                    val += input[paired];
-                } else if (op == ReduceOp::MAX) {
-                    val = max(val, input[paired]);
-                } else {
-                    val = min(val, input[paired]);
-                }
+                val = combine_reduce_value(val, input[paired], op);
             }
         }
 
-        // Reduce within each warp first, then across warps.
-        val = warp_reduce(val, op);
+        // Reduce within each warp using only the lanes this block actually launches.
+        const int block_size = static_cast<int>(blockDim.x);
+        const int lane = static_cast<int>(tid) & (WARP_SIZE - 1);
+        const int warp_id = static_cast<int>(tid) / WARP_SIZE;
+        const int warp_lanes = min(WARP_SIZE, block_size - warp_id * WARP_SIZE);
+        val = warp_reduce_lanes(val, op, warp_lanes);
 
-        if (tid % WARP_SIZE == 0) {
-            sdata[tid / WARP_SIZE] = val;
+        if (lane == 0) {
+            sdata[warp_id] = val;
         }
         __syncthreads();
 
-        if (tid < WARP_SIZE) {
-            val = (tid < blockDim.x / WARP_SIZE) ? sdata[tid] : reduce_identity<T>(op);
-        }
-        val = warp_reduce(val, op);
-
-        if (tid == 0) {
-            output[blockIdx.x] = val;
+        const int num_warps = (block_size + WARP_SIZE - 1) / WARP_SIZE;
+        if (static_cast<int>(tid) < WARP_SIZE) {
+            const int final_lanes = min(WARP_SIZE, block_size);
+            T warp_val = (static_cast<int>(tid) < num_warps) ? sdata[tid] : reduce_identity<T>(op);
+            warp_val = warp_reduce_lanes(warp_val, op, final_lanes);
+            if (tid == 0) {
+                output[blockIdx.x] = warp_val;
+            }
         }
     }
 

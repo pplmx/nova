@@ -1,8 +1,13 @@
 #include <gtest/gtest.h>
 
 #include "test_temp_paths.h"
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <filesystem>
+#include <string>
+#include <thread>
 
 #include "cuda/observability/timeline.h"
 
@@ -170,6 +175,86 @@ namespace cuda::observability::test {
         timeline.record_event("after", "cat", 1);
         EXPECT_NO_THROW(timeline.end_event("open", "cat"));
         EXPECT_EQ(timeline.event_count(), 1u);
+    }
+
+    // begin/end stacks are per thread: an end on one thread must close its own event, not the
+    // most recently opened event from another thread.
+    TEST_F(TimelineTest, BeginEndEventsResolvePerThread) {
+        auto& timeline = TimelineExporter::instance();
+        timeline.clear();
+
+        // Open main-A before the worker starts so the global stack (the old implementation)
+        // would pair the wrong events.
+        timeline.begin_event("main-A", "cat");
+        std::atomic<bool> worker_started {false};
+        std::thread worker([&] {
+            timeline.begin_event("thread-B", "cat");
+            worker_started.store(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds {300});
+            timeline.end_event("thread-B", "cat");
+        });
+
+        while (!worker_started.load()) {
+            std::this_thread::yield();
+        }
+        timeline.end_event("main-A", "cat");
+        worker.join();
+
+        const std::string path = nova::test::temp_path("timeline-threads-", ".json");
+        ASSERT_TRUE(timeline.export_to_file(path));
+        std::ifstream file(path);
+        ASSERT_TRUE(file.good());
+        const std::string json((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        std::filesystem::remove(path);
+
+        const auto duration_for = [&](const std::string& name) -> int64_t {
+            const std::string name_key = "\"name\": \"" + name + "\"";
+            const size_t name_pos = json.find(name_key);
+            if (name_pos == std::string::npos) {
+                return -1;
+            }
+            const std::string dur_key = "\"dur\": ";
+            const size_t dur_pos = json.find(dur_key, name_pos);
+            if (dur_pos == std::string::npos) {
+                return -1;
+            }
+            const size_t start = dur_pos + dur_key.size();
+            const size_t end = json.find(',', start);
+            if (end == std::string::npos) {
+                return -1;
+            }
+            return std::stoll(json.substr(start, end - start));
+        };
+
+        const int64_t a_duration = duration_for("main-A");
+        const int64_t b_duration = duration_for("thread-B");
+        ASSERT_GE(a_duration, 0) << json;
+        ASSERT_GE(b_duration, 0) << json;
+        EXPECT_LT(a_duration, 200'000'000) << "main-A closed immediately and must not inherit thread-B's duration";
+        EXPECT_GE(b_duration, 250'000'000) << "thread-B stayed open for 300ms and must keep that duration";
+    }
+
+    TEST_F(TimelineTest, SettersAreSynchronizedWithRecording) {
+        auto& timeline = TimelineExporter::instance();
+        timeline.clear();
+
+        std::atomic<bool> stop {false};
+        std::thread setter([&] {
+            int value = 1;
+            while (!stop.load()) {
+                timeline.set_process_id(value);
+                timeline.set_thread_id(value);
+                ++value;
+            }
+        });
+
+        for (int i = 0; i < 1000; ++i) {
+            timeline.record_event("concurrent", "cat", i);
+        }
+        stop.store(true);
+        setter.join();
+
+        EXPECT_EQ(timeline.event_count(), 1000u);
     }
 
     // begin/end pairs must export one complete "X" event rather than unmatched "E" records.

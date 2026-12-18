@@ -13,6 +13,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <functional>
+#include <stdexcept>
 
 #include "cuda/nccl/nccl_context.h"
 #include "cuda/nccl/nccl_all_reduce.h"
@@ -21,6 +22,8 @@
 #include "cuda/nccl/nccl_all_gather.h"
 #include "cuda/nccl/nccl_reduce_scatter.h"
 #include "cuda/nccl/nccl_group.h"
+#include "cuda/multinode/multi_node_context.h"
+#include "cuda_alloc_injection.h"
 
 #include "distributed_test_common.h"
 #include "cuda/nccl/nccl_ops.h"
@@ -618,6 +621,44 @@ namespace cuda::nccl {
         });
     }
 
+    // Single-node multinode setup passes the same communicator for local and global; it
+    // must reduce once, not twice (which would square the sum for ncclSum).
+    TEST_F(NcclCollectivesTest, HierarchicalAllReduceSingleNodeReducesOnce) {
+        const int ndev = context_->device_count();
+
+        run_per_rank(ndev, [&](int d) {
+            const ncclComm_t comm = context_->get_comm(d);
+            cudaStream_t local = context_->get_stream(d);
+            cudaStream_t global = nullptr;
+            CUDA_CHECK(cudaStreamCreate(&global));
+            struct StreamGuard {
+                cudaStream_t stream;
+                ~StreamGuard() {
+                    if (stream) {
+                        (void)cudaStreamDestroy(stream);
+                    }
+                }
+            } guard {global};
+
+            multinode::HierarchicalAllReduce reducer(comm, comm, local, global);
+
+            cuda::memory::Buffer<float> send(kCount);
+            cuda::memory::Buffer<float> recv(kCount);
+            std::vector<float> h_send(kCount, static_cast<float>(d + 1));
+            send.copy_from(h_send.data(), kCount);
+
+            reducer.all_reduce(send.data(), recv.data(), kCount, ncclFloat32, ncclSum);
+            reducer.synchronize();
+
+            std::vector<float> h_recv(kCount);
+            recv.copy_to(h_recv.data(), kCount);
+            const float expected = static_cast<float>(ndev * (ndev + 1) / 2);
+            for (size_t i = 0; i < kCount; ++i) {
+                EXPECT_FLOAT_EQ(h_recv[i], expected) << "rank " << d << " element " << i;
+            }
+        });
+    }
+
     // Unified ops API tests
 
     TEST_F(NcclCollectivesTest, UnifiedOpsHasNccl) {
@@ -674,3 +715,103 @@ namespace cuda::nccl {
 }  // namespace cuda::nccl
 
 #endif  // NOVA_NCCL_ENABLED
+
+// These contracts hold in both configurations; the static conversion lives in the
+// always-compiled collective translation units and the context path creates streams.
+namespace cuda::nccl {
+
+    TEST(ToNcclDtypeConversionTest, RejectsUnsupportedDtypesAndMapsBfloat16) {
+        constexpr auto kUnsupported = static_cast<cudaDataType_t>(12345);
+
+        EXPECT_EQ(NcclAllReduce::to_nccl_dtype(CUDA_R_16BF), ncclBfloat16);
+        EXPECT_EQ(NcclBroadcast::to_nccl_dtype(CUDA_R_16BF), ncclBfloat16);
+        EXPECT_EQ(NcclAllReduce::to_nccl_dtype(CUDA_R_8I), ncclInt8);
+        EXPECT_EQ(NcclBroadcast::to_nccl_dtype(CUDA_R_64U), ncclUint64);
+
+        EXPECT_THROW(NcclAllReduce::to_nccl_dtype(kUnsupported), std::invalid_argument);
+        EXPECT_THROW(NcclBroadcast::to_nccl_dtype(kUnsupported), std::invalid_argument);
+        EXPECT_THROW((void)to_nccl_dtype(kUnsupported), std::invalid_argument);
+    }
+
+    TEST(NcclContextDeviceRestoreTest, InitializeRestoresCallerDevice) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "needs two visible devices";
+        }
+        (void)cudaGetLastError();
+        int original = -1;
+        if (cudaGetDevice(&original) != cudaSuccess) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "cannot read the current device";
+        }
+        ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+        NcclContextConfig config;
+        config.device_ids = {0, 1};
+        {
+            NcclContext context;
+            try {
+                context.initialize(config);
+            } catch (const std::exception& e) {
+                (void)cudaGetLastError();
+                (void)cudaSetDevice(original);
+                GTEST_SKIP() << "context unavailable: " << e.what();
+            }
+            int current = -1;
+            EXPECT_EQ(cudaGetDevice(&current), cudaSuccess);
+            EXPECT_EQ(current, 0) << "initialize must restore the caller's device";
+            context.destroy();
+            EXPECT_EQ(cudaGetDevice(&current), cudaSuccess);
+            EXPECT_EQ(current, 0) << "destroy must restore the caller's device";
+        }
+        ASSERT_EQ(cudaSetDevice(original), cudaSuccess);
+    }
+
+    TEST(NcclContextDeviceRestoreTest, FailedInitializeRestoresCallerDevice) {
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || defined(__OPTIMIZE__)
+        GTEST_SKIP() << "cudaStreamCreate injection does not reach library-internal calls in this build";
+#else
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "needs two visible devices";
+        }
+        (void)cudaGetLastError();
+
+        cuda_test::reset_stream_count();
+        cuda_test::fail_stream_after(0);
+        cudaStream_t probe = nullptr;
+        const bool injection_works = cudaStreamCreate(&probe) != cudaSuccess;
+        cuda_test::stop_failing_streams();
+        if (probe != nullptr) {
+            cudaStreamDestroy(probe);
+        }
+        cuda_test::reset_stream_count();
+        if (!injection_works) {
+            GTEST_SKIP() << "cudaStreamCreate injection does not reach this translation unit";
+        }
+
+        int original = -1;
+        if (cudaGetDevice(&original) != cudaSuccess) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "cannot read the current device";
+        }
+        ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+        NcclContext context;
+        NcclContextConfig config;
+        config.device_ids = {0, 1};
+        cuda_test::fail_stream_after(1);
+        EXPECT_THROW(context.initialize(config), std::exception);
+        cuda_test::stop_failing_streams();
+
+        int current = -1;
+        EXPECT_EQ(cudaGetDevice(&current), cudaSuccess);
+        EXPECT_EQ(current, 0) << "failed initialize must restore the caller's device";
+        EXPECT_EQ(cuda_test::live_stream_count(), 0) << "the first stream must be destroyed on failure";
+        ASSERT_EQ(cudaSetDevice(original), cudaSuccess);
+#endif
+    }
+
+}  // namespace cuda::nccl

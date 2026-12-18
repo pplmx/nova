@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <cuda_runtime.h>
 #include <cmath>
+#include <limits>
 #include "cuda/inference/speculative_decoding.h"
 #include "cuda/inference/block_manager.h"
 
@@ -774,6 +776,171 @@ namespace cuda::inference {
         EXPECT_EQ(tracker.compute_total_kl_divergence(), 0.0f);
         EXPECT_EQ(tracker.compute_average_kl_divergence(), 0.0f) << "no comparable entry must not divide by zero";
         EXPECT_TRUE(std::isfinite(tracker.compute_average_kl_divergence()));
+    }
+
+    TEST_F(SpeculativeDecodingTest, VerifyAcceptsContiguousPrefixOnly) {
+        const int vocab_size = 4;
+        SpeculativeDecodingConfig config;
+        config.vocab_size = vocab_size;
+        config.temperature = 0.0f;
+        config.acceptance_threshold = 0.8f;
+        spec_runner->configure(config);
+
+        std::vector<float> logits(vocab_size, -20.0f);
+        logits[0] = 20.0f;  // greedy argmax is token 0 in both models
+        memory::Buffer<float> draft_logits(vocab_size);
+        memory::Buffer<float> target_logits(vocab_size);
+        draft_logits.copy_from(logits.data(), vocab_size);
+        target_logits.copy_from(logits.data(), vocab_size);
+
+        stream::Stream stream;
+        const auto result = spec_runner->verify_draft_tokens({0, 1, 0}, draft_logits, target_logits, stream);
+
+        ASSERT_EQ(result.tokens.size(), 3u);
+        EXPECT_TRUE(result.tokens[0].accepted);
+        EXPECT_FALSE(result.tokens[1].accepted);
+        EXPECT_FALSE(result.tokens[2].accepted) << "tokens after the first rejection must be marked rejected";
+        EXPECT_EQ(result.num_accepted, 1);
+    }
+
+    TEST_F(SpeculativeDecodingTest, ConfigAndPromptValidation) {
+        SpeculativeDecodingConfig negative_depth;
+        negative_depth.draft_depth = -1;
+        EXPECT_THROW(SpeculativeDecodingRunner(block_manager.get(), negative_depth), std::invalid_argument);
+
+        SpeculativeDecodingConfig negative_max;
+        negative_max.max_draft_depth = -1;
+        EXPECT_THROW(SpeculativeDecodingRunner(block_manager.get(), negative_max), std::invalid_argument);
+
+        SpeculativeDecodingConfig depth_over_max;
+        depth_over_max.draft_depth = 5;
+        depth_over_max.max_draft_depth = 4;
+        EXPECT_THROW(SpeculativeDecodingRunner(block_manager.get(), depth_over_max), std::invalid_argument);
+
+        SpeculativeDecodingConfig config;
+        config.draft_depth = 1;
+        config.vocab_size = 8;
+        config.temperature = 0.0f;
+        spec_runner->configure(config);
+
+        memory::Buffer<float> embeddings(16);
+        stream::Stream stream;
+        auto forward_fn = [](memory::Buffer<float>& logits, const std::vector<int64_t>&, bool, const stream::Stream&) {
+            std::vector<float> h(8, 0.0f);
+            logits.copy_from(h.data(), h.size());
+        };
+        const size_t before = block_manager->get_active_sequences().size();
+        EXPECT_THROW(spec_runner->generate_draft_tokens(embeddings, -1, stream, forward_fn), std::invalid_argument);
+        EXPECT_THROW(spec_runner->decode(embeddings, std::numeric_limits<int>::max(), stream, forward_fn), std::invalid_argument);
+        EXPECT_EQ(block_manager->get_active_sequences().size(), before);
+    }
+
+    TEST_F(SpeculativeDecodingTest, DecodeStopsAtFirstRejectionAndKeepsAcceptedPrefix) {
+        SpeculativeDecodingConfig config;
+        config.draft_depth = 3;
+        config.vocab_size = 8;
+        config.temperature = 0.0f;
+        config.acceptance_threshold = 0.8f;
+        spec_runner->configure(config);
+
+        auto* caller = block_manager->create_sequence(901, 128);
+        ASSERT_NE(caller, nullptr);
+
+        memory::Buffer<float> embeddings(32);
+        stream::Stream stream;
+        int calls = 0;
+        auto forward_fn = [&](memory::Buffer<float>& logits, const std::vector<int64_t>& seq_ids, bool, const stream::Stream&) {
+            const int call = calls++;
+            std::vector<float> h(8, -20.0f);
+            int token = 1;
+            if (call >= config.draft_depth) {
+                const int replay_call = call - config.draft_depth;
+                const int position = replay_call / 2;
+                const bool draft_pass = (replay_call % 2) == 0;
+                if (position == 1 && !draft_pass) {
+                    token = 2;
+                }
+                const Sequence* seq = block_manager->get_sequence(seq_ids[0]);
+                ASSERT_NE(seq, nullptr);
+                EXPECT_EQ(seq->num_tokens, position) << "only accepted prefix tokens are appended";
+            }
+            h[static_cast<size_t>(token)] = 20.0f;
+            logits.copy_from(h.data(), h.size());
+        };
+
+        const auto output = spec_runner->decode(embeddings, 8, stream, forward_fn);
+        EXPECT_EQ(output, (std::vector<int> {1})) << "only the contiguous accepted prefix is returned";
+        EXPECT_EQ(calls, config.draft_depth + 4) << "verification stops after the rejected position";
+        const auto& tracker = spec_runner->get_logprob_tracker();
+        EXPECT_EQ(tracker.get_history().size(), 3u);
+        EXPECT_EQ(tracker.num_accepted(), 1);
+        EXPECT_EQ(tracker.num_rejected(), 2);
+        EXPECT_EQ(block_manager->get_active_sequences().size(), 1u);
+        EXPECT_EQ(block_manager->get_sequence(901), caller);
+    }
+
+    TEST_F(SpeculativeDecodingTest, ForwardExceptionsDoNotLeakScratchSequences) {
+        SpeculativeDecodingConfig config;
+        config.draft_depth = 2;
+        config.vocab_size = 8;
+        config.temperature = 0.0f;
+        spec_runner->configure(config);
+
+        auto* caller = block_manager->create_sequence(902, 128);
+        ASSERT_NE(caller, nullptr);
+
+        memory::Buffer<float> embeddings(32);
+        stream::Stream stream;
+        auto throw_on_first = [](memory::Buffer<float>&, const std::vector<int64_t>&, bool, const stream::Stream&) { throw std::runtime_error("forward failed"); };
+
+        EXPECT_THROW(spec_runner->generate_draft_tokens(embeddings, 8, stream, throw_on_first), std::runtime_error);
+        EXPECT_EQ(block_manager->get_active_sequences().size(), 1u);
+        EXPECT_EQ(block_manager->get_sequence(902), caller);
+
+        int calls = 0;
+        auto forward_ok_then_throw = [&](memory::Buffer<float>& logits, const std::vector<int64_t>&, bool, const stream::Stream&) {
+            if (++calls > config.draft_depth) {
+                throw std::runtime_error("replay failed");
+            }
+            std::vector<float> h(8, 0.0f);
+            logits.copy_from(h.data(), h.size());
+        };
+
+        EXPECT_THROW(spec_runner->decode(embeddings, 8, stream, forward_ok_then_throw), std::runtime_error);
+        EXPECT_EQ(block_manager->get_active_sequences().size(), 1u);
+        EXPECT_EQ(block_manager->get_sequence(902), caller);
+    }
+
+    TEST_F(SpeculativeDecodingTest, HostStagingWaitsForNonBlockingStream) {
+        SpeculativeDecodingConfig config;
+        config.draft_depth = 1;
+        config.vocab_size = 8;
+        config.temperature = 0.0f;
+        spec_runner->configure(config);
+
+        memory::Buffer<float> embeddings(16);
+        stream::Stream stream(cudaStreamNonBlocking);
+        std::vector<float> host_source(8, -10.0f);
+        host_source[6] = 5.0f;
+        memory::Buffer<float> source(8);
+        source.copy_from(host_source.data(), 8);
+
+        auto forward_fn = [&](memory::Buffer<float>& logits, const std::vector<int64_t>&, bool, const stream::Stream& s) {
+            ASSERT_EQ(cudaMemcpyAsync(logits.data(), source.data(), 8 * sizeof(float), cudaMemcpyDeviceToDevice, s.get()), cudaSuccess);
+        };
+
+        const auto draft = spec_runner->generate_draft_tokens(embeddings, 4, stream, forward_fn);
+        ASSERT_EQ(draft.size(), 1u);
+        EXPECT_EQ(draft[0], 6) << "draft sampling read logits before the nonblocking stream copy completed";
+
+        memory::Buffer<float> draft_logits(8);
+        memory::Buffer<float> target_logits(8);
+        ASSERT_EQ(cudaMemcpyAsync(draft_logits.data(), source.data(), 8 * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(target_logits.data(), source.data(), 8 * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()), cudaSuccess);
+        const auto verified = spec_runner->verify_draft_tokens({6}, draft_logits, target_logits, stream);
+        ASSERT_EQ(verified.tokens.size(), 1u);
+        EXPECT_TRUE(verified.tokens[0].accepted) << "verification read logits before the nonblocking stream copy completed";
+        EXPECT_FLOAT_EQ(verified.tokens[0].draft_prob, 1.0f);
     }
 
 }  // namespace cuda::inference

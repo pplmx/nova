@@ -78,6 +78,7 @@ namespace cuda::inference {
         SpeculativeDecodingRunner& operator=(const SpeculativeDecodingRunner&) = delete;
         SpeculativeDecodingRunner(SpeculativeDecodingRunner&&) = default;
         SpeculativeDecodingRunner& operator=(SpeculativeDecodingRunner&&) = default;
+        ~SpeculativeDecodingRunner();
 
         std::vector<int> decode(const memory::Buffer<float>& prompt_embeddings,
                                 int prompt_length,

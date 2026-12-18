@@ -233,12 +233,24 @@ namespace cuda::memory_opt {
         }
 
         std::lock_guard<std::mutex> lock(mutex_);
+        // Resolve every target against the pre-update block list before changing any
+        // pointer; otherwise one updated pointer can alias another block's original one.
+        std::vector<size_t> target_indices;
+        target_indices.reserve(results.size());
         for (const auto& [original_ptr, updated] : results) {
-            for (auto& block : blocks_) {
-                if (block.ptr == original_ptr) {
-                    block = updated;
+            (void)updated;
+            size_t target = blocks_.size();
+            for (size_t i = 0; i < blocks_.size(); ++i) {
+                if (blocks_[i].ptr == original_ptr) {
+                    target = i;
                     break;
                 }
+            }
+            target_indices.push_back(target);
+        }
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (target_indices[i] < blocks_.size()) {
+                blocks_[target_indices[i]] = results[i].second;
             }
         }
     }

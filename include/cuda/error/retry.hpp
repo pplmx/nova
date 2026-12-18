@@ -186,12 +186,21 @@ namespace nova::error {
         if (attempt < 1) {
             throw std::invalid_argument("calculate_backoff: attempt is 1-indexed, got " + std::to_string(attempt));
         }
-        // Reject values that would not fit when narrowed to int below.
-        if (max_delay.count() > std::numeric_limits<int>::max()) {
-            throw std::invalid_argument("calculate_backoff: max_delay " + std::to_string(max_delay.count()) + "ms does not fit the int the result is returned as");
+        // Reject values that would not fit when narrowed to int below, and negative delays.
+        if (base.count() < 0 || base.count() > std::numeric_limits<int>::max()) {
+            throw std::invalid_argument("calculate_backoff: base_delay " + std::to_string(base.count()) + "ms must be in [0, INT_MAX]");
         }
-        auto delay = static_cast<double>(base.count()) * std::pow(multiplier, attempt - 1);
-        auto capped = std::min(delay, static_cast<double>(max_delay.count()));
+        if (max_delay.count() < 0 || max_delay.count() > std::numeric_limits<int>::max()) {
+            throw std::invalid_argument("calculate_backoff: max_delay " + std::to_string(max_delay.count()) + "ms must be in [0, INT_MAX]");
+        }
+        if (!std::isfinite(multiplier) || multiplier <= 0.0) {
+            throw std::invalid_argument("calculate_backoff: multiplier must be positive and finite");
+        }
+        if (base.count() == 0) {
+            return std::chrono::milliseconds {0};
+        }
+        const auto delay = static_cast<double>(base.count()) * std::pow(multiplier, attempt - 1);
+        const double capped = std::isfinite(delay) ? std::min(delay, static_cast<double>(max_delay.count())) : static_cast<double>(max_delay.count());
         return std::chrono::milliseconds(static_cast<int>(capped));
     }
 
@@ -205,9 +214,12 @@ namespace nova::error {
      * This prevents thundering herd when multiple clients recover simultaneously.
      */
     inline std::chrono::milliseconds full_jitter(std::chrono::milliseconds delay) {
+        // Clamp to the range representable by the int distribution: negative delays yield 0,
+        // and very large delays cannot overflow the cast to int.
+        const int64_t upper = std::clamp<int64_t>(delay.count(), 0, std::numeric_limits<int>::max());
         std::random_device rd;
         std::mt19937 gen(rd());
-        std::uniform_int_distribution<int> dist(0, static_cast<int>(delay.count()));
+        std::uniform_int_distribution<int> dist(0, static_cast<int>(upper));
         return std::chrono::milliseconds(dist(gen));
     }
 

@@ -71,6 +71,7 @@ namespace cuda::nccl {
 
         /**
          * @brief Convert CUDA dtype to NCCL dtype
+         * @throws std::invalid_argument if the CUDA type has no NCCL equivalent
          */
         static ncclDataType_t to_nccl_dtype(cudaDataType dtype);
     };

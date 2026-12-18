@@ -128,6 +128,7 @@ namespace cuda::neural {
     void TensorParallelMultiHeadAttention::forward(const float* input, float* output, int batch, int seq) {
         const int m = checked_row_count("TensorParallelMultiHeadAttention::forward", batch, seq);
         (void)checked_element_count("TensorParallelMultiHeadAttention::forward", m, hidden_dim_);
+        forward_m_ = 0;
         ensure_scratch(m);
         q_proj_->forward(input, q_buf_->data(), batch, seq);
         k_proj_->forward(input, k_buf_->data(), batch, seq);
@@ -135,6 +136,7 @@ namespace cuda::neural {
         const int local_heads = num_heads_ / tp_degree();
         sdpa_forward(q_buf_->data(), k_buf_->data(), v_buf_->data(), qkv_out_->data(), m, local_heads, head_dim_, nullptr);
         out_proj_->forward(qkv_out_->data(), output, batch, seq);
+        forward_m_ = m;
     }
 
     void TensorParallelMultiHeadAttention::backward(
@@ -146,9 +148,9 @@ namespace cuda::neural {
                 "TensorParallelMultiHeadAttention::backward called before forward: the forward "
                 "activations are required to compute the gradients");
         }
-        if (scratch_m_ < m) {
-            throw std::invalid_argument("TensorParallelMultiHeadAttention::backward: batch * seq = " + std::to_string(m) + " exceeds the forward scratch capacity of "
-                                        + std::to_string(scratch_m_) + " rows");
+        if (m != forward_m_) {
+            throw std::invalid_argument("TensorParallelMultiHeadAttention::backward: batch * seq = " + std::to_string(m) + " does not match the saved forward row count "
+                                        + std::to_string(forward_m_));
         }
         const int local_heads = num_heads_ / tp_degree();
         const size_t head_block = static_cast<size_t>(m) * local_heads * head_dim_;

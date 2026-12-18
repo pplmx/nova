@@ -301,12 +301,13 @@ namespace cuda::neural {
         // Backward pass 2 (element-wise): dL/dx = inv*(dxhat - mean(dxhat) -
         // xhat*mean(dxhat*xhat)).
         __global__ void ln_backward_input_kernel(const float* x, const float* gamma, const float* dy, const float* stats, float* dx, int m, int h) {
-            const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-            if (idx >= static_cast<int64_t>(m) * h) {
+            const int64_t total = static_cast<int64_t>(m) * static_cast<int64_t>(h);
+            const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= total) {
                 return;
             }
-            const int row = idx / h;
-            const int j = idx % h;
+            const int64_t row = idx / h;
+            const int j = static_cast<int>(idx % h);
             const float* s = stats + row * 4;
             const float mean = s[0];
             const float inv = s[1];
@@ -377,11 +378,11 @@ namespace cuda::neural {
         if (batch <= 0) {
             throw std::invalid_argument("LayerNorm::backward: batch must be positive, got " + std::to_string(batch));
         }
+        const int grid = layer_norm_bwd_grid(batch, hidden_);
         ensure_stats(batch);
         CUDA_CHECK(cudaMemsetAsync(grad_gamma, 0, sizeof(float) * hidden_, stream));
         CUDA_CHECK(cudaMemsetAsync(grad_beta, 0, sizeof(float) * hidden_, stream));
         ln_backward_stats_kernel<<<batch, kLnBlock, 0, stream>>>(input, d_gamma_->data(), grad_output, grad_gamma, grad_beta, d_stats_->data(), batch, hidden_, eps_);
-        const int grid = layer_norm_bwd_grid(batch, hidden_);
         ln_backward_input_kernel<<<grid, 256, 0, stream>>>(input, d_gamma_->data(), grad_output, d_stats_->data(), grad_input, batch, hidden_);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -419,11 +420,11 @@ namespace cuda::neural {
             if (m <= 0 || h <= 0) {
                 throw std::invalid_argument("layer_norm_backward_trainable requires positive m and h");
             }
+            const int grid = layer_norm_bwd_grid(m, h);
             cuda::memory::Buffer<float> stats(static_cast<size_t>(m) * 4);
             CUDA_CHECK(cudaMemsetAsync(dgamma, 0, sizeof(float) * h, stream));
             CUDA_CHECK(cudaMemsetAsync(dbeta, 0, sizeof(float) * h, stream));
             ln_backward_stats_kernel<<<m, kLnBlock, 0, stream>>>(x, gamma, dy, dgamma, dbeta, stats.data(), m, h, eps);
-            const int grid = layer_norm_bwd_grid(m, h);
             ln_backward_input_kernel<<<grid, 256, 0, stream>>>(x, gamma, dy, stats.data(), dx, m, h);
             CUDA_CHECK(cudaGetLastError());
         }

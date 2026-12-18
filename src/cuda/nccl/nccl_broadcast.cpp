@@ -50,28 +50,7 @@ namespace cuda::nccl {
     }
 
     ncclDataType_t NcclBroadcast::to_nccl_dtype(cudaDataType dtype) {
-        switch (dtype) {
-            case CUDA_R_32F:
-                return ncclFloat32;
-            case CUDA_R_64F:
-                return ncclFloat64;
-            case CUDA_R_16F:
-                return ncclFloat16;
-            case CUDA_R_8I:
-                return ncclInt8;
-            case CUDA_R_8U:
-                return ncclUint8;
-            case CUDA_R_32I:
-                return ncclInt32;
-            case CUDA_R_32U:
-                return ncclUint32;
-            case CUDA_R_64I:
-                return ncclInt64;
-            case CUDA_R_64U:
-                return ncclUint64;
-            default:
-                return ncclFloat32;
-        }
+        return ::cuda::nccl::to_nccl_dtype(dtype);
     }
 
 }  // namespace cuda::nccl

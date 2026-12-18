@@ -485,6 +485,43 @@ namespace nova::memory::test {
         EXPECT_NO_THROW(monitor.set_check_interval(std::chrono::milliseconds {250}));
     }
 
+    TEST(DeviceHealthMonitorTest, ShorteningTheIntervalWakesTheMonitorWait) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+        auto& monitor = DeviceHealthMonitor::instance();
+        monitor.stop_monitoring();
+        monitor.set_check_interval(std::chrono::milliseconds {60000});
+
+        std::atomic<int> callbacks {0};
+        monitor.set_health_callback([&](const DeviceHealthMonitor::DeviceHealth&) { callbacks.fetch_add(1, std::memory_order_relaxed); });
+        monitor.start_monitoring();
+
+        const auto wait_until = [](auto&& condition, std::chrono::milliseconds budget) {
+            const auto deadline = std::chrono::steady_clock::now() + budget;
+            while (!condition() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds {5});
+            }
+            return condition();
+        };
+
+        const bool first_pass = wait_until([&] { return callbacks.load() > 0; }, std::chrono::milliseconds {5000});
+        bool woke = false;
+        if (first_pass) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {100});
+            const int before = callbacks.load();
+            monitor.set_check_interval(std::chrono::milliseconds {1});
+            woke = wait_until([&] { return callbacks.load() > before; }, std::chrono::milliseconds {2000});
+        }
+
+        monitor.stop_monitoring();
+        monitor.set_health_callback(nullptr);
+        monitor.set_check_interval(std::chrono::milliseconds {5000});
+
+        EXPECT_TRUE(first_pass) << "the first monitor pass did not run";
+        EXPECT_TRUE(woke) << "shortening the interval must wake the monitor instead of waiting out the old interval";
+    }
+
     TEST(DeviceHealthMonitorTest, ConcurrentStartAndStopAreSafe) {
         auto& monitor = DeviceHealthMonitor::instance();
         monitor.stop_monitoring();

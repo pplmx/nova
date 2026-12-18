@@ -55,6 +55,10 @@ namespace cuda::inference {
 
         Sequence* create_sequence(int64_t sequence_id, int max_tokens);
         void append_tokens(int64_t sequence_id, int num_tokens);
+
+        /// Allocate any blocks missing from the sequence's table up to its max_tokens capacity.
+        void allocate_remaining_blocks(int64_t sequence_id);
+
         Sequence* get_sequence(int64_t sequence_id);
         const Sequence* get_sequence(int64_t sequence_id) const;
         void free_sequence(int64_t sequence_id);
@@ -83,6 +87,8 @@ namespace cuda::inference {
         void allocate_blocks_for_sequence(Sequence* seq, int num_blocks);
         void validate_block_index(int block_idx) const;
         void update_block_table_gpu(Sequence* seq, const stream::Stream& stream);
+        /// Sync each live sequence's table/num_tokens with the allocator after eviction.
+        void reconcile_live_sequences_locked();
 
         BlockManagerConfig config_;
         std::unordered_map<int64_t, std::unique_ptr<Sequence>> sequences_;

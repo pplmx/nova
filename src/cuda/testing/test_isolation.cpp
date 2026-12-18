@@ -8,6 +8,10 @@
 #include "cuda/error/degrade.hpp"
 #include "cuda/async/stream_manager.h"
 #include "cuda/device/error.h"
+#include "cuda/testing/fp_determinism.h"
+#include "cuda/testing/memory_safety.h"
+#include "cuda/testing/layer_error_injection.h"
+#include "cuda/memory_opt/memory_optimizer.h"
 
 #include <cuda_runtime.h>
 #include <cuda/distributed/common.h>
@@ -93,6 +97,28 @@ namespace cuda::testing {
                 register_singleton_resetter("degradation_manager", [] { nova::error::degradation_manager::instance().reset(); });
                 // Owns per-device streams/events; release before cudaDeviceReset().
                 register_singleton_resetter("MeshStreams", [] { cuda::distributed::MeshStreams::instance().reset(); });
+                register_singleton_resetter("FPDeterminismControl", [] { cuda::testing::FPDeterminismControl::instance().reset(); });
+                register_singleton_resetter("LayerAwareErrorInjector", [] { cuda::testing::LayerAwareErrorInjector::instance().reset_all(); });
+                register_singleton_resetter("MemorySafetyValidator", [] {
+                    auto& validator = cuda::testing::MemorySafetyValidator::instance();
+                    validator.reset();
+                    validator.enable();
+                    validator.set_tool(cuda::testing::MemorySafetyTool::PoisonPattern);
+                });
+                register_singleton_resetter("MemoryOptimizationManager", [] {
+                    auto& manager = cuda::memory_opt::MemoryOptimizationManager::instance();
+                    manager.set_gradient_accumulation_steps(1);
+                    manager.enable_checkpoint_compression(true);
+                    manager.enable_defragmentation(true);
+                    manager.reset_stats();
+                });
+                register_singleton_resetter("AdaptiveMemoryPoolTuner", [] {
+                    auto& tuner = cuda::memory_opt::AdaptiveMemoryPoolTuner::instance();
+                    tuner.set_config(cuda::memory_opt::PoolTuningConfig {});
+                    tuner.enable_adaptive_tuning();
+                    tuner.reset_stats();
+                });
+                register_singleton_resetter("CheckpointCompressor", [] { cuda::memory_opt::CheckpointCompressor::instance().set_config(cuda::memory_opt::CompressionConfig {}); });
             }
         } g_singleton_registrations;
 
@@ -154,9 +180,9 @@ namespace cuda::testing {
     }
 
     namespace {
-        /// The guard whose scope is currently open, or nullptr.
+        /// The guard whose scope is currently open on this thread, or nullptr.
         ScopedTestIsolation*& active_guard() {
-            static ScopedTestIsolation* active = nullptr;
+            thread_local ScopedTestIsolation* active = nullptr;
             return active;
         }
     }  // namespace

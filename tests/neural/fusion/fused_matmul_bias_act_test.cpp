@@ -4,6 +4,7 @@
 #include <cuda/neural/fusion/fused_matmul_bias_act.h>
 #include <cuda/neural/fusion/kernel_fusion.h>
 #include <cuda/memory/buffer.h>
+#include <cuda/memory/buffer-inl.h>
 #include <cuda/device/error.h>
 #include <cmath>
 #include <stdexcept>
@@ -185,6 +186,52 @@ namespace cuda::neural::fusion::test {
         ASSERT_EQ(cublasDestroy(handle), CUBLAS_STATUS_SUCCESS);
         ASSERT_EQ(cudaStreamDestroy(stream_a), cudaSuccess);
         ASSERT_EQ(cudaStreamDestroy(stream_b), cudaSuccess);
+    }
+
+    TEST_F(FusedMatmulBiasActTest, LayerNormSoftmaxWithLargeAffineParametersIsFinite) {
+        constexpr int hidden = 4;
+        FusedLayerNormSoftmax fusion(hidden);
+
+        const std::vector<float> input = {-2.0f, -1.0f, 1.0f, 2.0f};
+        const std::vector<float> gamma = {1000.0f, 1000.0f, 1000.0f, 1000.0f};
+        const std::vector<float> beta = {1000.0f, 1000.0f, 1000.0f, 1000.0f};
+
+        cuda::memory::Buffer<float> d_input(hidden), d_gamma(hidden), d_beta(hidden), d_output(hidden);
+        d_input.copy_from(input.data(), hidden);
+        d_gamma.copy_from(gamma.data(), hidden);
+        d_beta.copy_from(beta.data(), hidden);
+
+        ASSERT_NO_THROW(fusion.forward(d_input.data(), d_output.data(), d_gamma.data(), d_beta.data(), 1, 1, stream_));
+        ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+
+        std::vector<float> output(hidden);
+        d_output.copy_to(output.data(), hidden);
+        float sum = 0.0f;
+        for (float value : output) {
+            EXPECT_TRUE(std::isfinite(value)) << "large affine logits overflowed exp without a max shift";
+            EXPECT_GE(value, 0.0f);
+            sum += value;
+        }
+        EXPECT_NEAR(sum, 1.0f, 1e-4f);
+
+        // Equal large affine logits must still produce a finite uniform distribution.
+        const std::vector<float> constant_input(hidden, 1.0f);
+        const std::vector<float> unit_gamma(hidden, 1.0f);
+        const std::vector<float> large_beta(hidden, 1000.0f);
+        d_input.copy_from(constant_input.data(), hidden);
+        d_gamma.copy_from(unit_gamma.data(), hidden);
+        d_beta.copy_from(large_beta.data(), hidden);
+        ASSERT_NO_THROW(fusion.forward(d_input.data(), d_output.data(), d_gamma.data(), d_beta.data(), 1, 1, stream_));
+        ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+        d_output.copy_to(output.data(), hidden);
+        sum = 0.0f;
+        for (float value : output) {
+            EXPECT_TRUE(std::isfinite(value));
+            EXPECT_GE(value, 0.0f);
+            sum += value;
+            EXPECT_NEAR(value, 0.25f, 1e-4f) << "equal shifted logits must produce a uniform distribution";
+        }
+        EXPECT_NEAR(sum, 1.0f, 1e-4f);
     }
 
 }  // namespace cuda::neural::fusion::test

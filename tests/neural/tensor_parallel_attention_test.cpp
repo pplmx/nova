@@ -339,6 +339,8 @@ TEST_F(TensorParallelAttentionTest, BackwardRejectsMissingOrSmallerForwardScratc
     attn.forward(d_x.data(), d_out.data(), m, 1);
     EXPECT_THROW(attn.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m + 1, 1), std::invalid_argument)
         << "rows beyond the forward scratch cannot be differentiated";
+    EXPECT_THROW(attn.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m - 1, 1), std::invalid_argument)
+        << "a smaller geometry must not reuse a slice of the saved forward activations";
 }
 
 // Direct SDPA grad check: sdpa_forward/backward must match a host reference.

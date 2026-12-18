@@ -608,10 +608,41 @@ namespace cuda::neural {
                                   int spatial_size,
                                   float eps,
                                   cudaStream_t stream) {
+        if (batch_size <= 0 || spatial_size <= 0) {
+            throw ::std::invalid_argument(
+                "sync_batch_norm_backward: batch_size and spatial_size must be positive, got "
+                "batch_size="
+                + ::std::to_string(batch_size) + " spatial_size=" + ::std::to_string(spatial_size));
+        }
+        if (num_features <= 0) {
+            throw ::std::invalid_argument("sync_batch_norm_backward: num_features must be positive, got " + ::std::to_string(num_features));
+        }
+        if (eps <= 0.0f) {
+            throw ::std::invalid_argument("sync_batch_norm_backward: eps must be positive, got " + ::std::to_string(eps));
+        }
+        if (input == nullptr || d_output == nullptr || d_input == nullptr || d_gamma == nullptr || d_beta == nullptr || saved_mean == nullptr || saved_var == nullptr
+            || gamma == nullptr) {
+            throw ::std::invalid_argument("sync_batch_norm_backward: input, d_output, d_input, d_gamma, d_beta, saved_mean, saved_var and gamma must all be non-null");
+        }
+        (void)checked_element_count("sync_batch_norm_backward", batch_size, num_features, spatial_size);
+
         SyncBatchNorm bn(num_features, eps);
-        CUDA_CHECK(cudaMemcpy(bn.mutable_saved_mean(), saved_mean, num_features * sizeof(float), cudaMemcpyDeviceToDevice));
-        CUDA_CHECK(cudaMemcpy(bn.mutable_saved_var(), saved_var, num_features * sizeof(float), cudaMemcpyDeviceToDevice));
-        CUDA_CHECK(cudaMemcpy(bn.mutable_gamma(), gamma, num_features * sizeof(float), cudaMemcpyDeviceToDevice));
+        // Keep the temporary state alive until all work on the caller stream finishes.
+        struct StreamDrain {
+            cudaStream_t stream;
+            ~StreamDrain() {
+                if (stream != nullptr) {
+                    (void)cudaStreamSynchronize(stream);
+                } else {
+                    (void)cudaDeviceSynchronize();
+                }
+            }
+        } drain {stream};
+
+        const size_t state_bytes = static_cast<size_t>(num_features) * sizeof(float);
+        CUDA_CHECK(cudaMemcpyAsync(bn.mutable_saved_mean(), saved_mean, state_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(bn.mutable_saved_var(), saved_var, state_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(bn.mutable_gamma(), gamma, state_bytes, cudaMemcpyDeviceToDevice, stream));
         bn.backward(input, d_output, d_input, d_gamma, d_beta, batch_size, spatial_size, stream);
     }
 

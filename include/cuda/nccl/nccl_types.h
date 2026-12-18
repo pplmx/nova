@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <stdexcept>
 
 #if NOVA_NCCL_ENABLED
 #include <nccl.h>
@@ -102,7 +103,7 @@ namespace cuda::nccl {
      * @return Corresponding NCCL data type (ncclDataType_t)
      *
      * @note Maps all standard CUDA types to their NCCL equivalents.
-     *       Unknown types default to ncclFloat32.
+     * @throws std::invalid_argument if the CUDA type has no NCCL equivalent.
      *
      * @example
      * @code
@@ -135,7 +136,7 @@ namespace cuda::nccl {
             case CUDA_R_64U:
                 return ncclUint64;
             default:
-                return ncclFloat32;
+                throw std::invalid_argument("Unsupported cudaDataType_t for NCCL conversion");
         }
     }
 

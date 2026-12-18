@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 #include <string>
 
 /**
@@ -37,10 +38,14 @@ namespace cuda::async {
 
         explicit PinnedMemory(size_t count)
             : data_(nullptr),
-              size_(count) {
+              size_(0) {
+            if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+                throw ::std::length_error("PinnedMemory: element count overflows byte size");
+            }
             if (count > 0) {
                 CUDA_CHECK(cudaMallocHost(&data_, count * sizeof(T)));
             }
+            size_ = count;
         }
 
         ~PinnedMemory() {
@@ -86,6 +91,9 @@ namespace cuda::async {
 
         /// Reallocates, leaving the object empty if the new allocation fails.
         void reset(size_t count) {
+            if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+                throw std::length_error("PinnedMemory::reset: element count overflows byte size");
+            }
             if (count == 0) {
                 if (data_) {
                     cudaFreeHost(data_);

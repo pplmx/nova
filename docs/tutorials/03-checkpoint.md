@@ -46,15 +46,30 @@ instance. To resume in a fresh process, scan `available_checkpoints()` and call
 
 ## Training Loop Hook
 
+Register a state provider once so scheduled and emergency checkpoints capture the
+current model and optimizer tensors:
+
 ```cpp
-manager.save_checkpoint(step, model_params, optimizer_states);
+manager.set_state_provider(
+    [&](std::map<std::string, std::vector<float>>& model,
+        std::map<std::string, std::vector<float>>& optimizer) {
+        model = model_params;
+        optimizer = optimizer_states;
+    });
+
 manager.on_step_complete(step);
 ```
 
-`on_step_complete()` saves when the configured step interval is reached, but it (and
-`trigger_emergency_checkpoint()`) calls `save_checkpoint()` with empty state maps.
-Call `save_checkpoint()` with the current maps when the checkpoint must contain model
-and optimizer state.
+`on_step_complete()` calls `save_checkpoint()` with the tensors supplied by the
+provider when the configured step interval is reached. `trigger_emergency_checkpoint()`
+uses the same provider when automatic error checkpointing is enabled. If the provider
+returns empty maps, the save is refused and no checkpoint is written.
+
+Without a state provider, both hooks rehydrate state from the latest checkpoint
+persisted by this manager and save that state again; when no persisted checkpoint
+exists they skip the save instead of writing empty maps. Call
+`save_checkpoint(step, model_params, optimizer_states)` directly when a checkpoint
+must contain explicit maps.
 
 ## Troubleshooting
 

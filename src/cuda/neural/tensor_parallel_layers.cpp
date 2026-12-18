@@ -502,11 +502,13 @@ namespace cuda::neural {
         const int inter_local = tp <= 1 ? intermediate_size_ : intermediate_size_ / tp;
         const int inter_elements = checked_element_count("TensorParallelMLP::forward", m, inter_local);
 
+        forward_m_ = 0;
         ensure_scratch(m);
         gate_proj_->forward(input, gate_buf_->data(), batch, seq);
         up_proj_->forward(input, up_buf_->data(), batch, seq);
         cuda::neural::silu_and_mul(gate_buf_->data(), up_buf_->data(), sub_buf_->data(), inter_elements);
         down_proj_->forward(sub_buf_->data(), output, batch, seq);
+        forward_m_ = m;
     }
 
     void TensorParallelMLP::backward(
@@ -522,9 +524,8 @@ namespace cuda::neural {
         }
         const int tp = tp_degree();
         const int inter_local = tp <= 1 ? intermediate_size_ : intermediate_size_ / tp;
-        if (scratch_m_ < m) {
-            throw_shape_error("TensorParallelMLP::backward: batch * seq = " + std::to_string(m) + " exceeds the forward scratch capacity of " + std::to_string(scratch_m_)
-                              + " rows");
+        if (m != forward_m_) {
+            throw_shape_error("TensorParallelMLP::backward: batch * seq = " + std::to_string(m) + " does not match the saved forward row count " + std::to_string(forward_m_));
         }
         const int inter_elements = checked_element_count("TensorParallelMLP::backward", m, inter_local);
         const int hidden_elements = checked_element_count("TensorParallelMLP::backward", m, hidden_dim_);

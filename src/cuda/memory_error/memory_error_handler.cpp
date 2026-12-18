@@ -37,12 +37,13 @@ namespace nova::memory {
         std::mutex wait_mutex;
         std::condition_variable wait_cv;
 
-        // Read by the monitor thread and assigned by setters concurrently; interval is in ms.
-        std::atomic<int64_t> check_interval_ms {5000};
+        // Guarded by wait_mutex (with interval_generation) so sleepers re-read on reconfiguration.
+        int64_t check_interval_ms {5000};
+        uint64_t interval_generation {0};
         std::atomic<float> warning_threshold {0.9f};
         std::atomic<float> critical_threshold {0.95f};
         HealthCallback health_callback;
-        /// Guards health_callback only; the two thresholds and the interval above are atomic.
+        /// Guards health_callback only; thresholds are atomic and the interval is under wait_mutex.
         mutable std::mutex callback_mutex;
 
         std::unordered_map<int, DeviceHealth> health_cache;
@@ -99,12 +100,14 @@ namespace nova::memory {
         impl_->monitor_thread = std::thread([this]() {
             monitor_thread_owner = this;
             const auto sleep_interval = [this]() {
-                auto interval = std::chrono::milliseconds {impl_->check_interval_ms.load()};
-                if (interval.count() <= 0) {
-                    interval = std::chrono::milliseconds {1};
-                }
+                // Read the interval under wait_mutex so a concurrent setter cannot update it
+                // between our load and the wait, which would lose the wake-up.
                 std::unique_lock<std::mutex> wait_lock(impl_->wait_mutex);
-                impl_->wait_cv.wait_for(wait_lock, interval, [this]() { return !impl_->running.load(); });
+                const auto interval = std::chrono::milliseconds {impl_->check_interval_ms};
+                const uint64_t generation = impl_->interval_generation;
+                impl_->wait_cv.wait_for(wait_lock, interval.count() > 0 ? interval : std::chrono::milliseconds {1}, [this, generation]() {
+                    return !impl_->running.load() || impl_->interval_generation != generation;
+                });
             };
 
             while (impl_->running.load()) {
@@ -243,7 +246,12 @@ namespace nova::memory {
         if (interval.count() <= 0) {
             throw std::invalid_argument("set_check_interval: interval must be positive, got " + std::to_string(interval.count()) + " ms");
         }
-        impl_->check_interval_ms.store(interval.count());
+        {
+            std::lock_guard<std::mutex> wait_lock(impl_->wait_mutex);
+            impl_->check_interval_ms = interval.count();
+            ++impl_->interval_generation;
+        }
+        impl_->wait_cv.notify_all();
     }
 
     void DeviceHealthMonitor::set_memory_threshold(float warning_threshold, float critical_threshold) {

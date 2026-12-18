@@ -20,31 +20,42 @@ namespace cuda::neural {
     void matmul(const float* A, const float* B, float* C, int m, int n, int k, MatmulOptions options) {
         cublasHandle_t handle = options.handle ? options.handle : get_cublas_handle();
 
-        // Restore the shared handle's stream afterwards so callers using no stream
-        // are not redirected.
-        cublasSetStream(handle, options.stream);
+        // Bind the requested stream and restore the handle's previous stream on every path.
+        cudaStream_t previous_stream = nullptr;
+        CUBLAS_CHECK(cublasGetStream(handle, &previous_stream));
+        CUBLAS_CHECK(cublasSetStream(handle, options.stream));
         struct StreamRestore {
             cublasHandle_t handle;
-            ~StreamRestore() { (void)cublasSetStream(handle, nullptr); }
-        } restore {handle};
+            cudaStream_t previous;
+            ~StreamRestore() { (void)cublasSetStream(handle, previous); }
+        } restore {handle, previous_stream};
 
         float alpha = options.alpha;
         float beta = options.beta;
 
-        CUBLAS_CHECK(cublasSgemm(handle, options.trans_a, options.trans_b, n, m, k, &alpha, B, n, A, k, &beta, C, n));
+        // Row-major C[m x n] = opA(A) * opB(B) maps to column-major C^T = opB(B_cm) * opA(A_cm):
+        // swap the operands and operations, and use each operand's stored leading dimension.
+        const cublasOperation_t op_b = options.trans_b;
+        const cublasOperation_t op_a = options.trans_a;
+        const int ldb = options.trans_b == CUBLAS_OP_N ? n : k;
+        const int lda = options.trans_a == CUBLAS_OP_N ? k : m;
+        CUBLAS_CHECK(cublasSgemm(handle, op_b, op_a, n, m, k, &alpha, B, ldb, A, lda, &beta, C, n));
     }
 
     void matmul_batch(const float* A, const float* B, float* C, int batch_count, int m, int n, int k, MatmulOptions options) {
         cublasHandle_t handle = options.handle ? options.handle : get_cublas_handle();
 
-        // Bind and restore the shared handle's stream as recommended in matmul().
-        cublasSetStream(handle, options.stream);
+        // Bind the requested stream and restore the handle's previous stream on every path.
+        cudaStream_t previous_stream = nullptr;
+        CUBLAS_CHECK(cublasGetStream(handle, &previous_stream));
+        CUBLAS_CHECK(cublasSetStream(handle, options.stream));
         struct StreamRestore {
             cublasHandle_t handle;
-            ~StreamRestore() { (void)cublasSetStream(handle, nullptr); }
-        } restore {handle};
+            cudaStream_t previous;
+            ~StreamRestore() { (void)cublasSetStream(handle, previous); }
+        } restore {handle, previous_stream};
 
-        // Leading dimensions for row-major inputs passed to column-major cuBLAS.
+        // Column-major mapping uses swapped operands/operations and stored leading dimensions.
         int lda = options.trans_a == CUBLAS_OP_N ? k : m;
         int ldb = options.trans_b == CUBLAS_OP_N ? n : k;
         int ldc = n;
@@ -58,7 +69,7 @@ namespace cuda::neural {
         float beta = options.beta;
 
         CUBLAS_CHECK(
-            cublasSgemmStridedBatched(handle, options.trans_a, options.trans_b, n, m, k, &alpha, B, ldb, stride_b, A, lda, stride_a, &beta, C, ldc, stride_c, batch_count));
+            cublasSgemmStridedBatched(handle, options.trans_b, options.trans_a, n, m, k, &alpha, B, ldb, stride_b, A, lda, stride_a, &beta, C, ldc, stride_c, batch_count));
     }
 
 }  // namespace cuda::neural

@@ -5,6 +5,8 @@
 
 #include <cublas_v2.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <random>
 #include <vector>
 
@@ -167,4 +169,130 @@ TEST_F(MatmulTest, MatmulOptionsWithCublasHandle) {
     options.handle = handle;
 
     EXPECT_EQ(options.handle, handle);
+}
+
+TEST_F(MatmulTest, RestoresPreviousHandleStreamForBothEntryPoints) {
+    cublasHandle_t handle = nullptr;
+    ASSERT_EQ(cublasCreate(&handle), CUBLAS_STATUS_SUCCESS);
+    cudaStream_t stream_a = nullptr;
+    cudaStream_t stream_b = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream_a), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreate(&stream_b), cudaSuccess);
+    ASSERT_EQ(cublasSetStream(handle, stream_a), CUBLAS_STATUS_SUCCESS);
+
+    const int m = 2, n = 2, k = 2;
+    const size_t count = 4;
+    std::vector<float> h(count, 1.0f);
+    float* d_a = nullptr;
+    float* d_b = nullptr;
+    float* d_c = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_a, count * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_b, count * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_c, count * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_a, h.data(), count * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_b, h.data(), count * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+
+    MatmulOptions opts;
+    opts.handle = handle;
+    opts.stream = stream_b;
+
+    matmul(d_a, d_b, d_c, m, n, k, opts);
+    cudaStream_t after = nullptr;
+    ASSERT_EQ(cublasGetStream(handle, &after), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(after, stream_a) << "matmul must restore the handle's previous stream";
+
+    matmul_batch(d_a, d_b, d_c, 1, m, n, k, opts);
+    ASSERT_EQ(cublasGetStream(handle, &after), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(after, stream_a) << "matmul_batch must restore the handle's previous stream";
+
+    opts.stream = nullptr;
+    matmul(d_a, d_b, d_c, m, n, k, opts);
+    ASSERT_EQ(cublasGetStream(handle, &after), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(after, stream_a) << "a null-stream call must restore the previous bind rather than clearing it";
+
+    ASSERT_EQ(cudaStreamSynchronize(stream_b), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    cudaFree(d_a);
+    cudaFree(d_b);
+    cudaFree(d_c);
+    (void)cublasDestroy(handle);
+    (void)cudaStreamDestroy(stream_a);
+    (void)cudaStreamDestroy(stream_b);
+}
+
+TEST_F(MatmulTest, TransposeMappingMatchesRowMajorReference) {
+    const int batch = 2, m = 2, n = 3, k = 4;
+    cublasHandle_t handle = nullptr;
+    ASSERT_EQ(cublasCreate(&handle), CUBLAS_STATUS_SUCCESS);
+
+    for (int ta = 0; ta < 2; ++ta) {
+        for (int tb = 0; tb < 2; ++tb) {
+            std::vector<float> h_a(static_cast<size_t>(m) * k);
+            std::vector<float> h_b(static_cast<size_t>(k) * n);
+            for (size_t i = 0; i < h_a.size(); ++i) {
+                h_a[i] = 0.1f * static_cast<float>(static_cast<int>(i) + 1);
+            }
+            for (size_t i = 0; i < h_b.size(); ++i) {
+                h_b[i] = 0.05f * static_cast<float>(static_cast<int>(i) + 2);
+            }
+
+            std::vector<float> ref(static_cast<size_t>(m) * n, 0.0f);
+            for (int i = 0; i < m; ++i) {
+                for (int j = 0; j < n; ++j) {
+                    for (int p = 0; p < k; ++p) {
+                        const float a = ta ? h_a[static_cast<size_t>(p) * m + i] : h_a[static_cast<size_t>(i) * k + p];
+                        const float b = tb ? h_b[static_cast<size_t>(j) * k + p] : h_b[static_cast<size_t>(p) * n + j];
+                        ref[static_cast<size_t>(i) * n + j] += a * b;
+                    }
+                }
+            }
+
+            const size_t a_count = static_cast<size_t>(batch) * m * k;
+            const size_t b_count = static_cast<size_t>(batch) * k * n;
+            const size_t c_count = static_cast<size_t>(batch) * m * n;
+            std::vector<float> stacked_a(a_count), stacked_b(b_count);
+            for (int s = 0; s < batch; ++s) {
+                std::copy(h_a.begin(), h_a.end(), stacked_a.begin() + static_cast<std::ptrdiff_t>(s * h_a.size()));
+                std::copy(h_b.begin(), h_b.end(), stacked_b.begin() + static_cast<std::ptrdiff_t>(s * h_b.size()));
+            }
+
+            float* d_a = nullptr;
+            float* d_b = nullptr;
+            float* d_c = nullptr;
+            ASSERT_EQ(cudaMalloc(&d_a, a_count * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_b, b_count * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&d_c, c_count * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(d_a, stacked_a.data(), a_count * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(d_b, stacked_b.data(), b_count * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+
+            MatmulOptions opts;
+            opts.handle = handle;
+            opts.trans_a = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
+            opts.trans_b = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+
+            matmul_batch(d_a, d_b, d_c, batch, m, n, k, opts);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<float> got_batch(c_count);
+            ASSERT_EQ(cudaMemcpy(got_batch.data(), d_c, c_count * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            for (int s = 0; s < batch; ++s) {
+                for (int idx = 0; idx < m * n; ++idx) {
+                    EXPECT_NEAR(got_batch[static_cast<size_t>(s) * m * n + idx], ref[static_cast<size_t>(idx)], 1e-4f)
+                        << "matmul_batch ta=" << ta << " tb=" << tb << " slice=" << s << " idx=" << idx;
+                }
+            }
+
+            matmul(d_a, d_b, d_c, m, n, k, opts);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<float> got_single(static_cast<size_t>(m) * n);
+            ASSERT_EQ(cudaMemcpy(got_single.data(), d_c, got_single.size() * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            for (int idx = 0; idx < m * n; ++idx) {
+                EXPECT_NEAR(got_single[static_cast<size_t>(idx)], ref[static_cast<size_t>(idx)], 1e-4f) << "matmul ta=" << ta << " tb=" << tb << " idx=" << idx;
+            }
+
+            cudaFree(d_a);
+            cudaFree(d_b);
+            cudaFree(d_c);
+        }
+    }
+    (void)cublasDestroy(handle);
 }

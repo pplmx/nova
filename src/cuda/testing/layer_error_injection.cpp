@@ -30,11 +30,13 @@ namespace cuda::testing {
         }
     }
 
-    void LayerAwareErrorInjector::inject_once_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target, cudaError_t error) {
+    bool LayerAwareErrorInjector::inject_once_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target, cudaError_t error) {
         size_t idx = static_cast<size_t>(layer);
         if (idx < kLayerCount && layer_enabled_[idx]) {
             injectors_[idx].inject_once(target, error);
+            return true;
         }
+        return false;
     }
 
     void LayerAwareErrorInjector::inject_random_at_layer(LayerBoundary layer, cuda::production::ErrorTarget target, cudaError_t error, double probability) {
@@ -98,8 +100,9 @@ namespace cuda::testing {
     }
 
     void LayerAwareErrorInjector::reset_all() {
-        for (auto& injector : injectors_) {
-            injector.reset();
+        for (size_t i = 0; i < kLayerCount; ++i) {
+            injectors_[i].reset();
+            layer_enabled_[i] = true;
         }
     }
 
@@ -138,8 +141,9 @@ namespace cuda::testing {
     ScopedLayerErrorInjection::ScopedLayerErrorInjection(LayerBoundary layer, cuda::production::ErrorTarget target, cudaError_t error)
         : layer_(layer),
           target_(target) {
-        LayerAwareErrorInjector::instance().inject_once_at_layer(layer, target, error);
-        armed_ = true;
+        // Only arm the reset when the injection was actually installed; an ignored
+        // injection must not clear an existing configuration for this target.
+        armed_ = LayerAwareErrorInjector::instance().inject_once_at_layer(layer, target, error);
     }
 
     ScopedLayerErrorInjection::~ScopedLayerErrorInjection() {

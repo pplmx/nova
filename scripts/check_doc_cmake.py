@@ -50,7 +50,7 @@ def main() -> int:
     issues: list[str] = []
     checked = 0
 
-    pages = sorted(REPO.glob("docs/*.md")) + [REPO / "README.md"]
+    pages = sorted((REPO / "docs").rglob("*.md")) + [REPO / "README.md"]
     for page in pages:
         for block in BLOCK.findall(page.read_text(encoding="utf-8", errors="ignore")):
             for target in LINK.findall(block):

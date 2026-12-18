@@ -296,6 +296,25 @@ namespace cuda::inference::test {
         EXPECT_NE(std::find(batch3.begin(), batch3.end(), id3), batch3.end());
     }
 
+    TEST_F(SchedulerEdgeTest, StaticBatchingSkipsFinishedFrontEntriesWithoutUnderfill) {
+        auto config_static = config_;
+        config_static.enable_continuous_batching = false;
+        config_static.max_batch_size = 2;
+
+        Scheduler scheduler(config_static);
+        const int64_t finished = scheduler.add_request(64);
+        const int64_t first_running = scheduler.add_request(64);
+        const int64_t second_running = scheduler.add_request(64);
+
+        scheduler.on_sequence_complete(finished);
+
+        const auto batch = scheduler.get_batch();
+        ASSERT_EQ(batch.size(), 2u) << "a finished pending entry must not consume a batch slot";
+        EXPECT_EQ(std::find(batch.begin(), batch.end(), finished), batch.end());
+        EXPECT_NE(std::find(batch.begin(), batch.end(), first_running), batch.end());
+        EXPECT_NE(std::find(batch.begin(), batch.end(), second_running), batch.end());
+    }
+
     TEST_F(SchedulerEdgeTest, SequenceStateTransitions) {
         auto scheduler = std::make_unique<Scheduler>(config_);
 

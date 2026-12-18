@@ -1,6 +1,7 @@
 #include "cuda/inference/block_manager.h"
 #include "cuda/device/error.h"
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <chrono>
@@ -22,6 +23,13 @@ namespace cuda::inference {
         }
         if (config_.num_gpu_blocks <= 0) {
             throw ::std::invalid_argument("BlockManager: num_gpu_blocks must be positive, got " + ::std::to_string(config_.num_gpu_blocks));
+        }
+        if (config_.kv_cache_config.block_size_tokens <= 0) {
+            throw ::std::invalid_argument("BlockManager: kv_cache_config.block_size_tokens must be positive, got " + ::std::to_string(config_.kv_cache_config.block_size_tokens));
+        }
+        // The allocator's block geometry is the single source of truth for token/block math.
+        if (config_.block_size != config_.kv_cache_config.block_size_tokens) {
+            config_.block_size = config_.kv_cache_config.block_size_tokens;
         }
 
         max_blocks_per_sequence_ = (config_.max_model_len + config_.block_size - 1) / config_.block_size;
@@ -50,11 +58,18 @@ namespace cuda::inference {
         if (sequences_.contains(sequence_id)) {
             throw std::runtime_error("Sequence " + std::to_string(sequence_id) + " already exists");
         }
+        if (max_tokens < 0) {
+            throw std::invalid_argument("BlockManager::create_sequence: max_tokens must not be negative, got " + std::to_string(max_tokens));
+        }
 
         auto seq = std::make_unique<Sequence>(sequence_id, max_tokens);
         seq->created_at = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 
-        const int num_blocks = (max_tokens + config_.block_size - 1) / config_.block_size;
+        const int64_t num_blocks64 = (static_cast<int64_t>(max_tokens) + config_.block_size - 1) / config_.block_size;
+        if (num_blocks64 > static_cast<int64_t>(::std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("BlockManager::create_sequence: block count for max_tokens=" + std::to_string(max_tokens) + " overflows int");
+        }
+        const int num_blocks = static_cast<int>(num_blocks64);
         seq->block_table.resize(num_blocks, -1);
 
         // Allocate KV blocks before committing to the maps; roll back on throw.
@@ -62,6 +77,7 @@ namespace cuda::inference {
             allocate_blocks_for_sequence(seq.get(), num_blocks);
         } catch (...) {
             kv_cache_->free(sequence_id);
+            reconcile_live_sequences_locked();
             throw;
         }
 
@@ -74,6 +90,7 @@ namespace cuda::inference {
         } else {
             sequence_to_index_[sequence_id] = num_allocated_sequences_++;
         }
+        reconcile_live_sequences_locked();
 
         return seq_ptr;
     }
@@ -86,23 +103,45 @@ namespace cuda::inference {
             throw std::runtime_error("Sequence " + std::to_string(sequence_id) + " not found");
         }
 
-        Sequence* seq = it->second.get();
-        const int new_total = seq->num_tokens + num_tokens;
-
-        if (new_total > seq->max_tokens) {
-            throw std::runtime_error("Sequence " + std::to_string(sequence_id) + " exceeds max_tokens");
+        if (num_tokens < 0) {
+            throw std::invalid_argument("BlockManager::append_tokens: num_tokens must not be negative, got " + std::to_string(num_tokens));
         }
 
+        Sequence* seq = it->second.get();
+        const int64_t new_total64 = static_cast<int64_t>(seq->num_tokens) + static_cast<int64_t>(num_tokens);
+        if (new_total64 > static_cast<int64_t>(seq->max_tokens) || new_total64 > static_cast<int64_t>(::std::numeric_limits<int>::max())) {
+            throw std::runtime_error("Sequence " + std::to_string(sequence_id) + " exceeds max_tokens");
+        }
+        const int new_total = static_cast<int>(new_total64);
+
+        const int64_t needed_blocks64 = (new_total64 + config_.block_size - 1) / config_.block_size;
+        if (needed_blocks64 > static_cast<int64_t>(::std::numeric_limits<int>::max())) {
+            throw std::runtime_error("Sequence " + std::to_string(sequence_id) + " requires too many blocks");
+        }
+        const int needed_blocks = static_cast<int>(needed_blocks64);
         const int current_blocks = static_cast<int>(seq->block_table.size());
-        const int needed_blocks = (new_total + config_.block_size - 1) / config_.block_size;
+        int valid_blocks = 0;
+        for (const int block_id : seq->block_table) {
+            if (block_id != -1) {
+                ++valid_blocks;
+            }
+        }
 
         if (needed_blocks > current_blocks) {
-            const int additional_blocks = needed_blocks - current_blocks;
             seq->block_table.resize(needed_blocks, -1);
-            allocate_blocks_for_sequence(seq, additional_blocks);
+        }
+        const int missing_blocks = needed_blocks - valid_blocks;
+        if (missing_blocks > 0) {
+            try {
+                allocate_blocks_for_sequence(seq, missing_blocks);
+            } catch (...) {
+                reconcile_live_sequences_locked();
+                throw;
+            }
         }
 
         seq->num_tokens = new_total;
+        reconcile_live_sequences_locked();
     }
 
     Sequence* BlockManager::get_sequence(int64_t sequence_id) {
@@ -198,6 +237,7 @@ namespace cuda::inference {
         if (free_blocks < threshold) {
             const int blocks_needed = threshold - free_blocks;
             kv_cache_->evict(blocks_needed);
+            reconcile_live_sequences_locked();
         }
     }
 
@@ -215,8 +255,72 @@ namespace cuda::inference {
         return result;
     }
 
+    void BlockManager::allocate_remaining_blocks(int64_t sequence_id) {
+        std::unique_lock lock(sequence_mutex_);
+
+        auto it = sequences_.find(sequence_id);
+        if (it == sequences_.end()) {
+            throw std::runtime_error("Sequence " + std::to_string(sequence_id) + " not found");
+        }
+
+        Sequence* seq = it->second.get();
+        const int64_t target64 = (static_cast<int64_t>(seq->max_tokens) + config_.block_size - 1) / config_.block_size;
+        if (target64 > static_cast<int64_t>(::std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("BlockManager::allocate_remaining_blocks: block count for max_tokens=" + std::to_string(seq->max_tokens) + " overflows int");
+        }
+        const int target_blocks = static_cast<int>(target64);
+        if (static_cast<int>(seq->block_table.size()) < target_blocks) {
+            seq->block_table.resize(target_blocks, -1);
+        }
+        int valid_blocks = 0;
+        for (const int block_id : seq->block_table) {
+            if (block_id != -1) {
+                ++valid_blocks;
+            }
+        }
+        const int missing_blocks = target_blocks - valid_blocks;
+        if (missing_blocks > 0) {
+            try {
+                allocate_blocks_for_sequence(seq, missing_blocks);
+            } catch (...) {
+                reconcile_live_sequences_locked();
+                throw;
+            }
+        }
+        reconcile_live_sequences_locked();
+    }
+
+    void BlockManager::reconcile_live_sequences_locked() {
+        if (!kv_cache_) {
+            return;
+        }
+
+        for (auto& [id, seq_ptr] : sequences_) {
+            Sequence* seq = seq_ptr.get();
+            const auto blocks = kv_cache_->get_blocks(id);
+            std::vector<int> rebuilt;
+            rebuilt.reserve(blocks.size());
+            for (const auto* block : blocks) {
+                rebuilt.push_back(block->block_id);
+            }
+            seq->block_table.swap(rebuilt);
+
+            const int64_t capacity_tokens = static_cast<int64_t>(blocks.size()) * config_.block_size;
+            if (static_cast<int64_t>(seq->num_tokens) > capacity_tokens) {
+                seq->num_tokens = static_cast<int>(capacity_tokens);
+            }
+        }
+    }
+
     void BlockManager::allocate_blocks_for_sequence(Sequence* seq, int num_blocks) {
-        auto blocks = kv_cache_->allocate(seq->id, num_blocks * config_.block_size);
+        if (num_blocks <= 0) {
+            return;
+        }
+        const int64_t token_count64 = static_cast<int64_t>(num_blocks) * config_.block_size;
+        if (token_count64 > static_cast<int64_t>(::std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("BlockManager::allocate_blocks_for_sequence: requested token count overflows int");
+        }
+        auto blocks = kv_cache_->allocate(seq->id, static_cast<int>(token_count64));
 
         if (blocks.size() < static_cast<size_t>(num_blocks)) {
             throw std::runtime_error("Failed to allocate " + std::to_string(num_blocks) + " blocks for sequence " + std::to_string(seq->id));

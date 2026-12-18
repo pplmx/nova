@@ -4,6 +4,7 @@
 #include "cuda_alloc_injection.h"
 
 #include <cuda_runtime.h>
+#include <limits>
 #include <stdexcept>
 #include "cuda/stream/stream.h"
 
@@ -95,6 +96,21 @@ TEST_F(PinnedMemoryTest, MoveAssignment) {
 
     EXPECT_EQ(mem2.data()[0], 42);
     EXPECT_EQ(mem1.data(), nullptr);
+}
+
+TEST_F(PinnedMemoryTest, OverflowingCountsAreRejectedBeforeAllocation) {
+    const size_t huge = std::numeric_limits<size_t>::max();
+
+    EXPECT_THROW({ cuda::async::PinnedMemory<int> rejected(huge); }, std::length_error);
+    EXPECT_THROW({ cuda::async::PinnedMemory<double> rejected(huge / 2 + 1); }, std::length_error);
+
+    cuda::async::PinnedMemory<int> buffer(16);
+    ASSERT_TRUE(static_cast<bool>(buffer));
+    int* const original = buffer.get();
+
+    EXPECT_THROW(buffer.reset(huge), std::length_error);
+    EXPECT_EQ(buffer.size(), 16u);
+    EXPECT_EQ(buffer.get(), original) << "a rejected resize must leave the existing allocation intact";
 }
 
 TEST_F(PinnedMemoryTest, Reset) {

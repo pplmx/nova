@@ -289,6 +289,7 @@ namespace nova {
             grad_a_config.scale_b = config.scale_b;
             grad_a_config.scale_out = 1.0f;
             detail::launch_fp8_gemm<FP8E4M3, false, true>(grad_output, b, grad_a, m, n, k, grad_a_config.scale_a, grad_a_config.scale_b, grad_a_config.scale_out, stream);
+            CUDA_CHECK(cudaGetLastError());
 
             FP8GEMM::Config grad_b_config;
             grad_b_config.scale_a = config.scale_a;
@@ -296,6 +297,7 @@ namespace nova {
             grad_b_config.scale_out = 1.0f;
             // grad_b = A^T * G, with A read transposed.
             detail::launch_fp8_gemm<FP8E4M3, true, false>(a, grad_output, grad_b, k, m, n, grad_b_config.scale_a, grad_b_config.scale_b, grad_b_config.scale_out, stream);
+            CUDA_CHECK(cudaGetLastError());
         }
 
         void FP8E5M2GEMM::forward(const FP8E5M2* a, const FP8E5M2* b, float* output, int m, int k, int n, Config config, cudaStream_t stream) {

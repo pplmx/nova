@@ -185,10 +185,10 @@ namespace cuda::memory {
         std::vector<KVCacheBlock> blocks_;
         std::vector<int> free_list_;
         std::unordered_map<int64_t, std::vector<int>> sequence_blocks_;
-        /// Prefix cache entry: first block and token length of a registered prefix.
+        /// Prefix cache entry: every block covered by a registered prefix and its token length.
         struct PrefixCacheEntry {
-            int first_block;
-            int num_tokens;
+            std::vector<int> block_indices;
+            int num_tokens = 0;
             uint64_t order = 0;
         };
         std::unordered_map<uint64_t, PrefixCacheEntry> prefix_cache_;
@@ -251,6 +251,10 @@ namespace cuda::memory {
     inline KVCacheAllocator::~KVCacheAllocator() = default;
 
     inline std::vector<KVCacheBlock*> KVCacheAllocator::allocate(int64_t sequence_id, int num_tokens) {
+        if (num_tokens < 0) {
+            throw std::invalid_argument("allocate: num_tokens must not be negative, got " + std::to_string(num_tokens));
+        }
+
         std::unique_lock lock(mutex_);
 
         const int num_blocks_needed = (num_tokens + config_.block_size_tokens - 1) / config_.block_size_tokens;
@@ -286,6 +290,12 @@ namespace cuda::memory {
             }
             last_block = &block;
             // A reused block must not inherit the sharing or sink state of its previous life.
+            if (block.is_attention_sink) {
+                const auto sink = std::find(sink_blocks_.begin(), sink_blocks_.end(), &block);
+                if (sink != sink_blocks_.end()) {
+                    sink_blocks_.erase(sink);
+                }
+            }
             block.ref_count = 1;
             block.shared_by.clear();
             block.is_attention_sink = false;
@@ -305,6 +315,10 @@ namespace cuda::memory {
     }
 
     inline std::vector<KVCacheBlock*> KVCacheAllocator::append(int64_t sequence_id, int num_tokens) {
+        if (num_tokens < 0) {
+            throw std::invalid_argument("append: num_tokens must not be negative, got " + std::to_string(num_tokens));
+        }
+
         std::unique_lock lock(mutex_);
 
         auto it = sequence_blocks_.find(sequence_id);
@@ -353,6 +367,12 @@ namespace cuda::memory {
             block.next = nullptr;
             block.ref_count = 1;
             block.shared_by.clear();
+            if (block.is_attention_sink) {
+                const auto sink = std::find(sink_blocks_.begin(), sink_blocks_.end(), &block);
+                if (sink != sink_blocks_.end()) {
+                    sink_blocks_.erase(sink);
+                }
+            }
             block.is_attention_sink = false;
             block.sink_position = -1;
             if (last_block != nullptr) {
@@ -377,6 +397,15 @@ namespace cuda::memory {
     // Return one block to the free list and update counters; callers hold mutex_.
     inline void KVCacheAllocator::free_block_internal(int block_idx) {
         KVCacheBlock& block = blocks_[block_idx];
+
+        // Detach both neighbours before clearing our own links so surviving blocks cannot
+        // keep traversing into a freed block.
+        if (block.prev != nullptr && block.prev->next == &block) {
+            block.prev->next = nullptr;
+        }
+        if (block.next != nullptr && block.next->prev == &block) {
+            block.next->prev = nullptr;
+        }
 
         if (block.is_attention_sink) {
             const auto sink = std::find(sink_blocks_.begin(), sink_blocks_.end(), &block);
@@ -414,6 +443,7 @@ namespace cuda::memory {
 
         for (const int block_idx : blocks_to_free) {
             KVCacheBlock& block = blocks_[block_idx];
+            invalidate_prefix_entries_for_block(block_idx);
 
             // Release this sequence's reference; only the last holder frees the block.
             const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
@@ -452,6 +482,7 @@ namespace cuda::memory {
             it->second.pop_back();
 
             KVCacheBlock& block = blocks_[block_to_free];
+            invalidate_prefix_entries_for_block(block_to_free);
 
             const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), *oldest_seq);
             if (shared != block.shared_by.end()) {
@@ -501,6 +532,7 @@ namespace cuda::memory {
             --remaining;
 
             KVCacheBlock& block = blocks_[block_to_free];
+            invalidate_prefix_entries_for_block(block_to_free);
             const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
             if (shared != block.shared_by.end()) {
                 block.shared_by.erase(shared);
@@ -590,23 +622,33 @@ namespace cuda::memory {
         auto it = prefix_cache_.find(hash);
 
         if (it != prefix_cache_.end()) {
-            const int first_block = it->second.first_block;
-            if (first_block < 0 || first_block >= static_cast<int>(blocks_.size())) {
+            const auto& entry = it->second;
+            if (entry.block_indices.empty() || entry.block_indices.front() < 0 || entry.block_indices.front() >= static_cast<int>(blocks_.size())) {
                 prefix_cache_.erase(it);
                 stats_.prefix_cache_misses++;
                 return std::nullopt;
             }
 
+            const int first_block = entry.block_indices.front();
             const KVCacheBlock& block = blocks_[first_block];
             if (block.in_use && block.sequence_id >= 0) {
                 const auto seq_it = sequence_blocks_.find(block.sequence_id);
                 const int available_tokens = seq_it != sequence_blocks_.end() ? static_cast<int>(seq_it->second.size()) * config_.block_size_tokens : 0;
-                const bool still_valid =
-                    seq_it != sequence_blocks_.end() && !seq_it->second.empty() && seq_it->second.front() == first_block && it->second.num_tokens <= available_tokens;
+                bool still_valid = seq_it != sequence_blocks_.end() && seq_it->second.size() >= entry.block_indices.size();
+                if (still_valid) {
+                    for (size_t i = 0; i < entry.block_indices.size(); ++i) {
+                        const int idx = entry.block_indices[i];
+                        if (idx < 0 || idx >= static_cast<int>(blocks_.size()) || !blocks_[idx].in_use || seq_it->second[i] != idx) {
+                            still_valid = false;
+                            break;
+                        }
+                    }
+                }
+                still_valid = still_valid && entry.num_tokens <= available_tokens;
                 if (still_valid) {
                     stats_.prefix_cache_hits++;
                     // Report the registered prefix length, capped by the requested prefix length.
-                    const int matching_tokens = std::min(prefix_length, it->second.num_tokens);
+                    const int matching_tokens = std::min(prefix_length, entry.num_tokens);
                     return PrefixMatch {.sequence_id = block.sequence_id, .num_matching_tokens = matching_tokens, .first_block_index = 0};
                 }
             }
@@ -633,12 +675,11 @@ namespace cuda::memory {
         const auto blocks_for_tokens = [this](int tokens) { return (tokens + config_.block_size_tokens - 1) / config_.block_size_tokens; };
 
         const int entry_blocks = blocks_for_tokens(num_tokens);
-        if (config_.max_prefix_blocks <= 0 || entry_blocks > config_.max_prefix_blocks) {
+        if (config_.max_prefix_blocks <= 0 || entry_blocks > config_.max_prefix_blocks || static_cast<int>(it->second.size()) < entry_blocks) {
             return;
         }
 
         const uint64_t hash = compute_prefix_hash(data, num_tokens);
-        const int first_block = it->second.front();
 
         if (const auto existing = prefix_cache_.find(hash); existing != prefix_cache_.end()) {
             prefix_cache_.erase(existing);
@@ -661,7 +702,11 @@ namespace cuda::memory {
             prefix_cache_.erase(oldest);
         }
 
-        prefix_cache_[hash] = PrefixCacheEntry {.first_block = first_block, .num_tokens = num_tokens, .order = ++access_counter_};
+        PrefixCacheEntry entry;
+        entry.block_indices.assign(it->second.begin(), it->second.begin() + entry_blocks);
+        entry.num_tokens = num_tokens;
+        entry.order = ++access_counter_;
+        prefix_cache_[hash] = std::move(entry);
     }
 
     inline KVCacheStats KVCacheAllocator::get_stats() const {
@@ -737,7 +782,8 @@ namespace cuda::memory {
 
     inline void KVCacheAllocator::invalidate_prefix_entries_for_block(int block_idx) {
         for (auto it = prefix_cache_.begin(); it != prefix_cache_.end();) {
-            if (it->second.first_block == block_idx) {
+            const auto& indices = it->second.block_indices;
+            if (std::find(indices.begin(), indices.end(), block_idx) != indices.end()) {
                 it = prefix_cache_.erase(it);
             } else {
                 ++it;
@@ -748,8 +794,15 @@ namespace cuda::memory {
     inline std::vector<KVCacheBlock*> KVCacheAllocator::fork_prefix_blocks(int64_t source_sequence_id, int64_t new_sequence_id, int num_prefix_blocks) {
         std::unique_lock lock(mutex_);
 
+        if (num_prefix_blocks <= 0 || source_sequence_id == new_sequence_id) {
+            return {};
+        }
+
         auto src_it = sequence_blocks_.find(source_sequence_id);
         if (src_it == sequence_blocks_.end() || static_cast<int>(src_it->second.size()) < num_prefix_blocks) {
+            return {};
+        }
+        if (sequence_blocks_.find(new_sequence_id) != sequence_blocks_.end()) {
             return {};
         }
 
@@ -783,6 +836,7 @@ namespace cuda::memory {
 
         for (const int block_idx : blocks_to_release) {
             KVCacheBlock& block = blocks_[block_idx];
+            invalidate_prefix_entries_for_block(block_idx);
 
             const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
             if (shared != block.shared_by.end()) {
@@ -1013,16 +1067,26 @@ namespace cuda::memory {
         }
 
         for (auto prefix_it = prefix_cache_.begin(); prefix_it != prefix_cache_.end();) {
-            const int old_first = prefix_it->second.first_block;
-            if (old_first < 0 || old_first >= config_.num_blocks) {
-                prefix_it = prefix_cache_.erase(prefix_it);
-                continue;
+            auto& indices = prefix_it->second.block_indices;
+            bool valid = !indices.empty();
+            std::vector<int> remapped;
+            remapped.reserve(indices.size());
+            for (const int old_idx : indices) {
+                if (old_idx < 0 || old_idx >= config_.num_blocks) {
+                    valid = false;
+                    break;
+                }
+                const int new_idx = old_to_new[old_idx];
+                if (new_idx < 0 || new_idx >= allocated_count) {
+                    valid = false;
+                    break;
+                }
+                remapped.push_back(new_idx);
             }
-            const int new_first = old_to_new[old_first];
-            if (new_first < 0 || new_first >= allocated_count) {
+            if (!valid) {
                 prefix_it = prefix_cache_.erase(prefix_it);
             } else {
-                prefix_it->second.first_block = new_first;
+                indices = std::move(remapped);
                 ++prefix_it;
             }
         }
@@ -1071,7 +1135,7 @@ namespace cuda::memory {
             return;
         }
         KVCacheBlock& block = blocks_[block_idx];
-        if (!config_.enable_sink_separation || block.is_attention_sink) {
+        if (!config_.enable_sink_separation || block.is_attention_sink || !block.in_use) {
             return;
         }
 
@@ -1126,6 +1190,10 @@ namespace cuda::memory {
     }
 
     inline std::vector<KVCacheBlock*> KVCacheAllocator::allocate_with_dynamic_size(int64_t sequence_id, int num_tokens) {
+        if (num_tokens < 0) {
+            throw std::invalid_argument("allocate_with_dynamic_size: num_tokens must not be negative, got " + std::to_string(num_tokens));
+        }
+
         const int block_size = select_optimal_block_size(num_tokens);
         const int num_blocks = (num_tokens + block_size - 1) / block_size;
 
@@ -1162,6 +1230,12 @@ namespace cuda::memory {
             last_block = &block;
             block.ref_count = 1;
             block.shared_by.clear();
+            if (block.is_attention_sink) {
+                const auto sink = std::find(sink_blocks_.begin(), sink_blocks_.end(), &block);
+                if (sink != sink_blocks_.end()) {
+                    sink_blocks_.erase(sink);
+                }
+            }
             block.is_attention_sink = false;
             block.sink_position = -1;
 

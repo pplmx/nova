@@ -73,9 +73,12 @@ namespace cuda::observability {
             // The second device buffer is local: the guard above does not cover it, so it has its
             // own. Released even when the copy throws.
             TransferResources second;
-            if (cudaMalloc(&second.device, size_bytes) == cudaSuccess) {
-                CUDA_CHECK(cudaMemcpyAsync(second.device, d_ptr, size_bytes, cudaMemcpyDeviceToDevice, stream));
+            if (cudaMalloc(&second.device, size_bytes) != cudaSuccess) {
+                // Clear the sticky error and return the default result without touching totals.
+                (void)cudaGetLastError();
+                return result;
             }
+            CUDA_CHECK(cudaMemcpyAsync(second.device, d_ptr, size_bytes, cudaMemcpyDeviceToDevice, stream));
         }
 
         CUDA_CHECK(cudaEventRecord(owned.end, stream));

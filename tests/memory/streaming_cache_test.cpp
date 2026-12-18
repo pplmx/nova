@@ -3,6 +3,7 @@
 #include "cuda/memory/kv_cache_allocator.h"
 #include <thread>
 #include <chrono>
+#include <limits>
 
 namespace cuda::memory {
 
@@ -435,6 +436,24 @@ namespace cuda::memory {
     // than a manager without a cache.
     TEST_F(StreamingCacheTest, ConstructionRejectsANullAllocator) {
         EXPECT_THROW(StreamingCacheManager(nullptr, StreamingCacheConfig {}), std::invalid_argument);
+    }
+
+    TEST_F(StreamingCacheTest, PrefetchRejectsNegativeTokensAndZeroQueuesNothing) {
+        EXPECT_THROW(manager->prefetch_async(1, -1), std::invalid_argument);
+        EXPECT_THROW(manager->prefetch_async(1, -16), std::invalid_argument);
+        EXPECT_EQ(manager->pending_prefetch_count(), 0u) << "invalid prefetch requests must not queue";
+
+        EXPECT_NO_THROW(manager->prefetch_async(1, 0));
+        EXPECT_EQ(manager->pending_prefetch_count(), 0u) << "zero tokens need no prefetch blocks";
+    }
+
+    TEST_F(StreamingCacheTest, ImportanceRejectsNonFiniteValues) {
+        manager->update_importance(1, 2.0f);
+
+        EXPECT_THROW(manager->update_importance(1, std::numeric_limits<float>::quiet_NaN()), std::invalid_argument);
+        EXPECT_THROW(manager->update_importance(1, std::numeric_limits<float>::infinity()), std::invalid_argument);
+        EXPECT_THROW(manager->update_importance(1, -std::numeric_limits<float>::infinity()), std::invalid_argument);
+        EXPECT_EQ(manager->get_importance(1), 2.0f) << "a rejected weight must not replace the stored one";
     }
 
 }  // namespace cuda::memory

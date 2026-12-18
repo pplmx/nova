@@ -372,6 +372,10 @@ TEST_F(LayerNormTrainableTest, ParallelForwardMatchesHostFp64LargeHidden) {
     EXPECT_TRUE(arrays_near(ref.data(), y.data(), y.size(), 3e-4f)) << "parallel LayerNorm forward differs from the host fp64 reference";
 }
 
+TEST_F(LayerNormTrainableTest, BackwardRejectsGridOverflowBeforeAllocatingStats) {
+    EXPECT_THROW(detail::layer_norm_backward_trainable(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1000000, 1000000, 1e-5f, nullptr), std::invalid_argument);
+}
+
 // Parallelized trainable LayerNorm backward at hidden=1024; affine tolerance is
 // 2e-4 for d_gamma/d_beta to absorb fp32 reduction-order drift.
 TEST_F(LayerNormTrainableTest, ParallelBackwardMatchesHostFp64LargeHidden) {

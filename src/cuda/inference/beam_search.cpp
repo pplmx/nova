@@ -363,7 +363,7 @@ namespace cuda::inference {
             }
         } cleanup {block_manager_, &created_ids};
 
-        const auto register_sequence = [&](int64_t new_id, int64_t parent_id) {
+        const auto register_sequence = [&](int64_t new_id, int64_t parent_id, int generated_tokens) {
             if (block_manager_ == nullptr) {
                 return;
             }
@@ -372,18 +372,27 @@ namespace cuda::inference {
                 if (kv_cache != nullptr) {
                     block_manager_->create_sequence(new_id, 0);
                     created_ids.push_back(new_id);
-                    const auto forked = kv_cache->fork_prefix_blocks(parent_id, new_id, 1);
                     Sequence* child = block_manager_->get_sequence(new_id);
+                    const int block_size = kv_cache->get_block_size_tokens();
+                    const int capacity_blocks = (config_.max_length + block_size - 1) / block_size;
+                    int prefix_blocks = generated_tokens > 0 ? (generated_tokens + block_size - 1) / block_size : 0;
+                    prefix_blocks = std::min(prefix_blocks, capacity_blocks);
                     if (child != nullptr) {
                         child->max_tokens = config_.max_length;
-                        if (!forked.empty()) {
-                            child->block_table.clear();
-                            child->block_table.reserve(forked.size());
-                            for (const auto* block : forked) {
-                                child->block_table.push_back(block->block_id);
+                        child->block_table.assign(static_cast<size_t>(capacity_blocks), -1);
+                    }
+                    if (prefix_blocks > 0) {
+                        const auto forked = kv_cache->fork_prefix_blocks(parent_id, new_id, prefix_blocks);
+                        if (child != nullptr) {
+                            for (size_t i = 0; i < forked.size() && i < child->block_table.size(); ++i) {
+                                child->block_table[i] = forked[i]->block_id;
                             }
                         }
                     }
+                    // Release the parent before allocating the child's remaining capacity so
+                    // the transition does not transiently double the beam's KV footprint.
+                    block_manager_->free_sequence(parent_id);
+                    block_manager_->allocate_remaining_blocks(new_id);
                     return;
                 }
             }
@@ -413,6 +422,7 @@ namespace cuda::inference {
             forward_fn(logits, seq_ids, stream);
 
             // Stage device logits on host for host-side sampling: one row per active sequence.
+            stream.synchronize();
             std::vector<float> h_logits(static_cast<size_t>(vocab_size) * seq_ids.size());
             logits.copy_to(h_logits.data(), h_logits.size());
             validate_sampling_inputs(vocab_size, config_.temperature, "BeamSearch::step");
@@ -454,7 +464,7 @@ namespace cuda::inference {
 
                 new_hyp.finished = (token == config_.eos_token_id);
 
-                register_sequence(new_hyp.sequence_id, hyp.sequence_id);
+                register_sequence(new_hyp.sequence_id, hyp.sequence_id, static_cast<int>(new_hyp.tokens.size()));
                 if (block_manager_ != nullptr) {
                     block_manager_->free_sequence(hyp.sequence_id);
                 }

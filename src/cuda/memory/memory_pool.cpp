@@ -110,6 +110,26 @@ namespace cuda::memory {
                 return &block;
             }
         }
+
+        // A block shrunk by defragment() can be restored to the configured size while it has
+        // no live allocations, so later larger requests still fit without a new block.
+        for (auto& block : blocks_) {
+            if (!block.ptr || block.offset != 0 || block.size >= config_.block_size || bytes > config_.block_size) {
+                continue;
+            }
+            void* new_ptr = nullptr;
+            CUDA_CHECK(cudaMalloc(&new_ptr, config_.block_size));
+            const cudaError_t free_status = cudaFree(block.ptr);
+            if (free_status != cudaSuccess) {
+                (void)cudaFree(new_ptr);
+                CUDA_CHECK(free_status);
+            }
+            const size_t old_size = block.size;
+            block.ptr = new_ptr;
+            block.size = config_.block_size;
+            total_available_ += config_.block_size - old_size;
+            return &block;
+        }
         return nullptr;
     }
 

@@ -75,6 +75,9 @@ namespace cuda::pipeline::test {
                         "(sanitizer instrumentation or optimisation resolves the symbol past --wrap)";
 #endif
 
+        const int original = current_device();
+        ASSERT_EQ(cudaSetDevice(kSrcDevice), cudaSuccess);
+
         cuda_test::reset_event_count();
 
         // The first creation succeeds, the second fails.
@@ -83,6 +86,8 @@ namespace cuda::pipeline::test {
         cuda_test::stop_failing_events();
 
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "the send event must be destroyed when the receive event cannot be created";
+        EXPECT_EQ(current_device(), kSrcDevice) << "a failed construction must restore the caller's device";
+        EXPECT_EQ(cudaSetDevice(original), cudaSuccess);
     }
 
     TEST(P2PSendRecvTest, ExposesTheDevicePairItWasBuiltFor) {

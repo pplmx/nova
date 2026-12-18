@@ -43,9 +43,8 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages "cmake>=4.0" \
 
 WORKDIR /src
 
-# COPY .. is normalised by the builder to the build context root (BuildKit
-# strips the parent-directory traversal), so this copies the repository.
-COPY .. .
+# The build context is the repository root; copy it into the image source tree.
+COPY . .
 
 # NCCL and MPI off: neither is present in this image, and the demo needs
 # neither. NCCL=OFF keeps configure from looking for NCCL. Tests and

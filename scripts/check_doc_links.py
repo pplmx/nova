@@ -43,7 +43,7 @@ def anchors_of(path: Path) -> set[str]:
 
 
 def main() -> int:
-    pages = sorted(REPO.glob("docs/*.md")) + [REPO / "README.md"]
+    pages = sorted((REPO / "docs").rglob("*.md")) + [REPO / "README.md"]
     cache: dict[Path, set[str]] = {}
     broken = []
     checked = 0

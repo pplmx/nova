@@ -8,7 +8,6 @@ Usage:
 
 import argparse
 import json
-import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -88,12 +87,64 @@ def get_cuda_version():
 
 def update_baseline(results_dir: Path, version: str, baselines_dir: Path, force: bool):
     """Update baseline with new results."""
+    result_files = sorted(
+        path
+        for path in results_dir.glob("*.json")
+        if path.is_file() and path.name != "metadata.json"
+    )
+    if not result_files:
+        print(f"No result files found in {results_dir}")
+        return False
+
+    # Validate every result before touching the baseline directory.
+    collected = {}
+    for result_file in result_files:
+        try:
+            with open(result_file) as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"Error reading {result_file}: {e}")
+            return False
+        if not isinstance(data, dict) or not isinstance(data.get("benchmarks"), list):
+            print(f"Error: {result_file} is not a benchmark result JSON file")
+            return False
+        collected[result_file] = data
+
     baselines_dir = baselines_dir / version
     baselines_dir.mkdir(parents=True, exist_ok=True)
 
+    updated = 0
+    for result_file, data in collected.items():
+        baseline_file = baselines_dir / result_file.name
+
+        if baseline_file.exists() and not force:
+            print(f"Baseline {baseline_file.name} exists (use --force to overwrite)")
+            continue
+
+        output = dict(data)
+        context = output.get("context")
+        if not isinstance(context, dict):
+            context = {}
+        context["baseline_version"] = version
+        context["baseline_date"] = datetime.now().isoformat()
+        output["context"] = context
+
+        try:
+            with open(baseline_file, "w") as f:
+                json.dump(output, f, indent=2)
+        except OSError as e:
+            print(f"Error writing {baseline_file}: {e}")
+            return False
+        updated += 1
+        print(f"Updated baseline: {baseline_file}")
+
+    if updated == 0:
+        print(f"No baseline files updated for '{version}'; metadata unchanged.")
+        return True
+
+    # Only rewrite metadata after at least one result was actually copied.
     device_info = get_device_info()
     cuda_version = get_cuda_version()
-
     metadata = {
         "version": version,
         "date": datetime.now().isoformat(),
@@ -102,40 +153,14 @@ def update_baseline(results_dir: Path, version: str, baselines_dir: Path, force:
         "memory": device_info["memory"],
         "cuda": cuda_version,
     }
-
     metadata_file = baselines_dir / "metadata.json"
-    with open(metadata_file, "w") as f:
-        json.dump(metadata, f, indent=2)
-    print(f"Updated metadata: {metadata_file}")
-
-    result_files = list(results_dir.glob("*.json"))
-    if not result_files:
-        print(f"No result files found in {results_dir}")
+    try:
+        with open(metadata_file, "w") as f:
+            json.dump(metadata, f, indent=2)
+    except OSError as e:
+        print(f"Error writing {metadata_file}: {e}")
         return False
-
-    for result_file in result_files:
-        baseline_file = baselines_dir / result_file.name
-
-        if baseline_file.exists() and not force:
-            print(f"Baseline {baseline_file.name} exists (use --force to overwrite)")
-            continue
-
-        try:
-            with open(result_file) as f:
-                data = json.load(f)
-
-            if "context" not in data:
-                data["context"] = {}
-            data["context"]["baseline_version"] = version
-            data["context"]["baseline_date"] = datetime.now().isoformat()
-
-            with open(baseline_file, "w") as f:
-                json.dump(data, f, indent=2)
-            print(f"Updated baseline: {baseline_file}")
-
-        except Exception as e:
-            print(f"Error processing {result_file}: {e}")
-            return False
+    print(f"Updated metadata: {metadata_file}")
 
     print(f"\nBaseline '{version}' updated successfully!")
     print(f"Location: {baselines_dir}")
@@ -145,7 +170,7 @@ def update_baseline(results_dir: Path, version: str, baselines_dir: Path, force:
 def main():
     args = get_args()
 
-    if not args.results.exists():
+    if not args.results.is_dir():
         print(f"Results directory not found: {args.results}")
         return 1
 

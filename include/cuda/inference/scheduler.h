@@ -351,9 +351,7 @@ namespace cuda::inference {
             release_finished_blocks();
         }
 
-        const int slots_available = config_.max_batch_size - static_cast<int>(active_batch_.size());
-
-        for (int i = 0; i < slots_available && !pending_requests_.empty(); ++i) {
+        while (static_cast<int>(active_batch_.size()) < config_.max_batch_size && !pending_requests_.empty()) {
             const int64_t next_seq = pending_requests_.front();
             pending_requests_.erase(pending_requests_.begin());
 
@@ -374,7 +372,7 @@ namespace cuda::inference {
         }
 
         if (active_batch_.empty()) {
-            for (int i = 0; i < config_.max_batch_size && !pending_requests_.empty(); ++i) {
+            while (static_cast<int>(active_batch_.size()) < config_.max_batch_size && !pending_requests_.empty()) {
                 const int64_t next_seq = pending_requests_.front();
                 pending_requests_.erase(pending_requests_.begin());
 

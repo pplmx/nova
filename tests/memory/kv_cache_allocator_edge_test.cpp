@@ -871,4 +871,85 @@ namespace cuda::memory::test {
         EXPECT_FALSE(allocator->needs_compaction(100.0f));
     }
 
+    TEST_F(KVCacheAllocatorEdgeTest, ReusingSecondBlockInvalidatesMultiBlockPrefix) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+        const int prefix_tokens = 2 * config_.block_size_tokens;
+
+        allocator->allocate(1, prefix_tokens);
+        std::vector<float> data(static_cast<size_t>(prefix_tokens) * config_.num_heads * config_.head_dim, 0.5f);
+        allocator->update_prefix_cache(1, data.data(), prefix_tokens);
+        ASSERT_TRUE(allocator->find_prefix_match(data.data(), prefix_tokens).has_value());
+
+        ASSERT_EQ(allocator->evict_sequence_blocks(1, 1), 1);
+        const auto appended = allocator->append(1, config_.block_size_tokens);
+        ASSERT_EQ(appended.size(), 1u);
+
+        EXPECT_FALSE(allocator->find_prefix_match(data.data(), prefix_tokens).has_value()) << "a cached prefix containing a reused block must not still match";
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, ForkPrefixBlocksRejectsInvalidTargets) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+        const auto blocks1 = allocator->allocate(1, 32);
+        const auto blocks2 = allocator->allocate(2, 32);
+        ASSERT_EQ(blocks1.size(), 2u);
+        ASSERT_EQ(blocks2.size(), 2u);
+
+        EXPECT_TRUE(allocator->fork_prefix_blocks(1, 2, 1).empty()) << "target already holds blocks";
+        EXPECT_EQ(allocator->get_blocks(2).size(), 2u);
+        EXPECT_EQ(blocks1[0]->ref_count, 1);
+        EXPECT_EQ(blocks2[0]->ref_count, 1);
+        EXPECT_TRUE(blocks1[0]->shared_by.empty());
+
+        EXPECT_TRUE(allocator->fork_prefix_blocks(1, 1, 1).empty()) << "source and target must differ";
+        EXPECT_EQ(blocks1[0]->ref_count, 1);
+        EXPECT_TRUE(blocks1[0]->shared_by.empty());
+
+        EXPECT_TRUE(allocator->fork_prefix_blocks(1, 3, 0).empty()) << "zero blocks is a no-op";
+        EXPECT_TRUE(allocator->fork_prefix_blocks(1, 3, -1).empty()) << "negative blocks is a no-op";
+        EXPECT_TRUE(allocator->get_blocks(3).empty());
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, FreeClearsLinkToFreedSharedPrefixTail) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+        allocator->allocate(1, 32);
+        const auto forked = allocator->fork_prefix_blocks(1, 2, 1);
+        ASSERT_EQ(forked.size(), 1u);
+        KVCacheBlock* const shared = forked[0];
+        const auto source_blocks = allocator->get_blocks(1);
+        ASSERT_EQ(source_blocks.size(), 2u);
+        ASSERT_EQ(source_blocks[0]->next, source_blocks[1]);
+
+        allocator->free(1);
+
+        EXPECT_EQ(allocator->get_blocks(2).size(), 1u);
+        EXPECT_EQ(shared->prev, nullptr);
+        EXPECT_EQ(shared->next, nullptr) << "surviving tail must not point at the freed block";
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, MergeClearsLinkToFreedBlock) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+        allocator->allocate(1, 32);
+        const auto forked = allocator->fork_prefix_blocks(1, 2, 1);
+        ASSERT_EQ(forked.size(), 1u);
+        KVCacheBlock* const shared = forked[0];
+        const auto source_blocks = allocator->get_blocks(1);
+        ASSERT_EQ(source_blocks[0]->next, source_blocks[1]);
+
+        allocator->merge_prefix_blocks(1);
+
+        EXPECT_EQ(shared->next, nullptr) << "merged sequence must not leave a pointer into a freed block";
+    }
+
+    TEST_F(KVCacheAllocatorEdgeTest, NegativeTokenCountsAreRejected) {
+        auto allocator = std::make_unique<KVCacheAllocator>(config_);
+
+        EXPECT_THROW((void)allocator->allocate(1, -16), std::invalid_argument);
+        EXPECT_THROW((void)allocator->append(1, -16), std::invalid_argument);
+        EXPECT_THROW((void)allocator->allocate_with_dynamic_size(1, -16), std::invalid_argument);
+
+        const auto stats = allocator->get_stats();
+        EXPECT_EQ(stats.allocated_blocks, 0);
+        EXPECT_EQ(stats.free_blocks, config_.num_blocks);
+    }
+
 }  // namespace cuda::memory::test

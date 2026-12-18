@@ -156,3 +156,22 @@ TEST_F(MemoryPoolStreamTest, DeallocateUpdatesStreamTracking) {
 
     pool.deallocate(ptr2);
 }
+
+TEST_F(MemoryPoolStreamTest, DefragmentShrunkBlockGrowsBackForLargerAllocation) {
+    cuda::memory::MemoryPool::Config config;
+    config.block_size = 4096;
+    config.max_blocks = 1;
+    config.preallocate = false;
+    cuda::memory::MemoryPool pool(config);
+
+    void* small = pool.allocate(256);
+    ASSERT_NE(small, nullptr);
+    pool.deallocate(small);
+    pool.defragment();
+    ASSERT_LT(pool.total_available(), config.block_size) << "defragment must shrink the used block to its high-water mark";
+
+    void* large = pool.allocate(2048);
+    ASSERT_NE(large, nullptr) << "a shrunken block must grow back to the configured size";
+    EXPECT_EQ(pool.num_blocks(), 1u);
+    pool.deallocate(large);
+}

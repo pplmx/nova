@@ -68,6 +68,24 @@ namespace cuda::testing::test {
         (void)cudaGetLastError();
     }
 
+    TEST(BoundaryConditionHarnessTest, BlockProductOverflowIsRejectedByBothHelpers) {
+        BoundaryConditionTest harness;
+
+        // 2 * 2147483649 wraps to 2 in 32 bits, which used to pass the 1024-thread cap.
+        const dim3 wrapped {2u, 2147483649u, 1u};
+        EXPECT_FALSE(harness.test_block_size(wrapped));
+        EXPECT_FALSE(is_valid_block_size(wrapped));
+
+        // 65536 * 65536 wraps to zero; nonzero dimensions must not hide a zero total.
+        const dim3 zero_total {65536u, 65536u, 1u};
+        EXPECT_FALSE(harness.test_block_size(zero_total));
+        EXPECT_FALSE(is_valid_block_size(zero_total));
+
+        // A zero dimension yields no threads in either helper.
+        EXPECT_FALSE(harness.test_block_size(dim3 {1u, 0u, 1u}));
+        EXPECT_FALSE(is_valid_block_size(dim3 {1u, 0u, 1u}));
+    }
+
     TEST(BoundaryConditionHarnessTest, GridAndBlockLimitsAreChecked) {
         BoundaryConditionTest harness;
 

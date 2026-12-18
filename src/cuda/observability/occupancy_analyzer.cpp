@@ -54,7 +54,8 @@ namespace cuda::observability {
         (void)cudaGetLastError();
 
         if (err == cudaSuccess) {
-            analysis.max_blocks_per_sm = analysis.active_blocks_per_sm;
+            // The hardware limit, not the kernel's active count for this block size.
+            analysis.max_blocks_per_sm = max_blocks_per_sm_;
             int threads_per_block = block_size;
             int max_threads_for_occupancy = threads_per_block * analysis.active_blocks_per_sm;
             analysis.theoretical_occupancy = static_cast<double>(max_threads_for_occupancy) / max_threads_per_sm_;

@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace cuda::testing {
 
@@ -103,13 +104,20 @@ namespace cuda::testing {
 
         for (size_t i = 1; i < samples; ++i) {
             double diff = std::fabs(values[i] - values[0]);
+            if (!std::isfinite(diff)) {
+                // NaN or infinite difference cannot establish determinism; report it as
+                // unbounded rather than letting std::max discard the NaN.
+                max_diff = std::numeric_limits<double>::infinity();
+                sum_diff = max_diff;
+                break;
+            }
             max_diff = std::max(max_diff, diff);
             sum_diff += diff;
         }
 
         result.max_difference = max_diff;
         result.mean_difference = sum_diff / static_cast<double>(samples - 1);
-        result.deterministic = (max_diff == 0.0);
+        result.deterministic = std::isfinite(max_diff) && (max_diff == 0.0);
 
         return result;
     }

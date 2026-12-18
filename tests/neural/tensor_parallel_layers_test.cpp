@@ -350,6 +350,8 @@ TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_BackwardRejectsRowsL
     d_x.fill(0.5f);
     mlp.forward(d_x.data(), d_out.data(), 4, 1);
     EXPECT_THROW(mlp.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 5, 1), std::invalid_argument) << "rows beyond the forward scratch cannot be differentiated";
+    EXPECT_THROW(mlp.backward(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 3, 1), std::invalid_argument)
+        << "a smaller geometry must not reuse a slice of the saved forward activations";
 }
 
 TEST_F(TensorParallelLayersSingleGpuTest, TensorParallelMLP_Backward_MatchesReference) {

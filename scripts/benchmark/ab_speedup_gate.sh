@@ -59,6 +59,7 @@ run_one "$BASELINE_BIN" "$WORK_DIR/baseline2.json"
 
 python3 - "$WORK_DIR" "$MIN_RATIO" <<'PY'
 import json
+import math
 import os
 import pathlib
 import sys
@@ -74,31 +75,60 @@ thresholds = {
 
 
 def medians(path):
-    data = json.loads(path.read_text())
+    if not path.is_file():
+        print(f"error: missing benchmark JSON: {path.name}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"error: cannot read {path.name}: {exc}", file=sys.stderr)
+        sys.exit(2)
+    benchmarks = data.get("benchmarks") if isinstance(data, dict) else None
+    if not isinstance(benchmarks, list):
+        print(f"error: {path.name} has no benchmarks list", file=sys.stderr)
+        sys.exit(2)
     result = {}
-    for bench in data["benchmarks"]:
-        if bench["name"].endswith("_median"):
-            result[bench["name"][: -len("_median")]] = bench["real_time"]
+    for bench in benchmarks:
+        if not isinstance(bench, dict):
+            continue
+        name = bench.get("name")
+        if not isinstance(name, str) or not name.endswith("_median"):
+            continue
+        value = bench.get("real_time")
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            print(f"error: invalid reading for {name} in {path.name}: {value!r}", file=sys.stderr)
+            sys.exit(2)
+        result[name[: -len("_median")]] = float(value)
     return result
 
 
-baseline = medians(work / "baseline.json")
-current = medians(work / "current.json")
-baseline2 = medians(work / "baseline2.json")
-current2 = medians(work / "current2.json")
+data = {
+    run: medians(work / f"{run}.json")
+    for run in ("baseline", "baseline2", "current", "current2")
+}
 
-missing = sorted(name for name in thresholds if name not in baseline or name not in current)
+missing = sorted(
+    f"{name} ({run})"
+    for name in thresholds
+    for run in data
+    if name not in data[run]
+)
 if missing:
-    print("error: benchmark(s) missing from a binary: " + ", ".join(missing), file=sys.stderr)
+    print("error: benchmark(s) missing from a run: " + ", ".join(missing), file=sys.stderr)
     sys.exit(2)
 
 failed = False
 print(f"\n{'benchmark':<38} {'baseline us':>12} {'current us':>12} {'ratio':>9} {'min':>6}")
 for name in sorted(thresholds):
-    # The slower of the two baseline readings is the conservative denominator.
-    before = max(baseline[name], baseline2.get(name, 0.0))
-    after = min(current[name], current2.get(name, 0.0))
-    ratio = before / after if after > 0 else float("inf")
+    # Conservative: slowest baseline reading over fastest current reading.
+    before = min(data["baseline"][name], data["baseline2"][name])
+    after = max(data["current"][name], data["current2"][name])
+    ratio = before / after
     threshold = thresholds[name]
     status = "PASS" if ratio >= threshold else "FAIL"
     if ratio < threshold:
