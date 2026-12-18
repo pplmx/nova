@@ -67,24 +67,24 @@ TEST_F(TensorParallelTest, ADegreeOrDimensionThatIsNotPositiveReturnsZeroInstead
 }
 
 TEST_F(TensorParallelTest, ProfileRejectsNonPositiveArguments) {
-    EXPECT_THROW(TensorParallelProfiler::profile(0, 128, 768, 2), std::invalid_argument);
-    EXPECT_THROW(TensorParallelProfiler::profile(32, 0, 768, 2), std::invalid_argument);
-    EXPECT_THROW(TensorParallelProfiler::profile(32, 128, 0, 2), std::invalid_argument);
-    EXPECT_THROW(TensorParallelProfiler::profile(32, 128, 768, 0), std::invalid_argument);
-    EXPECT_THROW(TensorParallelProfiler::profile(-1, 128, 768, 2), std::invalid_argument);
-    EXPECT_THROW(TensorParallelProfiler::profile(32, 128, 768, -2), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::profile(0, 128, 768, 2), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::profile(32, 0, 768, 2), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::profile(32, 128, 0, 2), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::profile(32, 128, 768, 0), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::profile(-1, 128, 768, 2), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::profile(32, 128, 768, -2), std::invalid_argument);
 }
 
 TEST_F(TensorParallelTest, RecommendationRejectsNonPositiveArguments) {
-    EXPECT_THROW(TensorParallelProfiler::recommend_tp_degree(0, 128, 768), std::invalid_argument);
-    EXPECT_THROW(TensorParallelProfiler::recommend_tp_degree(32, 0, 768), std::invalid_argument);
-    EXPECT_THROW(TensorParallelProfiler::recommend_tp_degree(32, 128, 0), std::invalid_argument);
-    EXPECT_THROW(TensorParallelProfiler::recommend_tp_degree(-1, 128, 768), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::recommend_tp_degree(0, 128, 768), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::recommend_tp_degree(32, 0, 768), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::recommend_tp_degree(32, 128, 0), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::recommend_tp_degree(-1, 128, 768), std::invalid_argument);
 }
 
 TEST_F(TensorParallelTest, MaxTpForBudgetRejectsNonPositiveHidden) {
-    EXPECT_THROW(TensorParallelProfiler::max_tp_for_budget(0, static_cast<size_t>(1) << 20), std::invalid_argument);
-    EXPECT_THROW(TensorParallelProfiler::max_tp_for_budget(-1, static_cast<size_t>(1) << 20), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::max_tp_for_budget(0, static_cast<size_t>(1) << 20), std::invalid_argument);
+    EXPECT_THROW((void)TensorParallelProfiler::max_tp_for_budget(-1, static_cast<size_t>(1) << 20), std::invalid_argument);
 }
 
 TEST_F(TensorParallelTest, AvailableMemoryRestoresTheActiveDevice) {

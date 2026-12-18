@@ -147,7 +147,7 @@ namespace cuda::nccl {
 #if !NOVA_NCCL_ENABLED
         executed_ = true;
         if (operations_.empty()) {
-            return NcclResult {.code = ncclSuccess};
+            return NcclResult {};
         }
         return NcclResult {.code = ncclInternalError, .error_message = "NCCL not enabled"};
 #else
