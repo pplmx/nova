@@ -69,9 +69,43 @@ jobs:
                     esac
 
             # Load the MSVC environment so CMake picks cl.exe instead of MinGW.
+            # Use the Windows runner tools directly: the third-party action is a
+            # JavaScript action still pinned to the deprecated Node 20 runtime.
             -   name: Set up MSVC
                 if: runner.os == 'Windows'
-                uses: ilammy/msvc-dev-cmd@v1.13.0
+                shell: pwsh
+                run: |
+                    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+                    if (-not (Test-Path $vswhere)) {
+                        throw "vswhere.exe not found at $vswhere"
+                    }
+                    $vsPath = & $vswhere -latest -products * -version "[17.0,18.0)" `
+                        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                        -property installationPath
+                    if (-not $vsPath) {
+                        throw "Visual Studio 2022 C++ build tools not found"
+                    }
+                    $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+                    if (-not (Test-Path $vcvars)) {
+                        throw "vcvars64.bat not found at $vcvars"
+                    }
+                    Write-Host "Using MSVC environment from $vcvars"
+
+                    $current = @{}
+                    Get-ChildItem Env: | ForEach-Object { $current[$_.Name] = $_.Value }
+                    $lines = cmd /c "`"$vcvars`" >nul && set"
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "vcvars64.bat failed with exit code $LASTEXITCODE"
+                    }
+                    foreach ($line in $lines) {
+                        if ($line -match '^([^=]+)=(.*)$') {
+                            $name = $Matches[1]
+                            $value = $Matches[2]
+                            if ($current[$name] -ne $value) {
+                                Add-Content -Path $env:GITHUB_ENV -Value "$name=$value"
+                            }
+                        }
+                    }
 
             # Ninja works on Windows where make's MSYS2 is not on PATH.
             #
