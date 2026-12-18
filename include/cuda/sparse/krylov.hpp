@@ -630,7 +630,10 @@ namespace nova {
                                 y[k] = s[k];
                             }
 
-                            for (int k = j - 1; k >= 0; --k) {
+                            for (int k = j; k >= 0; --k) {
+                                if (std::abs(H[k * restart_ + k]) < std::numeric_limits<T>::epsilon()) {
+                                    continue;
+                                }
                                 for (int i = k + 1; i <= j; ++i) {
                                     y[k] -= H[k * restart_ + i] * y[i];
                                 }

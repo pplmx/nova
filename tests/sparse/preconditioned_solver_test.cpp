@@ -226,6 +226,23 @@ namespace nova {
                 EXPECT_LT(result.relative_residual, 1e-6);
             }
 
+            TEST_F(PreconditionedSolverTest, GMRESGPUConvergedSolutionIsCorrect) {
+                const std::vector<double> values = {2.0, 3.0};
+                const std::vector<int> row_offsets = {0, 1, 2};
+                const std::vector<int> col_indices = {0, 1};
+                auto A = SparseMatrix<double>::FromHostData(values, row_offsets, col_indices, 2, 2);
+                const std::vector<double> b = {2.0, 3.0};
+
+                GMRESGPU<double> gmres({}, 2);
+                std::vector<double> x(A.cols(), 0.0);
+
+                auto result = gmres.solve(A, b.data(), x.data());
+
+                ASSERT_TRUE(result.converged);
+                EXPECT_NEAR(x[0], 1.0, 1e-9);
+                EXPECT_NEAR(x[1], 1.0, 1e-9);
+            }
+
             TEST_F(PreconditionedSolverTest, BiCGSTABConvergesOnTridiagonal) {
                 auto A = create_tridiagonal_matrix(10);
                 auto b = create_rhs(10);
