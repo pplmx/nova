@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <thread>
@@ -178,6 +179,138 @@ namespace cuda::pipeline::test {
     }
 
 #if NOVA_NCCL_ENABLED
+
+    TEST(PipelineCommunicatorsTest, FourDeviceLatticeSplitsAndRunsTpAndDpCollectives) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 4) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "needs at least four devices";
+        }
+
+        ::cuda::nccl::NcclContext local_ctx;
+        ::cuda::nccl::NcclContextConfig config;
+        config.device_ids = {0, 1, 2, 3};
+        try {
+            local_ctx.initialize(config);
+        } catch (const std::exception& e) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "could not initialise a four-device NCCL context: " << e.what();
+        }
+
+        PipelineCommunicators comms(local_ctx, 2, 2);
+        ASSERT_TRUE(comms.supports_split());
+        std::array<ncclComm_t, 4> tp {};
+        std::array<ncclComm_t, 4> dp {};
+        for (int device = 0; device < 4; ++device) {
+            tp[device] = comms.get_tp_comm_for_device(device);
+            dp[device] = comms.get_dp_comm_for_device(device);
+            ASSERT_NE(tp[device], nullptr) << "device " << device;
+            ASSERT_NE(dp[device], nullptr) << "device " << device;
+
+            int count = 0;
+            int rank = -1;
+            ASSERT_EQ(ncclCommCount(tp[device], &count), ncclSuccess);
+            EXPECT_EQ(count, 2) << "TP group size on device " << device;
+            ASSERT_EQ(ncclCommUserRank(tp[device], &rank), ncclSuccess);
+            EXPECT_EQ(rank, device % 2) << "TP rank on device " << device;
+            ASSERT_EQ(ncclCommCount(dp[device], &count), ncclSuccess);
+            EXPECT_EQ(count, 2) << "DP group size on device " << device;
+            ASSERT_EQ(ncclCommUserRank(dp[device], &rank), ncclSuccess);
+            EXPECT_EQ(rank, device / 2) << "DP rank on device " << device;
+        }
+        EXPECT_EQ(comms.get_tp_comm(0), tp[0]);
+        EXPECT_EQ(comms.get_tp_comm(1), tp[1]);
+        EXPECT_EQ(comms.get_dp_comm(0), dp[0]);
+        EXPECT_EQ(comms.get_dp_comm(1), dp[2]);
+
+        const auto run_collective = [&](const std::array<ncclComm_t, 4>& comm_by_device, const std::array<float, 4>& expected) {
+            std::array<int, 4> ok {0, 0, 0, 0};
+            std::vector<std::thread> threads;
+            threads.reserve(4);
+            for (int device = 0; device < 4; ++device) {
+                threads.emplace_back([&, device] {
+                    cudaStream_t stream = nullptr;
+                    float* send = nullptr;
+                    float* recv = nullptr;
+                    if (cudaSetDevice(device) != cudaSuccess || cudaStreamCreate(&stream) != cudaSuccess || cudaMalloc(&send, sizeof(float)) != cudaSuccess
+                        || cudaMalloc(&recv, sizeof(float)) != cudaSuccess) {
+                        if (send != nullptr) {
+                            cudaFree(send);
+                        }
+                        if (recv != nullptr) {
+                            cudaFree(recv);
+                        }
+                        if (stream != nullptr) {
+                            cudaStreamDestroy(stream);
+                        }
+                        return;
+                    }
+                    const float input = static_cast<float>(device + 1);
+                    float output = 0.0f;
+                    const bool good = cudaMemcpy(send, &input, sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess
+                                      && ncclAllReduce(send, recv, 1, ncclFloat32, ncclSum, comm_by_device[device], stream) == ncclSuccess
+                                      && cudaStreamSynchronize(stream) == cudaSuccess && cudaMemcpy(&output, recv, sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess
+                                      && std::fabs(output - expected[device]) < 1e-5f;
+                    ok[device] = good ? 1 : 0;
+                    cudaFree(send);
+                    cudaFree(recv);
+                    cudaStreamDestroy(stream);
+                });
+            }
+            for (auto& thread : threads) {
+                thread.join();
+            }
+            for (int device = 0; device < 4; ++device) {
+                EXPECT_EQ(ok[device], 1) << "collective failed on device " << device;
+            }
+        };
+
+        run_collective(tp, {3.0f, 3.0f, 7.0f, 7.0f});
+        run_collective(dp, {4.0f, 6.0f, 4.0f, 6.0f});
+        (void)cudaGetLastError();
+    }
+
+    TEST(PipelineCommunicatorsTest, ExtraContextDeviceUsesNoColorOutsideLattice) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 3) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "needs at least three devices";
+        }
+
+        ::cuda::nccl::NcclContext local_ctx;
+        ::cuda::nccl::NcclContextConfig config;
+        config.device_ids = {0, 1, 2};
+        try {
+            local_ctx.initialize(config);
+        } catch (const std::exception& e) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "could not initialise a three-device NCCL context: " << e.what();
+        }
+
+        PipelineCommunicators comms(local_ctx, 1, 2);
+        ASSERT_TRUE(comms.supports_split());
+        EXPECT_EQ(comms.total_devices(), 2);
+        EXPECT_NE(comms.get_tp_comm_for_device(0), nullptr);
+        EXPECT_NE(comms.get_tp_comm_for_device(1), nullptr);
+        EXPECT_EQ(comms.get_tp_comm_for_device(2), nullptr);
+        EXPECT_EQ(comms.get_dp_comm_for_device(2), nullptr);
+
+        ncclComm_t dp0 = comms.get_dp_comm_for_device(0);
+        ncclComm_t dp1 = comms.get_dp_comm_for_device(1);
+        ASSERT_NE(dp0, nullptr);
+        ASSERT_NE(dp1, nullptr);
+        int count0 = 0, count1 = 0;
+        int rank0 = -1, rank1 = -1;
+        ASSERT_EQ(ncclCommCount(dp0, &count0), ncclSuccess);
+        ASSERT_EQ(ncclCommCount(dp1, &count1), ncclSuccess);
+        ASSERT_EQ(ncclCommUserRank(dp0, &rank0), ncclSuccess);
+        ASSERT_EQ(ncclCommUserRank(dp1, &rank1), ncclSuccess);
+        EXPECT_EQ(count0, 2);
+        EXPECT_EQ(count1, 2);
+        EXPECT_EQ(rank0, 0);
+        EXPECT_EQ(rank1, 1);
+        (void)cudaGetLastError();
+    }
 
     TEST(PipelineCommunicatorsTest, SplitCommunicatorsRunTpAllReduce) {
         int device_count = 0;
