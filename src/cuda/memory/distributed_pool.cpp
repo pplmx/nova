@@ -11,6 +11,37 @@
 
 namespace cuda::memory {
 
+    namespace {
+
+        /// Restores the calling thread's device on scope exit, including exceptional exits.
+        class DeviceRestore {
+        public:
+            DeviceRestore() {
+                if (cudaGetDevice(&previous_) == cudaSuccess) {
+                    had_previous_ = true;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+
+            ~DeviceRestore() {
+                if (had_previous_) {
+                    (void)cudaSetDevice(previous_);
+                }
+            }
+
+            void select(int device) { CUDA_CHECK(cudaSetDevice(device)); }
+
+            DeviceRestore(const DeviceRestore&) = delete;
+            DeviceRestore& operator=(const DeviceRestore&) = delete;
+
+        private:
+            int previous_ = -1;
+            bool had_previous_ = false;
+        };
+
+    }  // namespace
+
     DistributedMemoryPool::DistributedMemoryPool() {
         initialize_pools();
     }
@@ -50,21 +81,17 @@ namespace cuda::memory {
         pools_.reserve(device_count);
 
         // cudaMalloc acts on the current device, so select each device before building its pool.
-        int original_device = -1;
-        const bool had_original = cudaGetDevice(&original_device) == cudaSuccess;
+        // Restore the caller's device even if construction throws.
+        DeviceRestore restore;
 
         for (int i = 0; i < device_count; ++i) {
-            CUDA_CHECK(cudaSetDevice(i));
+            restore.select(i);
 
             MemoryPool::Config pool_config;
             pool_config.block_size = config_.block_size;
             pool_config.max_blocks = config_.max_blocks_per_device;
 
             pools_.emplace_back(pool_config);
-        }
-
-        if (had_original) {
-            cudaSetDevice(original_device);
         }
 
         // Device memory figures are queried live, not cached.
@@ -75,14 +102,10 @@ namespace cuda::memory {
         size_t free_mem = 0;
         size_t total_mem = 0;
 
-        int current_device = 0;
-        CUDA_CHECK(cudaGetDevice(&current_device));
-
+        DeviceRestore restore;
         // cudaMemGetInfo reports the current device only.
-        CUDA_CHECK(cudaSetDevice(device_id));
+        restore.select(device_id);
         CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
-
-        CUDA_CHECK(cudaSetDevice(current_device));
 
         return DeviceMemory {.free_bytes = free_mem, .total_bytes = total_mem};
     }
@@ -93,7 +116,18 @@ namespace cuda::memory {
             throw std::invalid_argument("Invalid device ID: " + std::to_string(device_id));
         }
 
-        void* ptr = pools_[device_id].allocate(bytes, stream_id);
+        // cudaMalloc inside the pool acts on the calling thread's current device, which
+        // may differ from the device whose pool is receiving the request after clear() or
+        // lazy growth. Route the allocation on the owning device and restore the caller.
+        void* ptr = nullptr;
+        {
+            DeviceRestore restore;
+            restore.select(device_id);
+            ptr = pools_[device_id].allocate(bytes, stream_id);
+        }
+        if (ptr == nullptr) {
+            return nullptr;
+        }
 
         // Track ownership so deallocate() can find the owning device.
         OwnershipRecord record;
@@ -174,8 +208,9 @@ namespace cuda::memory {
         const DeviceMemory memory = query_device_memory(device_id);
         metrics.total_memory = memory.total_bytes;
         metrics.free_memory = memory.free_bytes;
-        // Free memory plus this pool's own blocks; other owners' blocks cannot be reclaimed.
-        metrics.available_bytes = memory.free_bytes + pools_[device_id].total_allocated();
+        // Driver-free memory plus this pool's unallocated blocks; handed-out blocks are
+        // not available to a new request until the caller returns them.
+        metrics.available_bytes = memory.free_bytes + pools_[device_id].total_available();
         metrics.num_allocations = static_cast<int>(pools_[device_id].num_allocations());
         metrics.local_metrics = pools_[device_id].get_metrics();
 
@@ -197,8 +232,10 @@ namespace cuda::memory {
         std::lock_guard<std::mutex> lock(ownership_mutex_);
 
         ownership_map_.clear();
-        for (auto& pool : pools_) {
-            pool.clear();
+        for (size_t i = 0; i < pools_.size(); ++i) {
+            DeviceRestore restore;
+            restore.select(static_cast<int>(i));
+            pools_[i].clear();
         }
     }
 
@@ -206,8 +243,17 @@ namespace cuda::memory {
         std::lock_guard<std::mutex> lock(ownership_mutex_);
 
         ownership_map_.clear();
-        for (auto& pool : pools_) {
-            pool.release_noexcept();
+        int original_device = -1;
+        const bool had_original = cudaGetDevice(&original_device) == cudaSuccess;
+        if (!had_original) {
+            (void)cudaGetLastError();
+        }
+        for (size_t i = 0; i < pools_.size(); ++i) {
+            (void)cudaSetDevice(static_cast<int>(i));
+            pools_[i].release_noexcept();
+        }
+        if (had_original) {
+            (void)cudaSetDevice(original_device);
         }
     }
 

@@ -9,6 +9,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -153,7 +154,8 @@ namespace cuda::memory {
         void promote_to_sink(int block_idx, int position);
         void demote_from_sink(int block_idx);
         bool is_sink_block(int block_idx) const;
-        const std::vector<KVCacheBlock*>& get_sink_blocks() const { return sink_blocks_; }
+        /// Snapshot of the sink-block list, taken under the allocator lock.
+        std::vector<KVCacheBlock*> get_sink_blocks() const;
 
         int select_optimal_block_size(int num_tokens) const;
         std::vector<KVCacheBlock*> allocate_with_dynamic_size(int64_t sequence_id, int num_tokens);
@@ -174,6 +176,9 @@ namespace cuda::memory {
 
     private:
         void free_block_internal(int block_idx);
+        /// Release one holder's reference to a block. Returns true when the caller must
+        /// return the block to the free list. Keeps sequence_id pointing at a live holder.
+        bool release_block_reference(KVCacheBlock& block, int64_t sequence_id);
         void update_lru(int64_t sequence_id);
         uint64_t compute_prefix_hash(const void* tokens, int num_tokens) const;
         void add_to_sequence(int64_t sequence_id, int block_idx);
@@ -224,10 +229,23 @@ namespace cuda::memory {
             throw std::invalid_argument("num_blocks must be positive, got " + std::to_string(config_.num_blocks));
         }
 
-        block_memory_size_ = static_cast<size_t>(config_.num_layers) * static_cast<size_t>(config_.num_heads) * static_cast<size_t>(config_.head_dim)
-                             * static_cast<size_t>(config_.block_size_tokens) * sizeof(float) * 2;
+        size_t block_memory_size = static_cast<size_t>(config_.num_layers);
+        const auto checked_multiply = [&block_memory_size](size_t factor) {
+            if (factor != 0 && block_memory_size > std::numeric_limits<size_t>::max() / factor) {
+                throw std::invalid_argument("KVCacheAllocator: block size arithmetic overflows size_t");
+            }
+            block_memory_size *= factor;
+        };
+        checked_multiply(static_cast<size_t>(config_.num_heads));
+        checked_multiply(static_cast<size_t>(config_.head_dim));
+        checked_multiply(static_cast<size_t>(config_.block_size_tokens));
+        checked_multiply(sizeof(float) * 2);
+        block_memory_size_ = block_memory_size;
 
-        const size_t total_memory = block_memory_size_ * config_.num_blocks;
+        if (block_memory_size_ > std::numeric_limits<size_t>::max() / static_cast<size_t>(config_.num_blocks)) {
+            throw std::invalid_argument("KVCacheAllocator: total memory size overflows size_t");
+        }
+        const size_t total_memory = block_memory_size_ * static_cast<size_t>(config_.num_blocks);
 
         gpu_memory_ = memory::Buffer<void>(total_memory);
 
@@ -429,6 +447,29 @@ namespace cuda::memory {
         ++stats_.free_blocks;
     }
 
+    inline bool KVCacheAllocator::release_block_reference(KVCacheBlock& block, int64_t sequence_id) {
+        // Invariant: sequence_id names one live holder; shared_by holds the other holders.
+        if (block.sequence_id == sequence_id) {
+            if (!block.shared_by.empty()) {
+                block.sequence_id = block.shared_by.back();
+                block.shared_by.pop_back();
+            } else {
+                block.sequence_id = -1;
+            }
+        } else {
+            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
+            if (shared != block.shared_by.end()) {
+                block.shared_by.erase(shared);
+            }
+        }
+
+        if (block.ref_count > 1) {
+            --block.ref_count;
+            return false;
+        }
+        return true;
+    }
+
     inline void KVCacheAllocator::free(int64_t sequence_id) {
         std::unique_lock lock(mutex_);
 
@@ -446,16 +487,7 @@ namespace cuda::memory {
             invalidate_prefix_entries_for_block(block_idx);
 
             // Release this sequence's reference; only the last holder frees the block.
-            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
-            if (shared != block.shared_by.end()) {
-                block.shared_by.erase(shared);
-            }
-
-            if (block.ref_count > 1) {
-                --block.ref_count;
-                if (!block.shared_by.empty()) {
-                    block.sequence_id = block.shared_by.back();
-                }
+            if (!release_block_reference(block, sequence_id)) {
                 continue;
             }
 
@@ -484,17 +516,8 @@ namespace cuda::memory {
             KVCacheBlock& block = blocks_[block_to_free];
             invalidate_prefix_entries_for_block(block_to_free);
 
-            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), *oldest_seq);
-            if (shared != block.shared_by.end()) {
-                block.shared_by.erase(shared);
-            }
-
             // Release one reference; only the last holder frees the block.
-            if (block.ref_count > 1) {
-                --block.ref_count;
-                if (!block.shared_by.empty()) {
-                    block.sequence_id = block.shared_by.back();
-                }
+            if (!release_block_reference(block, *oldest_seq)) {
                 if (it->second.empty()) {
                     sequence_blocks_.erase(it);
                 }
@@ -533,16 +556,8 @@ namespace cuda::memory {
 
             KVCacheBlock& block = blocks_[block_to_free];
             invalidate_prefix_entries_for_block(block_to_free);
-            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
-            if (shared != block.shared_by.end()) {
-                block.shared_by.erase(shared);
-            }
 
-            if (block.ref_count > 1) {
-                --block.ref_count;
-                if (!block.shared_by.empty()) {
-                    block.sequence_id = block.shared_by.back();
-                }
+            if (!release_block_reference(block, sequence_id)) {
                 continue;
             }
 
@@ -745,14 +760,29 @@ namespace cuda::memory {
         uint64_t hash = 0xcbf29ce484222325ULL;
 
         const float* data = static_cast<const float*>(tokens);
-        const int num_floats = num_tokens * config_.num_heads * config_.head_dim;
+        // Only the first 1024 floats participate, so saturate the element count instead
+        // of allowing a signed int product to overflow before the min().
+        size_t num_floats = num_tokens > 0 ? static_cast<size_t>(num_tokens) : 0;
+        const size_t factors[] = {static_cast<size_t>(config_.num_heads), static_cast<size_t>(config_.head_dim)};
+        for (const size_t factor : factors) {
+            if (factor == 0) {
+                num_floats = 0;
+                break;
+            }
+            if (num_floats > std::numeric_limits<size_t>::max() / factor) {
+                num_floats = std::numeric_limits<size_t>::max();
+                break;
+            }
+            num_floats *= factor;
+        }
+        const size_t limit = std::min<size_t>(num_floats, 1024);
 
-        for (int i = 0; i < num_floats && i < 1024; i += 4) {
+        for (size_t i = 0; i < limit; i += 4) {
             uint32_t bits = std::bit_cast<uint32_t>(data[i]);
             hash ^= static_cast<uint64_t>(bits) + p1 + (hash << 6) + (hash >> 2);
         }
 
-        return hash ^ (p2 * (num_tokens + config_.num_heads * config_.head_dim));
+        return hash ^ (p2 * (static_cast<uint64_t>(num_tokens) + static_cast<uint64_t>(config_.num_heads) * static_cast<uint64_t>(config_.head_dim)));
     }
 
     inline void KVCacheAllocator::add_to_sequence(int64_t sequence_id, int block_idx) {
@@ -838,16 +868,7 @@ namespace cuda::memory {
             KVCacheBlock& block = blocks_[block_idx];
             invalidate_prefix_entries_for_block(block_idx);
 
-            const auto shared = std::find(block.shared_by.begin(), block.shared_by.end(), sequence_id);
-            if (shared != block.shared_by.end()) {
-                block.shared_by.erase(shared);
-            }
-
-            if (block.ref_count > 1) {
-                --block.ref_count;
-                if (!block.shared_by.empty()) {
-                    block.sequence_id = block.shared_by.back();
-                }
+            if (!release_block_reference(block, sequence_id)) {
                 continue;
             }
 
@@ -956,6 +977,7 @@ namespace cuda::memory {
     inline void KVCacheAllocator::compact() {
         std::unique_lock lock(mutex_);
 
+        char* const base_ptr = static_cast<char*>(gpu_memory_.data());
         std::vector<int> order;
         order.reserve(config_.num_blocks);
         std::vector<char> seen(config_.num_blocks, 0);
@@ -1004,11 +1026,86 @@ namespace cuda::memory {
             }
         }
 
+        // Link every block's data pointer to its physical slot. Compaction renumbers the
+        // live blocks to 0..allocated_count-1, so their device contents must move with
+        // them; free slots keep the same offset invariant for future allocations.
+        const size_t slot_bytes = block_memory_size_;
+        if (slot_bytes > 0) {
+            const auto slot_ptr = [base_ptr, slot_bytes](int idx) { return base_ptr + static_cast<size_t>(idx) * slot_bytes; };
+            const auto copy_slot = [&](int dst, int src) {
+                if (dst == src) {
+                    return;
+                }
+                CUDA_CHECK(cudaMemcpy(slot_ptr(dst), slot_ptr(src), slot_bytes, cudaMemcpyDeviceToDevice));
+            };
+
+            std::vector<int> dest_of(config_.num_blocks, -1);
+            std::vector<int> indegree(config_.num_blocks, 0);
+            for (int old_idx = 0; old_idx < config_.num_blocks; ++old_idx) {
+                if (seen[old_idx]) {
+                    dest_of[old_idx] = old_to_new[old_idx];
+                    ++indegree[dest_of[old_idx]];
+                }
+            }
+            const auto is_used = [&](int idx) { return idx >= 0 && idx < config_.num_blocks && seen[idx] != 0; };
+
+            std::vector<char> moved(config_.num_blocks, 0);
+            // Paths end in a free slot: move from the tail toward the head so each source
+            // is read before its destination is overwritten.
+            for (int src = 0; src < config_.num_blocks; ++src) {
+                if (!is_used(src) || indegree[src] != 0) {
+                    continue;
+                }
+                std::vector<int> chain;
+                int cur = src;
+                while (is_used(cur) && !moved[cur]) {
+                    chain.push_back(cur);
+                    moved[cur] = 1;
+                    cur = dest_of[cur];
+                }
+                for (int i = static_cast<int>(chain.size()) - 1; i >= 0; --i) {
+                    copy_slot(dest_of[chain[static_cast<size_t>(i)]], chain[static_cast<size_t>(i)]);
+                }
+            }
+
+            // Remaining nodes form cycles; use one temporary device slot to rotate them.
+            std::unique_ptr<memory::Buffer<void>> temp_slot;
+            for (int src = 0; src < config_.num_blocks; ++src) {
+                if (!is_used(src) || moved[src]) {
+                    continue;
+                }
+                std::vector<int> cycle;
+                int cur = src;
+                while (is_used(cur) && !moved[cur]) {
+                    cycle.push_back(cur);
+                    moved[cur] = 1;
+                    cur = dest_of[cur];
+                }
+                if (cycle.size() <= 1) {
+                    if (cycle.size() == 1) {
+                        copy_slot(dest_of[cycle[0]], cycle[0]);
+                    }
+                    continue;
+                }
+                if (!temp_slot) {
+                    temp_slot = std::make_unique<memory::Buffer<void>>(slot_bytes);
+                }
+                CUDA_CHECK(cudaMemcpy(temp_slot->data(), slot_ptr(cycle.back()), slot_bytes, cudaMemcpyDeviceToDevice));
+                for (size_t i = cycle.size() - 1; i >= 1; --i) {
+                    copy_slot(cycle[i], cycle[i - 1]);
+                }
+                CUDA_CHECK(cudaMemcpy(slot_ptr(cycle.front()), temp_slot->data(), slot_bytes, cudaMemcpyDeviceToDevice));
+            }
+        }
+
         blocks_.assign(config_.num_blocks, KVCacheBlock {});
         for (int old_idx = 0; old_idx < config_.num_blocks; ++old_idx) {
             const int new_idx = old_to_new[old_idx];
             blocks_[new_idx] = old_blocks[old_idx];
             blocks_[new_idx].block_id = new_idx;
+            if (seen[old_idx]) {
+                blocks_[new_idx].data = base_ptr + static_cast<size_t>(new_idx) * block_memory_size_;
+            }
         }
 
         const auto remap_pointer = [&](KVCacheBlock* ptr) -> KVCacheBlock* {
@@ -1031,6 +1128,10 @@ namespace cuda::memory {
             blocks_[i].next = nullptr;
             blocks_[i].in_use = false;
             blocks_[i].sequence_id = -1;
+            blocks_[i].block_id = i;
+            blocks_[i].data = base_ptr + static_cast<size_t>(i) * block_memory_size_;
+            blocks_[i].num_tokens = config_.block_size_tokens;
+            blocks_[i].last_access = 0;
             blocks_[i].ref_count = 1;
             blocks_[i].shared_by.clear();
             blocks_[i].is_attention_sink = false;
@@ -1117,6 +1218,7 @@ namespace cuda::memory {
     }
 
     inline void KVCacheAllocator::configure_l2_persistence(L2PersistenceScope scope) {
+        std::unique_lock lock(mutex_);
         l2_scope_ = scope;
 
         if (scope != L2PersistenceScope::None) {
@@ -1172,6 +1274,11 @@ namespace cuda::memory {
             return false;
         }
         return blocks_[block_idx].is_attention_sink;
+    }
+
+    inline std::vector<KVCacheBlock*> KVCacheAllocator::get_sink_blocks() const {
+        std::unique_lock lock(mutex_);
+        return sink_blocks_;
     }
 
     inline int KVCacheAllocator::select_optimal_block_size(int num_tokens) const {
@@ -1255,6 +1362,26 @@ namespace cuda::memory {
         if (chunk.offset < 0 || chunk.length <= 0) {
             return;
         }
+        if (chunk.offset > std::numeric_limits<int>::max() - chunk.length) {
+            throw std::invalid_argument("prefill_chunk: offset + length overflows int");
+        }
+        const int64_t total_tokens = static_cast<int64_t>(chunk.offset) + static_cast<int64_t>(chunk.length);
+        size_t elements_per_token = static_cast<size_t>(config_.num_layers);
+        const size_t factors[] = {static_cast<size_t>(config_.num_heads), static_cast<size_t>(config_.head_dim)};
+        for (const size_t factor : factors) {
+            if (elements_per_token > std::numeric_limits<size_t>::max() / factor) {
+                throw std::invalid_argument("prefill_chunk: embedding size overflows size_t");
+            }
+            elements_per_token *= factor;
+        }
+        if (static_cast<uint64_t>(total_tokens) > std::numeric_limits<size_t>::max() / elements_per_token) {
+            throw std::invalid_argument("prefill_chunk: chunk element count overflows size_t");
+        }
+        const size_t needed_elements = static_cast<size_t>(total_tokens) * elements_per_token;
+        if (chunk.embedding.size() < needed_elements) {
+            throw std::invalid_argument("prefill_chunk: embedding has " + std::to_string(chunk.embedding.size()) + " elements but chunk offset=" + std::to_string(chunk.offset)
+                                        + " length=" + std::to_string(chunk.length) + " needs " + std::to_string(needed_elements));
+        }
 
         std::unique_lock lock(mutex_);
 
@@ -1288,12 +1415,8 @@ namespace cuda::memory {
         }
 
         const float* embedding_data = chunk.embedding.data();
-        if (embedding_data == nullptr) {
-            return;
-        }
-
-        const int elements_per_token = config_.num_layers * config_.num_heads * config_.head_dim;
-        const size_t bytes_per_token = static_cast<size_t>(elements_per_token) * sizeof(float);
+        const size_t embedding_elements_per_token = elements_per_token;
+        const size_t bytes_per_token = embedding_elements_per_token * sizeof(float);
         const int tokens_before_in_first_block = chunk.offset % block_size;
 
         int token_offset = 0;
@@ -1310,8 +1433,8 @@ namespace cuda::memory {
                 break;
             }
 
-            const float* src = embedding_data + static_cast<size_t>(chunk.offset + token_offset) * elements_per_token;
-            float* dst = static_cast<float*>(block->data) + static_cast<size_t>(block_token_start) * elements_per_token;
+            const float* src = embedding_data + static_cast<size_t>(chunk.offset + token_offset) * embedding_elements_per_token;
+            float* dst = static_cast<float*>(block->data) + static_cast<size_t>(block_token_start) * embedding_elements_per_token;
             CUDA_CHECK(cudaMemcpyAsync(dst, src, static_cast<size_t>(tokens_in_block) * bytes_per_token, cudaMemcpyDeviceToDevice, stream.get()));
             token_offset += tokens_in_block;
         }

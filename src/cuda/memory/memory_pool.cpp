@@ -319,8 +319,16 @@ namespace cuda::memory {
                 const size_t used_size = block.high_water;
                 void* new_ptr = nullptr;
                 CUDA_CHECK(cudaMalloc(&new_ptr, used_size));
-                CUDA_CHECK(cudaMemcpy(new_ptr, block.ptr, used_size, cudaMemcpyDeviceToDevice));
-                CUDA_CHECK(cudaFree(block.ptr));
+                const cudaError_t copy_status = cudaMemcpy(new_ptr, block.ptr, used_size, cudaMemcpyDeviceToDevice);
+                if (copy_status != cudaSuccess) {
+                    (void)cudaFree(new_ptr);
+                    CUDA_CHECK(copy_status);
+                }
+                const cudaError_t free_status = cudaFree(block.ptr);
+                if (free_status != cudaSuccess) {
+                    (void)cudaFree(new_ptr);
+                    CUDA_CHECK(free_status);
+                }
                 block.ptr = new_ptr;
                 block.size = used_size;
             }

@@ -7,6 +7,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include <limits>
+#include <stdexcept>
+
 #include "buffer.h"
 
 namespace cuda::memory {
@@ -139,6 +142,9 @@ namespace cuda::memory {
 
         template <typename T>
         T* allocate(size_t count) {
+            if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+                throw std::length_error("ScopedMemoryPool::allocate: element count overflows byte size");
+            }
             return static_cast<T*>(pool_.allocate(count * sizeof(T)));
         }
 

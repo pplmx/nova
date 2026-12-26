@@ -435,9 +435,6 @@ namespace nova::memory {
         if (is_peer_access_error(error)) {
             return MemoryErrorCategory::PeerAccessError;
         }
-        if (error == cudaErrorMemoryAllocation || error == cudaErrorInitializationError) {
-            return MemoryErrorCategory::CudaError;
-        }
         return MemoryErrorCategory::CudaError;
     }
 
@@ -477,7 +474,7 @@ namespace nova::memory {
     }
 
     bool CudaErrorDetector::is_out_of_memory(cudaError_t error) {
-        return error == cudaErrorLaunchOutOfResources || error == cudaErrorMemoryAllocation;
+        return error == cudaErrorMemoryAllocation;
     }
 
     bool CudaErrorDetector::is_peer_access_error(cudaError_t error) {
@@ -490,6 +487,7 @@ namespace nova::memory {
 
     struct DegradationManager::Impl {
         std::atomic<DegradationLevel> level {DegradationLevel::Nominal};
+        std::mutex mutex;
         int base_tp_degree = 1;
         float batch_reduction_factor = 1.0f;
         int recovery_attempts = 0;
@@ -506,6 +504,7 @@ namespace nova::memory {
     }
 
     void DegradationManager::apply_degradation(DegradationLevel level) {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->level.store(level);
     }
 
@@ -514,16 +513,19 @@ namespace nova::memory {
     }
 
     void DegradationManager::reduce_tensor_parallelism(int device_count) {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->base_tp_degree = std::max(1, device_count);
         impl_->level.store(DegradationLevel::ReducedTP);
     }
 
     void DegradationManager::increase_batch_size_reduction(float factor) {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->batch_reduction_factor *= factor;
         impl_->level.store(DegradationLevel::ReducedBatch);
     }
 
     void DegradationManager::trigger_cpu_fallback() {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->level.store(DegradationLevel::CPUFallback);
     }
 
@@ -532,6 +534,7 @@ namespace nova::memory {
     }
 
     void DegradationManager::attempt_recovery() {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->recovery_attempts++;
         impl_->level.store(DegradationLevel::Nominal);
     }

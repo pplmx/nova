@@ -78,6 +78,9 @@ namespace cuda::memory {
         if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
             throw ::std::length_error("Buffer::copy_from: element count overflows byte size");
         }
+        if (count > size_) {
+            throw ::std::out_of_range("Buffer::copy_from: element count exceeds buffer size");
+        }
         NOVA_CUDA_MEM_CHECK(cudaMemcpy(data_, host_data, count * sizeof(T), cudaMemcpyHostToDevice));
     }
 
@@ -85,6 +88,9 @@ namespace cuda::memory {
     void Buffer<T>::copy_to(T* host_data, size_t count) const {
         if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
             throw ::std::length_error("Buffer::copy_to: element count overflows byte size");
+        }
+        if (count > size_) {
+            throw ::std::out_of_range("Buffer::copy_to: element count exceeds buffer size");
         }
         NOVA_CUDA_MEM_CHECK(cudaMemcpy(host_data, data_, count * sizeof(T), cudaMemcpyDeviceToHost));
     }
@@ -177,8 +183,18 @@ namespace cuda::memory {
             return ptr;
         }
 
-        void copy_from(const void* host_data, size_t bytes) { NOVA_CUDA_MEM_CHECK(cudaMemcpy(data_, host_data, bytes, cudaMemcpyHostToDevice)); }
-        void copy_to(void* host_data, size_t bytes) const { NOVA_CUDA_MEM_CHECK(cudaMemcpy(host_data, data_, bytes, cudaMemcpyDeviceToHost)); }
+        void copy_from(const void* host_data, size_t bytes) {
+            if (bytes > size_) {
+                throw ::std::out_of_range("Buffer<void>::copy_from: byte count exceeds buffer size");
+            }
+            NOVA_CUDA_MEM_CHECK(cudaMemcpy(data_, host_data, bytes, cudaMemcpyHostToDevice));
+        }
+        void copy_to(void* host_data, size_t bytes) const {
+            if (bytes > size_) {
+                throw ::std::out_of_range("Buffer<void>::copy_to: byte count exceeds buffer size");
+            }
+            NOVA_CUDA_MEM_CHECK(cudaMemcpy(host_data, data_, bytes, cudaMemcpyDeviceToHost));
+        }
 
     private:
         void* data_ = nullptr;
