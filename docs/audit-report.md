@@ -2,7 +2,7 @@
 
 - Date: 2026-12-26
 - Baseline: `056c15ed`
-- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-up `7f7b988d` through `6f56d28a` (7 commits) and `063e081e` through `3347d635` (2 commits)
+- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-up `7f7b988d` through `6f56d28a` (7 commits) and `063e081e` through `22840365` (3 commits)
 - Scope: correctness, memory and stream safety, numerical edge cases, validation, and regression coverage across the Nova CUDA modules
 
 ## Executive Summary
@@ -358,6 +358,11 @@ Verification after this iteration:
   of copying Q to output, validates `hidden_dim` and Q/K/V shapes consistently with the
   multi-GPU path, and rejects output buffers aliasing query/key/value. Tests cover scaled
   local attention, uniform values, missing hidden_dim, and aliasing.
+- **Pipeline communicator lattice (`22840365`)**: `PipelineCommunicators` now performs
+  real `ncclCommSplit` operations for TP rows and DP columns across all parent ranks,
+  uses `NCCL_SPLIT_NOCOLOR` for context devices outside the requested lattice, owns and
+  destroys child communicators, and exposes per-device split handles while retaining the
+  original rank-indexed accessors for group-0 views.
 - **NCCL context and synchronous waits (`3347d635`)**: validate configured device ids
   (non-empty, unique, visible) before creating resources, use `ncclCommInitAll` for
   single-process initialization, restore the caller device during cleanup, and fix the
@@ -375,6 +380,9 @@ Verification after this follow-up:
   `NcclCollectivesTest`, `NcclContextDeviceRestoreTest`, `NcclAvailabilityTest`, and
   `NcclCollectiveBaseTest`, 34 passed and 2 skipped (NCCL-disabled branches);
   `SequenceParallelMultiGpuTest.*`: 10/10 passed.
+- NCCL-enabled `PipelineCommunicatorsTest.*`: 8 tests, 6 passed and 2 skipped
+  (uninitialised singleton context cases), including a two-rank TP all-reduce on the
+  split communicators.
 
 ## Intentionally Retained Contracts
 
@@ -394,9 +402,9 @@ public behavior:
   follow-up compiled `NOVA_ENABLE_NCCL=ON` and ran targeted NCCL and sequence-parallel
   suites on two GPUs, but multi-GPU distributed matmul, multi-GPU peer copy, and
   hierarchical collectives were not rerun.
-- `PipelineCommunicators` still exposes existing context communicator handles instead of
-  performing `ncclCommSplit`; the current behavior is pinned by existing tests and
-  requires a coordinated API and test refactor.
+- `PipelineCommunicators` split operations still need validation with more than two
+  devices for larger TP+DP lattices; the two-device split and TP all-reduce paths are
+  covered.
 - `MultiNodeContext` inter-node NCCL bootstrap remains fail-fast and was not validated
   with multiple nodes.
 - 103 tests were skipped in the local full run, primarily for unavailable NCCL/MPI or
