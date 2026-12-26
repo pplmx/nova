@@ -1,8 +1,8 @@
 # Nova Audit Fix Report
 
-- Date: 2026-12-26
+- Date: 2026-12-27
 - Baseline: `056c15ed`
-- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-up `7f7b988d` through `6f56d28a` (7 commits) and `063e081e` through `22840365` (3 commits)
+- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-ups `7f7b988d` through `6f56d28a` (7 commits), `063e081e` through `3d691b9f`, and `f5519aecba` through `024d9962b9`
 - Scope: correctness, memory and stream safety, numerical edge cases, validation, and regression coverage across the Nova CUDA modules
 
 ## Executive Summary
@@ -380,9 +380,41 @@ Verification after this follow-up:
   `NcclCollectivesTest`, `NcclContextDeviceRestoreTest`, `NcclAvailabilityTest`, and
   `NcclCollectiveBaseTest`, 34 passed and 2 skipped (NCCL-disabled branches);
   `SequenceParallelMultiGpuTest.*`: 10/10 passed.
-- NCCL-enabled `PipelineCommunicatorsTest.*`: 8 tests, 6 passed and 2 skipped
-  (uninitialised singleton context cases), including a two-rank TP all-reduce on the
-  split communicators.
+- NCCL-enabled `PipelineCommunicatorsTest.*` (GPUs 2 through 5): 10 tests, 8 passed
+  and 2 skipped (uninitialised singleton context cases), including a two-rank TP
+  all-reduce and 2x2 TP+DP lattice coverage with extra `NCCL_SPLIT_NOCOLOR` devices.
+
+## Sparse, Pipeline Lattice, and Validation Hardening
+
+- **Sparse and graph validation (`3d691b9f`)**: host SpMV snapshots aliased
+  `x == y` inputs, Jacobi preconditioners accumulate duplicate diagonal entries and
+  reject non-finite diagonals, CSR degree computation validates device arrays and
+  outputs, and `SolverWorkspace::resize()` preserves its contents with the strong
+  exception guarantee.
+- **Pipeline split coverage (`39fd2bd8`)**: added four-device 2x2 TP+DP split and
+  all-reduce tests plus a three-device `NCCL_SPLIT_NOCOLOR` coverage case.
+- **Performance, tools, fusion, and occupancy (`f5519aecba`)**: autotuner config
+  setters now synchronize with `tune()`, shared-memory padding uses 64-bit arithmetic
+  and coprime bank-stride selection, fusion profitability multipliers scale their
+  configured terms with clamped estimates, and occupancy analysis consumes failed
+  device queries without sticky errors or division by zero.
+- **Signal and production lifecycle (`46c5764fdc`)**: Haar inverse validates that the
+  level count matches the power-of-two size, reentrant graph capture preserves the
+  active owned stream, and L2 persistence restores settings on the device that was
+  configured while returning the caller to its selected device.
+- **Neural, image, and inference validation (`024d9962b9`)**: transpose rejects
+  negative dimensions, Gaussian blur computes double-precision weights with checked
+  buffer capacities and image dimensions, and scheduler request admission validates
+  `max_tokens` before allocation or activation.
+
+Verification after this hardening pass:
+
+- Focused regular suite (GPUs 2 and 3): 162 tests from 12 suites, 162 passed.
+- Full regular suite (`CUDA_VISIBLE_DEVICES=2,3,4,5,6,7`): 2935 tests from 401
+  suites, 2822 passed, 113 skipped, 0 failed.
+- `./build/bin/property_fixes`: 399/399 properties passed.
+- NCCL-enabled build: targeted two-GPU suites 36 tests, 34 passed, 2 skipped;
+  `PipelineCommunicatorsTest.*` on four GPUs 10 tests, 8 passed, 2 skipped.
 
 ## Intentionally Retained Contracts
 
@@ -402,10 +434,13 @@ public behavior:
   follow-up compiled `NOVA_ENABLE_NCCL=ON` and ran targeted NCCL and sequence-parallel
   suites on two GPUs, but multi-GPU distributed matmul, multi-GPU peer copy, and
   hierarchical collectives were not rerun.
-- `PipelineCommunicators` split operations still need validation with more than two
-  devices for larger TP+DP lattices; the two-device split and TP all-reduce paths are
-  covered.
+- `PipelineCommunicators` split operations are covered for a 2x2 TP+DP lattice on four
+  GPUs and a three-device `NCCL_SPLIT_NOCOLOR` case; larger lattices remain unverified.
 - `MultiNodeContext` inter-node NCCL bootstrap remains fail-fast and was not validated
   with multiple nodes.
-- 103 tests were skipped in the local full run, primarily for unavailable NCCL/MPI or
-  multi-GPU capabilities.
+- `GraphExecutor::update_param()` still only stores parameter bytes in host storage;
+  there is no public binding from a parameter slot to a captured kernel node, so it
+  does not mutate an instantiated graph's kernel arguments. A real binding API needs
+  to be designed before callers can rely on in-place graph parameter updates.
+- 113 tests were skipped in the latest full run, primarily for unavailable NCCL/MPI
+  capabilities or multi-GPU topology assumptions.
