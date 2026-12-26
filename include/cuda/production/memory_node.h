@@ -117,7 +117,11 @@ namespace cuda::production {
 
         ~ScopedGraphBuffer() {
             if (ptr_ != nullptr && manager_ != nullptr) {
-                manager_->free_device(ptr_);
+                try {
+                    manager_->free_device(ptr_);
+                } catch (...) {
+                    (void)cudaGetLastError();
+                }
             }
         }
 
@@ -140,7 +144,11 @@ namespace cuda::production {
         ScopedGraphBuffer& operator=(ScopedGraphBuffer&& other) noexcept {
             if (this != &other) {
                 if (ptr_ != nullptr && manager_ != nullptr) {
-                    manager_->free_device(ptr_);
+                    try {
+                        manager_->free_device(ptr_);
+                    } catch (...) {
+                        (void)cudaGetLastError();
+                    }
                 }
                 manager_ = other.manager_;
                 executor_ = other.executor_;

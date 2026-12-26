@@ -60,6 +60,10 @@ namespace cuda::production {
             cudaError_t err = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, cuda_priority);
             if (err == cudaSuccess && stream != nullptr) {
                 streams.emplace_back(stream, priority);
+            } else if (err != cudaSuccess) {
+                // Do not leave a sticky driver error for the next caller; acquire()
+                // still reports creation failures when the pool is empty.
+                (void)cudaGetLastError();
             }
         }
 

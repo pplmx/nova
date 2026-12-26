@@ -10,6 +10,7 @@ namespace cuda::production {
 
     void ErrorInjector::inject_once(ErrorTarget target, cudaError_t error) {
         if (static_cast<size_t>(target) < 5) {
+            std::lock_guard<std::mutex> lock(mutex_);
             configs_[static_cast<size_t>(target)].error = error;
             configs_[static_cast<size_t>(target)].always = false;
             configs_[static_cast<size_t>(target)].once = true;
@@ -21,6 +22,7 @@ namespace cuda::production {
 
     void ErrorInjector::inject_always(ErrorTarget target, cudaError_t error) {
         if (static_cast<size_t>(target) < 5) {
+            std::lock_guard<std::mutex> lock(mutex_);
             configs_[static_cast<size_t>(target)].error = error;
             configs_[static_cast<size_t>(target)].always = true;
             configs_[static_cast<size_t>(target)].once = false;
@@ -34,6 +36,7 @@ namespace cuda::production {
             throw std::invalid_argument("ErrorInjector::inject_random: probability must be in [0,1], got " + std::to_string(probability));
         }
         if (static_cast<size_t>(target) < 5) {
+            std::lock_guard<std::mutex> lock(mutex_);
             configs_[static_cast<size_t>(target)].error = error;
             configs_[static_cast<size_t>(target)].always = false;
             configs_[static_cast<size_t>(target)].once = false;
@@ -58,6 +61,7 @@ namespace cuda::production {
             return false;
         }
 
+        std::lock_guard<std::mutex> lock(mutex_);
         const auto& config = configs_[static_cast<size_t>(target)];
 
         bool inject = config.always;
@@ -78,6 +82,7 @@ namespace cuda::production {
         if (static_cast<size_t>(target) >= 5) {
             return cudaSuccess;
         }
+        std::lock_guard<std::mutex> lock(mutex_);
         return configs_[static_cast<size_t>(target)].error;
     }
 
@@ -103,6 +108,7 @@ namespace cuda::production {
     }
 
     void ErrorInjector::reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
         for (auto& config : configs_) {
             config.error = cudaSuccess;
             config.always = false;

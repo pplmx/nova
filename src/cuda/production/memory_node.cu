@@ -109,16 +109,19 @@ namespace cuda::production {
         };
 
         cudaError_t error = free_one(target);
-        if (error == cudaSuccess) {
+        const bool target_freed = (error == cudaSuccess);
+        if (target_freed) {
             total_allocated_ -= target.size;
             ++released_count_;
         }
         const bool has_peer = peer != nullptr;
         const void* peer_address = has_peer ? peer->ptr : nullptr;
+        bool peer_freed = false;
         if (has_peer) {
             const Allocation peer_copy = *peer;
             const cudaError_t peer_error = free_one(peer_copy);
-            if (peer_error == cudaSuccess) {
+            peer_freed = (peer_error == cudaSuccess);
+            if (peer_freed) {
                 total_allocated_ -= peer_copy.size;
                 ++released_count_;
             } else if (error == cudaSuccess) {
@@ -126,8 +129,11 @@ namespace cuda::production {
             }
         }
 
+        // Keep entries whose free failed so accounting stays accurate and cleanup()
+        // can retry them; only erase allocations that were actually released.
         allocations_.erase(
-            std::remove_if(allocations_.begin(), allocations_.end(), [&](const Allocation& a) { return a.ptr == target.ptr || (has_peer && a.ptr == peer_address); }),
+            std::remove_if(
+                allocations_.begin(), allocations_.end(), [&](const Allocation& a) { return (target_freed && a.ptr == target.ptr) || (peer_freed && a.ptr == peer_address); }),
             allocations_.end());
 
         if (error != cudaSuccess) {

@@ -10,7 +10,10 @@ namespace cuda::production {
         metrics.timestamp_ns = std::chrono::steady_clock::now().time_since_epoch().count();
 
         int device_id = 0;
-        cudaGetDevice(&device_id);
+        if (cudaGetDevice(&device_id) != cudaSuccess) {
+            (void)cudaGetLastError();
+            device_id = 0;
+        }
         metrics.device_id = static_cast<uint32_t>(device_id);
 
         size_t free_mem = 0, total_mem = 0;
@@ -18,11 +21,13 @@ namespace cuda::production {
             metrics.memory_total_mb = static_cast<float>(total_mem / (1024 * 1024));
             // Report used memory (total - free), not free memory.
             metrics.memory_used_mb = static_cast<float>((total_mem - free_mem) / (1024 * 1024));
+        } else {
+            (void)cudaGetLastError();
         }
 
         // These need NVML or driver queries unavailable here, so they stay zero.
         metrics.utilization_percent = 0.0f;
-        metrics.error_count_24h = error_count_24h_;
+        metrics.error_count_24h = error_count_24h_.load(std::memory_order_relaxed);
 
         metrics.temperature_celsius = 0.0f;
 
@@ -38,6 +43,8 @@ namespace cuda::production {
         if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
             snapshot.reserved_bytes = total_mem;
             snapshot.allocated_bytes = total_mem - free_mem;
+        } else {
+            (void)cudaGetLastError();
         }
 
         return snapshot;
@@ -78,16 +85,16 @@ namespace cuda::production {
     }
 
     void HealthMonitor::record_error() {
-        error_count_24h_++;
+        error_count_24h_.fetch_add(1, std::memory_order_relaxed);
     }
 
     uint32_t HealthMonitor::error_count_24h() const {
-        return error_count_24h_;
+        return error_count_24h_.load(std::memory_order_relaxed);
     }
 
     void HealthMonitor::reset_error_count() {
-        error_count_24h_ = 0;
-        last_reset_ns_ = std::chrono::steady_clock::now().time_since_epoch().count();
+        error_count_24h_.store(0, std::memory_order_relaxed);
+        last_reset_ns_.store(static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()), std::memory_order_relaxed);
     }
 
 }  // namespace cuda::production

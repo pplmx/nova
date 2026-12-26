@@ -166,6 +166,7 @@ namespace cuda::performance {
     }
 
     void Autotuner::persist_cache() {
+        std::lock_guard<std::mutex> lock(mutex_);
         std::ofstream file(config_.config_path);
         if (!file.is_open()) {
             std::cerr << "Warning: Could not save autotune config to " << config_.config_path << std::endl;

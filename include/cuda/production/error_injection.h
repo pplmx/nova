@@ -5,6 +5,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -58,6 +59,7 @@ namespace cuda::production {
         // Mutable so const should_inject() can update per-target counts.
         mutable InjectionConfig configs_[5];
         std::atomic<bool> enabled_ {true};
+        mutable std::mutex mutex_;
         mutable std::mt19937 rng_ {std::random_device {}()};
     };
 
