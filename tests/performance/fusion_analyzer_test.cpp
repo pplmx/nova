@@ -249,6 +249,31 @@ namespace cuda::performance::fusion::test {
         EXPECT_EQ(model.estimated_launch_overhead_saved_us(), 100u);
     }
 
+    TEST_F(FusionProfitabilityTest, MultipliersScaleTheirConfiguredTerms) {
+        analyzer.add_operation(make_op("matmul", OpType::Matmul, 2'000'000));
+        analyzer.add_operation(make_op("bias", OpType::ElementWise, 2'000'000));
+        const auto opportunities = analyzer.detect_opportunities();
+        ASSERT_FALSE(opportunities.empty());
+
+        FusionProfitabilityConfig config;
+        config.memory_coalescing_benefit_multiplier = 0.0;
+        model.set_config(config);
+        const double low_memory = model.profitability_score(opportunities[0]);
+        config.memory_coalescing_benefit_multiplier = 2.0;
+        model.set_config(config);
+        const double high_memory = model.profitability_score(opportunities[0]);
+        EXPECT_GT(high_memory, low_memory) << "memory_coalescing_benefit_multiplier must scale the memory benefit";
+
+        config.memory_coalescing_benefit_multiplier = 1.0;
+        config.register_pressure_cost_multiplier = 0.0;
+        model.set_config(config);
+        const double no_register_cost = model.profitability_score(opportunities[0]);
+        config.register_pressure_cost_multiplier = 10.0;
+        model.set_config(config);
+        const double high_register_cost = model.profitability_score(opportunities[0]);
+        EXPECT_GT(no_register_cost, high_register_cost) << "register_pressure_cost_multiplier must scale the register cost";
+    }
+
     class FusionRecommendationTest : public ::testing::Test {
     protected:
         FusionRecommendationEngine engine;

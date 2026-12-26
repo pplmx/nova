@@ -136,6 +136,25 @@ namespace cuda::observability::test {
         (void)cudaGetLastError();  // clear the sticky error the failed queries set
     }
 
+    TEST(OccupancyQueryTest, InvalidDeviceClearsQueryErrorsWithoutDividingByZero) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        OccupancyAnalyzer analyzer(9999);
+        EXPECT_EQ(analyzer.sm_count(), 0);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "constructor must consume failed device queries";
+
+        const auto analysis = analyzer.analyze(reinterpret_cast<const void*>(&occupancy_probe_target), 128, 0);
+        EXPECT_EQ(analysis.theoretical_occupancy, 0.0);
+        EXPECT_EQ(analysis.max_blocks_per_sm, 0);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
+        const auto recommendation = analyzer.recommend(reinterpret_cast<const void*>(&occupancy_probe_target), 0, 0);
+        EXPECT_EQ(recommendation.expected_occupancy, 0.0);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
     TEST(OccupancyQueryTest, BlockSizeFeedbackFormatsItself) {
         BlockSizeFeedback feedback;
         feedback.block_size = 256;

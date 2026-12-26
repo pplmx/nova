@@ -4,6 +4,8 @@
 #include <cuda/performance/device_info.h>
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 namespace cuda::performance::test {
@@ -94,6 +96,35 @@ namespace cuda::performance::test {
             << "optimal_block_size " << result.optimal_block_size << " is outside the configured set";
         EXPECT_NE(std::find(grids.begin(), grids.end(), result.optimal_grid_size), grids.end())
             << "optimal_grid_size " << result.optimal_grid_size << " is outside the configured set";
+    }
+
+    TEST_F(AutotunerTest, ConcurrentConfigUpdatesAndTuneAreSafe) {
+        AutotuneConfig config;
+        config.device_id = device_;
+        config.block_sizes = {64};
+        config.grid_sizes = {1};
+        config.warmup_iterations = 0;
+        config.measure_iterations = 1;
+        config.max_time_ms = 0.0f;
+        config.config_path = "/tmp/autotuner_concurrency.json";
+
+        Autotuner tuner(config);
+        std::atomic<bool> stop_writer {false};
+        std::thread writer([&] {
+            for (int i = 0; !stop_writer.load(std::memory_order_acquire); ++i) {
+                tuner.set_block_sizes((i % 2) == 0 ? std::vector<int> {64} : std::vector<int> {64, 128});
+                tuner.set_grid_sizes((i % 3) == 0 ? std::vector<int> {1, 2} : std::vector<int> {1});
+                tuner.set_warmup_iterations(i % 2);
+                tuner.set_measure_iterations(1);
+            }
+        });
+
+        for (int i = 0; i < 20; ++i) {
+            const auto result = tuner.tune([](int, int) {});
+            EXPECT_GT(result.best_time_ms, 0.0f);
+        }
+        stop_writer.store(true, std::memory_order_release);
+        writer.join();
     }
 
     TEST_F(AutotunerTest, CacheOperations) {

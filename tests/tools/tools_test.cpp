@@ -6,6 +6,7 @@
 
 #include "test_temp_paths.h"
 #include <fstream>
+#include <numeric>
 #include <cuda_runtime.h>
 #include <cuda/tools/bank_conflict_analyzer.h>
 #include <cuda/tools/timeline_visualizer.h>
@@ -46,9 +47,16 @@ namespace cuda::tools::test {
 
     TEST_F(ToolsTest, SharedMemoryAnalyzerSuggestPadding) {
         SharedMemoryAnalyzer& analyzer = SharedMemoryAnalyzer::instance();
+        const bool previous_hints = analyzer.is_padding_hints_enabled();
+        analyzer.enable_padding_hints(true);
 
         int padding = analyzer.suggest_padding(4, 1024);
-        EXPECT_GE(padding, 0);
+        EXPECT_GT(padding, 0);
+        const int padding_elements = padding / 4;
+        EXPECT_EQ(std::gcd(1024 + padding_elements, 32), 1) << "the padded row stride must not revisit the same shared-memory bank";
+
+        EXPECT_NO_THROW((void)analyzer.suggest_padding(4, std::numeric_limits<int>::max() / 2));
+        analyzer.enable_padding_hints(previous_hints);
     }
 
     TEST_F(ToolsTest, BankConflictDetection) {

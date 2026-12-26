@@ -93,18 +93,22 @@ namespace cuda::performance {
     }
 
     void Autotuner::set_block_sizes(const std::vector<int>& sizes) {
+        std::lock_guard<std::mutex> lock(mutex_);
         config_.block_sizes = sizes;
     }
 
     void Autotuner::set_grid_sizes(const std::vector<int>& sizes) {
+        std::lock_guard<std::mutex> lock(mutex_);
         config_.grid_sizes = sizes;
     }
 
     void Autotuner::set_warmup_iterations(int iterations) {
+        std::lock_guard<std::mutex> lock(mutex_);
         config_.warmup_iterations = iterations;
     }
 
     void Autotuner::set_measure_iterations(int iterations) {
+        std::lock_guard<std::mutex> lock(mutex_);
         config_.measure_iterations = iterations;
     }
 

@@ -2,8 +2,10 @@
 #include <cuda/performance/fusion/fusion_profitability.h>
 
 #include <algorithm>
-#include <sstream>
+#include <cmath>
 #include <iomanip>
+#include <limits>
+#include <sstream>
 
 namespace cuda::performance::fusion {
 
@@ -23,12 +25,12 @@ namespace cuda::performance::fusion {
     }
 
     double FusionProfitabilityModel::profitability_score(const FusionOpportunity& opp) const {
-        double launch_overhead_saved = static_cast<double>(estimated_launch_overhead_saved_us());
-        double memory_benefit = static_cast<double>(estimated_memory_benefit_us());
-        double register_cost = static_cast<double>(estimated_register_cost_us());
+        const double launch_overhead_saved = static_cast<double>(estimated_launch_overhead_saved_us());
+        const double memory_benefit = static_cast<double>(estimated_memory_benefit_us()) * config_.memory_coalescing_benefit_multiplier;
+        const double register_cost = static_cast<double>(estimated_register_cost_us()) * config_.register_pressure_cost_multiplier;
 
-        double benefit = launch_overhead_saved * config_.memory_coalescing_benefit_multiplier + memory_benefit;
-        double net_benefit = benefit - register_cost;
+        const double benefit = launch_overhead_saved + memory_benefit;
+        const double net_benefit = benefit - register_cost;
 
         double combined_latency_us = static_cast<double>(opp.combined_latency_ns()) / 1000.0;
         if (combined_latency_us <= 0.0) {
@@ -38,16 +40,26 @@ namespace cuda::performance::fusion {
         return std::max(0.0, std::min(1.0, net_benefit / combined_latency_us));
     }
 
+    namespace {
+        uint64_t clamp_nonnegative_us(double value) {
+            if (!std::isfinite(value) || value <= 0.0) {
+                return 0;
+            }
+            const double max_value = static_cast<double>(std::numeric_limits<uint64_t>::max());
+            return static_cast<uint64_t>(std::min(value, max_value));
+        }
+    }  // namespace
+
     uint64_t FusionProfitabilityModel::estimated_launch_overhead_saved_us() const {
-        return static_cast<uint64_t>(config_.launch_overhead_us);
+        return clamp_nonnegative_us(config_.launch_overhead_us);
     }
 
     uint64_t FusionProfitabilityModel::estimated_memory_benefit_us() const {
-        return static_cast<uint64_t>(config_.launch_overhead_us * 0.5);
+        return clamp_nonnegative_us(config_.launch_overhead_us * 0.5);
     }
 
     uint64_t FusionProfitabilityModel::estimated_register_cost_us() const {
-        return static_cast<uint64_t>(config_.launch_overhead_us * 0.2);
+        return clamp_nonnegative_us(config_.launch_overhead_us * 0.2);
     }
 
     FusionRecommendation::FusionRecommendation(const FusionOpportunity& opp, ConfidenceLevel confidence)

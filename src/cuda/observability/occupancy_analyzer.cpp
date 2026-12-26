@@ -1,6 +1,7 @@
 #include "cuda/observability/occupancy_analyzer.h"
 
 #include <algorithm>
+#include <limits>
 #include <sstream>
 
 namespace cuda::observability {
@@ -14,18 +15,22 @@ namespace cuda::observability {
         // Initialize old_device so a failed cudaGetDevice cannot restore garbage.
         int old_device = 0;
         const bool have_old_device = cudaGetDevice(&old_device) == cudaSuccess;
-        cudaSetDevice(device_);
-
-        cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess) {
-            sm_count_ = prop.multiProcessorCount;
-            max_threads_per_sm_ = prop.maxThreadsPerMultiProcessor;
-            max_blocks_per_sm_ = prop.maxBlocksPerMultiProcessor;
-            warp_size_ = prop.warpSize;
+        if (cudaSetDevice(device_) == cudaSuccess) {
+            cudaDeviceProp prop;
+            if (cudaGetDeviceProperties(&prop, device_) == cudaSuccess) {
+                sm_count_ = prop.multiProcessorCount;
+                max_threads_per_sm_ = prop.maxThreadsPerMultiProcessor;
+                max_blocks_per_sm_ = prop.maxBlocksPerMultiProcessor;
+                warp_size_ = prop.warpSize;
+            } else {
+                (void)cudaGetLastError();
+            }
+        } else {
+            (void)cudaGetLastError();
         }
 
         if (have_old_device) {
-            cudaSetDevice(old_device);
+            (void)cudaSetDevice(old_device);
         }
     }
 
@@ -45,7 +50,19 @@ namespace cuda::observability {
         // Initialize old_device so a failed cudaGetDevice cannot restore garbage.
         int old_device = 0;
         const bool have_old_device = cudaGetDevice(&old_device) == cudaSuccess;
-        cudaSetDevice(device_);
+        if (cudaSetDevice(device_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (have_old_device) {
+                (void)cudaSetDevice(old_device);
+            }
+            return analysis;
+        }
+        if (max_threads_per_sm_ <= 0 || max_blocks_per_sm_ <= 0) {
+            if (have_old_device) {
+                (void)cudaSetDevice(old_device);
+            }
+            return analysis;
+        }
 
         cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&analysis.active_blocks_per_sm, kernel_func, block_size, dynamic_smem_bytes);
 
@@ -53,19 +70,18 @@ namespace cuda::observability {
         // failure is already reported via active_blocks_per_sm == 0.
         (void)cudaGetLastError();
 
-        if (err == cudaSuccess) {
+        if (err == cudaSuccess && block_size > 0 && analysis.active_blocks_per_sm > 0) {
             // The hardware limit, not the kernel's active count for this block size.
             analysis.max_blocks_per_sm = max_blocks_per_sm_;
-            int threads_per_block = block_size;
-            int max_threads_for_occupancy = threads_per_block * analysis.active_blocks_per_sm;
-            analysis.theoretical_occupancy = static_cast<double>(max_threads_for_occupancy) / max_threads_per_sm_;
+            const long long threads_for_occupancy = static_cast<long long>(block_size) * analysis.active_blocks_per_sm;
+            analysis.theoretical_occupancy = std::min(1.0, static_cast<double>(threads_for_occupancy) / static_cast<double>(max_threads_per_sm_));
 
-            int min_blocks = (max_threads_per_sm_ + threads_per_block - 1) / threads_per_block;
+            const int min_blocks = (max_threads_per_sm_ + block_size - 1) / block_size;
             analysis.min_blocks_for_full_occupancy = min_blocks;
         }
 
         if (have_old_device) {
-            cudaSetDevice(old_device);
+            (void)cudaSetDevice(old_device);
         }
         return analysis;
     }
@@ -85,7 +101,19 @@ namespace cuda::observability {
         // Initialize old_device so a failed cudaGetDevice cannot restore garbage.
         int old_device = 0;
         const bool have_old_device = cudaGetDevice(&old_device) == cudaSuccess;
-        cudaSetDevice(device_);
+        if (cudaSetDevice(device_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (have_old_device) {
+                (void)cudaSetDevice(old_device);
+            }
+            return rec;
+        }
+        if (max_threads_per_sm_ <= 0 || sm_count_ <= 0) {
+            if (have_old_device) {
+                (void)cudaSetDevice(old_device);
+            }
+            return rec;
+        }
 
         int block_size_hint = preferred_block_size > 0 ? preferred_block_size : 0;
         int num_blocks = 0;
@@ -96,18 +124,22 @@ namespace cuda::observability {
         (void)cudaGetLastError();
 
         if (err == cudaSuccess) {
-            rec.recommended_grid_size = num_blocks * sm_count_;
+            const long long grid_size = static_cast<long long>(num_blocks) * sm_count_;
+            rec.recommended_grid_size = static_cast<int>(std::min(grid_size, static_cast<long long>(std::numeric_limits<int>::max())));
 
             int active_blocks = 0;
             cudaError_t occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks, kernel_func, rec.recommended_block_size, dynamic_smem);
-            if (occ_err == cudaSuccess) {
-                int max_threads = rec.recommended_block_size * active_blocks;
-                rec.expected_occupancy = static_cast<double>(max_threads) / max_threads_per_sm_;
+            if (occ_err == cudaSuccess && rec.recommended_block_size > 0 && active_blocks > 0) {
+                const long long max_threads = static_cast<long long>(rec.recommended_block_size) * active_blocks;
+                rec.expected_occupancy = std::min(1.0, static_cast<double>(max_threads) / static_cast<double>(max_threads_per_sm_));
+            }
+            if (occ_err != cudaSuccess) {
+                (void)cudaGetLastError();
             }
         }
 
         if (have_old_device) {
-            cudaSetDevice(old_device);
+            (void)cudaSetDevice(old_device);
         }
         return rec;
     }

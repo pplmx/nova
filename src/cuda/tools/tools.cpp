@@ -7,8 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <iomanip>
-#include <sstream>
+#include <limits>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 
 namespace cuda::tools {
@@ -107,20 +108,31 @@ namespace cuda::tools {
         if (!padding_hints_enabled_) {
             return 0;
         }
-
-        int num_banks = 32;
-        int stride = num_banks;
-        int padding = 0;
-
-        while ((num_elements * data_type_size) % (num_banks * stride) == 0 && stride < 1024) {
-            stride *= 2;
+        if (data_type_size <= 0 || num_elements <= 0) {
+            throw std::invalid_argument("SharedMemoryAnalyzer::suggest_padding: data_type_size and num_elements must be positive");
         }
 
-        if (stride > num_banks) {
-            padding = stride - num_banks;
+        constexpr int num_banks = 32;
+        constexpr int bank_width = 4;
+        // Choose the smallest element padding so the row byte stride is bank-aligned
+        // and its stride in banks is coprime to the bank count. Using 64-bit
+        // arithmetic avoids overflow for large element counts.
+        for (int padding_elements = 0; padding_elements <= num_banks * bank_width; ++padding_elements) {
+            const long long row_bytes = (static_cast<long long>(num_elements) + padding_elements) * static_cast<long long>(data_type_size);
+            if (row_bytes % bank_width != 0) {
+                continue;
+            }
+            const long long stride_banks = row_bytes / bank_width;
+            if (std::gcd(stride_banks, static_cast<long long>(num_banks)) != 1) {
+                continue;
+            }
+            const long long padding_bytes = static_cast<long long>(padding_elements) * static_cast<long long>(data_type_size);
+            if (padding_bytes > std::numeric_limits<int>::max()) {
+                return 0;
+            }
+            return static_cast<int>(padding_bytes);
         }
-
-        return padding * data_type_size;
+        return 0;
     }
 
     void SharedMemoryAnalyzer::enable_padding_hints(bool enable) {
