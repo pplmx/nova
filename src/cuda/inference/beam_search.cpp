@@ -376,6 +376,8 @@ namespace cuda::inference {
                     const int block_size = kv_cache->get_block_size_tokens();
                     const int capacity_blocks = (config_.max_length + block_size - 1) / block_size;
                     int prefix_blocks = generated_tokens > 0 ? (generated_tokens + block_size - 1) / block_size : 0;
+                    // `generated_tokens` is the full sequence length (prompt + generated),
+                    // so prompt KV blocks are preserved in the forked prefix.
                     prefix_blocks = std::min(prefix_blocks, capacity_blocks);
                     if (child != nullptr) {
                         child->max_tokens = config_.max_length;
@@ -464,7 +466,7 @@ namespace cuda::inference {
 
                 new_hyp.finished = (token == config_.eos_token_id);
 
-                register_sequence(new_hyp.sequence_id, hyp.sequence_id, static_cast<int>(new_hyp.tokens.size()));
+                register_sequence(new_hyp.sequence_id, hyp.sequence_id, new_hyp.length);
                 if (block_manager_ != nullptr) {
                     block_manager_->free_sequence(hyp.sequence_id);
                 }

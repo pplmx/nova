@@ -422,6 +422,7 @@ namespace nova::checkpoint {
         struct ManifestChecksums {
             std::map<std::string, std::string> checksums;
             size_t declared_tensors = 0;
+            bool read_ok = false;
         };
 
         /// Parse the "<key> <hex>" checksum lines save_checkpoint() appends to the manifest.
@@ -441,6 +442,7 @@ namespace nova::checkpoint {
             if (text.empty()) {
                 return result;
             }
+            result.read_ok = true;
 
             std::istringstream lines(text);
             std::string line;
@@ -604,31 +606,37 @@ namespace nova::checkpoint {
             return false;
         }
 
-        // Verify checksums when the manifest records tensors or checksum rows; empty manifests
-        // without tensors remain loadable.
-        const auto manifest = read_manifest_checksums(*impl.backend, path + "/manifest.txt");
+        // Every decoded tensor requires a matching checksum row; an unreadable or
+        // absent manifest is not allowed to bypass verification.
+        ManifestChecksums manifest;
+        try {
+            manifest = read_manifest_checksums(*impl.backend, path + "/manifest.txt");
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (!manifest.read_ok) {
+            return false;
+        }
         const auto& expected = manifest.checksums;
-        if (!expected.empty() || manifest.declared_tensors > 0) {
-            const auto matches = [&](const std::map<std::string, std::vector<float>>& tensors, const char* section) {
-                for (const auto& [name, values] : tensors) {
-                    const auto it = expected.find(std::string(section) + "/" + name);
-                    if (it == expected.end()) {
-                        return false;
-                    }
-                    const void* data = values.empty() ? static_cast<const void*>("") : static_cast<const void*>(values.data());
-                    if (compute_hash(data, values.size() * sizeof(float)) != it->second) {
-                        return false;
-                    }
+        const auto matches = [&](const std::map<std::string, std::vector<float>>& tensors, const char* section) {
+            for (const auto& [name, values] : tensors) {
+                const auto it = expected.find(std::string(section) + "/" + name);
+                if (it == expected.end()) {
+                    return false;
                 }
-                return true;
-            };
-            const size_t decoded_count = decoded_model.size() + decoded_optimizer.size();
-            // The manifest must cover exactly the decoded tensor set: reject missing or extra
-            // tensors instead of silently skipping tensors that lack a checksum entry.
-            if (expected.size() != decoded_count || (manifest.declared_tensors > 0 && manifest.declared_tensors != decoded_count) || !matches(decoded_model, "model")
-                || !matches(decoded_optimizer, "optimizer")) {
-                return false;
+                const void* data = values.empty() ? static_cast<const void*>("") : static_cast<const void*>(values.data());
+                if (compute_hash(data, values.size() * sizeof(float)) != it->second) {
+                    return false;
+                }
             }
+            return true;
+        };
+        const size_t decoded_count = decoded_model.size() + decoded_optimizer.size();
+        // The manifest must cover exactly the decoded tensor set: reject missing or extra
+        // tensors instead of silently skipping tensors that lack a checksum entry.
+        if (expected.size() != decoded_count || (manifest.declared_tensors > 0 && manifest.declared_tensors != decoded_count) || !matches(decoded_model, "model")
+            || !matches(decoded_optimizer, "optimizer")) {
+            return false;
         }
 
         model_params = std::move(decoded_model);
@@ -813,11 +821,24 @@ namespace nova::checkpoint {
         }
 
         auto checkpoints = available_checkpoints();
+        const std::string latest_before = impl.latest_checkpoint_path;
+        bool latest_alive = false;
         while (static_cast<int>(checkpoints.size()) > impl.max_checkpoints_to_keep) {
             int to_remove = checkpoints.front();
             std::string ckpt_dir = "ckpt_" + std::to_string(to_remove);
             impl.backend->remove(ckpt_dir);
             checkpoints.erase(checkpoints.begin());
+        }
+        if (!latest_before.empty()) {
+            for (const int step : checkpoints) {
+                if (latest_before == "ckpt_" + std::to_string(step)) {
+                    latest_alive = true;
+                    break;
+                }
+            }
+            if (!latest_alive) {
+                impl.latest_checkpoint_path = checkpoints.empty() ? std::string {} : "ckpt_" + std::to_string(checkpoints.back());
+            }
         }
     }
 

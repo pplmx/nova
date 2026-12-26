@@ -743,6 +743,44 @@ namespace nova::checkpoint::test {
         EXPECT_TRUE(loaded_optimizer.empty());
     }
 
+    TEST(CheckpointManagerTest, LoadRejectsACheckpointWithAMissingManifest) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(10);
+
+        const auto model = sample_tensors();
+        manager.save_checkpoint(11, model, sample_tensors());
+        backend->remove("ckpt_11/manifest.txt");
+
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        EXPECT_FALSE(manager.load_checkpoint("ckpt_11", loaded_model, loaded_optimizer)) << "missing manifest must not bypass checksum verification";
+        EXPECT_TRUE(loaded_model.empty());
+        EXPECT_TRUE(loaded_optimizer.empty());
+    }
+
+    TEST(CheckpointManagerTest, RotationOfAnOutOfOrderStepKeepsLatestLoadable) {
+        auto& manager = CheckpointManager::instance();
+        auto backend = std::make_shared<InMemoryBackend>();
+        manager.initialize(backend, nullptr);
+        manager.set_max_checkpoints_to_keep(3);
+
+        const auto model = sample_tensors();
+        const auto optimizer = sample_tensors();
+        manager.save_checkpoint(100, model, optimizer);
+        manager.save_checkpoint(101, model, optimizer);
+        manager.save_checkpoint(102, model, optimizer);
+        manager.save_checkpoint(50, model, optimizer);
+
+        EXPECT_EQ(manager.available_checkpoints(), (std::vector<int> {100, 101, 102}));
+        std::map<std::string, std::vector<float>> loaded_model;
+        std::map<std::string, std::vector<float>> loaded_optimizer;
+        EXPECT_TRUE(manager.load_latest_checkpoint(loaded_model, loaded_optimizer)) << "the latest pointer must not name the checkpoint rotation just removed";
+        EXPECT_EQ(loaded_model, model);
+        EXPECT_EQ(loaded_optimizer, optimizer);
+    }
+
     TEST(CheckpointManagerTest, CheckpointInfoSurvivesMalformedBlobSizes) {
         auto& manager = CheckpointManager::instance();
         auto backend = std::make_shared<InMemoryBackend>();

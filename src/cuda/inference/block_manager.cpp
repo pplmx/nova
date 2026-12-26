@@ -32,7 +32,11 @@ namespace cuda::inference {
             config_.block_size = config_.kv_cache_config.block_size_tokens;
         }
 
-        max_blocks_per_sequence_ = (config_.max_model_len + config_.block_size - 1) / config_.block_size;
+        const long long max_blocks_wide = (static_cast<long long>(config_.max_model_len) + config_.block_size - 1) / config_.block_size;
+        if (max_blocks_wide > static_cast<long long>(::std::numeric_limits<int>::max())) {
+            throw ::std::invalid_argument("BlockManager: max_model_len/block_size block count overflows int");
+        }
+        max_blocks_per_sequence_ = static_cast<int>(max_blocks_wide);
 
         // num_gpu_blocks (scheduling pool) and kv_cache_config.num_blocks (allocator
         // pool) are intentionally independent knobs.
@@ -182,7 +186,9 @@ namespace cuda::inference {
     }
 
     void BlockManager::forward_batch(const std::vector<int64_t>& sequence_ids, const memory::Buffer<float>& query, memory::Buffer<float>& output, const stream::Stream& stream) {
-        std::shared_lock lock(sequence_mutex_);
+        // Publishing updates the shared device block table and event, so take the
+        // exclusive lock rather than racing concurrent forward_batch calls.
+        std::unique_lock lock(sequence_mutex_);
 
         // Empty batch is a legal no-op.
         if (sequence_ids.empty()) {
@@ -356,11 +362,11 @@ namespace cuda::inference {
         }
 
         const int seq_index = it->second;
-        if (seq_index >= config_.num_cpu_blocks) {
+        if (seq_index < 0 || seq_index >= config_.num_cpu_blocks) {
             throw std::out_of_range("Sequence index " + std::to_string(seq_index) + " exceeds allocated block table size");
         }
 
-        const int seq_offset = seq_index * max_blocks_per_sequence_;
+        const size_t seq_offset = static_cast<size_t>(seq_index) * static_cast<size_t>(max_blocks_per_sequence_);
         const int* h_table = seq->block_table.data();
         const int num_blocks = static_cast<int>(seq->block_table.size());
 
@@ -371,9 +377,13 @@ namespace cuda::inference {
                                     + std::to_string(max_blocks_per_sequence_) + " (max_model_len " + std::to_string(config_.max_model_len) + ", block_size "
                                     + std::to_string(config_.block_size) + ")");
         }
+        if (seq_offset > block_table_gpu_.size() || static_cast<size_t>(num_blocks) > block_table_gpu_.size() - seq_offset) {
+            throw std::out_of_range("BlockManager::update_block_table_gpu: published table range exceeds the device block table");
+        }
 
-        CUDA_CHECK(cudaMemcpyAsync(block_table_gpu_.data() + seq_offset, h_table, num_blocks * sizeof(int), cudaMemcpyHostToDevice, stream.get()));
-
+        if (num_blocks > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(block_table_gpu_.data() + seq_offset, h_table, static_cast<size_t>(num_blocks) * sizeof(int), cudaMemcpyHostToDevice, stream.get()));
+        }
         CUDA_CHECK(cudaEventRecord(last_update_event_, stream.get()));
     }
 
