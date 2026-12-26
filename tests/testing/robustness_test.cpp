@@ -1,5 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <cuda/algo/reduce.h>
+#include <cuda/memory/buffer.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <limits>
+#include <vector>
+
 #include "cuda/testing/test_isolation.h"
 #include "cuda/testing/layer_error_injection.h"
 #include "cuda/testing/boundary_testing.h"
@@ -20,6 +28,45 @@ namespace cuda::testing::test {
         auto context = TestIsolationContext::create();
         context->execute_isolated([&counter]() { counter = 42; });
         EXPECT_EQ(counter, 42);
+    }
+
+    TEST_F(TestIsolationTest, ReduceWorksAfterIsolatedContextReset) {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+        if (count <= 0) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        // Allocate the per-thread reduce workspace in the pre-reset context. The
+        // buffer must be released before the reset destroys its context.
+        {
+            const std::vector<float> warm_host {1.0F, 2.0F, 3.0F, 4.0F};
+            cuda::memory::Buffer<float> warm(warm_host.size());
+            warm.copy_from(warm_host.data(), warm_host.size());
+            EXPECT_FLOAT_EQ(cuda::algo::reduce_sum(warm.data(), warm_host.size()), 10.0F);
+        }
+
+        auto context = TestIsolationContext::create();
+        context->execute_isolated([] {
+            const float nan_value = std::numeric_limits<float>::quiet_NaN();
+            const std::vector<float> host {1.0F, nan_value, 3.0F, 2.0F};
+            cuda::memory::Buffer<float> device(host.size());
+            device.copy_from(host.data(), host.size());
+
+            EXPECT_FLOAT_EQ(cuda::algo::reduce_max(device.data(), host.size()), 3.0F);
+            EXPECT_FLOAT_EQ(cuda::algo::reduce_min(device.data(), host.size()), 1.0F);
+
+            // A stale workspace reusing the input's address would have overwritten
+            // element 0 while reducing.
+            std::vector<float> readback(host.size());
+            device.copy_to(readback.data(), readback.size());
+            EXPECT_FLOAT_EQ(readback[0], 1.0F);
+            EXPECT_TRUE(std::isnan(readback[1]));
+            EXPECT_FLOAT_EQ(readback[2], 3.0F);
+            EXPECT_FLOAT_EQ(readback[3], 2.0F);
+        });
     }
 
     class LayerErrorInjectionTest : public ::testing::Test {};
