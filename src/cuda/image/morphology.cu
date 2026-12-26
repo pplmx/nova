@@ -90,7 +90,7 @@ namespace cuda::image {
             return;
         }
 
-        uint8_t minVal = 255;
+        uint8_t minVal[3] = {255, 255, 255};
 
         for (int dy = -half; dy <= half; ++dy) {
             for (int dx = -half; dx <= half; ++dx) {
@@ -99,14 +99,14 @@ namespace cuda::image {
                 size_t idx = (ny * width + nx) * 3;
 
                 for (int c = 0; c < 3; ++c) {
-                    minVal = min(minVal, input[idx + c]);
+                    minVal[c] = min(minVal[c], input[idx + c]);
                 }
             }
         }
 
         size_t outIdx = (y * width + x) * 3;
         for (int c = 0; c < 3; ++c) {
-            output[outIdx + c] = minVal;
+            output[outIdx + c] = minVal[c];
         }
     }
 
@@ -143,7 +143,7 @@ namespace cuda::image {
             return;
         }
 
-        uint8_t maxVal = 0;
+        uint8_t maxVal[3] = {0, 0, 0};
 
         for (int dy = -half; dy <= half; ++dy) {
             for (int dx = -half; dx <= half; ++dx) {
@@ -152,14 +152,14 @@ namespace cuda::image {
                 size_t idx = (ny * width + nx) * 3;
 
                 for (int c = 0; c < 3; ++c) {
-                    maxVal = max(maxVal, input[idx + c]);
+                    maxVal[c] = max(maxVal[c], input[idx + c]);
                 }
             }
         }
 
         size_t outIdx = (y * width + x) * 3;
         for (int c = 0; c < 3; ++c) {
-            output[outIdx + c] = maxVal;
+            output[outIdx + c] = maxVal[c];
         }
     }
 

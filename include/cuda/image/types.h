@@ -50,6 +50,28 @@ namespace cuda::image {
             }
         }
 
+        ImageBuffer(const ImageBuffer&) = delete;
+        ImageBuffer& operator=(const ImageBuffer&) = delete;
+
+        ImageBuffer(ImageBuffer&& other) noexcept
+            : d_data_(other.d_data_),
+              dims_(other.dims_),
+              data_owner_(std::move(other.data_owner_)) {
+            other.d_data_ = nullptr;
+            other.dims_ = {0, 0, 0};
+        }
+
+        ImageBuffer& operator=(ImageBuffer&& other) noexcept {
+            if (this != &other) {
+                data_owner_ = std::move(other.data_owner_);
+                d_data_ = other.d_data_;
+                dims_ = other.dims_;
+                other.d_data_ = nullptr;
+                other.dims_ = {0, 0, 0};
+            }
+            return *this;
+        }
+
         [[nodiscard]] PixelType* data() const { return d_data_; }
         [[nodiscard]] ImageDimensions dimensions() const { return dims_; }
         [[nodiscard]] size_t size() const { return dims_.width * dims_.height * dims_.channels; }
@@ -95,6 +117,28 @@ namespace cuda::image {
                 data_owner_.reset(raw_ptr);
                 d_data_ = data_owner_.get();
             }
+        }
+
+        ImageBuffer(const ImageBuffer&) = delete;
+        ImageBuffer& operator=(const ImageBuffer&) = delete;
+
+        ImageBuffer(ImageBuffer&& other) noexcept
+            : d_data_(other.d_data_),
+              dims_(other.dims_),
+              data_owner_(std::move(other.data_owner_)) {
+            other.d_data_ = nullptr;
+            other.dims_ = {0, 0, 0};
+        }
+
+        ImageBuffer& operator=(ImageBuffer&& other) noexcept {
+            if (this != &other) {
+                data_owner_ = std::move(other.data_owner_);
+                d_data_ = other.d_data_;
+                dims_ = other.dims_;
+                other.d_data_ = nullptr;
+                other.dims_ = {0, 0, 0};
+            }
+            return *this;
         }
 
         [[nodiscard]] PixelType* data() const { return d_data_; }

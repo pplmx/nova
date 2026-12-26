@@ -147,45 +147,33 @@ namespace cuda::fft {
     }
 
     void FFTPlan::forward(const float* input, cuComplex* output, cudaStream_t stream) {
-        if (stream) {
-            CUFFT_CHECK(cufftSetStream(plan_, stream));
-        }
+        CUFFT_CHECK(cufftSetStream(plan_, stream));
         CUFFT_CHECK(cufftExecR2C(plan_, const_cast<float*>(input), output));
     }
 
     void FFTPlan::forward(const double* input, cuDoubleComplex* output, cudaStream_t stream) {
-        if (stream) {
-            CUFFT_CHECK(cufftSetStream(plan_, stream));
-        }
+        CUFFT_CHECK(cufftSetStream(plan_, stream));
         CUFFT_CHECK(cufftExecD2Z(plan_, const_cast<double*>(input), output));
     }
 
     void FFTPlan::inverse(const cuComplex* input, float* output, cudaStream_t stream) {
-        if (stream) {
-            CUFFT_CHECK(cufftSetStream(plan_, stream));
-        }
+        CUFFT_CHECK(cufftSetStream(plan_, stream));
         CUFFT_CHECK(cufftExecC2R(plan_, const_cast<cuComplex*>(input), output));
     }
 
     void FFTPlan::inverse(const cuDoubleComplex* input, double* output, cudaStream_t stream) {
-        if (stream) {
-            CUFFT_CHECK(cufftSetStream(plan_, stream));
-        }
+        CUFFT_CHECK(cufftSetStream(plan_, stream));
         CUFFT_CHECK(cufftExecZ2D(plan_, const_cast<cuDoubleComplex*>(input), output));
     }
 
     void FFTPlan::transform(Direction direction, const cuComplex* input, cuComplex* output, cudaStream_t stream) {
-        if (stream) {
-            CUFFT_CHECK(cufftSetStream(plan_, stream));
-        }
+        CUFFT_CHECK(cufftSetStream(plan_, stream));
         auto dir = (direction == Direction::Forward) ? CUFFT_FORWARD : CUFFT_INVERSE;
         CUFFT_CHECK(cufftExecC2C(plan_, const_cast<cuComplex*>(input), output, dir));
     }
 
     void FFTPlan::transform(Direction direction, const cuDoubleComplex* input, cuDoubleComplex* output, cudaStream_t stream) {
-        if (stream) {
-            CUFFT_CHECK(cufftSetStream(plan_, stream));
-        }
+        CUFFT_CHECK(cufftSetStream(plan_, stream));
         auto dir = (direction == Direction::Forward) ? CUFFT_FORWARD : CUFFT_INVERSE;
         CUFFT_CHECK(cufftExecZ2Z(plan_, const_cast<cuDoubleComplex*>(input), output, dir));
     }

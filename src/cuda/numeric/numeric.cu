@@ -180,6 +180,7 @@ namespace cuda::numeric {
         }
 
         result.root = (a + b) * 0.5f;
+        result.residual = std::abs(func(result.root));
         result.converged = false;
         return result;
     }
