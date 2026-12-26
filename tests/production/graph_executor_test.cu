@@ -176,6 +176,20 @@ TEST_F(GraphExecutorTest, UpdateParamRejectsAnIndexPastTheDeclaredMaximum) {
 
 // end_capture() must destroy any previous graph so the executor owns at most one graph
 // at a time.
+TEST_F(GraphExecutorTest, ReentrantBeginCapturePreservesTheActiveOwnedCapture) {
+    cuda::production::GraphExecutor executor;
+
+    executor.begin_capture();
+    EXPECT_THROW((void)executor.begin_capture(), cuda::device::CudaException);
+
+    auto graph = executor.end_capture();
+    ASSERT_NE(graph, nullptr);
+    EXPECT_FALSE(executor.is_capturing());
+
+    executor.instantiate();
+    EXPECT_TRUE(executor.is_instantiated());
+}
+
 TEST_F(GraphExecutorTest, RepeatedCaptureWithoutResetKeepsOnlyOneGraph) {
     cuda::production::GraphExecutor executor;
     cuda::stream::Stream stream;

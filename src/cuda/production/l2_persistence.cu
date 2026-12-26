@@ -9,6 +9,10 @@ namespace cuda::production {
     void L2PersistenceManager::set_persistence_size(size_t bytes) {
         int device = 0;
         CUDA_CHECK(cudaGetDevice(&device));
+        if (device_ >= 0 && device_ != device && (saved_limit_.has_value() || saved_config_.has_value() || active_)) {
+            restore_defaults();
+        }
+        device_ = device;
         cudaDeviceProp prop;
         CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
 
@@ -60,24 +64,54 @@ namespace cuda::production {
     }
 
     void L2PersistenceManager::restore_defaults() noexcept {
-        if (saved_limit_.has_value()) {
-            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, saved_limit_.value()) != cudaSuccess) {
+        if (!saved_limit_.has_value() && !saved_config_.has_value() && !active_) {
+            device_ = -1;
+            return;
+        }
+
+        const int target = device_;
+        int caller = 0;
+        const bool have_caller = cudaGetDevice(&caller) == cudaSuccess;
+        bool switched = false;
+        bool on_target = true;
+        if (target >= 0 && have_caller && caller != target) {
+            if (cudaSetDevice(target) == cudaSuccess) {
+                switched = true;
+            } else {
                 (void)cudaGetLastError();
+                on_target = false;
             }
-            saved_limit_.reset();
-        } else if (active_) {
-            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) != cudaSuccess) {
-                (void)cudaGetLastError();
+        } else if (!have_caller) {
+            (void)cudaGetLastError();
+        }
+
+        if (on_target) {
+            if (saved_limit_.has_value()) {
+                if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, saved_limit_.value()) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            } else if (active_) {
+                if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            }
+            if (saved_config_.has_value()) {
+                if (cudaDeviceSetCacheConfig(saved_config_.value()) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
             }
         }
-        if (saved_config_.has_value()) {
-            if (cudaDeviceSetCacheConfig(saved_config_.value()) != cudaSuccess) {
-                (void)cudaGetLastError();
-            }
-            saved_config_.reset();
-        }
+        saved_limit_.reset();
+        saved_config_.reset();
         active_ = false;
         persistence_size_ = 0;
+        device_ = -1;
+
+        if (switched) {
+            if (cudaSetDevice(caller) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
     }
 
     size_t L2PersistenceManager::max_persistence_size() const {

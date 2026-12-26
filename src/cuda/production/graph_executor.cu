@@ -64,9 +64,19 @@ namespace cuda::production {
     }
 
     void GraphExecutor::begin_capture() {
+        validate_state();
+        if (capturing_) {
+            throw device::CudaException(cudaErrorInvalidValue, __FILE__, __LINE__);
+        }
         // Own the capture stream so capture_stream_ does not dangle after begin_capture() returns.
         capture_owner_.emplace();
-        begin_capture(*capture_owner_);
+        try {
+            begin_capture(*capture_owner_);
+        } catch (...) {
+            capture_stream_ = nullptr;
+            capture_owner_.reset();
+            throw;
+        }
     }
 
     cudaGraph_t GraphExecutor::end_capture() {

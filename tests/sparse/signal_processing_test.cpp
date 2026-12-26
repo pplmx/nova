@@ -267,6 +267,21 @@ namespace cuda::signal::test {
         EXPECT_THROW(haar_wavelet_inverse(bogus, 4), std::invalid_argument);
     }
 
+    TEST(HaarWaveletTest, InverseRejectsUnderSpecifiedLevels) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f};
+        DeviceBuffer signal(values);
+        auto forward = haar_wavelet_forward(signal.data(), values.size());
+        ASSERT_EQ(forward.levels, 2u);
+
+        forward.levels = 1;
+        EXPECT_THROW(haar_wavelet_inverse(forward, values.size()), std::invalid_argument)
+            << "a level count below the transform depth would silently rebuild only part of the signal";
+    }
+
     // The forward transform must store detail coefficients for every level, and the
     // inverse must preserve them so the round trip is exact.
     TEST(HaarWaveletTest, ForwardThenInverseReconstructsTheInput) {

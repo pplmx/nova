@@ -96,6 +96,54 @@ TEST_F(L2PersistenceTest, MoveSemantics) {
     manager2.restore_defaults();
 }
 
+TEST_F(L2PersistenceTest, RestoreDefaultsTargetsConfiguredDeviceAndPreservesCallerDevice) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+        (void)cudaGetLastError();
+        GTEST_SKIP() << "requires at least two CUDA devices";
+    }
+    int original_device = 0;
+    ASSERT_EQ(cudaGetDevice(&original_device), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    size_t max_size = 0;
+    {
+        cuda::production::L2PersistenceManager probe;
+        max_size = probe.max_persistence_size();
+    }
+    if (max_size == 0) {
+        (void)cudaSetDevice(original_device);
+        GTEST_SKIP() << "persisting L2 cache is not supported on device 0";
+    }
+
+    size_t original_limit0 = 0;
+    ASSERT_EQ(cudaDeviceGetLimit(&original_limit0, cudaLimitPersistingL2CacheSize), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    size_t original_limit1 = 0;
+    ASSERT_EQ(cudaDeviceGetLimit(&original_limit1, cudaLimitPersistingL2CacheSize), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    cuda::production::L2PersistenceManager manager;
+    manager.set_persistence_size(max_size / 2);
+    ASSERT_TRUE(manager.is_active());
+
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    manager.restore_defaults();
+
+    int current_device = -1;
+    ASSERT_EQ(cudaGetDevice(&current_device), cudaSuccess);
+    EXPECT_EQ(current_device, 1) << "restore must leave the caller on the device it selected";
+    size_t limit1 = 0;
+    ASSERT_EQ(cudaDeviceGetLimit(&limit1, cudaLimitPersistingL2CacheSize), cudaSuccess);
+    EXPECT_EQ(limit1, original_limit1) << "restore must not reprogram the caller's device";
+
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    size_t limit0 = 0;
+    ASSERT_EQ(cudaDeviceGetLimit(&limit0, cudaLimitPersistingL2CacheSize), cudaSuccess);
+    EXPECT_EQ(limit0, original_limit0) << "restore must reprogram the configured device";
+    ASSERT_EQ(cudaSetDevice(original_device), cudaSuccess);
+}
+
 TEST_F(L2PersistenceTest, MoveAssignmentTransfersTheSize) {
     cuda::production::L2PersistenceManager manager1;
     manager1.set_persistence_size(2048);

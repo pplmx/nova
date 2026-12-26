@@ -225,21 +225,18 @@ namespace cuda::signal {
             throw std::invalid_argument("haar_wavelet_inverse: original_size " + std::to_string(original_size) + " is not a power of two; haar_wavelet_forward rejects such lengths, so no "
                                                                                                                       "coefficient buffer this module produced can have it.");
         }
-        if (coeffs.levels >= sizeof(size_t) * 8) {
-            throw std::invalid_argument("haar_wavelet_inverse: level count " + std::to_string(coeffs.levels) + " exceeds the representable depth for original_size "
-                                        + std::to_string(original_size));
+        size_t expected_levels = 0;
+        for (size_t remaining = original_size; remaining > 1; remaining >>= 1) {
+            ++expected_levels;
+        }
+        if (coeffs.levels != expected_levels) {
+            throw std::invalid_argument("haar_wavelet_inverse: level count " + std::to_string(coeffs.levels) + " does not match original_size " + std::to_string(original_size)
+                                        + " (expected " + std::to_string(expected_levels) + ")");
         }
         // The coefficient buffer must hold the full transform.
         if (coeffs.coefficients.size() < original_size) {
             throw std::invalid_argument("haar_wavelet_inverse: the coefficient buffer holds " + std::to_string(coeffs.coefficients.size()) + " elements but original_size is "
                                         + std::to_string(original_size));
-        }
-        for (size_t level = coeffs.levels; level > 0; --level) {
-            const size_t curr_n = original_size >> (coeffs.levels - level);
-            if (curr_n < 2) {
-                throw std::invalid_argument("haar_wavelet_inverse: level count " + std::to_string(coeffs.levels) + " does not match original_size "
-                                            + std::to_string(original_size));
-            }
         }
 
         memory::Buffer<float> result(original_size);

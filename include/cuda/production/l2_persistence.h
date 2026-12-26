@@ -32,7 +32,8 @@ namespace cuda::production {
             : saved_config_(std::exchange(other.saved_config_, std::nullopt)),
               saved_limit_(std::exchange(other.saved_limit_, std::nullopt)),
               active_(std::exchange(other.active_, false)),
-              persistence_size_(std::exchange(other.persistence_size_, 0)) {}
+              persistence_size_(std::exchange(other.persistence_size_, 0)),
+              device_(std::exchange(other.device_, -1)) {}
 
         L2PersistenceManager& operator=(L2PersistenceManager&& other) noexcept {
             if (this != &other) {
@@ -41,6 +42,7 @@ namespace cuda::production {
                 saved_limit_ = std::exchange(other.saved_limit_, std::nullopt);
                 active_ = std::exchange(other.active_, false);
                 persistence_size_ = std::exchange(other.persistence_size_, 0);
+                device_ = std::exchange(other.device_, -1);
             }
             return *this;
         }
@@ -58,6 +60,7 @@ namespace cuda::production {
         std::optional<size_t> saved_limit_;
         bool active_ = false;
         size_t persistence_size_ = 0;
+        int device_ = -1;
     };
 
     class ScopedL2Persistence {
