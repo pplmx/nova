@@ -2,7 +2,7 @@
 
 - Date: 2026-12-26
 - Baseline: `056c15ed`
-- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-up `7f7b988d` through `6f56d28a` (7 commits)
+- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-up `7f7b988d` through `6f56d28a` (7 commits) and `063e081e` through `3347d635` (2 commits)
 - Scope: correctness, memory and stream safety, numerical edge cases, validation, and regression coverage across the Nova CUDA modules
 
 ## Executive Summary
@@ -351,6 +351,31 @@ Verification after this iteration:
 - `clang-format --dry-run --Werror` on all changed C++/CUDA files and `git diff --check`:
   passed.
 
+## NCCL and Ring Attention Follow-up
+
+- **Single-GPU ring attention (`063e081e`)**: `RingSequenceParallelism::ring_attention`
+  now runs the local online-softmax kernels for `sequence_parallel_size == 1` instead
+  of copying Q to output, validates `hidden_dim` and Q/K/V shapes consistently with the
+  multi-GPU path, and rejects output buffers aliasing query/key/value. Tests cover scaled
+  local attention, uniform values, missing hidden_dim, and aliasing.
+- **NCCL context and synchronous waits (`3347d635`)**: validate configured device ids
+  (non-empty, unique, visible) before creating resources, use `ncclCommInitAll` for
+  single-process initialization, restore the caller device during cleanup, and fix the
+  NCCL-enabled `HierarchicalAllReduce` qualifier cast. Synchronous collective, barrier,
+  and group waits now use `safe_stream_wait` with the configured timeout instead of
+  unbounded `cudaStreamSynchronize`; stream/query failures and timeouts abort and mark
+  the communicator dead. Added tests for duplicate/out-of-range device ids, wait
+  timeout poisoning, and successful synchronous all-reduce.
+
+Verification after this follow-up:
+
+- Regular build: 2918 tests from 401 suites, 2815 passed, 103 skipped, 0 failed;
+  `property_fixes`: 399/399 passed.
+- NCCL-enabled build (`NOVA_ENABLE_NCCL=ON`, GPUs 2 and 3): 36 tests across
+  `NcclCollectivesTest`, `NcclContextDeviceRestoreTest`, `NcclAvailabilityTest`, and
+  `NcclCollectiveBaseTest`, 34 passed and 2 skipped (NCCL-disabled branches);
+  `SequenceParallelMultiGpuTest.*`: 10/10 passed.
+
 ## Intentionally Retained Contracts
 
 Some behavior is retained because existing tests or property contracts define it as the
@@ -365,10 +390,10 @@ public behavior:
 
 ## Residual Risks and Limitations
 
-- NCCL, MPI, and multi-GPU paths were compiled out or not exercised locally because the
-  build used `NOVA_ENABLE_NCCL=OFF`, `NOVA_ENABLE_MPI=OFF`, and a single visible GPU.
-  This includes NCCL barriers, sequence-parallel collectives, multi-GPU distributed
-  matmul, multi-GPU peer copy, and hierarchical collectives.
+- MPI and inter-node paths remain unverified (`NOVA_ENABLE_MPI=OFF`). The latest
+  follow-up compiled `NOVA_ENABLE_NCCL=ON` and ran targeted NCCL and sequence-parallel
+  suites on two GPUs, but multi-GPU distributed matmul, multi-GPU peer copy, and
+  hierarchical collectives were not rerun.
 - `PipelineCommunicators` still exposes existing context communicator handles instead of
   performing `ncclCommSplit`; the current behavior is pinned by existing tests and
   requires a coordinated API and test refactor.
