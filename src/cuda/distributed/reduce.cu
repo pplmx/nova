@@ -20,28 +20,6 @@ namespace cuda::distributed {
 
     namespace {
 
-        // Byte size of one element for the dtype, used by the single-GPU copy.
-        size_t element_size_bytes(cudaDataType dtype) {
-            switch (dtype) {
-                case CUDA_R_8I:
-                case CUDA_R_8U:
-                    return 1;
-                case CUDA_R_16F:
-                case CUDA_R_16BF:
-                    return 2;
-                case CUDA_R_32F:
-                case CUDA_R_32I:
-                case CUDA_R_32U:
-                    return 4;
-                case CUDA_R_64F:
-                case CUDA_R_64I:
-                case CUDA_R_64U:
-                    return 8;
-                default:
-                    return 4;
-            }
-        }
-
         int current_device() {
             int device = 0;
             CUDA_CHECK(cudaGetDevice(&device));
@@ -77,8 +55,12 @@ namespace cuda::distributed {
 
         // Single-GPU fallback: all-reduce of one contribution is the identity.
         if (n <= 1) {
-            if (send_data != recv_data) {
-                CUDA_CHECK(cudaMemcpy(recv_data, send_data, count * element_size_bytes(dtype), cudaMemcpyDeviceToDevice));
+            const size_t bytes = checked_transfer_bytes(count, dtype, "DistributedReduce::all_reduce");
+            if (count > 0 && (send_data == nullptr || recv_data == nullptr)) {
+                throw std::invalid_argument("DistributedReduce::all_reduce: send_data and recv_data must not be null for count > 0");
+            }
+            if (send_data != recv_data && bytes > 0) {
+                CUDA_CHECK(cudaMemcpy(recv_data, send_data, bytes, cudaMemcpyDeviceToDevice));
             }
             return;
         }
@@ -106,8 +88,12 @@ namespace cuda::distributed {
 
         // Single-GPU fallback (async, on the caller's stream).
         if (n <= 1) {
-            if (send_data != recv_data) {
-                CUDA_CHECK(cudaMemcpyAsync(recv_data, send_data, count * element_size_bytes(dtype), cudaMemcpyDeviceToDevice, stream));
+            const size_t bytes = checked_transfer_bytes(count, dtype, "DistributedReduce::all_reduce_async");
+            if (count > 0 && (send_data == nullptr || recv_data == nullptr)) {
+                throw std::invalid_argument("DistributedReduce::all_reduce_async: send_data and recv_data must not be null for count > 0");
+            }
+            if (send_data != recv_data && bytes > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(recv_data, send_data, bytes, cudaMemcpyDeviceToDevice, stream));
             }
             return;
         }

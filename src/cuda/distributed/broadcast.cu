@@ -47,6 +47,10 @@ namespace cuda::distributed {
         mesh.initialize();
 
         int n = mesh.device_count();
+        (void)checked_transfer_bytes(count, dtype, "DistributedBroadcast::broadcast");
+        if (count > 0 && data == nullptr) {
+            throw std::invalid_argument("DistributedBroadcast::broadcast: data must not be null for count > 0");
+        }
 
         // Single-GPU broadcast: nothing to receive.
         if (n <= 1) {
@@ -72,6 +76,10 @@ namespace cuda::distributed {
         mesh.initialize();
 
         int n = mesh.device_count();
+        (void)checked_transfer_bytes(count, dtype, "DistributedBroadcast::broadcast_async");
+        if (count > 0 && data == nullptr) {
+            throw std::invalid_argument("DistributedBroadcast::broadcast_async: data must not be null for count > 0");
+        }
 
         // Single-GPU broadcast: nothing to receive.
         if (n <= 1) {

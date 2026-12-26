@@ -19,13 +19,48 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace cuda::distributed {
 
     using ::cuda::nccl::ReductionOp;
+
+    /// Byte width of a supported cudaDataType, rejecting types the single-GPU
+    /// fallback cannot copy and the multi-GPU path cannot map to NCCL.
+    [[nodiscard]] inline size_t checked_element_size(cudaDataType dtype, const char* entry_point) {
+        switch (dtype) {
+            case CUDA_R_8I:
+            case CUDA_R_8U:
+                return 1;
+            case CUDA_R_16F:
+            case CUDA_R_16BF:
+                return 2;
+            case CUDA_R_32F:
+            case CUDA_R_32I:
+            case CUDA_R_32U:
+                return 4;
+            case CUDA_R_64F:
+            case CUDA_R_64I:
+            case CUDA_R_64U:
+                return 8;
+            default:
+                throw std::invalid_argument(std::string(entry_point) + ": unsupported cudaDataType " + std::to_string(static_cast<int>(dtype)));
+        }
+    }
+
+    [[nodiscard]] inline size_t checked_transfer_bytes(size_t count, cudaDataType dtype, const char* entry_point) {
+        const size_t element_size = checked_element_size(dtype, entry_point);
+        if (count != 0 && element_size > std::numeric_limits<size_t>::max() / count) {
+            throw std::invalid_argument(std::string(entry_point) + ": element count " + std::to_string(count) + " overflows byte size for element width "
+                                        + std::to_string(element_size));
+        }
+        return count * element_size;
+    }
 
     /**
      * @brief Manages per-device CUDA streams and events for collective operations.

@@ -21,27 +21,6 @@ namespace cuda::distributed {
 
     namespace {
 
-        size_t element_size_bytes(cudaDataType dtype) {
-            switch (dtype) {
-                case CUDA_R_8I:
-                case CUDA_R_8U:
-                    return 1;
-                case CUDA_R_16F:
-                case CUDA_R_16BF:
-                    return 2;
-                case CUDA_R_32F:
-                case CUDA_R_32I:
-                case CUDA_R_32U:
-                    return 4;
-                case CUDA_R_64F:
-                case CUDA_R_64I:
-                case CUDA_R_64U:
-                    return 8;
-                default:
-                    return 4;
-            }
-        }
-
         int current_device() {
             int device = 0;
             CUDA_CHECK(cudaGetDevice(&device));
@@ -72,7 +51,13 @@ namespace cuda::distributed {
 
         // Single-GPU fallback: gathering one contribution is a copy.
         if (n <= 1) {
-            CUDA_CHECK(cudaMemcpy(recv_data, send_data, count * element_size_bytes(dtype), cudaMemcpyDeviceToDevice));
+            const size_t bytes = checked_transfer_bytes(count, dtype, "DistributedAllGather::all_gather");
+            if (bytes > 0) {
+                if (send_data == nullptr || recv_data == nullptr) {
+                    throw std::invalid_argument("DistributedAllGather::all_gather: send_data and recv_data must not be null for count > 0");
+                }
+                CUDA_CHECK(cudaMemcpy(recv_data, send_data, bytes, cudaMemcpyDeviceToDevice));
+            }
             return;
         }
 
@@ -97,7 +82,13 @@ namespace cuda::distributed {
 
         // Single-GPU fallback (async, on the caller's stream).
         if (n <= 1) {
-            CUDA_CHECK(cudaMemcpyAsync(recv_data, send_data, count * element_size_bytes(dtype), cudaMemcpyDeviceToDevice, stream));
+            const size_t bytes = checked_transfer_bytes(count, dtype, "DistributedAllGather::all_gather_async");
+            if (bytes > 0) {
+                if (send_data == nullptr || recv_data == nullptr) {
+                    throw std::invalid_argument("DistributedAllGather::all_gather_async: send_data and recv_data must not be null for count > 0");
+                }
+                CUDA_CHECK(cudaMemcpyAsync(recv_data, send_data, bytes, cudaMemcpyDeviceToDevice, stream));
+            }
             return;
         }
 

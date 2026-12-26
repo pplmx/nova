@@ -29,6 +29,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -659,6 +660,46 @@ TEST_F(DistributedBroadcastTest, MultiGpu_BroadcastDistinctData) {
             }
         }
     }
+}
+
+TEST_F(DistributedReduceTest, SingleGpuRejectsUnsupportedDtypeAndNullPointers) {
+    if (DeviceMesh::instance().device_count() > 1) {
+        GTEST_SKIP() << "Requires single GPU";
+    }
+
+    cuda::memory::Buffer<float> send(4);
+    cuda::memory::Buffer<float> recv(4);
+    EXPECT_THROW(DistributedReduce::all_reduce(send.data(), recv.data(), 4, ReductionOp::Sum, CUDA_C_64F), std::invalid_argument);
+    EXPECT_THROW(DistributedReduce::all_reduce_async(send.data(), recv.data(), 4, ReductionOp::Sum, nullptr, CUDA_C_64F), std::invalid_argument);
+    EXPECT_THROW(DistributedReduce::all_reduce(nullptr, recv.data(), 4, ReductionOp::Sum), std::invalid_argument);
+    EXPECT_THROW(DistributedReduce::all_reduce(send.data(), nullptr, 4, ReductionOp::Sum), std::invalid_argument);
+    EXPECT_NO_THROW(DistributedReduce::all_reduce(nullptr, nullptr, 0, ReductionOp::Sum));
+}
+
+TEST_F(DistributedAllGatherTest, SingleGpuRejectsUnsupportedDtypeAndNullPointers) {
+    if (DeviceMesh::instance().device_count() > 1) {
+        GTEST_SKIP() << "Requires single GPU";
+    }
+
+    cuda::memory::Buffer<float> send(4);
+    cuda::memory::Buffer<float> recv(4);
+    EXPECT_THROW(DistributedAllGather::all_gather(send.data(), recv.data(), 4, CUDA_C_64F), std::invalid_argument);
+    EXPECT_THROW(DistributedAllGather::all_gather_async(send.data(), recv.data(), 4, nullptr, CUDA_C_64F), std::invalid_argument);
+    EXPECT_THROW(DistributedAllGather::all_gather(nullptr, recv.data(), 4), std::invalid_argument);
+    EXPECT_THROW(DistributedAllGather::all_gather(send.data(), nullptr, 4), std::invalid_argument);
+    EXPECT_NO_THROW(DistributedAllGather::all_gather(nullptr, nullptr, 0));
+}
+
+TEST_F(DistributedBroadcastTest, SingleGpuRejectsUnsupportedDtypeAndNullData) {
+    if (DeviceMesh::instance().device_count() > 1) {
+        GTEST_SKIP() << "Requires single GPU";
+    }
+
+    cuda::memory::Buffer<float> data(4);
+    EXPECT_THROW(DistributedBroadcast::broadcast(data.data(), 4, 0, CUDA_C_64F), std::invalid_argument);
+    EXPECT_THROW(DistributedBroadcast::broadcast_async(data.data(), 4, 0, nullptr, CUDA_C_64F), std::invalid_argument);
+    EXPECT_THROW(DistributedBroadcast::broadcast(nullptr, 4, 0), std::invalid_argument);
+    EXPECT_NO_THROW(DistributedBroadcast::broadcast(nullptr, 0, 0));
 }
 
 // Each MultiGpu_* data-op test posts a genuine per-rank NCCL collective from one
