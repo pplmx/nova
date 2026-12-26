@@ -10,7 +10,14 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <stdexcept>
+#include <thread>
+#include <vector>
+
+#if NOVA_NCCL_ENABLED
+#include <nccl.h>
+#endif
 
 namespace cuda::pipeline::test {
 
@@ -142,13 +149,120 @@ namespace cuda::pipeline::test {
         EXPECT_EQ(comms.get_dp_comm(2), nullptr);
         EXPECT_EQ(comms.get_dp_comm(-1), nullptr);
 
-        // Every legal handle must be one of the context's real communicators.
-        EXPECT_EQ(comms.get_tp_comm(0), local_ctx.get_comm(0));
-        EXPECT_EQ(comms.get_dp_comm(0), local_ctx.get_comm(0));
-        EXPECT_EQ(comms.get_dp_comm(1), local_ctx.get_comm(1));
+        // Every legal handle is a newly split communicator, not the parent handle.
+        ncclComm_t tp0 = comms.get_tp_comm(0);
+        ncclComm_t dp0 = comms.get_dp_comm(0);
+        ncclComm_t dp1 = comms.get_dp_comm(1);
+        ASSERT_NE(tp0, nullptr);
+        ASSERT_NE(dp0, nullptr);
+        ASSERT_NE(dp1, nullptr);
+        EXPECT_NE(tp0, local_ctx.get_comm(0));
+        EXPECT_NE(dp0, local_ctx.get_comm(0));
+        EXPECT_NE(dp1, local_ctx.get_comm(1));
+        EXPECT_EQ(comms.get_tp_comm_for_device(0), tp0);
+        EXPECT_NE(comms.get_tp_comm_for_device(1), nullptr);
+        EXPECT_EQ(comms.get_dp_comm_for_device(0), dp0);
+        EXPECT_EQ(comms.get_dp_comm_for_device(1), dp1);
+#if NOVA_NCCL_ENABLED
+        int tp_count = 0;
+        int dp_count = 0;
+        EXPECT_EQ(ncclCommCount(tp0, &tp_count), ncclSuccess);
+        EXPECT_EQ(tp_count, 1);
+        EXPECT_EQ(ncclCommCount(dp0, &dp_count), ncclSuccess);
+        EXPECT_EQ(dp_count, 2);
+        EXPECT_EQ(ncclCommCount(dp1, &dp_count), ncclSuccess);
+        EXPECT_EQ(dp_count, 2);
+#endif
 
         (void)cudaGetLastError();
     }
+
+#if NOVA_NCCL_ENABLED
+
+    TEST(PipelineCommunicatorsTest, SplitCommunicatorsRunTpAllReduce) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "needs at least two devices";
+        }
+
+        ::cuda::nccl::NcclContext local_ctx;
+        ::cuda::nccl::NcclContextConfig config;
+        config.device_ids = {0, 1};
+        try {
+            local_ctx.initialize(config);
+        } catch (const std::exception& e) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "could not initialise a two-device NCCL context: " << e.what();
+        }
+
+        PipelineCommunicators comms(local_ctx, 2, 1);
+        ASSERT_TRUE(comms.supports_split());
+        ncclComm_t tp0 = comms.get_tp_comm_for_device(0);
+        ncclComm_t tp1 = comms.get_tp_comm_for_device(1);
+        ASSERT_NE(tp0, nullptr);
+        ASSERT_NE(tp1, nullptr);
+
+        int count0 = 0, count1 = 0;
+        ASSERT_EQ(ncclCommCount(tp0, &count0), ncclSuccess);
+        ASSERT_EQ(ncclCommCount(tp1, &count1), ncclSuccess);
+        EXPECT_EQ(count0, 2);
+        EXPECT_EQ(count1, 2);
+
+        int ok[2] = {0, 0};
+        std::vector<std::thread> threads;
+        threads.reserve(2);
+        for (int device = 0; device < 2; ++device) {
+            threads.emplace_back([&, device] {
+                ncclComm_t comm = device == 0 ? tp0 : tp1;
+                cudaStream_t stream = nullptr;
+                float* send = nullptr;
+                float* recv = nullptr;
+                if (cudaSetDevice(device) != cudaSuccess || cudaStreamCreate(&stream) != cudaSuccess || cudaMalloc(&send, 4 * sizeof(float)) != cudaSuccess
+                    || cudaMalloc(&recv, 4 * sizeof(float)) != cudaSuccess) {
+                    if (send != nullptr) {
+                        cudaFree(send);
+                    }
+                    if (recv != nullptr) {
+                        cudaFree(recv);
+                    }
+                    if (stream != nullptr) {
+                        cudaStreamDestroy(stream);
+                    }
+                    return;
+                }
+                float host_send[4];
+                for (int i = 0; i < 4; ++i) {
+                    host_send[i] = static_cast<float>((device + 1) * (i + 1));
+                }
+                if (cudaMemcpy(send, host_send, sizeof(host_send), cudaMemcpyHostToDevice) != cudaSuccess
+                    || ncclAllReduce(send, recv, 4, ncclFloat32, ncclSum, comm, stream) != ncclSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+                    cudaFree(send);
+                    cudaFree(recv);
+                    cudaStreamDestroy(stream);
+                    return;
+                }
+                float host_recv[4];
+                const bool copied = cudaMemcpy(host_recv, recv, sizeof(host_recv), cudaMemcpyDeviceToHost) == cudaSuccess;
+                bool good = copied;
+                for (int i = 0; i < 4 && good; ++i) {
+                    good = std::fabs(host_recv[i] - 3.0f * static_cast<float>(i + 1)) < 1e-5f;
+                }
+                ok[device] = good ? 1 : 0;
+                cudaFree(send);
+                cudaFree(recv);
+                cudaStreamDestroy(stream);
+            });
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        EXPECT_EQ(ok[0], 1) << "TP rank 0 all-reduce failed on the split communicator";
+        EXPECT_EQ(ok[1], 1) << "TP rank 1 all-reduce failed on the split communicator";
+        (void)cudaGetLastError();
+    }
+
+#endif
 
     TEST(PipelineCommunicatorsTest, UnknownRanksReturnNullptrRatherThanIndexing) {
         auto& ctx = ::cuda::nccl::NcclContext::instance();
