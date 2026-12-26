@@ -1,0 +1,317 @@
+# Nova Audit Fix Report
+
+- Date: 2026-12-26
+- Baseline: `056c15ed`
+- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits)
+- Scope: correctness, memory and stream safety, numerical edge cases, validation, and regression coverage across the Nova CUDA modules
+
+## Executive Summary
+
+This audit pass focused on hidden correctness defects, resource-lifecycle bugs, thread-safety
+races, and insecure input handling rather than on feature work. The fixes are split into
+logical commits by subsystem so each change can be reviewed and reverted independently.
+
+The most important findings were:
+
+- A cached reduce workspace could silently alias caller input after `cudaDeviceReset()`,
+  causing `reduce_max()` to overwrite input and subsequent `reduce_min()` to return the
+  wrong value.
+- Several high-level modules accepted invalid shapes, pointers, or empty inputs without
+  rejecting them before launching kernels.
+- Calibration and loss math had edge-case errors around FP8 E5M2 special values, IEEE half
+  conversion, asymmetric zero points, label smoothing, and contrastive-loss stability.
+- Several asynchronous paths released buffers before stream work completed or relied on
+  the caller's device without restoring it.
+- Multiple shared caches and metrics were mutated without synchronization.
+
+## Verification
+
+Environment used for local validation:
+
+- Linux, NVIDIA A100-SXM4-80GB, CUDA 12.9 (`V12.9.86`)
+- CMake build type: `Debug`
+- Build options: `NOVA_ENABLE_NCCL=OFF`, `NOVA_ENABLE_MPI=OFF`
+- Runtime device selection: `CUDA_VISIBLE_DEVICES=0`
+
+Commands and results after the final semantic fix:
+
+- `cmake --build build --target nova-tests -j32`: passed.
+- `CUDA_VISIBLE_DEVICES=0 ./build/bin/nova-tests --gtest_brief=1`:
+    - 2893 tests from 398 test suites
+    - 2790 passed, 103 skipped, 0 failed
+    - repeated twice after the reduce fix; both runs exited 0.
+- `cmake --build build --target property_fixes -j32`: passed.
+- `./build/bin/property_fixes`:
+    - 399/399 properties passed
+    - Manifest: 401/544 fix commits and 401/447 product defects mapped to an
+      executable property
+- `git diff --check` and clang-format checks passed before the commits were created.
+- After the final formatting pass, `cmake --build build --target nova-tests -j32` passed
+  again.
+
+## Commit Overview
+
+| Commit     | Area                            | Main change                                                          |
+| ---------- | ------------------------------- | -------------------------------------------------------------------- |
+| `3b3fe7ce` | error, async                    | Owned error strings, synchronized degradation state, stream priority |
+| `8297787b` | memory, memory_error            | Buffer bounds, KV cache compaction, device-aware pools               |
+| `a339c2c5` | memory_opt                      | Fair reader/writer scheduling in memory optimizer                    |
+| `a0e86ccf` | quantize                        | FP8/half conversion, calibration, quantized matmul validation        |
+| `b79f6b60` | neural                          | Loss math, training validation, optimizers, fusion, cuBLAS safety    |
+| `5cf808ad` | gnn                             | Sparse attention storage, sampling validation                        |
+| `243ab88b` | distributed, mesh, multinode    | Stream ordering, device restoration, peer access, multi-node context |
+| `b91970ab` | checkpoint, inference           | Checkpoint integrity, block manager locking, beam prefix reuse       |
+| `c127c589` | production, performance         | Error injection, health metrics, graph buffers, autotuner locks      |
+| `881ffe5e` | algo (reduce)                   | Context-reset-safe reduce workspace and regression test              |
+| `daf58db3` | raytrace                        | BVH SAH partitioning and traversal stack correctness                 |
+| `651f3af7` | sparse                          | Krylov preconditioning and convergence criteria                      |
+| `9d542f29` | algo, graph                     | Input validation, CUB checks, stream synchronization, result resets  |
+| `ef96f949` | image, fft, numeric             | Image ownership, per-channel morphology, FFT stream binding          |
+| `2b57f91e` | async, utility header contracts | Pinned-memory and CSV quoting documentation alignment                |
+
+## Detailed Findings and Fixes
+
+### Error Reporting, Timeout and Degradation
+
+Files: `include/cuda/error/`, `src/cuda/error/`, `include/cuda/async/stream_manager.h`
+
+- `message()` for CUDA and cuBLAS errors now returns an owned `std::string` instead of a
+  view into a fixed thread-local buffer. This removes truncation and dangling-view risks;
+  error helpers no longer claim `noexcept` where formatting may allocate.
+- `degradation_manager` protects quality thresholds and degradation state with a mutex and
+  invokes quality callbacks after releasing the lock, preventing races and re-entrant
+  deadlocks.
+- `timeout` treats a zero operation duration as a request for the configured default
+  timeout instead of an immediately expired interval.
+- Stream priority caching clamps the requested priority before lookup, publishes the
+  priority-to-index map only after the stream vector grows, and computes the priority range
+  with 64-bit arithmetic to avoid overflow.
+
+### Memory Safety, KV Cache and Pools
+
+Files: `include/cuda/memory/`, `src/cuda/memory/`, `src/cuda/memory_error/`
+
+- `Buffer::copy_from()` and `Buffer::copy_to()` validate element counts; `MemoryPool` and
+  its scoped helpers check byte-size multiplication overflow.
+- `MemoryPool` growth rolls back correctly when the device copy or free fails.
+- `KVCacheAllocator` now checks block-count and prefill-chunk arithmetic for overflow,
+  preserves live ownership when releasing shared block references, moves device slot data
+  during compaction with cycle handling, and resets block metadata after compaction and
+  clear operations. Sink-block snapshots and L2 persistence updates are synchronized.
+- `DistributedMemoryPool` restores the caller's device on every allocation, release, clear,
+  availability, and device-switch path using RAII; allocations run on the owning device and
+  available memory counts only unallocated pool capacity.
+- Memory error classification no longer treats `cudaErrorLaunchOutOfResources` as an
+  out-of-memory condition; degradation state is synchronized.
+
+### Memory Optimizer Fairness
+
+Files: `include/cuda/memory_opt/`, `src/cuda/memory_opt/`
+
+- `MemoryDefragmenter` uses a shared mutex with a pending-writer counter, and readers yield
+  while a writer is waiting. This fixes starvation where a tight reader loop could block
+  registration, unregistration, or defragmentation indefinitely.
+- Pending writers are tracked by an RAII guard that releases the lock before clearing the
+  counter.
+- `MemoryOptimizationManager` configuration and statistics are mutex-protected.
+
+### Quantization, FP8 and Calibration
+
+Files: `include/cuda/quantize/`, `src/cuda/quantize/`, `tests/quantize/`
+
+- E5M2 `MIN_NORMAL` is corrected to `2^-14`; all exponent-all-ones patterns now decode as
+  infinity or NaN as appropriate.
+- IEEE half conversion handles subnormals, round-to-nearest-even, NaN, infinity, and
+  signed zero. INT8 dequantization includes `zero_point`.
+- Calibration fixes cover MSE device pointers, per-channel strided bucket selection,
+  two-sided histogram quantiles, asymmetric zero-point semantics, and preserving injectable
+  `cudaMemset`/stream-synchronization ordering. Benchmark and calibration paths support
+  E5M2 and release device buffers through RAII.
+- `compute_minmax` handles empty input, mixed device/host output pointers, failed pointer
+  queries, and supplied-stream synchronization. Histogram build checks pointer queries and
+  reports asynchronous clear/launch failures.
+- Quantized matmul and mixed-precision entry points validate dimensions, pointers, and
+  input lengths and accumulate in 64-bit integers.
+- Added tests cover float16 edge cases, E5M2 bit patterns, device-backed MSE calibration,
+  and strided per-channel calibration.
+
+### Neural Networks, Losses and Optimizers
+
+Files: `include/cuda/neural/`, `src/cuda/neural/`, `tests/neural/loss/`
+
+- Cross-entropy label smoothing is implemented consistently in forward, device, and
+  backward paths with input validation. Contrastive loss uses per-anchor stable InfoNCE
+  and rejects NaN inputs. Focal and cross-entropy losses validate pointers and check
+  overflow; accuracy scratch is released on every path.
+- Training and transformer training validate targets and compute loss before backward and
+  optimizer steps.
+- SyncBatchNorm backward drains local scratch and checks launch failures while preserving
+  the existing contract that allows backward directly from mutable saved statistics.
+- Optimizer buffer allocation is exception-safe, `copy_moments_from()` commits through a
+  temporary buffer, and gradient-norm scratch is released after stream synchronization.
+- `FusedLayerNormSoftmax` validates hidden size and epsilon, drains scratch, and guards
+  fusion eligibility overflow.
+- The default global cuBLAS handle serializes stream binding and GEMM; caller-provided
+  handles remain unlocked.
+- Added tests cover label smoothing and per-anchor contrastive behavior.
+
+### GNN Attention and Sampling
+
+Files: `include/cuda/gnn/`
+
+- Attention computes weights per sparse row instead of materializing a quadratic score
+  matrix, and normalizes negative score sums with a nonzero guard.
+- k-hop sampling deduplicates seeds and frontier nodes with a hash set, checks neighbor
+  bounds, and stops expansion when the frontier is empty.
+
+### Distributed, Mesh and Multi-Node
+
+Files: `include/cuda/distributed/`, `src/cuda/distributed/`, `include/cuda/mesh/`,
+`src/cuda/mesh/`, `src/cuda/multinode/`, `src/cuda/nccl/`
+
+- The NCCL barrier dummy buffer uses stream-ordered `cudaMallocAsync`/`cudaFreeAsync`, so
+  memory stays valid until the asynchronous all-reduce completes.
+- Sequence-parallel paths validate local K/V sizes, ring ranks, and communicator sizes,
+  and use asynchronous device-to-device copies on the caller stream.
+- Peer copy selects the target device before copying, uses `cudaMemcpyPeerAsync` for
+  multi-GPU pairs, synchronizes peer-pair bookkeeping, and queries peer availability
+  through `DeviceMesh`. `DeviceMesh` bounds-checks peer queries before self-access and
+  clears failed capability queries.
+- Mesh stream helpers restore the caller's device around synchronize and event waits.
+- Multi-GPU distributed matmul threads the caller/context stream through seed, GEMM,
+  all-gather, and final copy operations and synchronizes before returning; `matmul_async`
+  forwards its stream.
+- `MultiNodeContext::get_instance()` is thread-safe, checks `world_size % local_size == 0`,
+  avoids selecting an unavailable local rank when NCCL is disabled, and supports
+  single-communicator hierarchical all-reduce with global stream synchronization.
+
+### Checkpoint and Inference
+
+Files: `src/cuda/checkpoint/`, `src/cuda/inference/`,
+`tests/sparse/checkpoint_manager_test.cpp`
+
+- Missing, unreadable, or empty checkpoint manifests no longer bypass checksum validation.
+  Decoded tensor sets are checked strictly for count and checksum, manifest parsing
+  exceptions return failure, and checkpoint rotation updates `latest_checkpoint_path` to the
+  highest surviving checkpoint.
+- `BlockManager` uses an exclusive lock for forwarding state and events, bounds device
+  block-table updates with `size_t` offsets, and checks constructor length overflow.
+- Beam search reuses fork prefixes using the full hypothesis length so prompt KV blocks
+  are retained.
+- Added tests cover missing manifests and out-of-order rotation loading.
+
+### Production Runtime and Performance Caches
+
+Files: `include/cuda/production/`, `src/cuda/production/`,
+`src/cuda/performance/autotuner.cpp`
+
+- `ErrorInjector` synchronizes configuration and RNG access; health metrics use atomic
+  counters and clear CUDA error state after failed device or memory queries.
+- Memory-node release failure preserves allocations and accounting. `ScopedGraphBuffer`
+  destructors and move assignment avoid terminating on free errors.
+- Priority stream construction clears sticky CUDA errors while preserving the documented
+  lazy-failure behavior.
+- Autotuner cache persistence is mutex-protected so saving results and destruction cannot
+  race `cached_results_`.
+
+### Reduce Workspace Across Context Resets
+
+Files: `src/cuda/algo/reduce.cu`, `tests/testing/robustness_test.cpp`
+
+- Root cause: the thread-local reduce workspace was allocated with `cudaMalloc` and cached
+  across calls. `cudaDeviceReset()` destroyed the allocation, then a caller allocation
+  could reuse the same address. `cudaPointerGetAttributes()` considered that address
+  valid, so reduction wrote its partial result into the caller's input buffer. In the
+  failing tests this changed the input before `reduce_min()` and returned the last input
+  value instead of the minimum.
+- Fix: keep one workspace per device using stream-ordered `cudaMallocAsync`, which survives
+  device resets without aliasing new caller allocations. Revalidation remains in place;
+  stale pointers are dropped without freeing, and undersized blocks are freed through
+  `cudaFreeAsync`.
+- Added regression coverage after an isolated context reset, verifying both max/min
+  results and unchanged input data.
+
+### Raytracing BVH
+
+Files: `include/cuda/raytrace/`, `src/cuda/raytrace/`, `tests/raytrace/`
+
+- Sphere intersection respects the ray's `t_max` interval.
+- BVH SAH right-suffix bounds and left-side accumulation are corrected, and the
+  two-pointer partition detects swaps and makes progress.
+- Traversal uses a dynamic stack instead of a fixed 64-entry array, avoiding silent branch
+  loss on deep trees. The traversal test now checks actual pruning instead of a stale
+  node-count constant.
+
+### Sparse Solvers and Preconditioners
+
+Files: `include/cuda/sparse/`
+
+- GMRES applies right preconditioning consistently, including restarted solution updates,
+  and the preconditioned SpMV call compiles correctly.
+- BiCGSTAB applies preconditioning and reports the correct iteration count.
+- Solvers share absolute-or-relative convergence checks, treat only exact zero
+  right-hand sides as trivial, report restart residuals, and guard BiCGSTAB against omega
+  breakdown. The preconditioner is re-factored for each solve because the matrix may
+  change.
+- `JacobiPreconditioner::apply()` validates input size; the preconditioner usage example
+  was updated.
+
+### Algorithms and Graph Operations
+
+Files: `src/cuda/algo/`, `src/cuda/graph/`
+
+- FlashAttention validates geometry and dropout rate, checks element/workspace overflow,
+  synchronizes before host reads, respects caller `softmax_lse` length, advances per-head
+  dropout RNG, and handles rate `1.0` safely.
+- Sort and top-k operations check CUB call statuses, initialize indices through a host
+  vector, and synchronize the stream before reading results. The missing
+  `exclusiveScanOptimized` float instantiation is exported.
+- SSSP rejects empty graphs, invalid sources, null distances, and malformed CSR arrays.
+- CSR matrix-vector operations validate device arrays and non-null inputs; BFS and
+  PageRank reset all result fields when results are released.
+
+### Image, FFT and Numeric
+
+Files: `include/cuda/image/`, `src/cuda/image/`, `src/cuda/fft/`, `src/cuda/numeric/`
+
+- `ImageBuffer` is non-copyable with noexcept move semantics to prevent duplicate device
+  ownership.
+- Morphology tracks minimum and maximum bounds per RGB channel.
+- cuFFT plans are rebound to the requested stream on every call, including the null
+  stream, so a previous call's stream cannot leak.
+- The Newton result residual is initialized on the non-converged path.
+
+### Header Contract Documentation
+
+Files: `include/cuda/async/pinned_memory.h`, `include/cuda/utility/json_escape.h`
+
+- Documented that `PinnedMemory::reset()` keeps the previous buffer and size when
+  reallocation fails.
+- Documented that `quote_csv()` wraps every field in quotes, matching the implementation
+  and callers.
+
+## Intentionally Retained Contracts
+
+Some behavior is retained because existing tests or property contracts define it as the
+public behavior:
+
+- `MemoryBandwidthTracker` continues to include non-positive-duration samples in its
+  transfer counters according to its existing contract.
+- `PriorityStreamPool` retains lazy stream-creation failure behavior while now clearing
+  sticky CUDA errors.
+- `SyncBatchNorm` backward continues to allow direct mutable saved-statistics access.
+- `Calibrator` preserves its injectable `cudaMemset` and synchronization ordering.
+
+## Residual Risks and Limitations
+
+- NCCL, MPI, and multi-GPU paths were compiled out or not exercised locally because the
+  build used `NOVA_ENABLE_NCCL=OFF`, `NOVA_ENABLE_MPI=OFF`, and a single visible GPU.
+  This includes NCCL barriers, sequence-parallel collectives, multi-GPU distributed
+  matmul, multi-GPU peer copy, and hierarchical collectives.
+- `PipelineCommunicators` still exposes existing context communicator handles instead of
+  performing `ncclCommSplit`; the current behavior is pinned by existing tests and
+  requires a coordinated API and test refactor.
+- `MultiNodeContext` inter-node NCCL bootstrap remains fail-fast and was not validated
+  with multiple nodes.
+- 103 tests were skipped in the local full run, primarily for unavailable NCCL/MPI or
+  multi-GPU capabilities.
