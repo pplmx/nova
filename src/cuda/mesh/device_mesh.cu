@@ -47,8 +47,9 @@ namespace cuda::mesh {
                     if (err == cudaSuccess) {
                         matrix_[i][j] = (can_access != 0);
                     } else {
-                        // If query fails, assume no access
+                        // If query fails, assume no access and clear the sticky error.
                         matrix_[i][j] = false;
+                        (void)cudaGetLastError();
                     }
                 }
             }
@@ -125,14 +126,11 @@ namespace cuda::mesh {
 
     bool DeviceMesh::can_access_peer(int src, int dst) const {
         ensure_initialized();
-        // Self-access is always true
-        if (src == dst) {
-            return true;
-        }
-
-        // Bounds check
         if (src < 0 || dst < 0 || src >= device_count_ || dst >= device_count_) {
             return false;
+        }
+        if (src == dst) {
+            return true;
         }
 
         // Use cached peer capability map

@@ -115,7 +115,7 @@ namespace cuda::distributed {
 
 #if NOVA_NCCL_ENABLED
         if (mesh.device_count() > 1) {
-            const cuda::nccl::NcclResult result = matmul_multi_gpu(A, B, C, m, n, k, options);
+            const cuda::nccl::NcclResult result = matmul_multi_gpu(A, B, C, m, n, k, options, stream);
             if (!result.ok()) {
                 throw cuda::nccl::NcclException(result.error_message.c_str(), result.code, "DistributedMatmul::matmul_async", __FILE__, __LINE__);
             }
@@ -139,7 +139,8 @@ namespace cuda::distributed {
         cuda::neural::matmul(A, B, C, m, n, k, neural_opts);
     }
 
-    cuda::nccl::NcclResult DistributedMatmul::matmul_multi_gpu(const float* A, const float* B, float* C, int m, int n, int k, DistributedMatmulOptions options) {
+    cuda::nccl::NcclResult DistributedMatmul::matmul_multi_gpu(
+        const float* A, const float* B, float* C, int m, int n, int k, DistributedMatmulOptions options, cudaStream_t stream) {
         auto& ctx = cuda::nccl::NcclContext::instance();
         if (!ctx.has_nccl()) {
             return cuda::nccl::NcclResult {
@@ -158,7 +159,7 @@ namespace cuda::distributed {
         // Single-rank fallback: plain local matmul (transposes honored, no row slicing).
         if (n_dev <= 1) {
             try {
-                matmul_single_gpu(A, B, C, m, n, k, options);
+                matmul_single_gpu(A, B, C, m, n, k, options, stream);
             } catch (const std::exception& e) {
                 return cuda::nccl::NcclResult {.code = ncclInternalError, .error_message = e.what()};
             }
@@ -195,17 +196,18 @@ namespace cuda::distributed {
             cuda::memory::Buffer<float> local(local_count);
             cuda::memory::Buffer<float> gathered(total_count);
 
+            // Same stream for the seed, GEMM, all-gather and final copy so ordering is
+            // explicit and the caller's stream is honored.
+            cudaStream_t op_stream = stream != nullptr ? stream : ctx.get_stream(device);
+
             // Seed the local dense block with this rank's rows of the caller's C
             // so beta accumulation matches single-GPU semantics. The padding tail
             // past local_m*n is uninitialized and ignored after all-gather.
-            cudaError_t seed_err = cudaMemcpy(local.data(), C + static_cast<size_t>(start_row) * n, static_cast<size_t>(local_m) * n * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaError_t seed_err =
+                cudaMemcpyAsync(local.data(), C + static_cast<size_t>(start_row) * n, static_cast<size_t>(local_m) * n * sizeof(float), cudaMemcpyDeviceToDevice, op_stream);
             if (seed_err != cudaSuccess) {
                 return cuda::nccl::NcclResult {.code = ncclSystemError, .error_message = cudaGetErrorString(seed_err)};
             }
-
-            // Same per-device stream for the GEMM and all-gather so ordering is
-            // explicit and stream-capture safe.
-            cudaStream_t stream = ctx.get_stream(device);
 
             // The cuBLAS handle cache is keyed on the CUDA device index and binds
             // each handle to that device's context, so the current device — not the
@@ -216,16 +218,20 @@ namespace cuda::distributed {
             neural_opts.beta = options.beta;
             neural_opts.trans_a = CUBLAS_OP_N;
             neural_opts.trans_b = CUBLAS_OP_N;
-            neural_opts.stream = stream;
+            neural_opts.stream = op_stream;
             cuda::neural::matmul(A + static_cast<size_t>(start_row) * k, B, local.data(), local_m, n, k, neural_opts);
 
             cuda::nccl::NcclAllGather gather(ctx);
-            cuda::nccl::NcclResult result = gather.all_gather(local.data(), gathered.data(), static_cast<size_t>(rows_per_gpu) * n, ncclFloat32, stream);
+            cuda::nccl::NcclResult result = gather.all_gather(local.data(), gathered.data(), static_cast<size_t>(rows_per_gpu) * n, ncclFloat32, op_stream);
             if (!result.ok()) {
                 return result;
             }
 
-            cudaError_t cp_err = cudaMemcpy(C, gathered.data(), static_cast<size_t>(m) * n * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaError_t cp_err = cudaMemcpyAsync(C, gathered.data(), static_cast<size_t>(m) * n * sizeof(float), cudaMemcpyDeviceToDevice, op_stream);
+            if (cp_err != cudaSuccess) {
+                return cuda::nccl::NcclResult {.code = ncclSystemError, .error_message = cudaGetErrorString(cp_err)};
+            }
+            cp_err = cudaStreamSynchronize(op_stream);
             if (cp_err != cudaSuccess) {
                 return cuda::nccl::NcclResult {.code = ncclSystemError, .error_message = cudaGetErrorString(cp_err)};
             }

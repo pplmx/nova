@@ -159,15 +159,19 @@ namespace cuda::distributed {
 
         int caller_device = -1;
         const bool had_caller_device = cudaGetDevice(&caller_device) == cudaSuccess;
+        struct DeviceRestore {
+            bool active;
+            int device;
+            ~DeviceRestore() {
+                if (active) {
+                    (void)cudaSetDevice(device);
+                }
+            }
+        } restore {had_caller_device, caller_device};
 
         for (size_t i = 0; i < streams.size(); ++i) {
             CUDA_CHECK(cudaSetDevice(static_cast<int>(i)));
             CUDA_CHECK(cudaStreamSynchronize(streams[i]));
-        }
-
-        // Synchronising every device's streams must not leave the caller pinned to the last one.
-        if (had_caller_device) {
-            (void)cudaSetDevice(caller_device);
         }
     }
 
@@ -189,13 +193,18 @@ namespace cuda::distributed {
         // lock: cudaStreamWaitEvent is a driver call and must not block other readers.
         int caller_device = -1;
         const bool had_caller_device = cudaGetDevice(&caller_device) == cudaSuccess;
+        struct DeviceRestore {
+            bool active;
+            int device;
+            ~DeviceRestore() {
+                if (active) {
+                    (void)cudaSetDevice(device);
+                }
+            }
+        } restore {had_caller_device, caller_device};
 
         CUDA_CHECK(cudaSetDevice(dst_device));
         CUDA_CHECK(cudaStreamWaitEvent(dst_stream, event, 0));
-
-        if (had_caller_device) {
-            (void)cudaSetDevice(caller_device);
-        }
     }
 
 }  // namespace cuda::distributed

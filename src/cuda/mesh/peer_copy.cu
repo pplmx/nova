@@ -29,8 +29,10 @@ namespace cuda::mesh {
     // ============================================================================
 
     void PeerCopy::copy_async(void* dst, const void* src, size_t bytes, int dst_device, int src_device, cudaStream_t stream) {
-        // Single-GPU fast path: no peer access needed
+        // Single-GPU fast path: no peer access needed, but the copy must run in
+        // the destination device's context.
         if (dst_device == src_device) {
+            ScopedDevice guard(dst_device);
             PEER_COPY_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
             return;
         }
@@ -45,13 +47,15 @@ namespace cuda::mesh {
         // Ensure peer access is enabled before copy
         enable_peer_access(src_device, dst_device);
 
-        // Perform the async peer copy
-        PEER_COPY_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
+        // Perform the async peer copy from the destination device's context.
+        ScopedDevice guard(dst_device);
+        PEER_COPY_CHECK(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, bytes, stream));
     }
 
     void PeerCopy::copy(void* dst, const void* src, size_t bytes, int dst_device, int src_device) {
         // Single-GPU fast path
         if (dst_device == src_device) {
+            ScopedDevice guard(dst_device);
             PEER_COPY_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice));
             return;
         }
@@ -65,6 +69,7 @@ namespace cuda::mesh {
 
         // Ensure peer access is enabled
         enable_peer_access(src_device, dst_device);
+        ScopedDevice guard(dst_device);
 
         // Perform synchronous peer copy using a temporary stream released on every path.
         cudaStream_t temp_stream = nullptr;
@@ -79,7 +84,7 @@ namespace cuda::mesh {
             }
         } stream_guard {temp_stream};
 
-        PEER_COPY_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, temp_stream));
+        PEER_COPY_CHECK(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, bytes, temp_stream));
 
         PEER_COPY_CHECK(cudaStreamSynchronize(temp_stream));
         const cudaError_t destroy_error = cudaStreamDestroy(temp_stream);
@@ -88,12 +93,6 @@ namespace cuda::mesh {
     }
 
     bool PeerCopy::peer_access_available(int src_device, int dst_device) const {
-        // Self-access is always available
-        if (src_device == dst_device) {
-            return true;
-        }
-
-        // Query DeviceMesh for cached capability
         auto& mesh = DeviceMesh::instance();
         mesh.initialize();
         return mesh.can_access_peer(src_device, dst_device);
@@ -105,6 +104,7 @@ namespace cuda::mesh {
             return;
         }
 
+        std::lock_guard<std::mutex> lock(mutex_);
         // Check if already enabled - use min/max to ensure consistent ordering
         int min_dev = std::min(src_device, dst_device);
         int max_dev = std::max(src_device, dst_device);

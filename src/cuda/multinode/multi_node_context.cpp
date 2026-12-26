@@ -11,8 +11,6 @@ namespace cuda::multinode {
 
     namespace {
 
-        MultiNodeContext* global_instance = nullptr;
-
 #if NOVA_NCCL_ENABLED
         [[noreturn]] void throw_inter_node_unavailable(int num_nodes, int world_size, int local_size) {
             throw ::std::runtime_error("MultiNodeContext::initialize: inter-node NCCL communicator cannot be created for " + ::std::to_string(num_nodes)
@@ -62,10 +60,8 @@ namespace cuda::multinode {
     }  // namespace
 
     MultiNodeContext& MultiNodeContext::get_instance() {
-        if (!global_instance) {
-            global_instance = new MultiNodeContext();
-        }
-        return *global_instance;
+        static MultiNodeContext* instance = new MultiNodeContext();
+        return *instance;
     }
 
     MultiNodeContext::~MultiNodeContext() {
@@ -91,6 +87,10 @@ namespace cuda::multinode {
             throw std::invalid_argument("MultiNodeContext::initialize: local_size (" + std::to_string(config.local_size) + ") exceeds world_size ("
                                         + std::to_string(config.world_size) + ")");
         }
+        if (config.world_size % config.local_size != 0) {
+            throw std::invalid_argument("MultiNodeContext::initialize: world_size (" + std::to_string(config.world_size) + ") must be divisible by local_size ("
+                                        + std::to_string(config.local_size) + ")");
+        }
         if (config.world_rank < 0 || config.world_rank >= config.world_size) {
             throw std::invalid_argument("MultiNodeContext::initialize: world_rank " + std::to_string(config.world_rank) + " is outside [0, " + std::to_string(config.world_size)
                                         + ")");
@@ -113,6 +113,21 @@ namespace cuda::multinode {
         local_size_ = config.local_size;
         node_id_ = config.node_id;
         num_nodes_ = requested_nodes;
+
+#if !NOVA_NCCL_ENABLED
+        // Without NCCL a multi-node request degrades to single-node mode; do not
+        // fail just because local_rank names a device absent from this host.
+        if (requested_nodes > 1) {
+            int device_count = 0;
+            if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
+                (void)cudaGetLastError();
+                device_count = 0;
+            }
+            if (device_count > 0 && local_rank_ >= device_count) {
+                local_rank_ = 0;
+            }
+        }
+#endif
 
         CUDA_CHECK(cudaSetDevice(local_rank_));
 
@@ -239,17 +254,17 @@ namespace cuda::multinode {
 
     void HierarchicalAllReduce::all_reduce(const void* send_buf, void* recv_buf, size_t count, int dtype, int op) {
 #if NOVA_NCCL_ENABLED
-        if (local_comm_ && global_comm_) {
+        if (local_comm_ || global_comm_) {
+            const bool has_both_distinct = local_comm_ && global_comm_ && local_comm_ != global_comm_;
+            const void* first_comm = local_comm_ ? local_comm_ : global_comm_;
+            cudaStream_t first_stream = local_comm_ ? local_stream_ : global_stream_;
             NCCL_CHECK(
-                ncclAllReduce(send_buf, recv_buf, count, static_cast<ncclDataType_t>(dtype), static_cast<ncclRedOp_t>(op), static_cast<ncclComm_t>(local_comm_), local_stream_));
-
-            CUDA_CHECK(cudaStreamSynchronize(local_stream_));
-
-            // In single-node mode the local and global communicators span the same
-            // ranks; reducing over it twice would double-reduce sum/product.
-            if (local_comm_ != global_comm_) {
+                ncclAllReduce(send_buf, recv_buf, count, static_cast<ncclDataType_t>(dtype), static_cast<ncclRedOp_t>(op), static_cast<ncclComm_t>(first_comm), first_stream));
+            CUDA_CHECK(cudaStreamSynchronize(first_stream));
+            if (has_both_distinct) {
                 NCCL_CHECK(ncclAllReduce(
                     recv_buf, recv_buf, count, static_cast<ncclDataType_t>(dtype), static_cast<ncclRedOp_t>(op), static_cast<ncclComm_t>(global_comm_), global_stream_));
+                CUDA_CHECK(cudaStreamSynchronize(global_stream_));
             }
             return;
         }

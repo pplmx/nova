@@ -14,6 +14,31 @@
 
 namespace cuda::nccl {
 
+#if NOVA_NCCL_ENABLED
+    namespace {
+        NcclResult run_barrier(NcclContext& ctx, ncclComm_t comm, cudaStream_t stream) {
+            // Stream-ordered scratch: freeing after the stream-ordered collective is
+            // safe, while a local Buffer would be freed before the async NCCL work completes.
+            int* dummy = nullptr;
+            const cudaError_t alloc_err = cudaMallocAsync(&dummy, sizeof(int), stream);
+            if (alloc_err != cudaSuccess) {
+                return NcclResult {.code = ncclUnhandledCudaError, .error_message = cudaGetErrorString(alloc_err)};
+            }
+            struct StreamOrderedFree {
+                int* ptr;
+                cudaStream_t stream;
+                ~StreamOrderedFree() {
+                    if (ptr != nullptr) {
+                        (void)cudaFreeAsync(ptr, stream);
+                    }
+                }
+            } free_guard {dummy, stream};
+
+            return safe_nccl_call([&]() { return ncclAllReduce(dummy, dummy, 1, ncclInt32, ncclMin, comm, stream); }, comm, ctx.timeout_ms(), &ctx);
+        }
+    }  // namespace
+#endif
+
     NcclBarrier::NcclBarrier(NcclContext& ctx)
         : NcclCollective(ctx) {}
 
@@ -35,16 +60,7 @@ namespace cuda::nccl {
             return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
         }
 
-        return safe_nccl_call(
-            [&]() {
-                // NCCL requires device-resident pointers; use a device buffer.
-                cuda::memory::Buffer<int> dummy(1);
-                int* dummy_ptr = dummy.data();
-                return ncclAllReduce(dummy_ptr, dummy_ptr, 1, ncclInt32, ncclMin, comm, stream);
-            },
-            comm,
-            ctx_.timeout_ms(),
-            &ctx_);
+        return run_barrier(ctx_, comm, stream);
 #endif
     }
 
@@ -65,16 +81,7 @@ namespace cuda::nccl {
             return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
         }
 
-        return safe_nccl_call(
-            [&]() {
-                // Same device-resident requirement: use a device buffer.
-                cuda::memory::Buffer<int> dummy(1);
-                int* dummy_ptr = dummy.data();
-                return ncclAllReduce(dummy_ptr, dummy_ptr, 1, ncclInt32, ncclMin, comm, stream);
-            },
-            comm,
-            ctx_.timeout_ms(),
-            &ctx_);
+        return run_barrier(ctx_, comm, stream);
 #endif
     }
 

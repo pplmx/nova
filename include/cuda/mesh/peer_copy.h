@@ -26,6 +26,7 @@
 
 #include <cuda_runtime.h>
 
+#include <mutex>
 #include <set>
 #include <utility>
 
@@ -38,9 +39,8 @@ namespace cuda::mesh {
      * Validates peer access before enabling and tracks enabled pairs in a std::set so a repeated
      * enable is a no-op.
      *
-     * @warning NOT thread-safe: enable_peer_access() mutates enabled_peer_pairs_ with no
-     * lock. Serialize concurrent enables or pre-enable pairs from one thread; copy_async()
-     * does not touch the set, so concurrent copies are safe.
+     * Thread-safe: enable_peer_access() serializes updates to enabled_peer_pairs_ with a
+     * mutex, so concurrent copies and enables are safe.
      *
      * @note Single-GPU fallback: If src_device == dst_device, uses normal
      *       cudaMemcpyAsync without requiring peer access.
@@ -105,6 +105,7 @@ namespace cuda::mesh {
         PeerCopy& operator=(const PeerCopy&) = delete;
 
     private:
+        mutable std::mutex mutex_;
         std::set<std::pair<int, int>> enabled_peer_pairs_;
     };
 

@@ -63,8 +63,10 @@ namespace cuda::distributed {
 
         /// Row-split collective matmul; one thread per rank pinned with cudaSetDevice, all
         /// ranks entering together. Requires m >= device_count, no transposes, and an
-        /// initialized NCCL context. Returns errors in the result, never throws.
-        static cuda::nccl::NcclResult matmul_multi_gpu(const float* A, const float* B, float* C, int m, int n, int k, DistributedMatmulOptions options = {});
+        /// initialized NCCL context. The operation uses @p stream when non-null, otherwise
+        /// the context stream for the current device. Returns errors in the result, never throws.
+        static cuda::nccl::NcclResult matmul_multi_gpu(
+            const float* A, const float* B, float* C, int m, int n, int k, DistributedMatmulOptions options = {}, cudaStream_t stream = nullptr);
     };
 
 }  // namespace cuda::distributed
