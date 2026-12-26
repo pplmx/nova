@@ -101,6 +101,14 @@ namespace nova {
                     x[i] = value;
                 }
             }
+
+            template <SparseScalar T>
+            bool is_converged(const SolverConfig<T>& config, T residual, T b_norm) {
+                if (residual <= config.absolute_tolerance) {
+                    return true;
+                }
+                return b_norm > T {0} && residual < config.relative_tolerance * b_norm;
+            }
         }  // namespace detail
 
         template <SparseScalar T>
@@ -135,9 +143,9 @@ namespace nova {
                     return result;
                 }
 
-                if (this->preconditioner_ && !has_preconditioner_) {
+                if (this->preconditioner_) {
+                    // The matrix may differ between solves; re-factor every time.
                     this->preconditioner_->setup(A);
-                    has_preconditioner_ = true;
                 }
 
                 memory::Buffer<T> d_b(n), d_x(n), d_r(n), d_z(n), d_p(n), d_Ap(n);
@@ -156,7 +164,7 @@ namespace nova {
                 }
 
                 T b_norm = detail::norm2(b, n);
-                if (b_norm < std::numeric_limits<T>::epsilon()) {
+                if (b_norm == T {0}) {
                     // b == 0: write x = 0 so a converged result has a valid solution.
                     detail::fill(x, T {0}, n);
                     result.converged = true;
@@ -215,7 +223,7 @@ namespace nova {
                         std::printf("CG iter %d: residual = %.6e, relative = %.6e\n", iter, residual, result.relative_residual);
                     }
 
-                    if (result.relative_residual < this->config_.relative_tolerance) {
+                    if (detail::is_converged(this->config_, residual, b_norm)) {
                         result.converged = true;
                         result.iterations = iter + 1;
                         result.residual_norm = residual;
@@ -245,9 +253,6 @@ namespace nova {
                 }
                 return result;
             }
-
-        private:
-            bool has_preconditioner_ = false;
         };
 
         template <SparseScalar T>
@@ -272,7 +277,7 @@ namespace nova {
                 }
 
                 T b_norm = detail::norm2(b, n);
-                if (b_norm < std::numeric_limits<T>::epsilon()) {
+                if (b_norm == T {0}) {
                     // b == 0: write x = 0 so a converged result has a valid solution.
                     detail::fill(x, T {0}, n);
                     result.converged = true;
@@ -281,6 +286,9 @@ namespace nova {
                     result.relative_residual = T {0};
                     result.error_code = SolverError::SUCCESS;
                     return result;
+                }
+                if (this->preconditioner_) {
+                    this->preconditioner_->setup(A);
                 }
 
                 // Running approximate solution, seeded from the caller's initial guess.
@@ -308,7 +316,7 @@ namespace nova {
                 result.residual_history.push_back(result.relative_residual);
                 result.residual_norm = beta;
 
-                if (result.relative_residual < this->config_.relative_tolerance) {
+                if (detail::is_converged(this->config_, beta, b_norm)) {
                     result.converged = true;
                     result.iterations = 0;
                     result.error_code = SolverError::SUCCESS;
@@ -319,7 +327,9 @@ namespace nova {
 
                 for (int outer = 0; outer * m < this->config_.max_iterations; ++outer) {
                     // Arnoldi basis: V is (m+1) x n, H is (m+1) x m (column-major rows).
+                    // Z holds M^{-1} V for right preconditioning.
                     std::vector<T> V((m + 1) * n, T {0});
+                    std::vector<T> Z(m * n, T {0});
                     std::vector<T> H((m + 1) * m, T {0});
 
                     for (int i = 0; i < n; ++i) {
@@ -334,7 +344,12 @@ namespace nova {
                         for (int i = 0; i < n; ++i) {
                             vj[i] = V[j * n + i];
                         }
-                        spmv(A, vj, w);  // w = A v_j
+                        if (this->preconditioner_) {
+                            this->preconditioner_->apply(vj.data(), &Z[j * n]);
+                            spmv(A, &Z[j * n], w.data());  // w = A M^{-1} v_j
+                        } else {
+                            spmv(A, vj, w);  // w = A v_j
+                        }
 
                         // Arnoldi / modified Gram-Schmidt with one reorthogonalization
                         // pass (robust against floating-point loss of orthogonality).
@@ -400,7 +415,7 @@ namespace nova {
                             std::printf("GMRES iter %d: relative residual = %.6e\n", total_iterations, result.relative_residual);
                         }
 
-                        if (result.relative_residual < this->config_.relative_tolerance) {
+                        if (detail::is_converged(this->config_, std::abs(g[j + 1]), b_norm)) {
                             // Solve upper-triangular H[0..j][0..j] y = g[0..j].
                             std::vector<T> y(j + 1, T {0});
                             for (int k = j; k >= 0; --k) {
@@ -415,7 +430,7 @@ namespace nova {
                             }
                             for (int k = 0; k <= j; ++k) {
                                 for (int i = 0; i < n; ++i) {
-                                    x[i] += y[k] * V[k * n + i];
+                                    x[i] += y[k] * (this->preconditioner_ ? Z[k * n + i] : V[k * n + i]);
                                 }
                             }
 
@@ -441,7 +456,7 @@ namespace nova {
                     }
                     for (int k = 0; k < m; ++k) {
                         for (int i = 0; i < n; ++i) {
-                            h_x[i] += y[k] * V[k * n + i];
+                            h_x[i] += y[k] * (this->preconditioner_ ? Z[k * n + i] : V[k * n + i]);
                         }
                     }
 
@@ -459,7 +474,7 @@ namespace nova {
                         std::printf("GMRES restart %d: relative residual = %.6e\n", outer, result.relative_residual);
                     }
 
-                    if (result.relative_residual < this->config_.relative_tolerance) {
+                    if (detail::is_converged(this->config_, beta, b_norm)) {
                         for (int i = 0; i < n; ++i) {
                             x[i] = h_x[i];
                         }
@@ -529,7 +544,7 @@ namespace nova {
                 T beta = detail::norm2(h_r.data(), n);
                 T b_norm = detail::norm2(b, n);
 
-                if (b_norm < std::numeric_limits<T>::epsilon()) {
+                if (b_norm == T {0}) {
                     // b == 0: write x = 0 so a converged result has a valid solution.
                     for (int i = 0; i < n; ++i) {
                         x[i] = T {0};
@@ -541,12 +556,16 @@ namespace nova {
                     result.error_code = SolverError::SUCCESS;
                     return result;
                 }
+                if (this->preconditioner_) {
+                    this->preconditioner_->setup(A);
+                }
 
                 int total_iterations = 0;
                 std::vector<T> residual_history;
 
                 for (int outer = 0; outer < this->config_.max_iterations / restart_; ++outer) {
                     std::vector<T> V((restart_ + 1) * n);
+                    std::vector<T> Z(restart_ * n, T {0});
                     std::vector<T> H((restart_ + 1) * restart_, T {0});
                     std::vector<T> s(restart_ + 1), cs(restart_), sn(restart_);
 
@@ -561,7 +580,12 @@ namespace nova {
 
                     for (int j = 0; j < restart_ && total_iterations < this->config_.max_iterations; ++j) {
                         memory::Buffer<T> d_v(n), d_w(n);
-                        d_v.copy_from(&V[j * n], n);
+                        if (this->preconditioner_) {
+                            this->preconditioner_->apply(&V[j * n], &Z[j * n]);
+                            d_v.copy_from(&Z[j * n], n);
+                        } else {
+                            d_v.copy_from(&V[j * n], n);
+                        }
                         d_w.fill(T {0});
                         spmv(A, d_v.data(), d_w.data());
                         d_w.copy_to(&V[(j + 1) * n], n);
@@ -617,6 +641,8 @@ namespace nova {
 
                         T residual = std::abs(s[j + 1]);
                         residual_history.push_back(residual);
+                        result.relative_residual = residual / b_norm;
+                        result.residual_norm = residual;
 
                         if (this->config_.verbose) {
                             std::printf("GMRES(%d) iter %d: residual = %.6e\n", restart_, total_iterations, residual);
@@ -624,7 +650,7 @@ namespace nova {
 
                         ++total_iterations;
 
-                        if (residual < this->config_.relative_tolerance * b_norm) {
+                        if (detail::is_converged(this->config_, residual, b_norm)) {
                             std::vector<T> y(j + 1);
                             for (int k = 0; k <= j; ++k) {
                                 y[k] = s[k];
@@ -642,7 +668,7 @@ namespace nova {
 
                             for (int k = 0; k <= j; ++k) {
                                 for (int i = 0; i < n; ++i) {
-                                    h_x[i] += y[k] * V[k * n + i];
+                                    h_x[i] += y[k] * (this->preconditioner_ ? Z[k * n + i] : V[k * n + i]);
                                 }
                             }
 
@@ -676,7 +702,7 @@ namespace nova {
 
                     for (int k = 0; k < restart_; ++k) {
                         for (int i = 0; i < n; ++i) {
-                            h_x[i] += y[k] * V[k * n + i];
+                            h_x[i] += y[k] * (this->preconditioner_ ? Z[k * n + i] : V[k * n + i]);
                         }
                     }
 
@@ -741,7 +767,7 @@ namespace nova {
                 h_r_tilde = h_r;
 
                 T b_norm = detail::norm2(b, n);
-                if (b_norm < std::numeric_limits<T>::epsilon()) {
+                if (b_norm == T {0}) {
                     // b == 0: write x = 0 so a converged result has a valid solution.
                     detail::fill(x, T {0}, n);
                     result.converged = true;
@@ -751,16 +777,25 @@ namespace nova {
                     result.error_code = SolverError::SUCCESS;
                     return result;
                 }
+                if (this->preconditioner_) {
+                    this->preconditioner_->setup(A);
+                }
 
                 h_p = h_r;
+                std::vector<T> h_p_hat(n), h_s_hat(n);
 
                 T r_r_tilde = detail::dot_product(h_r.data(), h_r_tilde.data(), n);
 
                 result.residual_history.reserve(this->config_.max_iterations);
 
                 for (int iter = 0; iter < this->config_.max_iterations; ++iter) {
-                    // v = A * p
-                    d_p.copy_from(h_p.data(), n);
+                    // y = M^{-1} p; v = A * y (y == p when unpreconditioned).
+                    if (this->preconditioner_) {
+                        this->preconditioner_->apply(h_p.data(), h_p_hat.data());
+                    } else {
+                        detail::copy(h_p.data(), h_p_hat.data(), n);
+                    }
+                    d_p.copy_from(h_p_hat.data(), n);
                     d_temp.fill(T {0});
                     spmv(A, d_p.data(), d_temp.data());
                     d_temp.copy_to(h_temp.data(), n);
@@ -796,9 +831,9 @@ namespace nova {
                         std::printf("BiCGSTAB iter %d: residual = %.6e, relative = %.6e\n", iter, s_norm, result.relative_residual);
                     }
 
-                    if (result.relative_residual < this->config_.relative_tolerance) {
+                    if (detail::is_converged(this->config_, s_norm, b_norm)) {
                         for (int i = 0; i < n; ++i) {
-                            h_x[i] += alpha * h_p[i];
+                            h_x[i] += alpha * h_p_hat[i];
                         }
                         result.converged = true;
                         result.iterations = iter + 1;
@@ -810,8 +845,13 @@ namespace nova {
                         return result;
                     }
 
-                    // t = A * s
-                    d_s.copy_from(h_s.data(), n);
+                    // z = M^{-1} s; t = A * z (z == s when unpreconditioned).
+                    if (this->preconditioner_) {
+                        this->preconditioner_->apply(h_s.data(), h_s_hat.data());
+                    } else {
+                        detail::copy(h_s.data(), h_s_hat.data(), n);
+                    }
+                    d_s.copy_from(h_s_hat.data(), n);
                     d_temp.fill(T {0});
                     spmv(A, d_s.data(), d_temp.data());
                     d_temp.copy_to(h_t.data(), n);
@@ -825,10 +865,14 @@ namespace nova {
                     }
 
                     T omega = t_s / t_t;
+                    if (std::abs(omega) < std::numeric_limits<T>::min()) {
+                        result.error_code = SolverError::BREAKDOWN;
+                        break;
+                    }
 
-                    // x += alpha * p + omega * s ;  r = s - omega * t
+                    // x += alpha * y + omega * z ;  r = s - omega * t
                     for (int i = 0; i < n; ++i) {
-                        h_x[i] += alpha * h_p[i] + omega * h_s[i];
+                        h_x[i] += alpha * h_p_hat[i] + omega * h_s_hat[i];
                         h_r[i] = h_s[i] - omega * h_t[i];
                     }
 
@@ -840,9 +884,9 @@ namespace nova {
                         std::printf("BiCGSTAB iter %d: residual = %.6e, relative = %.6e\n", iter + 1, r_norm, result.relative_residual);
                     }
 
-                    if (result.relative_residual < this->config_.relative_tolerance) {
+                    if (detail::is_converged(this->config_, r_norm, b_norm)) {
                         result.converged = true;
-                        result.iterations = iter + 2;
+                        result.iterations = iter + 1;
                         result.residual_norm = r_norm;
                         result.error_code = SolverError::SUCCESS;
                         for (int i = 0; i < n; ++i) {

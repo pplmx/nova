@@ -10,9 +10,10 @@
  *
  * Example usage:
  * @code
- * JacobiPreconditioner<float> jacobi;        // omega defaults to 1.0
- * jacobi.setup(A);                           // factorise; there is no compute()
- * auto result = gmres(A, b, x, config, &jacobi);
+ * auto jacobi = std::make_unique<JacobiPreconditioner<float>>();  // omega defaults to 1.0
+ * GMRES<float> gmres;
+ * gmres.set_preconditioner(std::move(jacobi));
+ * auto result = gmres.solve(A, b, x);  // solve() calls setup(A) before iterating
  * @endcode
  *
  * @see krylov.hpp For solver implementations
@@ -132,6 +133,9 @@ namespace nova::sparse {
 
         void apply(const memory::Buffer<T>& in, memory::Buffer<T>& out) override {
             const int n = diagonal_.size();
+            if (in.size() != static_cast<size_t>(n)) {
+                throw PreconditionerError("JacobiPreconditioner::apply: input has " + std::to_string(in.size()) + " elements but the diagonal has " + std::to_string(n));
+            }
             out.resize(n);
 
             std::vector<T> h_in(n), h_diag(n), h_out(n);
