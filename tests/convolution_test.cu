@@ -277,3 +277,39 @@ TEST_F(ConvolutionTest, AGaussianKernelNeedsAPositiveSigma) {
     EXPECT_THROW(cuda::algo::createGaussianKernel(kernel, 3, -1.0f), std::invalid_argument);
     EXPECT_NO_THROW(cuda::algo::createGaussianKernel(kernel, 3, 1.5f));
 }
+
+TEST_F(ConvolutionTest, TinyPositiveSigmaProducesAFiniteNormalizedKernel) {
+    cuda::memory::Buffer<float> kernel;
+    ASSERT_NO_THROW(cuda::algo::createGaussianKernel(kernel, 3, 1e-25f));
+    ASSERT_EQ(kernel.size(), 9u);
+
+    std::vector<float> values(9);
+    kernel.copy_to(values.data(), values.size());
+    float sum = 0.0f;
+    for (float value : values) {
+        EXPECT_TRUE(std::isfinite(value)) << "Gaussian weight is " << value;
+        sum += value;
+    }
+    EXPECT_NEAR(sum, 1.0f, 1e-4f);
+    EXPECT_NEAR(values[4], 1.0f, 1e-4f);
+}
+
+TEST_F(ConvolutionTest, RejectsUndersizedInputOutputAndKernelBuffers) {
+    cuda::memory::Buffer<float> input(16);
+    cuda::memory::Buffer<float> small_output(15);
+    cuda::memory::Buffer<float> kernel(8);
+
+    EXPECT_THROW(cuda::algo::convolve2D(input, small_output, kernel, 4, 4, 3), std::invalid_argument);
+    cuda::memory::Buffer<float> output(16);
+    cuda::memory::Buffer<float> small_input(15);
+    EXPECT_THROW(cuda::algo::convolve2D(small_input, output, kernel, 4, 4, 3), std::invalid_argument);
+    EXPECT_THROW(cuda::algo::convolve2D(input, output, kernel, 4, 4, 3), std::invalid_argument);
+}
+
+TEST_F(ConvolutionTest, RejectsKernelSizesWhoseSquareOverflowsInt) {
+    cuda::memory::Buffer<float> kernel;
+    EXPECT_THROW(cuda::algo::createGaussianKernel(kernel, 46341, 1.0f), std::invalid_argument);
+    EXPECT_THROW(cuda::algo::createBoxKernel(kernel, 46341), std::invalid_argument);
+    cuda::memory::Buffer<float> input(16), output(16);
+    EXPECT_THROW(cuda::algo::convolve2D(input, output, kernel, 4, 4, 46341), std::invalid_argument);
+}

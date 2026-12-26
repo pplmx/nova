@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 namespace cuda::algo::test {
@@ -189,6 +190,30 @@ namespace cuda::algo::test {
         for (size_t i = 0; i < expected.size(); ++i) {
             EXPECT_DOUBLE_EQ(result[i], expected[i]) << "element " << i;
         }
+    }
+
+    TEST(CublasGemmTest, RejectsUndersizedBuffers) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const int m = 2, n = 4, k = 3;
+        memory::Buffer<float> a(static_cast<size_t>(m) * k);
+        memory::Buffer<float> b(static_cast<size_t>(k) * n);
+        memory::Buffer<float> c(static_cast<size_t>(m) * n);
+        memory::Buffer<float> short_a(5);
+        memory::Buffer<float> short_b(11);
+        memory::Buffer<float> short_c(7);
+
+        EXPECT_THROW(matrixMultiply(short_a, b, c, m, n, k), std::invalid_argument);
+        EXPECT_THROW(matrixMultiply(a, short_b, c, m, n, k), std::invalid_argument);
+        EXPECT_THROW(matrixMultiply(a, b, short_c, m, n, k), std::invalid_argument);
+
+        memory::Buffer<double> da(static_cast<size_t>(m) * k);
+        memory::Buffer<double> db(static_cast<size_t>(k) * n);
+        memory::Buffer<double> dc(static_cast<size_t>(m) * n);
+        memory::Buffer<double> short_da(5);
+        EXPECT_THROW(matrixMultiply(short_da, db, dc, m, n, k), std::invalid_argument);
     }
 
     TEST(CublasGemmTest, DegenerateDimensionsAreANoOp) {

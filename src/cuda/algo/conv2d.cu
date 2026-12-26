@@ -1,4 +1,5 @@
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,10 +24,12 @@ namespace {
 
         for (int ky = -half; ky <= half; ++ky) {
             for (int kx = -half; kx <= half; ++kx) {
-                size_t nx = min(max(static_cast<int>(x) + kx, 0), static_cast<int>(width) - 1);
-                size_t ny = min(max(static_cast<int>(y) + ky, 0), static_cast<int>(height) - 1);
+                const long long sx = static_cast<long long>(x) + kx;
+                const long long sy = static_cast<long long>(y) + ky;
+                const size_t nx = sx < 0 ? 0 : (static_cast<size_t>(sx) >= width ? width - 1 : static_cast<size_t>(sx));
+                const size_t ny = sy < 0 ? 0 : (static_cast<size_t>(sy) >= height ? height - 1 : static_cast<size_t>(sy));
 
-                int kidx = (ky + half) * kernel_size + (kx + half);
+                const int kidx = (ky + half) * kernel_size + (kx + half);
                 sum += input[ny * width + nx] * kernel[kidx];
             }
         }
@@ -48,10 +51,41 @@ namespace cuda::algo {
             }
         }
 
+        size_t checked_kernel_elements(int size, const char* what) {
+            require_odd_kernel_size(size, what);
+            const size_t elements = static_cast<size_t>(size) * static_cast<size_t>(size);
+            if (elements > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument(std::string(what) + ": kernel size " + std::to_string(size) + " squared exceeds the supported int indexing range");
+            }
+            return elements;
+        }
+
+        size_t checked_image_elements(size_t width, size_t height, const char* what) {
+            const size_t max_dimension = static_cast<size_t>(std::numeric_limits<int>::max());
+            if (width > max_dimension || height > max_dimension) {
+                throw std::invalid_argument(std::string(what) + ": image dimensions " + std::to_string(width) + "x" + std::to_string(height) + " exceed the supported int range");
+            }
+            if (width != 0 && height > std::numeric_limits<size_t>::max() / width) {
+                throw std::invalid_argument(std::string(what) + ": image dimensions " + std::to_string(width) + "x" + std::to_string(height) + " overflow element count");
+            }
+            return width * height;
+        }
+
     }  // namespace
 
     void convolve2D(const memory::Buffer<float>& input, memory::Buffer<float>& output, const memory::Buffer<float>& kernel, size_t width, size_t height, int kernel_size) {
-        require_odd_kernel_size(kernel_size, "convolve2D");
+        const size_t kernel_elements = checked_kernel_elements(kernel_size, "convolve2D");
+        if (width == 0 || height == 0) {
+            return;
+        }
+        const size_t image_elements = checked_image_elements(width, height, "convolve2D");
+        if (input.size() < image_elements || output.size() < image_elements) {
+            throw std::invalid_argument("convolve2D: input and output must each hold at least " + std::to_string(image_elements) + " elements for " + std::to_string(width) + "x"
+                                        + std::to_string(height) + " image");
+        }
+        if (kernel.size() < kernel_elements) {
+            throw std::invalid_argument("convolve2D: kernel must hold at least " + std::to_string(kernel_elements) + " elements for kernel size " + std::to_string(kernel_size));
+        }
         const int half = kernel_size / 2;
 
         detail::KernelLauncher launcher;
@@ -64,38 +98,43 @@ namespace cuda::algo {
     }
 
     void createGaussianKernel(memory::Buffer<float>& kernel, int size, float sigma) {
-        require_odd_kernel_size(size, "createGaussianKernel");
+        const size_t elements = checked_kernel_elements(size, "createGaussianKernel");
         // Non-positive sigma divides by zero, yielding NaN weights.
         if (!(sigma > 0.0f)) {
             throw std::invalid_argument("createGaussianKernel: sigma must be positive, got " + std::to_string(sigma));
         }
-        kernel = memory::Buffer<float>(size * size);
+        kernel = memory::Buffer<float>(elements);
 
-        int half = size / 2;
-        float sum = 0.0f;
+        const int half = size / 2;
+        const double sigma_value = static_cast<double>(sigma);
+        const double denominator = 2.0 * sigma_value * sigma_value;
+        double sum = 0.0;
 
-        std::vector<float> h_kernel(size * size);
+        // Compute the exponent in double precision so tiny positive sigma values do
+        // not underflow sigma * sigma to zero in float and produce NaN weights.
+        std::vector<double> kernel_values(elements);
         for (int y = -half; y <= half; ++y) {
             for (int x = -half; x <= half; ++x) {
-                float value = expf(-(x * x + y * y) / (2.0f * sigma * sigma));
-                h_kernel[(y + half) * size + (x + half)] = value;
+                const double distance = static_cast<double>(x) * static_cast<double>(x) + static_cast<double>(y) * static_cast<double>(y);
+                const double value = std::exp(-distance / denominator);
+                kernel_values[static_cast<size_t>(y + half) * static_cast<size_t>(size) + static_cast<size_t>(x + half)] = value;
                 sum += value;
             }
         }
 
-        for (int i = 0; i < size * size; ++i) {
-            h_kernel[i] /= sum;
+        std::vector<float> h_kernel(elements);
+        for (size_t i = 0; i < elements; ++i) {
+            h_kernel[i] = static_cast<float>(kernel_values[i] / sum);
         }
-
-        kernel.copy_from(h_kernel.data(), size * size);
+        kernel.copy_from(h_kernel.data(), elements);
     }
 
     void createBoxKernel(memory::Buffer<float>& kernel, int size) {
-        require_odd_kernel_size(size, "createBoxKernel");
-        kernel = memory::Buffer<float>(size * size);
+        const size_t elements = checked_kernel_elements(size, "createBoxKernel");
+        kernel = memory::Buffer<float>(elements);
 
-        std::vector<float> h_kernel(size * size, 1.0f / (size * size));
-        kernel.copy_from(h_kernel.data(), size * size);
+        std::vector<float> h_kernel(elements, 1.0f / static_cast<float>(elements));
+        kernel.copy_from(h_kernel.data(), elements);
     }
 
     void createSobelKernelX(memory::Buffer<float>& kernel) {
