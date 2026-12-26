@@ -69,8 +69,8 @@ namespace cuda::utility {
     /**
      * @brief Quote @p field for CSV, doubling any double quote inside it
      *
-     * RFC 4180 escapes a literal quote by doubling it and wraps any field containing a quote,
-     * comma or newline in quotes.
+     * RFC 4180 escapes a literal quote by doubling it. Every field is wrapped in quotes so
+     * callers do not need to decide which ones require them.
      *
      * @param field the raw field text
      * @return the field with surrounding quotes and inner quotes doubled

@@ -89,7 +89,7 @@ namespace cuda::async {
 
         explicit operator bool() const { return data_ != nullptr; }
 
-        /// Reallocates, leaving the object empty if the new allocation fails.
+        /// Reallocates. On allocation failure the previous buffer and size are kept.
         void reset(size_t count) {
             if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
                 throw std::length_error("PinnedMemory::reset: element count overflows byte size");
