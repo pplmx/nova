@@ -4,6 +4,8 @@
 
 #include <cuda_runtime.h>
 #include <thrust/host_vector.h>
+#include <stdexcept>
+#include <string>
 
 namespace cuda::algo::sssp {
 
@@ -29,6 +31,18 @@ namespace cuda::algo::sssp {
     template <typename Weight>
     RunStats bellman_ford(const graph::CSRGraph& graph, int source, Weight* distances, cudaStream_t stream) {
         const int num_vertices = static_cast<int>(graph.num_vertices);
+        if (num_vertices <= 0) {
+            throw ::std::invalid_argument("sssp::bellman_ford: graph must have at least one vertex");
+        }
+        if (source < 0 || source >= num_vertices) {
+            throw ::std::out_of_range("sssp::bellman_ford: source " + ::std::to_string(source) + " is outside [0, " + ::std::to_string(num_vertices) + ")");
+        }
+        if (distances == nullptr) {
+            throw ::std::invalid_argument("sssp::bellman_ford: distances must not be null");
+        }
+        if (!graph::validate_csr(graph)) {
+            throw ::std::invalid_argument("sssp::bellman_ford: graph CSR arrays are missing or inconsistent");
+        }
         const int* row_offsets = graph.row_offsets;
         const int* col_indices = graph.columns;
         const float* graph_weights = graph.weights;

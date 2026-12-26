@@ -278,6 +278,12 @@ namespace cuda::graph {
         if (graph.num_vertices <= 0) {
             return;
         }
+        if (graph.d_row_offsets == nullptr || (graph.num_edges > 0 && graph.d_columns == nullptr)) {
+            throw std::logic_error("csr_mv: graph has no device arrays; call upload() first");
+        }
+        if (y == nullptr || (x == nullptr && graph.num_edges > 0)) {
+            throw std::invalid_argument("csr_mv: y must not be null and x must not be null when the graph has edges");
+        }
 
         int block_size = 256;
         int grid_size = (graph.num_vertices + block_size - 1) / block_size;
@@ -310,6 +316,15 @@ namespace cuda::graph {
     }
 
     void csr_mv_transpose(const CSRGraph& graph, const float* x, float* y, cudaStream_t stream) {
+        if (graph.num_vertices <= 0) {
+            return;
+        }
+        if (graph.d_row_offsets == nullptr || (graph.num_edges > 0 && graph.d_columns == nullptr)) {
+            throw std::logic_error("csr_mv_transpose: graph has no device arrays; call upload() first");
+        }
+        if (y == nullptr || (x == nullptr && graph.num_edges > 0)) {
+            throw std::invalid_argument("csr_mv_transpose: y must not be null and x must not be null when the graph has edges");
+        }
         CUDA_CHECK(cudaMemsetAsync(y, 0, graph.num_vertices * sizeof(float), stream));
 
         int block_size = 256;

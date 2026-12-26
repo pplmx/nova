@@ -135,6 +135,7 @@ namespace cuda::graph {
         // Counts describe the buffers; reset them after releasing.
         num_vertices = 0;
         visited_count = 0;
+        max_distance = 0;
     }
 
     size_t BFSResult::memory_usage() const {

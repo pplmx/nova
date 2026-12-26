@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <memory>
+#include <vector>
 
 #include "cuda/device/error.h"
 #include "cuda/memory/unique_ptr.h"
@@ -43,16 +44,16 @@ namespace cuda::algo {
         size_t temp_storage_bytes = 0;
 
         // Query required temp storage (passes nullptr buffer; CUB just records the size).
-        cub::DeviceRadixSort::SortPairs(d_temp_storage, temp_storage_bytes, keys, keys, values, values, count, 0, sizeof(Key) * 8, stream);
+        CUDA_CHECK(cub::DeviceRadixSort::SortPairs(d_temp_storage, temp_storage_bytes, keys, keys, values, values, count, 0, sizeof(Key) * 8, stream));
 
         // RAII wrapper so the scratch buffer is freed on any exception path.
         cuda::memory::unique_ptr<unsigned char> temp_storage(temp_storage_bytes > 0 ? temp_storage_bytes : 1);
         d_temp_storage = temp_storage_bytes > 0 ? reinterpret_cast<void*>(temp_storage.get()) : nullptr;
 
         if (order == Order::Descending) {
-            cub::DeviceRadixSort::SortPairsDescending(d_temp_storage, temp_storage_bytes, keys, keys, values, values, count, 0, sizeof(Key) * 8, stream);
+            CUDA_CHECK(cub::DeviceRadixSort::SortPairsDescending(d_temp_storage, temp_storage_bytes, keys, keys, values, values, count, 0, sizeof(Key) * 8, stream));
         } else {
-            cub::DeviceRadixSort::SortPairs(d_temp_storage, temp_storage_bytes, keys, keys, values, values, count, 0, sizeof(Key) * 8, stream);
+            CUDA_CHECK(cub::DeviceRadixSort::SortPairs(d_temp_storage, temp_storage_bytes, keys, keys, values, values, count, 0, sizeof(Key) * 8, stream));
         }
     }
 
@@ -62,22 +63,22 @@ namespace cuda::algo {
         size_t temp_storage_bytes = 0;
 
         // Query required temp storage (passes nullptr buffer; CUB just records the size).
-        cub::DeviceRadixSort::SortKeys(d_temp_storage, temp_storage_bytes, keys, keys, count, 0, sizeof(Key) * 8, stream);
+        CUDA_CHECK(cub::DeviceRadixSort::SortKeys(d_temp_storage, temp_storage_bytes, keys, keys, count, 0, sizeof(Key) * 8, stream));
 
         // RAII wrapper so the scratch buffer is freed on any exception path.
         cuda::memory::unique_ptr<unsigned char> temp_storage(temp_storage_bytes > 0 ? temp_storage_bytes : 1);
         d_temp_storage = temp_storage_bytes > 0 ? reinterpret_cast<void*>(temp_storage.get()) : nullptr;
 
         if (order == Order::Descending) {
-            cub::DeviceRadixSort::SortKeysDescending(d_temp_storage, temp_storage_bytes, keys, keys, count, 0, sizeof(Key) * 8, stream);
+            CUDA_CHECK(cub::DeviceRadixSort::SortKeysDescending(d_temp_storage, temp_storage_bytes, keys, keys, count, 0, sizeof(Key) * 8, stream));
         } else {
-            cub::DeviceRadixSort::SortKeys(d_temp_storage, temp_storage_bytes, keys, keys, count, 0, sizeof(Key) * 8, stream);
+            CUDA_CHECK(cub::DeviceRadixSort::SortKeys(d_temp_storage, temp_storage_bytes, keys, keys, count, 0, sizeof(Key) * 8, stream));
         }
     }
 
     template <typename Key, typename Value>
     TopKResult<Key> select_top_k(const Key* keys, const Value* values, size_t count, size_t k, Order order, cudaStream_t stream) {
-        const size_t actual_k = std::min(k, count);
+        const size_t actual_k = ::std::min(k, count);
 
         TopKResult<Key> result;
         result.keys = memory::Buffer<Key>(actual_k);
@@ -96,22 +97,21 @@ namespace cuda::algo {
         CUDA_CHECK(cudaMemcpyAsync(sorted_keys.data(), keys, count * sizeof(Key), cudaMemcpyDeviceToDevice, stream));
 
         // Initialize indices to 0..count-1 so sorted_indices tracks original positions.
-        size_t* h_identity = static_cast<size_t*>(malloc(count * sizeof(size_t)));
+        ::std::vector<size_t> h_identity(count);
         for (size_t i = 0; i < count; ++i) {
             h_identity[i] = i;
         }
-        sorted_indices.copy_from(h_identity, count);
-        free(h_identity);
+        CUDA_CHECK(cudaMemcpyAsync(sorted_indices.data(), h_identity.data(), count * sizeof(size_t), cudaMemcpyHostToDevice, stream));
 
         // First call: query required temp storage.
         void* d_temp_storage = nullptr;
         size_t temp_storage_bytes = 0;
         if (order == Order::Descending) {
-            cub::DeviceRadixSort::SortPairsDescending(
-                d_temp_storage, temp_storage_bytes, sorted_keys.data(), sorted_keys.data(), sorted_indices.data(), sorted_indices.data(), count, 0, sizeof(Key) * 8, stream);
+            CUDA_CHECK(cub::DeviceRadixSort::SortPairsDescending(
+                d_temp_storage, temp_storage_bytes, sorted_keys.data(), sorted_keys.data(), sorted_indices.data(), sorted_indices.data(), count, 0, sizeof(Key) * 8, stream));
         } else {
-            cub::DeviceRadixSort::SortPairs(
-                d_temp_storage, temp_storage_bytes, sorted_keys.data(), sorted_keys.data(), sorted_indices.data(), sorted_indices.data(), count, 0, sizeof(Key) * 8, stream);
+            CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
+                d_temp_storage, temp_storage_bytes, sorted_keys.data(), sorted_keys.data(), sorted_indices.data(), sorted_indices.data(), count, 0, sizeof(Key) * 8, stream));
         }
 
         // Owned so the scratch buffer is freed if a copy or sync below throws.
@@ -122,27 +122,27 @@ namespace cuda::algo {
 
         // Second call: perform the sort.
         if (order == Order::Descending) {
-            cub::DeviceRadixSort::SortPairsDescending(
-                d_temp_storage, temp_storage_bytes, sorted_keys.data(), sorted_keys.data(), sorted_indices.data(), sorted_indices.data(), count, 0, sizeof(Key) * 8, stream);
+            CUDA_CHECK(cub::DeviceRadixSort::SortPairsDescending(
+                d_temp_storage, temp_storage_bytes, sorted_keys.data(), sorted_keys.data(), sorted_indices.data(), sorted_indices.data(), count, 0, sizeof(Key) * 8, stream));
         } else {
-            cub::DeviceRadixSort::SortPairs(
-                d_temp_storage, temp_storage_bytes, sorted_keys.data(), sorted_keys.data(), sorted_indices.data(), sorted_indices.data(), count, 0, sizeof(Key) * 8, stream);
+            CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
+                d_temp_storage, temp_storage_bytes, sorted_keys.data(), sorted_keys.data(), sorted_indices.data(), sorted_indices.data(), count, 0, sizeof(Key) * 8, stream));
         }
 
-        // Take the first K sorted keys.
+        // Take the first K sorted keys; the stream is synchronized before host reads below.
         CUDA_CHECK(cudaMemcpyAsync(result.keys.data(), sorted_keys.data(), actual_k * sizeof(Key), cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
 
         // Gather the corresponding values back to host; a device-side gather could
         // replace this roundtrip if performance matters.
-        std::unique_ptr<size_t[]> h_indices(new size_t[actual_k]);
+        ::std::unique_ptr<size_t[]> h_indices(new size_t[actual_k]);
         sorted_indices.copy_to(h_indices.get(), actual_k);
 
         // Copy the full values array once, then gather the K needed entries.
-        std::unique_ptr<Value[]> h_all_values(new Value[count]);
-        CUDA_CHECK(cudaMemcpyAsync(h_all_values.get(), values, count * sizeof(Value), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        ::std::unique_ptr<Value[]> h_all_values(new Value[count]);
+        CUDA_CHECK(cudaMemcpy(h_all_values.get(), values, count * sizeof(Value), cudaMemcpyDeviceToHost));
 
-        std::unique_ptr<Key[]> h_values(new Key[actual_k]);
+        ::std::unique_ptr<Key[]> h_values(new Key[actual_k]);
         for (size_t i = 0; i < actual_k; ++i) {
             const size_t idx = h_indices[i];
             h_values[i] = (idx < count) ? static_cast<Key>(h_all_values[idx]) : Key {};

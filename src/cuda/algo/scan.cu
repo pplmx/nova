@@ -155,5 +155,6 @@ namespace cuda::algo {
 
     template void exclusiveScan<float>(const memory::Buffer<float>&, memory::Buffer<float>&, size_t);
     template void inclusiveScan<float>(const memory::Buffer<float>&, memory::Buffer<float>&, size_t);
+    template void exclusiveScanOptimized<float>(const memory::Buffer<float>&, memory::Buffer<float>&, size_t);
 
 }  // namespace cuda::algo

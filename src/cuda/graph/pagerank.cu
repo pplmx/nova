@@ -82,8 +82,10 @@ namespace cuda::graph {
             d_ranks = nullptr;
         }
         ranks = nullptr;
-        // num_vertices describes the buffers; reset it after releasing them.
+        // All result fields describe the buffers; reset them after releasing them.
         num_vertices = 0;
+        iterations = 0;
+        final_delta = 0.0f;
     }
 
     int PageRankResult::top_vertex() const {
