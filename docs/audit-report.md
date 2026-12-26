@@ -2,7 +2,7 @@
 
 - Date: 2026-12-26
 - Baseline: `056c15ed`
-- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits)
+- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-up `7f7b988d` through `6f56d28a` (7 commits)
 - Scope: correctness, memory and stream safety, numerical edge cases, validation, and regression coverage across the Nova CUDA modules
 
 ## Executive Summary
@@ -311,6 +311,45 @@ Files: `include/cuda/async/pinned_memory.h`, `include/cuda/utility/json_escape.h
   reallocation fails.
 - Documented that `quote_csv()` wraps every field in quotes, matching the implementation
   and callers.
+
+## Follow-up Hardening Iteration
+
+A second hardening pass targeted remaining algorithm, neural, runtime, and validation
+defects:
+
+- **Linear algebra (`7f7b988d`)**: Jacobi eigendecomposition now runs in double precision
+  with scale-relative tolerances; SVD uses a rank-relative threshold and completes zero
+  singular-vector columns/rows; cuSOLVER handles are created per decomposition with
+  checked errors instead of an unchecked process-wide static handle.
+- **Neural numerical safety (`d1b7bed1`)**: SDPA uses negative infinity as its online
+  softmax sentinel and guards fallback score differences against positive rounding
+  overflow; `SoftmaxResult` rejects non-positive/overflowing shapes, while device softmax
+  entry points reject overflowing shapes and null pointers for non-empty work (keeping
+  their non-positive no-op contract); tensor parallel attention validates
+  `num_heads * head_dim` in 64-bit before constructing projection layers.
+- **Fusion concurrency (`a2583e6f`)**: `FusedMatmulBiasAct` and `FusionPolicyManager`
+  synchronize configuration and policy access.
+- **Algorithm geometry (`95d9d672`)**: convolution validates image/kernel buffer capacity
+  and overflow, uses 64-bit boundary clamping, and computes Gaussian weights in double
+  precision so tiny sigma values cannot underflow to NaN; cuBLAS matmul validates
+  buffer sizes and pointers for positive dimensions.
+- **Sparse/GNN validation (`4abf5d07`)**: GNN `Graph` validates CSR shape/offset
+  invariants; `SparseMatrix` validates constructor dimensions and `FromDense` inputs and
+  guards int counts in host/edge construction.
+- **Runtime state (`5d26f4c9`)**: async error tracking consumes sticky errors once;
+  failed graph captures clear capturing state; preemption shutdown drops stale callbacks;
+  retry-handler configuration, RNG, and circuit-breaker state are synchronized.
+- **Distributed fallbacks (`6f56d28a`)**: single-GPU all-gather/all-reduce/broadcast
+  validate supported dtypes, byte-count overflow, and null pointers instead of assuming
+  4-byte elements.
+
+Verification after this iteration:
+
+- `CUDA_VISIBLE_DEVICES=2 ./build/bin/nova-tests --gtest_brief=1`: 2915 tests from 401
+  suites, 2812 passed, 103 skipped, 0 failed.
+- `./build/bin/property_fixes`: 399/399 properties passed.
+- `clang-format --dry-run --Werror` on all changed C++/CUDA files and `git diff --check`:
+  passed.
 
 ## Intentionally Retained Contracts
 
