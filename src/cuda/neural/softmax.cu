@@ -4,20 +4,45 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
 
 namespace cuda::neural {
+
+    namespace {
+
+        int checked_softmax_elements(int outer_dim, int inner_dim, const char* entry_point) {
+            if (outer_dim <= 0 || inner_dim <= 0) {
+                throw std::invalid_argument(std::string(entry_point) + ": dimensions must be positive, got " + std::to_string(outer_dim) + "x" + std::to_string(inner_dim));
+            }
+            const long long total = static_cast<long long>(outer_dim) * static_cast<long long>(inner_dim);
+            if (total > static_cast<long long>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument(std::string(entry_point) + ": outer_dim * inner_dim = " + std::to_string(total) + " does not fit the int indexing and launch bounds");
+            }
+            return static_cast<int>(total);
+        }
+
+        void validate_softmax_launch(const float* input, float* output, int outer_dim, int inner_dim, const char* entry_point) {
+            (void)checked_softmax_elements(outer_dim, inner_dim, entry_point);
+            if (input == nullptr || output == nullptr) {
+                throw std::invalid_argument(std::string(entry_point) + ": input and output must not be null");
+            }
+        }
+
+    }  // namespace
 
     SoftmaxResult::SoftmaxResult(int outer_dim, int inner_dim)
         : output(nullptr),
           d_output(nullptr),
           outer_dim(outer_dim),
           inner_dim(inner_dim) {
-        size = outer_dim * inner_dim;
+        size = checked_softmax_elements(outer_dim, inner_dim, "SoftmaxResult");
         // Two allocations: release both if the second throws, since the destructor
         // will not run for a throwing constructor.
         try {
             output = new float[size];
-            CUDA_CHECK(cudaMalloc(&d_output, size * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_output, static_cast<size_t>(size) * sizeof(float)));
         } catch (...) {
             clear();
             throw;
@@ -61,11 +86,11 @@ namespace cuda::neural {
     }
 
     void SoftmaxResult::upload() {
-        CUDA_CHECK(cudaMemcpy(d_output, output, size * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_output, output, static_cast<size_t>(size) * sizeof(float), cudaMemcpyHostToDevice));
     }
 
     void SoftmaxResult::download() {
-        CUDA_CHECK(cudaMemcpy(output, d_output, size * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(output, d_output, static_cast<size_t>(size) * sizeof(float), cudaMemcpyDeviceToHost));
     }
 
     void SoftmaxResult::clear() {
@@ -182,6 +207,7 @@ namespace cuda::neural {
         if (outer_dim <= 0 || inner_dim <= 0) {
             return;
         }
+        validate_softmax_launch(input, output, outer_dim, inner_dim, "softmax_stable");
 
         int block_size = 256;
         int shared_mem = block_size * sizeof(float) * 2;
@@ -195,6 +221,7 @@ namespace cuda::neural {
         if (outer_dim <= 0 || inner_dim <= 0) {
             return;
         }
+        validate_softmax_launch(input, output, outer_dim, inner_dim, "log_softmax");
 
         const int grid_size = outer_dim;
         const int block_size = 256;

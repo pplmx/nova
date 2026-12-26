@@ -25,7 +25,9 @@ namespace cuda::neural {
 
         constexpr int kSdpaBlock = 256;  // multiple of 32 (reductions use full masks)
         constexpr int kSdpaWarps = kSdpaBlock / 32;
-        constexpr float kMinusInf = -1e30f;
+        // Must be strictly below every finite score: a finite sentinel loses the
+        // max comparison for legitimate scores below it and leaves exp() summing to 0.
+        constexpr float kMinusInf = -INFINITY;
 
         // Warp-wide sum broadcast: every lane ends with the total. Used for the
         // key-score and dP dots; all 32 lanes are always active in these kernels
@@ -380,6 +382,14 @@ namespace cuda::neural {
             return s * inv;
         }
 
+        // exp(score - max_score) must never exceed 1: recomputing a score in a later
+        // pass can differ from the max-used pass by rounding, and for very large
+        // finite magnitudes that positive rounding error would overflow exp() to inf.
+        __device__ __forceinline__ float exp_shifted(float score, float max_score) {
+            const float diff = score - max_score;
+            return __expf(diff > 0.0f ? 0.0f : diff);
+        }
+
         // out = softmax_j( q[p,h] . k[j,h] / sqrt(d) ) v[j,h] per (p,h).
         // Dynamic shared memory: red[kSdpaBlock/32] + out_acc[hd].
         __global__ void sdpa_forward_fallback_kernel(const float* q, const float* k, const float* v, float* out, int m, int local_heads, int hd) {
@@ -407,7 +417,7 @@ namespace cuda::neural {
 
             float sum = 0.0f;
             for (int j = threadIdx.x; j < m; j += kSdpaBlock) {
-                const float expv = __expf(key_score(qr, k, j, pos_stride, hoff, hd, inv) - max_s);
+                const float expv = exp_shifted(key_score(qr, k, j, pos_stride, hoff, hd, inv), max_s);
                 sum += expv;
                 const float* vj = v + static_cast<size_t>(j) * pos_stride + hoff;
                 for (int d = 0; d < hd; ++d) {
@@ -454,7 +464,7 @@ namespace cuda::neural {
 
             float esum = 0.0f, wsum = 0.0f;
             for (int j = threadIdx.x; j < m; j += kSdpaBlock) {
-                const float expv = __expf(key_score(qr, k, j, pos_stride, hoff, hd, inv) - max_s);
+                const float expv = exp_shifted(key_score(qr, k, j, pos_stride, hoff, hd, inv), max_s);
                 esum += expv;
                 const float* vj = vbase + static_cast<size_t>(j) * pos_stride;
                 float dp = 0.0f;
@@ -469,7 +479,7 @@ namespace cuda::neural {
             const float weighted = wsum * inv_sum;
 
             for (int j = threadIdx.x; j < m; j += kSdpaBlock) {
-                const float expv = __expf(key_score(qr, k, j, pos_stride, hoff, hd, inv) - max_s);
+                const float expv = exp_shifted(key_score(qr, k, j, pos_stride, hoff, hd, inv), max_s);
                 const float p = expv * inv_sum;
                 const float* vj = vbase + static_cast<size_t>(j) * pos_stride;
                 float dp = 0.0f;

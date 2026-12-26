@@ -351,4 +351,46 @@ namespace cuda::neural {
         expect_backward_matches_fp64(7, 3, 300, 1102, 1e-4f, true);
     }
 
+    TEST(AttentionKernelsTest, ExtremeNegativeScoresRemainFiniteAndMatchReference) {
+        // Scores near -1e32 are below the old finite -1e30 sentinel. The true
+        // maximum must still be selected so softmax weights and gradients stay finite.
+        for (const int hd : {1, 300}) {
+            SCOPED_TRACE("head_dim=" + std::to_string(hd));
+            const int m = 2, heads = 1;
+            const size_t n = static_cast<size_t>(m) * heads * hd;
+            std::vector<float> q(n, 1e16f), k(n, -1e16f), v(n), dout(n, 1.0f);
+            for (int d = 0; d < hd; ++d) {
+                v[static_cast<size_t>(d)] = 1.0f;
+                v[static_cast<size_t>(hd + d)] = 3.0f;
+            }
+            std::vector<float> ref_out(n), ref_dq(n, 0.0f), ref_dk(n, 0.0f), ref_dv(n, 0.0f);
+            ref_sdpa_forward_fp64(q.data(), k.data(), v.data(), ref_out.data(), m, heads, hd);
+            ref_sdpa_backward_fp64(q.data(), k.data(), v.data(), dout.data(), ref_dq.data(), ref_dk.data(), ref_dv.data(), m, heads, hd);
+
+            cuda::memory::Buffer<float> d_q(n), d_k(n), d_v(n), d_dout(n), d_out(n), d_dq(n), d_dk(n), d_dv(n);
+            d_q.copy_from(q.data(), n);
+            d_k.copy_from(k.data(), n);
+            d_v.copy_from(v.data(), n);
+            d_dout.copy_from(dout.data(), n);
+            cuda::neural::detail::sdpa_forward_device(d_q.data(), d_k.data(), d_v.data(), d_out.data(), m, heads, hd, nullptr);
+            cuda::neural::detail::sdpa_backward_device(d_q.data(), d_k.data(), d_v.data(), d_dout.data(), d_dq.data(), d_dk.data(), d_dv.data(), m, heads, hd, nullptr);
+
+            std::vector<float> out(n), dq(n), dk(n), dv(n);
+            d_out.copy_to(out.data(), n);
+            d_dq.copy_to(dq.data(), n);
+            d_dk.copy_to(dk.data(), n);
+            d_dv.copy_to(dv.data(), n);
+            for (size_t i = 0; i < n; ++i) {
+                EXPECT_TRUE(std::isfinite(out[i])) << "output " << i << " is not finite";
+                EXPECT_TRUE(std::isfinite(dq[i])) << "dq " << i << " is not finite";
+                EXPECT_TRUE(std::isfinite(dk[i])) << "dk " << i << " is not finite";
+                EXPECT_TRUE(std::isfinite(dv[i])) << "dv " << i << " is not finite";
+            }
+            EXPECT_TRUE(arrays_near(ref_out.data(), out.data(), n, 1e-3f));
+            EXPECT_TRUE(arrays_near(ref_dq.data(), dq.data(), n, 1e-3f));
+            EXPECT_TRUE(arrays_near(ref_dk.data(), dk.data(), n, 1e-3f));
+            EXPECT_TRUE(arrays_near(ref_dv.data(), dv.data(), n, 1e-3f));
+        }
+    }
+
 }  // namespace cuda::neural

@@ -50,6 +50,20 @@ namespace cuda::neural {
             }
             return static_cast<int>(product);
         }
+
+        /// Projection width heads * head_dim, validated before member sublayers use it.
+        int checked_attention_qkv_width(int num_heads, int head_dim, int hidden_dim) {
+            if (num_heads <= 0 || head_dim <= 0 || hidden_dim <= 0) {
+                throw std::invalid_argument("TensorParallelMultiHeadAttention requires positive dims, got num_heads=" + std::to_string(num_heads)
+                                            + " head_dim=" + std::to_string(head_dim) + " hidden_dim=" + std::to_string(hidden_dim));
+            }
+            const auto product = static_cast<long long>(num_heads) * static_cast<long long>(head_dim);
+            if (product > static_cast<long long>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument("TensorParallelMultiHeadAttention: num_heads * head_dim = " + std::to_string(num_heads) + " * " + std::to_string(head_dim)
+                                            + " does not fit the int projection width");
+            }
+            return static_cast<int>(product);
+        }
     }  // namespace
 
     void sdpa_forward(const float* q, const float* k, const float* v, float* out, int m, int local_heads, int head_dim, cudaStream_t stream) {
@@ -80,13 +94,10 @@ namespace cuda::neural {
         : num_heads_(num_heads),
           head_dim_(head_dim),
           hidden_dim_(hidden_dim),
-          q_proj_(std::make_unique<ColumnParallelLayer>(ctx, hidden_dim, num_heads * head_dim)),
-          k_proj_(std::make_unique<ColumnParallelLayer>(ctx, hidden_dim, num_heads * head_dim)),
-          v_proj_(std::make_unique<ColumnParallelLayer>(ctx, hidden_dim, num_heads * head_dim)),
-          out_proj_(std::make_unique<RowParallelLayer>(ctx, num_heads * head_dim, hidden_dim)) {
-        if (num_heads_ <= 0 || head_dim_ <= 0 || hidden_dim_ <= 0) {
-            throw std::invalid_argument("TensorParallelMultiHeadAttention requires positive dims");
-        }
+          q_proj_(std::make_unique<ColumnParallelLayer>(ctx, hidden_dim, checked_attention_qkv_width(num_heads, head_dim, hidden_dim))),
+          k_proj_(std::make_unique<ColumnParallelLayer>(ctx, hidden_dim, checked_attention_qkv_width(num_heads, head_dim, hidden_dim))),
+          v_proj_(std::make_unique<ColumnParallelLayer>(ctx, hidden_dim, checked_attention_qkv_width(num_heads, head_dim, hidden_dim))),
+          out_proj_(std::make_unique<RowParallelLayer>(ctx, checked_attention_qkv_width(num_heads, head_dim, hidden_dim), hidden_dim)) {
         // The layer ctors bound num_heads * head_dim, but num_heads itself must
         // also divide by tp or local_heads truncates to 0 (e.g. 4 heads,
         // head_dim 2, tp 8).

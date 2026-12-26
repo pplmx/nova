@@ -304,6 +304,11 @@ TEST_F(TensorParallelAttentionTest, ForwardMatchesReference) {
 
 // forward()/backward() must reject non-positive, wrapped, and overflowing shapes.
 TEST_F(TensorParallelAttentionTest, RejectsNonPositiveAndOverflowingShapes) {
+    EXPECT_THROW(TensorParallelMultiHeadAttention(uninitialized_ctx(), 0, 3, 6), std::invalid_argument);
+    EXPECT_THROW(TensorParallelMultiHeadAttention(uninitialized_ctx(), 2, 0, 6), std::invalid_argument);
+    EXPECT_THROW(TensorParallelMultiHeadAttention(uninitialized_ctx(), 2, 3, 0), std::invalid_argument);
+    EXPECT_THROW(TensorParallelMultiHeadAttention(uninitialized_ctx(), 65537, 65537, 8), std::invalid_argument);
+
     const int heads = 2, hd = 3, hidden = 6;
     TensorParallelMultiHeadAttention attn(uninitialized_ctx(), heads, hd, hidden);
 

@@ -7,6 +7,7 @@
 #include "cuda/memory/buffer-inl.h"
 #include <vector>
 #include <cmath>
+#include <stdexcept>
 #include "cuda/neural/softmax.h"
 
 using namespace cuda::neural;
@@ -122,4 +123,22 @@ TEST(SoftmaxResultExceptionSafetyTest, AFailedDeviceAllocationReleasesTheHostArr
     cuda_test::stop_failing_allocations();
 
     EXPECT_EQ(cuda_test::live_host_allocation_count(), 0) << "the host array must be released when the device buffer cannot be allocated";
+}
+
+TEST(SoftmaxValidationTest, RejectsOverflowingAndNullInputs) {
+    (void)cudaGetLastError();
+
+    EXPECT_THROW((void)cuda::neural::SoftmaxResult(65536, 40000), std::invalid_argument);
+    EXPECT_THROW((void)cuda::neural::SoftmaxResult(-1, 4), std::invalid_argument);
+    EXPECT_THROW(softmax_stable(nullptr, nullptr, 65536, 40000), std::invalid_argument);
+    EXPECT_THROW(log_softmax(nullptr, nullptr, 65536, 40000), std::invalid_argument);
+    EXPECT_THROW(softmax(nullptr, nullptr, 65536, 40000), std::invalid_argument);
+
+    std::vector<float> values(4, 1.0f);
+    EXPECT_THROW(softmax_stable(nullptr, values.data(), 2, 2), std::invalid_argument);
+    EXPECT_THROW(softmax_stable(values.data(), nullptr, 2, 2), std::invalid_argument);
+    EXPECT_THROW(log_softmax(nullptr, values.data(), 2, 2), std::invalid_argument);
+    EXPECT_THROW(log_softmax(values.data(), nullptr, 2, 2), std::invalid_argument);
+
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "validation failures must not leave a CUDA error pending";
 }
