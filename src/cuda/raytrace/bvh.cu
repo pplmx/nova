@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <vector>
 
 namespace cuda::raytrace {
 
@@ -126,25 +127,44 @@ namespace cuda::raytrace {
                     bins[bin].prim_count++;
                 }
 
+                AABB right_suffix[SAH_BIN_COUNT];
+                bool right_has[SAH_BIN_COUNT] = {};
+                for (int i = SAH_BIN_COUNT - 1; i >= 0; --i) {
+                    const bool has_next = i + 1 < SAH_BIN_COUNT && right_has[i + 1];
+                    if (bins[i].prim_count > 0) {
+                        right_suffix[i] = bins[i].bounds;
+                        if (has_next) {
+                            right_suffix[i].expand(right_suffix[i + 1]);
+                        }
+                        right_has[i] = true;
+                    } else if (has_next) {
+                        right_suffix[i] = right_suffix[i + 1];
+                        right_has[i] = true;
+                    }
+                }
+
                 AABB left_bounds;
-                AABB right_bounds;
+                bool left_has = false;
                 int left_count = 0;
                 int right_count = end - start;
 
                 for (int i = 0; i < SAH_BIN_COUNT - 1; ++i) {
                     left_count += bins[i].prim_count;
                     right_count -= bins[i].prim_count;
+                    if (bins[i].prim_count > 0) {
+                        if (!left_has) {
+                            left_bounds = bins[i].bounds;
+                            left_has = true;
+                        } else {
+                            left_bounds.expand(bins[i].bounds);
+                        }
+                    }
 
-                    if (left_count == 0 || right_count == 0) {
+                    if (left_count == 0 || right_count == 0 || !left_has || !right_has[i + 1]) {
                         continue;
                     }
 
-                    if (i == 0 || bins[i].prim_count == 1) {
-                        left_bounds = bins[i].bounds;
-                    } else {
-                        left_bounds.expand(bins[i].bounds);
-                    }
-
+                    const AABB& right_bounds = right_suffix[i + 1];
                     Vec3 left_extent = left_bounds.extent();
                     Vec3 right_extent = right_bounds.extent();
                     float left_sa = 2.0f * (left_extent.x * left_extent.y + left_extent.y * left_extent.z + left_extent.z * left_extent.x);
@@ -159,7 +179,7 @@ namespace cuda::raytrace {
                         best.cost = cost;
                         best.left_bounds = left_bounds;
                         best.right_bounds = right_bounds;
-                        best.pos = axis_min + (range * (i + 1) / SAH_BIN_COUNT);
+                        best.pos = axis_min + range * static_cast<float>(i + 1) / static_cast<float>(SAH_BIN_COUNT - 1);
                     }
                 }
             }
@@ -232,28 +252,32 @@ namespace cuda::raytrace {
                     return ca.z < cb.z;
                 });
             } else {
-                mid = start + partition.left_count;
                 const float split_pos = partition.pos;
                 const int split_dim = partition.dim;
-
-                // Partition in place: swap primitives right of the split into the right half.
-                int right_idx = mid;
-                for (int i = start; i < end; ++i) {
-                    const AABB& box = prim_bounds[prim_indices[i]];
-                    float centroid;
+                auto centroid_on_axis = [&](uint32_t prim_index) -> float {
+                    const AABB& box = prim_bounds[prim_index];
                     if (split_dim == 0) {
-                        centroid = (box.min_point.x + box.max_point.x) * 0.5f;
-                    } else if (split_dim == 1) {
-                        centroid = (box.min_point.y + box.max_point.y) * 0.5f;
-                    } else {
-                        centroid = (box.min_point.z + box.max_point.z) * 0.5f;
+                        return (box.min_point.x + box.max_point.x) * 0.5f;
                     }
+                    if (split_dim == 1) {
+                        return (box.min_point.y + box.max_point.y) * 0.5f;
+                    }
+                    return (box.min_point.z + box.max_point.z) * 0.5f;
+                };
 
-                    if (centroid > split_pos && right_idx < end) {
-                        std::swap(prim_indices[i], prim_indices[right_idx]);
-                        right_idx++;
+                // Two-pointer partition: every primitive with centroid >= split_pos ends up
+                // in [left_end, end) and the scan never skips a swapped-in element.
+                int left_end = start;
+                int right_end = end - 1;
+                while (left_end <= right_end) {
+                    if (centroid_on_axis(prim_indices[left_end]) >= split_pos) {
+                        std::swap(prim_indices[left_end], prim_indices[right_end]);
+                        --right_end;
+                    } else {
+                        ++left_end;
                     }
                 }
+                mid = left_end;
 
                 // If the partition produced an empty half the split is unusable, so fall
                 // back to the centroid sort rather than recursing on an empty range.
@@ -287,6 +311,9 @@ namespace cuda::raytrace {
     }  // anonymous namespace
 
     size_t build_bvh(const AABB* prim_bounds, size_t num_prims, BVHNode* nodes, uint32_t* prim_indices, size_t max_nodes, const BVHBuildOptions& options) {
+        if (num_prims == 0) {
+            return 0;
+        }
         for (size_t i = 0; i < num_prims; ++i) {
             prim_indices[i] = i;
         }
@@ -298,7 +325,10 @@ namespace cuda::raytrace {
     }
 
     size_t build_bvh_spheres(const Sphere* spheres, size_t num_spheres, BVHNode* nodes, uint32_t* prim_indices, size_t max_nodes, const BVHBuildOptions& options) {
-        AABB* bounds = new AABB[num_spheres];
+        if (num_spheres == 0) {
+            return 0;
+        }
+        std::vector<AABB> bounds(num_spheres);
         for (size_t i = 0; i < num_spheres; ++i) {
             Vec3 min_p(spheres[i].center.x - spheres[i].radius, spheres[i].center.y - spheres[i].radius, spheres[i].center.z - spheres[i].radius);
             Vec3 max_p(spheres[i].center.x + spheres[i].radius, spheres[i].center.y + spheres[i].radius, spheres[i].center.z + spheres[i].radius);
@@ -310,9 +340,8 @@ namespace cuda::raytrace {
         for (size_t i = 0; i < num_spheres; ++i) {
             prim_indices[i] = i;
         }
-        size_t num_nodes = build_bvh_recursive(bounds, prim_indices, nodes, 0, 0, static_cast<int>(num_spheres), local_options, next_node, max_nodes);
+        size_t num_nodes = build_bvh_recursive(bounds.data(), prim_indices, nodes, 0, 0, static_cast<int>(num_spheres), local_options, next_node, max_nodes);
 
-        delete[] bounds;
         return num_nodes;
     }
 
@@ -323,14 +352,13 @@ namespace cuda::raytrace {
             return result;
         }
 
-        constexpr int MAX_STACK = 64;
-        int stack[MAX_STACK];
-        int stack_top = 0;
-        stack[stack_top++] = 0;
+        std::vector<int> stack;
+        stack.reserve(64);
+        stack.push_back(0);
 
-        while (stack_top > 0) {
-            stack_top--;
-            int node_idx = stack[stack_top];
+        while (!stack.empty()) {
+            int node_idx = stack.back();
+            stack.pop_back();
 
             if (node_idx >= static_cast<int>(num_nodes)) {
                 continue;
@@ -365,14 +393,9 @@ namespace cuda::raytrace {
             } else {
                 int left_idx = node.internal.left_child;
                 int right_idx = node.internal.right_child;
-
                 if (left_idx < static_cast<int>(num_nodes) && right_idx < static_cast<int>(num_nodes)) {
-                    if (stack_top < MAX_STACK - 1) {
-                        stack[stack_top++] = left_idx;
-                    }
-                    if (stack_top < MAX_STACK - 1) {
-                        stack[stack_top++] = right_idx;
-                    }
+                    stack.push_back(left_idx);
+                    stack.push_back(right_idx);
                 }
             }
         }
@@ -387,14 +410,13 @@ namespace cuda::raytrace {
             return result;
         }
 
-        constexpr int MAX_STACK = 64;
-        int stack[MAX_STACK];
-        int stack_top = 0;
-        stack[stack_top++] = 0;
+        std::vector<int> stack;
+        stack.reserve(64);
+        stack.push_back(0);
 
-        while (stack_top > 0) {
-            stack_top--;
-            int node_idx = stack[stack_top];
+        while (!stack.empty()) {
+            int node_idx = stack.back();
+            stack.pop_back();
 
             if (node_idx >= static_cast<int>(num_nodes)) {
                 continue;
@@ -429,14 +451,9 @@ namespace cuda::raytrace {
             } else {
                 int left_idx = node.internal.left_child;
                 int right_idx = node.internal.right_child;
-
                 if (left_idx < static_cast<int>(num_nodes) && right_idx < static_cast<int>(num_nodes)) {
-                    if (stack_top < MAX_STACK - 1) {
-                        stack[stack_top++] = left_idx;
-                    }
-                    if (stack_top < MAX_STACK - 1) {
-                        stack[stack_top++] = right_idx;
-                    }
+                    stack.push_back(left_idx);
+                    stack.push_back(right_idx);
                 }
             }
         }

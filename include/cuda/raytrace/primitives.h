@@ -235,8 +235,9 @@ namespace cuda::raytrace {
                 }
             }
 
-            // A ray pointing away from the sphere reaches neither root ahead of the origin.
-            if (t < ray.t_min) {
+            // A ray pointing away from the sphere reaches neither root ahead of the origin,
+            // and an entry past t_max is outside the ray's allowed interval.
+            if (t < ray.t_min || t > ray.t_max) {
                 return result;
             }
 
