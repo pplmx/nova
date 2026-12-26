@@ -62,19 +62,18 @@ namespace nova::error {
         }
     }
 
-    std::string_view cublas_error_info::message() const noexcept {
-        static thread_local char buffer[512];
+    std::string cublas_error_info::message() const {
         const char* name = cublas_status_name(status);
         if (operation && file) {
-            snprintf(buffer, sizeof(buffer), "%s failed: %s at %s:%d", operation, name, file, line);
-        } else if (operation) {
-            snprintf(buffer, sizeof(buffer), "%s failed: %s", operation, name);
-        } else if (file) {
-            snprintf(buffer, sizeof(buffer), "cuBLAS error: %s at %s:%d", name, file, line);
-        } else {
-            snprintf(buffer, sizeof(buffer), "cuBLAS error: %s", name);
+            return std::string(operation) + " failed: " + name + " at " + file + ":" + std::to_string(line);
         }
-        return buffer;
+        if (operation) {
+            return std::string(operation) + " failed: " + name;
+        }
+        if (file) {
+            return std::string("cuBLAS error: ") + name + " at " + file + ":" + std::to_string(line);
+        }
+        return std::string("cuBLAS error: ") + name;
     }
 
     std::string_view cublas_error_info::recovery_hint() const noexcept {

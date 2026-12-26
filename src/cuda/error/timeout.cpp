@@ -36,6 +36,9 @@ namespace nova::error {
         if (operations_.size() >= max_concurrent_) {
             return 0;
         }
+        if (timeout.count() == 0) {
+            timeout = default_timeout_;
+        }
 
         operation_id id = next_id_++;
         const auto now = std::chrono::steady_clock::now();

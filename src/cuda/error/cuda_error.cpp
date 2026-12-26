@@ -36,7 +36,7 @@ namespace nova::error {
         }
     }
 
-    std::string cuda_error_info::message() const noexcept {
+    std::string cuda_error_info::message() const {
         const char* err_str = cudaGetErrorString(code);
         std::string result;
 

@@ -214,7 +214,7 @@ namespace nova::error {
          * @brief Start tracking a new operation
          *
          * @param name Operation name for logging
-         * @param timeout Timeout duration
+         * @param timeout Timeout duration; zero selects the configured default_timeout
          * @return Unique non-zero operation ID, or 0 when max_concurrent_operations is reached.
          *         A refused ID is untracked and its queries are meaningless; check for 0 first.
          */

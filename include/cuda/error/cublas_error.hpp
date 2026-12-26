@@ -53,7 +53,7 @@ namespace nova::error {
          *         file:line when available
          * @ingroup cublas_error
          */
-        [[nodiscard]] std::string_view message() const noexcept;
+        [[nodiscard]] std::string message() const;
 
         /**
          * @brief Get recovery hint for this error

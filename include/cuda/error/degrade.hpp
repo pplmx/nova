@@ -8,6 +8,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <vector>
 
@@ -134,7 +135,7 @@ namespace nova::error {
         void set_threshold(quality_threshold threshold);
 
         /** @brief Get current quality thresholds */
-        [[nodiscard]] const quality_threshold& get_threshold() const;
+        [[nodiscard]] quality_threshold get_threshold() const;
 
         /// Record the latest quality score; a new score replaces the previous one.
         void record_quality(std::string_view operation, double quality_score);
@@ -162,6 +163,7 @@ namespace nova::error {
     private:
         degradation_manager() = default;
 
+        mutable std::mutex mutex_;
         degradation_callback callback_;
         quality_threshold threshold_;
         std::unordered_map<std::string, precision_level> precision_by_op_;

@@ -67,19 +67,22 @@ namespace cuda::async {
         StreamManager& operator=(StreamManager&&) = default;
 
         cudaStream_t get_stream(int requested_priority = 0) {
-            auto it = priority_to_index_.find(requested_priority);
+            auto range = get_stream_priority_range();
+            const int clamped_priority = std::clamp(requested_priority, range.min_priority, range.max_priority);
+
+            auto it = priority_to_index_.find(clamped_priority);
             if (it != priority_to_index_.end()) {
                 return streams_[it->second]->get();
             }
 
-            auto range = get_stream_priority_range();
-            int clamped_priority = std::clamp(requested_priority, range.min_priority, range.max_priority);
-
             auto stream = std::make_unique<cuda::stream::Stream>(clamped_priority, cudaStreamNonBlocking);
             cudaStream_t handle = stream->get();
 
-            priority_to_index_[requested_priority] = streams_.size();
+            // Publish the map entry only after the vector push succeeds, so a throwing
+            // push_back cannot leave an index that does not exist in streams_.
+            const size_t index = streams_.size();
             streams_.push_back(std::move(stream));
+            priority_to_index_[clamped_priority] = index;
 
             return handle;
         }
@@ -92,11 +95,11 @@ namespace cuda::async {
             }
             auto range = get_stream_priority_range();
             const int capped_max = std::clamp(max_priority, range.min_priority, range.max_priority);
-            const int range_size = capped_max - range.min_priority + 1;
+            const int64_t range_size = static_cast<int64_t>(capped_max) - range.min_priority + 1;
 
             for (int i = 0; i < num_streams; ++i) {
-                int offset = (range_size * i) / num_streams;
-                int priority = range.min_priority + offset;
+                const int offset = static_cast<int>((range_size * i) / num_streams);
+                const int priority = range.min_priority + offset;
                 get_stream(priority);
             }
         }

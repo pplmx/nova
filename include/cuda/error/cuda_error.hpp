@@ -44,7 +44,7 @@ namespace nova::error {
          * @brief Get formatted error message
          * @return Human-readable error message including operation, error string, file, and line
          */
-        [[nodiscard]] std::string message() const noexcept;
+        [[nodiscard]] std::string message() const;
 
         /// @return Actionable suggestion for resolving the error
         [[nodiscard]] std::string_view recovery_hint() const noexcept;
