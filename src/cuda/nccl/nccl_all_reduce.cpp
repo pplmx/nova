@@ -41,15 +41,16 @@ namespace cuda::nccl {
 
     NcclResult NcclAllReduce::all_reduce(const void* send_data, void* recv_data, size_t count, ncclDataType_t dtype, ncclRedOp_t op, cudaStream_t stream) {
         auto result = all_reduce_async(send_data, recv_data, count, dtype, op, stream);
-        if (result.ok()) {
-            // Wait for completion
-            cudaError_t sync_err = cudaStreamSynchronize(stream);
-            if (sync_err != cudaSuccess) {
-                result.code = ncclSystemError;
-                result.error_message = cudaGetErrorString(sync_err);
-            }
+        if (!result.ok()) {
+            return result;
         }
-        return result;
+        ncclComm_t comm;
+        try {
+            comm = current_comm();
+        } catch (const std::exception& e) {
+            return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
+        }
+        return safe_stream_wait(comm, stream, ctx_.timeout_ms(), &ctx_);
     }
 
     ncclRedOp_t NcclAllReduce::to_nccl_op(ReductionOp op) {

@@ -26,9 +26,15 @@ namespace cuda::nccl {
             }
 
             if (cuda_err != cudaErrorNotReady) {
-                // Actual CUDA error
+                // A stream failure on a collective's stream means the communicator is
+                // no longer safe to reuse; surface the error and poison it.
                 result.code = ncclInternalError;
-                result.error_message = cudaGetErrorString(cuda_err);
+                result.error_message = std::string("Stream error: ") + cudaGetErrorString(cuda_err);
+                ncclCommAbort(comm);
+                if (ctx != nullptr) {
+                    ctx->mark_comm_aborted(comm);
+                }
+                (void)cudaGetLastError();
                 return result;
             }
 
@@ -37,6 +43,10 @@ namespace cuda::nccl {
             if (ncclCommGetAsyncError(comm, &async_err) != ncclSuccess) {
                 result.code = ncclInternalError;
                 result.error_message = "ncclCommGetAsyncError failed";
+                ncclCommAbort(comm);
+                if (ctx != nullptr) {
+                    ctx->mark_comm_aborted(comm);
+                }
                 return result;
             }
 

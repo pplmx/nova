@@ -87,26 +87,30 @@ namespace cuda::nccl {
 
     NcclResult NcclBarrier::barrier(cudaStream_t stream) {
         auto result = barrier_async(stream);
-        if (result.ok()) {
-            cudaError_t sync_err = cudaStreamSynchronize(stream);
-            if (sync_err != cudaSuccess) {
-                result.code = ncclSystemError;
-                result.error_message = cudaGetErrorString(sync_err);
-            }
+        if (!result.ok()) {
+            return result;
         }
-        return result;
+        ncclComm_t comm;
+        try {
+            comm = current_comm();
+        } catch (const std::exception& e) {
+            return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
+        }
+        return safe_stream_wait(comm, stream, ctx_.timeout_ms(), &ctx_);
     }
 
     NcclResult NcclBarrier::barrier(int device, cudaStream_t stream) {
         auto result = barrier_async(device, stream);
-        if (result.ok()) {
-            cudaError_t sync_err = cudaStreamSynchronize(stream);
-            if (sync_err != cudaSuccess) {
-                result.code = ncclSystemError;
-                result.error_message = cudaGetErrorString(sync_err);
-            }
+        if (!result.ok()) {
+            return result;
         }
-        return result;
+        ncclComm_t comm;
+        try {
+            comm = get_comm(device);
+        } catch (const std::exception& e) {
+            return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
+        }
+        return safe_stream_wait(comm, stream, ctx_.timeout_ms(), &ctx_);
     }
 
 }  // namespace cuda::nccl

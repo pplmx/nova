@@ -9,6 +9,8 @@
 #include <gtest/gtest.h>
 #include <type_traits>
 #include <vector>
+#include <chrono>
+#include <cstdint>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -46,6 +48,10 @@ namespace cuda::nccl {
         // a dead rank fails with RankBarrierTimeout instead of hanging.
         using cuda::distributed::test::RankBarrierTimeout;
         using cuda::distributed::test::run_per_rank;
+
+        void delayed_host_callback(void*) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
 
         // Runs per_rank on one thread per visible device, each pinned via cudaSetDevice
         // (per-thread state). Thread exceptions are collected and rethrown after all join.
@@ -213,6 +219,45 @@ namespace cuda::nccl {
 
         EXPECT_FALSE(result.ok());
         EXPECT_FALSE(result.error_message.empty());
+    }
+
+    TEST_F(NcclCollectivesTest, SafeStreamWaitHonorsTimeoutAndPoisons) {
+        cudaStream_t stream = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaLaunchHostFunc(stream, delayed_host_callback, nullptr));
+
+        const auto start = std::chrono::steady_clock::now();
+        auto result = safe_stream_wait(context_->get_comm(0), stream, 20, context_.get());
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        EXPECT_FALSE(result.ok());
+        EXPECT_TRUE(result.timed_out) << result.error_message;
+        EXPECT_LT(elapsed, std::chrono::seconds(5));
+        EXPECT_FALSE(context_->has_nccl()) << "a timed-out wait must poison the communicator";
+
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaStreamDestroy(stream);
+        (void)cudaGetLastError();
+    }
+
+    TEST_F(NcclCollectivesTest, SyncAllReduceCompletesOnTheBoundedWaitPath) {
+        NcclAllReduce reduce(*context_);
+        const int ndev = context_->device_count();
+        run_per_rank(ndev, [&](int d) {
+            cudaStream_t stream = nullptr;
+            CUDA_CHECK(cudaStreamCreate(&stream));
+            cuda::memory::Buffer<float> send(16), recv(16);
+            std::vector<float> host(16, static_cast<float>(d + 1));
+            send.copy_from(host.data(), host.size());
+            auto result = reduce.all_reduce(send.data(), recv.data(), host.size(), ncclFloat32, ncclSum, stream);
+            ASSERT_TRUE(result.ok()) << result.error_message;
+            recv.copy_to(host.data(), host.size());
+            const float expected = static_cast<float>(ndev * (ndev + 1) / 2);
+            for (float value : host) {
+                EXPECT_FLOAT_EQ(value, expected);
+            }
+            CUDA_CHECK(cudaStreamDestroy(stream));
+        });
     }
 
     TEST_F(NcclCollectivesTest, AbortedCommPoisoningFailFast) {

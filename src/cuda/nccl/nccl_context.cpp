@@ -165,63 +165,38 @@ namespace cuda::nccl {
 
     void NcclContext::create_streams_and_comms() {
         DeviceRestore restore;
+        int available_devices = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&available_devices));
+        if (device_count_ <= 0 || device_ids_.size() != static_cast<size_t>(device_count_)) {
+            throw std::invalid_argument("NcclContext: at least one device is required");
+        }
+        for (int i = 0; i < device_count_; ++i) {
+            const int device = device_ids_[i];
+            if (device < 0 || device >= available_devices) {
+                throw std::invalid_argument("NcclContext: device id " + std::to_string(device) + " is outside visible device range [0, " + std::to_string(available_devices) + ")");
+            }
+            if (std::find(device_ids_.begin(), device_ids_.begin() + i, device) != device_ids_.begin() + i) {
+                throw std::invalid_argument("NcclContext: duplicate device id " + std::to_string(device) + " in device_ids");
+            }
+        }
         streams_.resize(device_count_);
         communicators_.resize(device_count_);
 
-#if NOVA_NCCL_ENABLED
-        // Generate NCCL unique ID for this communicator group.
-        ncclUniqueId unique_id;
-        NCCL_CHECK(ncclGetUniqueId(&unique_id));
-
         // One stream per device (sequential; cudaStreamCreate is thread-hostile).
         for (int i = 0; i < device_count_; ++i) {
-            int device = device_ids_[i];
+            const int device = device_ids_[i];
             CUDA_CHECK(cudaSetDevice(device));
             CUDA_CHECK(cudaStreamCreate(&streams_[i]));
         }
 
-        // ncclCommInitRank is a per-rank collective: rank 0 blocks until every
-        // other rank posts its init, so each rank is initialized from its own
-        // thread with cudaSetDevice set per thread.
-        std::vector<std::thread> init_threads;
-        init_threads.reserve(device_count_);
-        std::mutex error_mutex;
-        std::exception_ptr first_error;
-
-        for (int i = 0; i < device_count_; ++i) {
-            init_threads.emplace_back([&, i]() {
-                try {
-                    CUDA_CHECK(cudaSetDevice(device_ids_[i]));
-                    NCCL_CHECK(ncclCommInitRank(&communicators_[i],
-                                                device_count_,
-                                                unique_id,
-                                                i  // rank within NCCL group
-                                                ));
-                } catch (...) {
-                    std::lock_guard<std::mutex> lock(error_mutex);
-                    if (!first_error) {
-                        first_error = std::current_exception();
-                    }
-                }
-            });
-        }
-
-        for (auto& t : init_threads) {
-            t.join();
-        }
-
-        if (first_error) {
-            // Cleanup happens in initialize()'s unwind path.
-            std::rethrow_exception(first_error);
-        }
+#if NOVA_NCCL_ENABLED
+        // Single-process multi-device initialization is the supported collective
+        // bootstrap: it posts every rank's communicator init internally instead of
+        // leaving this class joining rank threads that may be blocked behind another
+        // rank's failed init.
+        NCCL_CHECK(ncclCommInitAll(communicators_.data(), device_count_, device_ids_.data()));
 #else
-        // Without NCCL, create per-device streams so callers can use get_stream();
-        // communicators_ stays nullptr and NCCL paths are guarded out.
-        for (int i = 0; i < device_count_; ++i) {
-            int device = device_ids_[i];
-            CUDA_CHECK(cudaSetDevice(device));
-            CUDA_CHECK(cudaStreamCreate(&streams_[i]));
-        }
+        // Without NCCL, communicators_ stays nullptr and NCCL paths are guarded out.
 #endif
     }
 
@@ -365,6 +340,7 @@ namespace cuda::nccl {
     }
 
     void NcclContext::cleanup() {
+        DeviceRestore restore;
         for (auto& stream : streams_) {
             if (stream != nullptr && stream != cudaStreamDefault) {
                 (void)cudaStreamDestroy(stream);

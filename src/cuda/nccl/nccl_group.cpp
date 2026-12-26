@@ -178,11 +178,13 @@ namespace cuda::nccl {
         }
 
         if (result.ok()) {
-            cudaError_t sync_err = cudaStreamSynchronize(stream_);
-            if (sync_err != cudaSuccess) {
-                result.code = ncclSystemError;
-                result.error_message = cudaGetErrorString(sync_err);
+            ncclComm_t comm;
+            try {
+                comm = ctx_.current_comm();
+            } catch (const std::exception& e) {
+                return NcclResult {.code = ncclInvalidArgument, .error_message = e.what()};
             }
+            return safe_stream_wait(comm, stream_, ctx_.timeout_ms(), &ctx_);
         }
 
         return result;

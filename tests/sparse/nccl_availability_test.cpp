@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <vector>
 
 #ifndef NOVA_NCCL_ENABLED
 #error "NOVA_NCCL_ENABLED must be defined by cuda_nccl's interface; see CMakeLists.txt"
@@ -56,6 +57,24 @@ namespace cuda::nccl::test {
     }
 
     // The singleton and a fresh context must agree about readiness.
+    TEST(NcclAvailabilityTest, RejectsDuplicateAndOutOfRangeDeviceIds) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        NcclContext context;
+        NcclContextConfig config;
+        config.device_ids = {0, 0};
+        EXPECT_THROW(context.initialize(config), std::invalid_argument);
+        EXPECT_FALSE(context.initialized());
+
+        config.device_ids = {device_count};
+        EXPECT_THROW(context.initialize(config), std::invalid_argument);
+        EXPECT_FALSE(context.initialized());
+    }
+
     TEST(NcclAvailabilityTest, TheAnswerDoesNotDependOnWhichInstanceIsAsked) {
 #if NOVA_NCCL_ENABLED
         GTEST_SKIP() << "covered with NCCL compiled out, where the answer is unambiguously false";

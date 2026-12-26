@@ -256,7 +256,7 @@ namespace cuda::multinode {
 #if NOVA_NCCL_ENABLED
         if (local_comm_ || global_comm_) {
             const bool has_both_distinct = local_comm_ && global_comm_ && local_comm_ != global_comm_;
-            const void* first_comm = local_comm_ ? local_comm_ : global_comm_;
+            void* first_comm = local_comm_ ? local_comm_ : global_comm_;
             cudaStream_t first_stream = local_comm_ ? local_stream_ : global_stream_;
             NCCL_CHECK(
                 ncclAllReduce(send_buf, recv_buf, count, static_cast<ncclDataType_t>(dtype), static_cast<ncclRedOp_t>(op), static_cast<ncclComm_t>(first_comm), first_stream));

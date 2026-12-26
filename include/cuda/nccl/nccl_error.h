@@ -83,8 +83,10 @@ namespace cuda::nccl {
     /**
      * @brief Wrapper for NCCL calls that polls for async errors
      *
-     * Executes the NCCL call, then polls ncclCommGetAsyncError() until
-     * completion or timeout, detecting async GPU errors before blocking.
+     * Executes the NCCL call, then polls ncclCommGetAsyncError() for async
+     * errors until the communicator clears or the timeout expires. This does
+     * not wait for GPU completion; use safe_stream_wait() for synchronous
+     * completion with a bounded timeout.
      *
      * @tparam Fn Callable type (typically lambda or function pointer)
      * @param fn NCCL call to execute (must return ncclResult_t)
@@ -137,6 +139,10 @@ namespace cuda::nccl {
             if (poll_result != ncclSuccess) {
                 result.code = poll_result;
                 result.error_message = "ncclCommGetAsyncError failed";
+                ncclCommAbort(comm);
+                if (ctx != nullptr) {
+                    ctx->mark_comm_aborted(comm);
+                }
                 return result;
             }
 
