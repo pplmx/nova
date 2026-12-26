@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <cuda/sparse/matrix.hpp>
 
+#include <limits>
 #include <stdexcept>
 
 namespace nova::sparse::test {
@@ -25,6 +26,22 @@ namespace nova::sparse::test {
         EXPECT_NE(matrix.values(), nullptr);
         EXPECT_NE(matrix.row_offsets(), nullptr);
         EXPECT_NE(matrix.col_indices(), nullptr);
+    }
+
+    TEST(SparseMatrixTest, ConstructorRejectsInvalidDimensions) {
+        EXPECT_THROW(SparseMatrix<float>(-1, 2, 0), std::invalid_argument);
+        EXPECT_THROW(SparseMatrix<float>(2, -1, 0), std::invalid_argument);
+        EXPECT_THROW(SparseMatrix<float>(2, 2, -1), std::invalid_argument);
+        EXPECT_THROW(SparseMatrix<float>(std::numeric_limits<int>::max(), 1, 0), std::invalid_argument);
+    }
+
+    TEST(SparseMatrixTest, FromDenseRejectsInvalidShapeAndNullData) {
+        const std::vector<float> dense = {1.0f, 2.0f, 3.0f, 4.0f};
+        EXPECT_THROW(SparseMatrix<float>::FromDense(dense.data(), -1, 2), std::invalid_argument);
+        EXPECT_THROW(SparseMatrix<float>::FromDense(dense.data(), 2, -1), std::invalid_argument);
+        EXPECT_THROW(SparseMatrix<float>::FromDense(nullptr, 2, 2), std::invalid_argument);
+        EXPECT_FALSE(SparseMatrix<float>::FromDense(nullptr, 0, 2).has_value());
+        EXPECT_FALSE(SparseMatrix<float>::FromDense(nullptr, 2, 0).has_value());
     }
 
     TEST(SparseMatrixTest, FromDenseTrivial) {

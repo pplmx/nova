@@ -396,3 +396,13 @@ TEST_F(GNNTest, MessagePassingRejectsNullPointers) {
     EXPECT_THROW(mp.gcn_aggregate(graph, nullptr, output.data()), std::invalid_argument);
     EXPECT_THROW(mp.gcn_propagate(graph, nullptr, output.data(), 1), std::invalid_argument);
 }
+
+TEST_F(GNNTest, GraphRejectsMalformedCSRStructure) {
+    EXPECT_THROW(Graph({}, {}, {}, 0, 0), std::invalid_argument) << "row_offsets must contain the sentinel entry";
+    EXPECT_THROW(Graph({1.0f}, {0, 1}, {0}, 2, 2), std::invalid_argument) << "row_offsets must have num_rows + 1 entries";
+    EXPECT_THROW(Graph({1.0f, 1.0f}, {0, 2}, {0}, 1, 1), std::invalid_argument) << "values and col_indices must have equal length";
+    EXPECT_THROW(Graph({1.0f}, {1, 2}, {0}, 1, 2), std::invalid_argument) << "row_offsets must start at zero";
+    EXPECT_THROW(Graph({1.0f}, {0, 2, 1}, {0, 1}, 2, 2), std::invalid_argument) << "row_offsets must be non-decreasing";
+    EXPECT_THROW(Graph({1.0f}, {0, 2}, {0}, 1, 2), std::invalid_argument) << "row_offsets cannot reference past col_indices";
+    EXPECT_THROW(Graph({}, {0}, {}, -1, 1), std::invalid_argument) << "negative node counts are invalid";
+}

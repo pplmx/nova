@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cuda_runtime.h>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -67,9 +68,9 @@ namespace nova::sparse {
          * @param nnz Number of non-zeros
          */
         SparseMatrix(int num_rows, int num_cols, int nnz)
-            : values_(static_cast<size_t>(nnz)),
-              row_offsets_(static_cast<size_t>(num_rows + 1)),
-              col_indices_(static_cast<size_t>(nnz)),
+            : values_(checked_value_count(num_rows, num_cols, nnz)),
+              row_offsets_(checked_row_offset_count(num_rows, num_cols, nnz)),
+              col_indices_(checked_value_count(num_rows, num_cols, nnz)),
               num_rows_(num_rows),
               num_cols_(num_cols) {}
 
@@ -166,6 +167,26 @@ namespace nova::sparse {
         void copy_to_host(std::vector<T>& out_values, std::vector<int>& out_row_offsets, std::vector<int>& out_col_indices) const;
 
     private:
+        static void validate_constructor_args(int num_rows, int num_cols, int nnz) {
+            if (num_rows < 0 || num_cols < 0 || nnz < 0) {
+                throw std::invalid_argument("SparseMatrix: dimensions and nnz must be non-negative, got " + std::to_string(num_rows) + "x" + std::to_string(num_cols) + " with nnz "
+                                            + std::to_string(nnz));
+            }
+            if (num_rows == std::numeric_limits<int>::max()) {
+                throw std::invalid_argument("SparseMatrix: row count exceeds the supported int offset range");
+            }
+        }
+
+        static size_t checked_value_count(int num_rows, int num_cols, int nnz) {
+            validate_constructor_args(num_rows, num_cols, nnz);
+            return static_cast<size_t>(nnz);
+        }
+
+        static size_t checked_row_offset_count(int num_rows, int num_cols, int nnz) {
+            validate_constructor_args(num_rows, num_cols, nnz);
+            return static_cast<size_t>(num_rows) + 1;
+        }
+
         cuda::memory::Buffer<T> values_;
         cuda::memory::Buffer<int> row_offsets_;
         cuda::memory::Buffer<int> col_indices_;
@@ -175,13 +196,27 @@ namespace nova::sparse {
 
     template <typename T>
     std::optional<SparseMatrix<T>> SparseMatrix<T>::FromDense(const T* dense, int rows, int cols, float threshold) {
+        if (rows < 0 || cols < 0) {
+            throw std::invalid_argument("SparseMatrix::FromDense: shape must be non-negative, got " + std::to_string(rows) + "x" + std::to_string(cols));
+        }
+        if (rows == 0 || cols == 0) {
+            return std::nullopt;
+        }
+        if (dense == nullptr) {
+            throw std::invalid_argument("SparseMatrix::FromDense: dense pointer must not be null for a non-empty shape");
+        }
+        const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+        if (total > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("SparseMatrix::FromDense: element count " + std::to_string(total) + " exceeds int indexing range");
+        }
+
         std::vector<T> values;
         std::vector<int> row_offsets(1, 0);
         std::vector<int> col_indices;
 
         for (int i = 0; i < rows; ++i) {
             for (int j = 0; j < cols; ++j) {
-                T val = dense[i * cols + j];
+                const T val = dense[static_cast<size_t>(i) * static_cast<size_t>(cols) + static_cast<size_t>(j)];
                 if (val != T {0} && std::abs(val) > threshold) {
                     values.push_back(val);
                     col_indices.push_back(j);
@@ -208,8 +243,12 @@ namespace nova::sparse {
         if (num_rows < 0 || num_cols < 0) {
             throw std::invalid_argument("SparseMatrix::FromHostData: negative shape " + std::to_string(num_rows) + "x" + std::to_string(num_cols));
         }
+        if (values.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("SparseMatrix::FromHostData: nnz " + std::to_string(values.size()) + " exceeds int indexing range");
+        }
         if (row_offsets.size() != static_cast<size_t>(num_rows) + 1) {
-            throw std::invalid_argument("SparseMatrix::FromHostData: row_offsets has " + std::to_string(row_offsets.size()) + " entries, expected " + std::to_string(num_rows + 1));
+            throw std::invalid_argument("SparseMatrix::FromHostData: row_offsets has " + std::to_string(row_offsets.size()) + " entries, expected "
+                                        + std::to_string(static_cast<size_t>(num_rows) + 1));
         }
         if (col_indices.size() != values.size()) {
             throw std::invalid_argument("SparseMatrix::FromHostData: " + std::to_string(col_indices.size()) + " column indices for " + std::to_string(values.size()) + " values");
@@ -241,6 +280,9 @@ namespace nova::sparse {
     SparseMatrix<T> SparseMatrix<T>::FromEdgeList(const std::vector<std::pair<int, int>>& edges, int num_vertices, const std::vector<T>* weights) {
         if (num_vertices < 0) {
             throw std::invalid_argument("SparseMatrix::FromEdgeList: num_vertices must be non-negative, got " + std::to_string(num_vertices));
+        }
+        if (edges.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("SparseMatrix::FromEdgeList: edge count " + std::to_string(edges.size()) + " exceeds int indexing range");
         }
         if (weights && weights->size() != edges.size()) {
             throw std::invalid_argument("SparseMatrix::FromEdgeList: " + std::to_string(weights->size()) + " weights for " + std::to_string(edges.size()) + " edges");
