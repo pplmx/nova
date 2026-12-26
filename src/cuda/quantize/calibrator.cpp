@@ -21,16 +21,47 @@ namespace nova {
             /// Floor ordinary scales at 1e-6. A degenerate range (min == max) is sized from the
             /// magnitude instead, otherwise the ratio saturates int8 and does not round-trip.
             float stabilized_scale(float scale, float min_val, float max_val) {
+                if (!std::isfinite(min_val) || !std::isfinite(max_val)) {
+                    // NaN or infinite data cannot be represented; a unit scale keeps the
+                    // output finite and the caller can see the bad input in min/max.
+                    return 1.0f;
+                }
                 if (max_val - min_val <= 0.0f) {
                     const float magnitude = std::max(std::abs(min_val), std::abs(max_val));
-                    if (!std::isfinite(magnitude)) {
-                        // NaN or infinite data cannot be represented; a unit scale keeps the
-                        // output finite and the caller can see the bad input in min/max.
-                        return 1.0f;
-                    }
                     return std::max(magnitude, 1.0f) / 127.0f;
                 }
-                return scale < 1e-6f ? 1e-6f : scale;
+                if (!std::isfinite(scale) || scale < 1e-6f) {
+                    const float magnitude = std::max(std::abs(min_val), std::abs(max_val));
+                    if (std::isfinite(magnitude) && magnitude > 0.0f) {
+                        return std::max(magnitude / 127.0f, 1e-6f);
+                    }
+                    return 1.0f;
+                }
+                return scale;
+            }
+
+            bool is_device_pointer(const void* ptr) {
+                cudaPointerAttributes attr {};
+                const cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+                if (err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+                return attr.type == cudaMemoryTypeDevice;
+            }
+
+            void copy_to_host(const float* data, size_t n, cudaStream_t stream, std::vector<float>& out) {
+                out.resize(n);
+                if (is_device_pointer(data)) {
+                    if (stream == nullptr) {
+                        CUDA_CHECK(cudaDeviceSynchronize());
+                    } else {
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                    }
+                    CUDA_CHECK(cudaMemcpy(out.data(), data, n * sizeof(float), cudaMemcpyDeviceToHost));
+                } else {
+                    std::copy_n(data, n, out.data());
+                }
             }
 
         }  // namespace
@@ -69,15 +100,12 @@ namespace nova {
             // Clamp the scale before deriving the zero point.
             scale = stabilized_scale(scale, min_val_, max_val_);
             if (!symmetric_) {
-                // Zero point is in value units (centre of [min, max]).
+                // Zero point is in value units (centre of [min, max]); it must not be
+                // clamped to int8 index bounds or large-magnitude data would not
+                // round-trip, so only non-finite values fall back to zero.
                 zero_point = (min_val_ + max_val_) * 0.5f;
-                // Keep the result inside the representable int8 span so a caller can use it
-                // without a second clamp, and never hand back a non-finite zero point: a NaN
-                // min/max must not silently become a plausible-looking offset.
                 if (!std::isfinite(zero_point)) {
                     zero_point = 0.0f;
-                } else {
-                    zero_point = std::clamp(zero_point, -127.0f, 127.0f);
                 }
             }
 
@@ -141,30 +169,69 @@ namespace nova {
 
             CUDA_CHECK(cudaMemcpy(histogram_.data(), d_hist.get(), num_bins_ * sizeof(uint32_t), cudaMemcpyDeviceToHost));
 
-            float threshold = find_threshold_percentile(percentile_);
-
-            float abs_max = std::max(std::abs(threshold), std::abs(-threshold));
-            float scale = abs_max / 127.0f;
-            float zero_point = 0.0f;
+            const float range = max_val_ - min_val_;
 
             // Degenerate range (min == max): size the step from the data magnitude.
-            if (max_val_ - min_val_ <= 0.0f) {
-                // All samples identical (or a degenerate/invalid range). Size the step from the
-                // magnitude, covering the full int8 span so zero_point can centre the value.
-                const float magnitude = std::max(std::abs(min_val_), std::abs(max_val_));
-                if (!std::isfinite(magnitude)) {
-                    // NaN or infinite data cannot be represented at all; a unit scale keeps the
-                    // output finite and lets the caller see the bad input in min_val/max_val.
+            if (!std::isfinite(range) || range <= 0.0f) {
+                float scale;
+                if (!std::isfinite(min_val_) || !std::isfinite(max_val_)) {
                     scale = 1.0f;
-                    min_val_ = std::isnan(min_val_) ? 0.0f : min_val_;
-                    max_val_ = std::isnan(max_val_) ? 0.0f : max_val_;
+                    min_val_ = std::isfinite(min_val_) ? min_val_ : 0.0f;
+                    max_val_ = std::isfinite(max_val_) ? max_val_ : 0.0f;
                 } else {
+                    const float magnitude = std::max(std::abs(min_val_), std::abs(max_val_));
                     scale = std::max(magnitude, 1.0f) / 127.0f;
                 }
+                scale = std::max(scale, 1e-6f);
+                return CalibrationResult(scale, 0.0f, symmetric_, min_val_, max_val_);
             }
 
-            if (scale < 1e-6f) {
-                scale = 1e-6f;
+            uint64_t total = 0;
+            for (uint32_t count : histogram_) {
+                total += count;
+            }
+            const float bin_width = range / static_cast<float>(num_bins_);
+            auto quantile_from_low = [&](double quantile) -> float {
+                if (quantile <= 0.0) {
+                    return min_val_;
+                }
+                if (quantile >= 100.0) {
+                    return max_val_;
+                }
+                if (total == 0) {
+                    return min_val_ + static_cast<float>(quantile / 100.0) * range;
+                }
+                const double target_pos = static_cast<double>(total) * quantile / 100.0;
+                uint64_t target = static_cast<uint64_t>(std::ceil(target_pos));
+                target = std::max<uint64_t>(target, 1);
+                target = std::min(target, total);
+                uint64_t cumulative = 0;
+                for (int i = 0; i < num_bins_; ++i) {
+                    cumulative += histogram_[static_cast<size_t>(i)];
+                    if (cumulative >= target) {
+                        return min_val_ + (static_cast<float>(i) + 0.5f) * bin_width;
+                    }
+                }
+                return max_val_;
+            };
+
+            const double percentile = static_cast<double>(percentile_);
+            const float upper = quantile_from_low(percentile);
+            const double lower_quantile = 100.0 - percentile;
+            const float lower = (lower_quantile <= 0.0) ? min_val_ : quantile_from_low(lower_quantile);
+
+            float scale;
+            float zero_point;
+            if (symmetric_) {
+                const float abs_max = std::max(std::abs(lower), std::abs(upper));
+                scale = stabilized_scale(abs_max / 127.0f, -abs_max, abs_max);
+                zero_point = 0.0f;
+            } else {
+                scale = stabilized_scale((upper - lower) / 254.0f, lower, upper);
+                zero_point = (lower + upper) * 0.5f;
+                if (!std::isfinite(zero_point)) {
+                    zero_point = 0.0f;
+                }
             }
 
             return CalibrationResult(scale, zero_point, symmetric_, min_val_, max_val_);
@@ -235,32 +302,65 @@ namespace nova {
             min_val_ = d_min;
             max_val_ = d_max;
 
-            float best_mse = std::numeric_limits<float>::max();
-            float best_scale = 1.0f;
+            // MSE evaluates samples on the host; calibrate() also accepts device buffers.
+            std::vector<float> host_data;
+            const float* host_ptr = data;
+            if (is_device_pointer(data)) {
+                copy_to_host(data, n, stream, host_data);
+                host_ptr = host_data.data();
+            }
 
-            // Search bound covers the data range or magnitude, so identical samples still yield
-            // a usable scale.
-            const float search_bound = std::max(max_val_ - min_val_, 0.0f);
-            const float magnitude = std::max(std::abs(min_val_), std::abs(max_val_));
-            const float upper_bound = std::max(search_bound, magnitude);
-
-            for (float candidate_scale = 0.001f; candidate_scale <= upper_bound && candidate_scale < std::numeric_limits<float>::infinity(); candidate_scale *= 2.0f) {
-                float mse = 0.0f;
-                for (size_t i = 0; i < std::min(n, static_cast<size_t>(10000)); ++i) {
-                    float quantized = std::round(data[i] / candidate_scale) * candidate_scale;
-                    float err = (data[i] - quantized) * (data[i] - quantized);
-                    mse += err;
+            float initial_scale;
+            float zero_point;
+            if (symmetric_) {
+                const float magnitude = std::max(std::abs(min_val_), std::abs(max_val_));
+                initial_scale = stabilized_scale(magnitude / 127.0f, min_val_, max_val_);
+                zero_point = 0.0f;
+            } else {
+                const float range = max_val_ - min_val_;
+                initial_scale = stabilized_scale(std::isfinite(range) && range > 0.0f ? range / 254.0f : 0.0f, min_val_, max_val_);
+                zero_point = (min_val_ + max_val_) * 0.5f;
+                if (!std::isfinite(zero_point)) {
+                    zero_point = 0.0f;
                 }
-                mse /= std::min(n, static_cast<size_t>(10000));
+            }
+            if (!std::isfinite(initial_scale) || initial_scale <= 0.0f) {
+                initial_scale = 1.0f;
+            }
 
+            const size_t sample_count = std::min(n, static_cast<size_t>(10000));
+            auto mse_for = [&](float scale, float zp) -> double {
+                double sum = 0.0;
+                for (size_t i = 0; i < sample_count; ++i) {
+                    float q = std::round((host_ptr[i] - zp) / scale);
+                    // Clamp to the representable int8 indices, as the kernels do; without
+                    // this the search rewards scales that saturate most of the data.
+                    q = std::max(-127.0f, std::min(127.0f, q));
+                    const float dequantized = q * scale + zp;
+                    const double err = static_cast<double>(host_ptr[i]) - static_cast<double>(dequantized);
+                    sum += err * err;
+                }
+                return sum / static_cast<double>(sample_count);
+            };
+
+            const float factors[] = {0.125f, 0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 4.0f};
+            double best_mse = std::numeric_limits<double>::infinity();
+            float best_scale = initial_scale;
+            float best_zero_point = zero_point;
+            for (const float factor : factors) {
+                const float candidate = initial_scale * factor;
+                if (!std::isfinite(candidate) || candidate <= 0.0f) {
+                    continue;
+                }
+                const double mse = mse_for(candidate, zero_point);
                 if (mse < best_mse) {
                     best_mse = mse;
-                    best_scale = candidate_scale;
+                    best_scale = candidate;
                 }
             }
 
             best_scale_ = best_scale;
-            best_zero_point_ = 0.0f;
+            best_zero_point_ = best_zero_point;
 
             return CalibrationResult(best_scale_, best_zero_point_, symmetric_, min_val_, max_val_);
         }
@@ -312,8 +412,6 @@ namespace nova {
                 zero_point = (d_min + d_max) * 0.5f;
                 if (!std::isfinite(zero_point)) {
                     zero_point = 0.0f;
-                } else {
-                    zero_point = std::clamp(zero_point, -127.0f, 127.0f);
                 }
             }
 
@@ -360,10 +458,43 @@ namespace nova {
             }
             const int inner_size = static_cast<int>(inner_size_wide);
 
+            // Total element count and channel stride in the row-major layout. The
+            // channel is not necessarily the outermost or contiguous dimension.
+            size_t total = 1;
+            for (const int extent : shape) {
+                if (extent <= 0) {
+                    throw ::std::invalid_argument("PerChannelCalibrator::calibrate_per_channel: every extent must be positive");
+                }
+                const size_t count = static_cast<size_t>(extent);
+                if (total > std::numeric_limits<size_t>::max() / count) {
+                    throw ::std::invalid_argument("PerChannelCalibrator::calibrate_per_channel: shape element count overflows size_t");
+                }
+                total *= count;
+            }
+            size_t channel_stride = 1;
+            for (size_t i = static_cast<size_t>(channel_dim_) + 1; i < shape.size(); ++i) {
+                channel_stride *= static_cast<size_t>(shape[i]);
+            }
+
+            std::vector<float> host_data;
+            const float* host_ptr = data;
+            if (is_device_pointer(data)) {
+                copy_to_host(data, total, stream, host_data);
+                host_ptr = host_data.data();
+            }
+
+            std::vector<std::vector<float>> buckets(static_cast<size_t>(num_channels));
+            for (auto& bucket : buckets) {
+                bucket.reserve(static_cast<size_t>(inner_size));
+            }
+            for (size_t idx = 0; idx < total; ++idx) {
+                const size_t channel = (idx / channel_stride) % static_cast<size_t>(num_channels);
+                buckets[channel].push_back(host_ptr[idx]);
+            }
+
             for (int c = 0; c < num_channels; ++c) {
-                size_t offset = static_cast<size_t>(c) * inner_size;
-                auto result = calibrate(data + offset, inner_size, stream);
-                channel_results_.push_back(result);
+                const auto& bucket = buckets[static_cast<size_t>(c)];
+                channel_results_.push_back(calibrate(bucket.data(), bucket.size(), stream));
             }
 
             return channel_results_;

@@ -16,6 +16,8 @@
 #include <cuda/quantize/qat.hpp>
 #include <vector>
 #include <cmath>
+#include <cstdint>
+#include <stdexcept>
 
 namespace nova {
     namespace quantize {
@@ -40,33 +42,44 @@ namespace nova {
         };
 
         inline void QuantizedMatmul::forward(const QuantizedInt8& a, const QuantizedInt8& b, QuantizedInt8& output, int m, int k, int n) {
+            if (m <= 0 || k <= 0 || n <= 0) {
+                throw std::invalid_argument("QuantizedMatmul::forward: m, k and n must be positive");
+            }
+            if (a.size() < static_cast<size_t>(m) * static_cast<size_t>(k) || b.size() < static_cast<size_t>(k) * static_cast<size_t>(n)) {
+                throw std::invalid_argument("QuantizedMatmul::forward: input tensors are smaller than m*k / k*n");
+            }
             const int8_t* a_data = a.data();
             const int8_t* b_data = b.data();
-            std::vector<int8_t> output_data(m * n);
+            const size_t output_count = static_cast<size_t>(m) * static_cast<size_t>(n);
+            std::vector<int8_t> output_data(output_count);
 
-            float scale_a = a.metadata().scale;
-            float scale_b = b.metadata().scale;
-            float output_scale = scale_a * scale_b;
+            const float scale_a = a.metadata().scale;
+            const float scale_b = b.metadata().scale;
+            const float output_scale = scale_a * scale_b;
 
             // The accumulator holds the integer dot product; real = scale_a * scale_b
             // * int_sum. The int8 output needs its own scale derived from the largest
             // accumulator magnitude so the full int8 range is used.
-            std::vector<int32_t> int_sums(static_cast<size_t>(m) * static_cast<size_t>(n), 0);
-            int32_t max_abs_sum = 0;
+            std::vector<int64_t> int_sums(output_count, 0);
+            int64_t max_abs_sum = 0;
             for (int i = 0; i < m; ++i) {
                 for (int j = 0; j < n; ++j) {
-                    int32_t sum = 0;
+                    int64_t sum = 0;
                     for (int p = 0; p < k; ++p) {
-                        sum += static_cast<int32_t>(a_data[i * k + p]) * static_cast<int32_t>(b_data[p * n + j]);
+                        sum += static_cast<int32_t>(a_data[static_cast<size_t>(i) * static_cast<size_t>(k) + static_cast<size_t>(p)])
+                               * static_cast<int32_t>(b_data[static_cast<size_t>(p) * static_cast<size_t>(n) + static_cast<size_t>(j)]);
                     }
                     int_sums[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)] = sum;
-                    max_abs_sum = std::max(max_abs_sum, std::abs(sum));
+                    max_abs_sum = std::max(max_abs_sum, sum < 0 ? -sum : sum);
                 }
             }
 
             // real_max = output_scale * max_abs_sum must fit in 127 * out_scale, so
             // out_scale = scale_a * scale_b * max_abs_sum / 127.
-            const float result_scale = (max_abs_sum > 0) ? (output_scale * static_cast<float>(max_abs_sum) / 127.0f) : 1.0f;
+            float result_scale = (max_abs_sum > 0) ? (output_scale * static_cast<float>(max_abs_sum) / 127.0f) : 1.0f;
+            if (!(result_scale > 0.0f) || !std::isfinite(result_scale)) {
+                result_scale = 1.0f;
+            }
             const float inverse_result_scale = 1.0f / result_scale;
 
             for (int i = 0; i < m; ++i) {
@@ -85,16 +98,23 @@ namespace nova {
         }
 
         inline std::vector<float> QuantizedMatmul::mixed_precision(const float* a, const int8_t* b, const float* scale_b, int m, int k, int n, Precision output_precision) {
-            std::vector<float> output(m * n, 0.0f);
+            (void)output_precision;
+            if (m <= 0 || k <= 0 || n <= 0) {
+                throw std::invalid_argument("QuantizedMatmul::mixed_precision: m, k and n must be positive");
+            }
+            if (a == nullptr || b == nullptr || scale_b == nullptr) {
+                throw std::invalid_argument("QuantizedMatmul::mixed_precision: inputs must not be null");
+            }
+            std::vector<float> output(static_cast<size_t>(m) * static_cast<size_t>(n), 0.0f);
 
             for (int i = 0; i < m; ++i) {
                 for (int j = 0; j < n; ++j) {
                     float sum = 0.0f;
                     for (int p = 0; p < k; ++p) {
-                        float b_val = static_cast<float>(b[p * n + j]) * scale_b[p];
-                        sum += a[i * k + p] * b_val;
+                        const float b_val = static_cast<float>(b[static_cast<size_t>(p) * static_cast<size_t>(n) + static_cast<size_t>(j)]) * scale_b[p];
+                        sum += a[static_cast<size_t>(i) * static_cast<size_t>(k) + static_cast<size_t>(p)] * b_val;
                     }
-                    output[i * n + j] = sum;
+                    output[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)] = sum;
                 }
             }
 

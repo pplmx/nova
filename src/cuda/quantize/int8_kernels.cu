@@ -218,21 +218,24 @@ namespace nova {
                     throw ::std::invalid_argument("build_histogram: num_bins must be positive, got " + ::std::to_string(num_bins));
                 }
 
-                bool data_needs_copy = false;
-                cudaPointerAttributes attr;
-                if (cudaPointerGetAttributes(&attr, data) != cudaSuccess || attr.type == cudaMemoryTypeUnregistered || attr.type == cudaMemoryTypeHost) {
-                    data_needs_copy = true;
+                bool data_needs_copy = true;
+                cudaPointerAttributes attr {};
+                if (cudaPointerGetAttributes(&attr, data) == cudaSuccess) {
+                    data_needs_copy = (attr.type != cudaMemoryTypeDevice);
+                } else {
+                    // A failed attribute query leaves a sticky CUDA error; clear it.
+                    (void)cudaGetLastError();
                 }
 
                 const float* d_data = data;
                 // Owned by unique_ptr so throwing calls release it.
                 ::cuda::memory::unique_ptr<float> d_data_owned(data_needs_copy ? n : 0);
                 if (data_needs_copy) {
-                    CUDA_CHECK(cudaMemcpy(d_data_owned.get(), data, n * sizeof(float), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpyAsync(d_data_owned.get(), data, n * sizeof(float), cudaMemcpyHostToDevice, stream));
                     d_data = d_data_owned.get();
                 }
 
-                CUDA_CHECK(cudaMemset(histogram, 0, num_bins * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMemsetAsync(histogram, 0, num_bins * sizeof(uint32_t), stream));
 
                 constexpr size_t block_size = 256;
                 size_t grid_size = (n + block_size - 1) / block_size;
@@ -249,38 +252,51 @@ namespace nova {
                           "information)");
                 }
                 detail::build_histogram_kernel<<<grid_size, block_size, shared_bytes, stream>>>(d_data, histogram, n, min_val, max_val, num_bins);
-
-                if (stream == 0) {
-                    cudaDeviceSynchronize();
-                } else {
-                    cudaStreamSynchronize(stream);
-                }
-
-                // Raise launch errors rather than returning with an unwritten histogram.
                 CUDA_CHECK(cudaGetLastError());
+
+                if (stream == nullptr) {
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                } else {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
             }
 
             void compute_minmax(const float* data, size_t n, float* min_val, float* max_val, cudaStream_t stream) {
+                auto is_device = [](const void* ptr) -> bool {
+                    cudaPointerAttributes attr {};
+                    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        return false;
+                    }
+                    return attr.type == cudaMemoryTypeDevice;
+                };
+
                 constexpr size_t block_size = 256;
                 size_t grid_size = std::min<size_t>((n + block_size - 1) / block_size, 256);
 
                 if (grid_size == 0) {
-                    *min_val = 0.0f;
-                    *max_val = 0.0f;
+                    const bool min_is_device = is_device(min_val);
+                    const bool max_is_device = is_device(max_val);
+                    const float zero = 0.0f;
+                    if (min_is_device) {
+                        CUDA_CHECK(cudaMemcpy(min_val, &zero, sizeof(float), cudaMemcpyHostToDevice));
+                    } else {
+                        *min_val = zero;
+                    }
+                    if (max_is_device) {
+                        CUDA_CHECK(cudaMemcpy(max_val, &zero, sizeof(float), cudaMemcpyHostToDevice));
+                    } else {
+                        *max_val = zero;
+                    }
                     return;
                 }
 
-                bool data_needs_copy = false;
-                cudaPointerAttributes attr;
-                if (cudaPointerGetAttributes(&attr, data) != cudaSuccess || attr.type == cudaMemoryTypeUnregistered || attr.type == cudaMemoryTypeHost) {
-                    data_needs_copy = true;
-                }
-
+                const bool data_is_device = is_device(data);
                 const float* d_data = data;
                 // Owned by unique_ptr so throwing calls release them.
-                ::cuda::memory::unique_ptr<float> d_data_owned(data_needs_copy ? n : 0);
-                if (data_needs_copy) {
-                    CUDA_CHECK(cudaMemcpy(d_data_owned.get(), data, n * sizeof(float), cudaMemcpyHostToDevice));
+                ::cuda::memory::unique_ptr<float> d_data_owned(data_is_device ? 0 : n);
+                if (!data_is_device) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_data_owned.get(), data, n * sizeof(float), cudaMemcpyHostToDevice, stream));
                     d_data = d_data_owned.get();
                 }
 
@@ -290,10 +306,12 @@ namespace nova {
                 float* d_block_maxs = d_block_maxs_owned.get();
 
                 detail::compute_minmax_kernel<<<grid_size, block_size, 0, stream>>>(d_data, n, d_block_mins, d_block_maxs);
+                CUDA_CHECK(cudaGetLastError());
 
-                if (stream == 0) {
-                    cudaDeviceSynchronize();
-                }
+                // Synchronize the caller's stream before reading partials or releasing
+                // scratch buffers that were written asynchronously. Use explicit stream 0
+                // so the default legacy stream path is checked consistently.
+                CUDA_CHECK(cudaStreamSynchronize(stream == nullptr ? cudaStream_t {0} : stream));
 
                 std::vector<float> h_block_mins(grid_size);
                 std::vector<float> h_block_maxs(grid_size);
@@ -308,23 +326,18 @@ namespace nova {
                 }
 
                 // min_val/max_val may be either device pointers (write via H2D copy) or
-                // ordinary host pointers (write directly). cudaPointerGetAttributes
-                // succeeds on both: cudaMemoryTypeDevice for device memory, any other type
-                // (host, managed, unregistered) for host-accessible memory.
-                const bool min_is_device = (cudaPointerGetAttributes(&attr, min_val) == cudaSuccess) && (attr.type == cudaMemoryTypeDevice);
-
-                if (!min_is_device) {
-                    *min_val = local_min;
-                    *max_val = local_max;
-                } else {
+                // ordinary host pointers (write directly); decide each pointer separately.
+                const bool min_is_device = is_device(min_val);
+                const bool max_is_device = is_device(max_val);
+                if (min_is_device) {
                     CUDA_CHECK(cudaMemcpy(min_val, &local_min, sizeof(float), cudaMemcpyHostToDevice));
-                    CUDA_CHECK(cudaMemcpy(max_val, &local_max, sizeof(float), cudaMemcpyHostToDevice));
+                } else {
+                    *min_val = local_min;
                 }
-
-                // Synchronize before the unique_ptr buffers are freed while work may still be in
-                // flight.
-                if (d_data_owned.get() != nullptr) {
-                    CUDA_CHECK(cudaStreamSynchronize(stream == 0 ? 0 : stream));
+                if (max_is_device) {
+                    CUDA_CHECK(cudaMemcpy(max_val, &local_max, sizeof(float), cudaMemcpyHostToDevice));
+                } else {
+                    *max_val = local_max;
                 }
             }
 

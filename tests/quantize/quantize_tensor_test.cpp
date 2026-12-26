@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 #include <cmath>
+#include <limits>
 
 namespace nova {
     namespace quantize {
@@ -93,6 +94,40 @@ namespace nova {
                 ASSERT_TRUE(quantized.has_value());
                 ASSERT_EQ(quantized->shape().size(), 1);
                 EXPECT_EQ(quantized->shape()[0], 24);
+            }
+
+            TEST_F(QuantizationTest, Float16PreservesSubnormalsAndSpecialValues) {
+                const float min_subnormal = std::ldexp(1.0f, -24);
+                const float16 encoded_subnormal(min_subnormal);
+                EXPECT_EQ(encoded_subnormal.value, 0x0001u);
+                EXPECT_FLOAT_EQ(static_cast<float>(encoded_subnormal), min_subnormal);
+
+                const float min_normal = std::ldexp(1.0f, -14);
+                EXPECT_EQ(float16(min_normal).value, 0x0400u);
+                EXPECT_EQ(float16(65504.0f).value, 0x7BFFu);
+                EXPECT_EQ(float16(-0.0f).value, 0x8000u);
+                EXPECT_TRUE(std::isinf(static_cast<float>(float16(std::numeric_limits<float>::infinity()))));
+                EXPECT_TRUE(std::isnan(static_cast<float>(float16(std::numeric_limits<float>::quiet_NaN()))));
+
+                // Round-to-nearest-even at the halfway points above 1.0.
+                const float half_ulp = std::ldexp(1.0f, -11);
+                EXPECT_EQ(float16(1.0f + half_ulp).value, 0x3C00u);
+                EXPECT_EQ(float16(1.0f + 3.0f * half_ulp).value, 0x3C02u);
+            }
+
+            TEST_F(QuantizationTest, Int8DequantizationAppliesNonzeroZeroPoint) {
+                QuantizationMetadata meta;
+                meta.mode = QuantizationMode::PerTensor;
+                meta.scale = 0.5f;
+                meta.zero_point = 2.0f;
+                meta.num_bits = 8;
+                QuantizedTensor<int8_t> quantized({0, 2, -4}, meta, {3});
+
+                const auto recovered = quantized.ToFloat();
+                ASSERT_EQ(recovered.size(), 3u);
+                EXPECT_FLOAT_EQ(recovered[0], 2.0f);
+                EXPECT_FLOAT_EQ(recovered[1], 3.0f);
+                EXPECT_FLOAT_EQ(recovered[2], 0.0f);
             }
 
         }  // namespace test

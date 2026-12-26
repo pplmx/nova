@@ -196,7 +196,7 @@ namespace nova {
             static constexpr uint8_t NEG_ZERO = 0x80;
 
             static constexpr float MAX_NORMAL = 57344.0f;
-            static constexpr float MIN_NORMAL = 5.9604644775390625e-5f;
+            static constexpr float MIN_NORMAL = 1.0f / 16384.0f;
             static constexpr int EXP_BIAS = 15;
             static constexpr int MANTISSA_BITS = 2;
 
@@ -267,19 +267,19 @@ namespace nova {
                 if (bits == NEG_ZERO) {
                     return -0.0f;
                 }
-                if (bits == POS_INF) {
-                    return __builtin_huge_valf();
-                }
-                if (bits == NEG_INF) {
-                    return -__builtin_huge_valf();
-                }
-                if (bits == NAN_VAL) {
-                    return __builtin_nanf("");
-                }
 
-                bool negative = (bits & 0x80) != 0;
-                int exp_bits = (bits >> MANTISSA_BITS) & 0x1F;
-                uint8_t mantissa_bits = bits & ((1 << MANTISSA_BITS) - 1);
+                const bool negative = (bits & 0x80) != 0;
+                const int exp_bits = (bits >> MANTISSA_BITS) & 0x1F;
+                const int mantissa_bits = bits & ((1 << MANTISSA_BITS) - 1);
+
+                // Every exponent-all-ones pattern is non-finite; only mantissa zero is
+                // infinity, the remaining patterns are NaN (matching IEEE E5M2).
+                if (exp_bits == 0x1F) {
+                    if (mantissa_bits == 0) {
+                        return negative ? -__builtin_huge_valf() : __builtin_huge_valf();
+                    }
+                    return negative ? -__builtin_nanf("") : __builtin_nanf("");
+                }
 
                 // exp_bits == 0 is the subnormal form 0.<mantissa> * 2^(1-BIAS).
                 if (exp_bits == 0) {
@@ -287,10 +287,9 @@ namespace nova {
                     return negative ? -sub : sub;
                 }
 
-                int exp = exp_bits - EXP_BIAS;
-                float mantissa = 1.0f + static_cast<float>(mantissa_bits) / (1 << MANTISSA_BITS);
-
-                float result = mantissa * std::ldexp(1.0f, exp);
+                const int exp = exp_bits - EXP_BIAS;
+                const float mantissa = 1.0f + static_cast<float>(mantissa_bits) / (1 << MANTISSA_BITS);
+                const float result = mantissa * std::ldexp(1.0f, exp);
                 return negative ? -result : result;
             }
         };

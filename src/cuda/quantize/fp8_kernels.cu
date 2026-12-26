@@ -136,6 +136,9 @@ namespace nova {
             }  // namespace detail
 
             void quantize_batched_f32_to_fp8e4m3(const float** src, FP8E4M3** dst, int batch_size, const size_t* sizes, const float* scales, cudaStream_t stream) {
+                if (batch_size <= 0) {
+                    return;
+                }
                 detail::quantize_batched_f32_kernel<<<batch_size, 256, 0, stream>>>(src, dst, batch_size, sizes, scales);
 
                 cudaError_t err = cudaGetLastError();
@@ -145,6 +148,9 @@ namespace nova {
             }
 
             void dequantize_batched_fp8e4m3_to_f32(const FP8E4M3** src, float** dst, int batch_size, const size_t* sizes, const float* scales, cudaStream_t stream) {
+                if (batch_size <= 0) {
+                    return;
+                }
                 detail::dequantize_batched_fp8_kernel<<<batch_size, 256, 0, stream>>>(src, dst, batch_size, sizes, scales);
 
                 cudaError_t err = cudaGetLastError();

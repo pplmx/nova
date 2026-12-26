@@ -14,6 +14,8 @@
 #include <utility>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -64,47 +66,73 @@ namespace nova {
         };
 
         inline float16::float16(float f) {
-            const uint16_t sign = std::signbit(f) ? 0x8000 : 0;
-            if (f == 0.0f) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, sizeof(bits));
+            const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+            const uint32_t exponent = (bits >> 23) & 0xFFu;
+            const uint32_t mantissa = bits & 0x7FFFFFu;
+
+            if (exponent == 0xFFu) {
+                value = static_cast<uint16_t>(sign | (mantissa == 0u ? 0x7C00u : 0x7E00u));
+                return;
+            }
+            if (exponent == 0u) {
+                // Every float subnormal is far below the half minimum subnormal (2^-24).
                 value = sign;
                 return;
             }
 
-            f = std::abs(f);
+            const int32_t half_exp = static_cast<int32_t>(exponent) - 127 + 15;
+            if (half_exp >= 31) {
+                value = static_cast<uint16_t>(sign | 0x7C00u);
+                return;
+            }
 
-            // frexp returns mantissa in [0.5, 1), while IEEE half stores
-            // 1.<frac> * 2^(exp_field - 15), so exp_field = exp - 1 + 15.
-            int exp = 0;
-            float mantissa = std::frexp(f, &exp);
-            const int exp_field = exp - 1 + 15;
+            // Significand carries the implicit leading bit, so it spans 24 bits.
+            const uint32_t significand = mantissa | 0x800000u;
+            if (half_exp > 0) {
+                // Normal half: discard 13 bits with round-to-nearest-even.
+                const uint32_t lsb = (significand >> 13) & 1u;
+                const uint32_t rounded = (significand + 0xFFFu + lsb) >> 13;
+                uint32_t out_exp = static_cast<uint32_t>(half_exp);
+                uint32_t frac = rounded & 0x3FFu;
+                if (rounded >= 0x800u) {
+                    ++out_exp;
+                    frac = 0;
+                }
+                if (out_exp >= 31u) {
+                    value = static_cast<uint16_t>(sign | 0x7C00u);
+                    return;
+                }
+                value = static_cast<uint16_t>(sign | (out_exp << 10) | frac);
+                return;
+            }
 
-            if (exp_field <= 0) {
-                // Underflows the smallest normal (2^-14); flush to signed zero.
+            // Subnormal half: shift so the leading bit lands in the 10-bit fraction.
+            const int shift = 14 - half_exp;
+            if (shift >= 26) {
                 value = sign;
                 return;
             }
-            if (exp_field >= 31) {
-                value = sign | 0x7C00;  // overflow to infinity
-                return;
-            }
-
-            const float frac = (mantissa * 2.0f - 1.0f) * 1024.0f;
-            value = static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp_field) << 10) | (static_cast<uint16_t>(std::lround(frac)) & 0x03FF));
+            const uint32_t lsb = (significand >> shift) & 1u;
+            const uint32_t round_mask = (1u << (shift - 1)) - 1u;
+            const uint32_t rounded = (significand + round_mask + lsb) >> shift;
+            value = static_cast<uint16_t>(sign | (rounded >= 0x400u ? 0x0400u : rounded));
         }
 
         inline float16::operator float() const {
-            if (value == 0) {
-                return 0.0f;
+            const uint16_t sign = (value & 0x8000u) >> 15;
+            const uint16_t exp_bits = (value & 0x7C00u) >> 10;
+            const uint16_t mantissa_bits = value & 0x03FFu;
+
+            float result;
+            if (exp_bits == 0) {
+                result = mantissa_bits == 0 ? 0.0f : std::ldexp(static_cast<float>(mantissa_bits), -24);
+            } else if (exp_bits == 31) {
+                result = mantissa_bits == 0 ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::quiet_NaN();
+            } else {
+                result = std::ldexp(1.0f + static_cast<float>(mantissa_bits) / 1024.0f, static_cast<int>(exp_bits) - 15);
             }
-
-            uint16_t sign = (value & 0x8000) >> 15;
-            uint16_t exp_bits = (value & 0x7C00) >> 10;
-            uint16_t mantissa_bits = value & 0x03FF;
-
-            int exp = static_cast<int>(exp_bits) - 15;
-            float mantissa = 1.0f + static_cast<float>(mantissa_bits) / 1024.0f;
-
-            float result = mantissa * std::ldexp(1.0f, exp);
             return sign ? -result : result;
         }
 
@@ -217,7 +245,7 @@ namespace nova {
 
             if constexpr (std::is_same_v<T, int8_t>) {
                 for (size_t i = 0; i < size(); ++i) {
-                    result[i] = static_cast<float>(data_[i]) * metadata_.scale;
+                    result[i] = static_cast<float>(data_[i]) * metadata_.scale + metadata_.zero_point;
                 }
             } else if constexpr (std::is_same_v<T, float16>) {
                 for (size_t i = 0; i < size(); ++i) {

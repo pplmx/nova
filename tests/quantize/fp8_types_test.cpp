@@ -228,6 +228,20 @@ namespace nova {
                 EXPECT_LE(e5m2_rel_err, e4m3_rel_err);
             }
 
+            TEST_F(FP8TypesTest, E5M2SpecialPatternsAndMinimumNormal) {
+                EXPECT_FLOAT_EQ(FP8E5M2::MIN_NORMAL, std::ldexp(1.0f, -14));
+                for (uint8_t bits : {uint8_t {0x7D}, uint8_t {0x7E}, uint8_t {0x7F}, uint8_t {0xFD}, uint8_t {0xFE}, uint8_t {0xFF}}) {
+                    EXPECT_TRUE(std::isnan(static_cast<float>(FP8E5M2::from_bits(bits)))) << "bits=" << static_cast<int>(bits);
+                }
+                EXPECT_TRUE(std::isinf(static_cast<float>(FP8E5M2::from_bits(0x7C))));
+                EXPECT_TRUE(std::isinf(static_cast<float>(FP8E5M2::from_bits(0xFC))));
+
+                // Just below the minimum normal encodes with exponent field 0.
+                const FP8E5M2 subnormal(std::ldexp(1.0f, -15));
+                EXPECT_EQ(subnormal.to_bits() >> 2, 0u);
+                EXPECT_NEAR(static_cast<float>(subnormal), std::ldexp(1.0f, -15), std::ldexp(1.0f, -16));
+            }
+
         }  // namespace test
     }  // namespace quantize
 }  // namespace nova

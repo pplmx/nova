@@ -39,22 +39,30 @@ namespace nova {
                     }
                 } data_guard {d_data};
 
-                std::vector<FP8E4M3> quantized(data.size());
+                const bool use_e5m2 = (precision == Precision::FP8_E5M2);
                 float* d_quantized = nullptr;
                 CUDA_CHECK(cudaMalloc(&d_quantized, data.size() * sizeof(FP8E4M3)));
                 DeviceBufferGuard quantized_guard {d_quantized};
 
                 CUDA_CHECK(cudaMemcpy(d_data, data.data(), data.size() * sizeof(float), cudaMemcpyHostToDevice));
 
+                auto run_quantize = [&]() {
+                    if (use_e5m2) {
+                        nova::quantize::cuda::quantize_f32_to_fp8e5m2(d_data, reinterpret_cast<FP8E5M2*>(d_quantized), data.size(), stream_);
+                    } else {
+                        nova::quantize::cuda::quantize_f32_to_fp8e4m3(d_data, reinterpret_cast<FP8E4M3*>(d_quantized), data.size(), stream_);
+                    }
+                };
+
                 for (int i = 0; i < config_.warmup_runs; ++i) {
-                    nova::quantize::cuda::quantize_f32_to_fp8e4m3(d_data, reinterpret_cast<FP8E4M3*>(d_quantized), data.size(), stream_);
+                    run_quantize();
                 }
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
 
                 auto start = std::chrono::high_resolution_clock::now();
 
                 for (int i = 0; i < config_.benchmark_runs; ++i) {
-                    nova::quantize::cuda::quantize_f32_to_fp8e4m3(d_data, reinterpret_cast<FP8E4M3*>(d_quantized), data.size(), stream_);
+                    run_quantize();
                 }
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
 
@@ -66,11 +74,12 @@ namespace nova {
                 result.throughput_gbps = total_bytes / (static_cast<float>(duration.count()) * 1e3f);
                 result.latency_us = static_cast<float>(duration.count()) / config_.benchmark_runs;
 
+                std::vector<uint8_t> quantized(data.size());
                 CUDA_CHECK(cudaMemcpy(quantized.data(), d_quantized, data.size() * sizeof(FP8E4M3), cudaMemcpyDeviceToHost));
 
                 std::vector<float> recovered(data.size());
                 for (size_t i = 0; i < data.size(); ++i) {
-                    recovered[i] = static_cast<float>(quantized[i]);
+                    recovered[i] = use_e5m2 ? static_cast<float>(FP8E5M2::from_bits(quantized[i])) : static_cast<float>(FP8E4M3::from_bits(quantized[i]));
                 }
 
                 // Report size-invariant RMSE (L2 norm / sqrt(n)).
@@ -290,8 +299,16 @@ namespace nova {
                 result.batch_size = static_cast<int>(data.size());
                 result.num_samples = config_.benchmark_runs;
 
-                float* d_data;
+                float* d_data = nullptr;
                 CUDA_CHECK(cudaMalloc(&d_data, data.size() * sizeof(float)));
+                struct DataGuard {
+                    float*& p;
+                    ~DataGuard() {
+                        if (p != nullptr) {
+                            (void)cudaFree(p);
+                        }
+                    }
+                } data_guard {d_data};
                 CUDA_CHECK(cudaMemcpy(d_data, data.data(), data.size() * sizeof(float), cudaMemcpyHostToDevice));
 
                 for (int i = 0; i < config_.warmup_runs; ++i) {
@@ -310,8 +327,6 @@ namespace nova {
                 auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 
                 result.latency_us = static_cast<float>(duration.count()) / config_.benchmark_runs;
-
-                CUDA_CHECK(cudaFree(d_data));
 
                 return result;
             }
@@ -412,18 +427,30 @@ namespace nova {
             }
 
             BenchmarkResult benchmark_fp8_roundtrip(const float* data, size_t n, Precision precision) {
+                if (data == nullptr && n > 0) {
+                    throw std::invalid_argument("benchmark_fp8_roundtrip: data must not be null when n > 0");
+                }
                 BenchmarkResult result;
                 result.name = "FP8 Roundtrip";
                 result.batch_size = static_cast<int>(n);
 
-                std::vector<FP8E4M3> quantized(n);
-                for (size_t i = 0; i < n; ++i) {
-                    quantized[i] = FP8E4M3(data[i]);
-                }
-
                 std::vector<float> recovered(n);
-                for (size_t i = 0; i < n; ++i) {
-                    recovered[i] = static_cast<float>(quantized[i]);
+                if (precision == Precision::FP8_E5M2) {
+                    std::vector<FP8E5M2> quantized(n);
+                    for (size_t i = 0; i < n; ++i) {
+                        quantized[i] = FP8E5M2(data[i]);
+                    }
+                    for (size_t i = 0; i < n; ++i) {
+                        recovered[i] = static_cast<float>(quantized[i]);
+                    }
+                } else {
+                    std::vector<FP8E4M3> quantized(n);
+                    for (size_t i = 0; i < n; ++i) {
+                        quantized[i] = FP8E4M3(data[i]);
+                    }
+                    for (size_t i = 0; i < n; ++i) {
+                        recovered[i] = static_cast<float>(quantized[i]);
+                    }
                 }
 
                 // Average relative error over elements above the 1e-6 magnitude guard.

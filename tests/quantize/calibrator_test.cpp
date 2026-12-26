@@ -417,6 +417,37 @@ namespace nova {
                 EXPECT_GT(result.scale, 0.0f);
             }
 
+            TEST_F(CalibratorTest, MSECalibratorAcceptsDeviceData) {
+                const size_t n = 64;
+                std::vector<float> host_data(n, 3.0f);
+                float* d_data = nullptr;
+                ASSERT_EQ(cudaMalloc(&d_data, n * sizeof(float)), cudaSuccess);
+                ASSERT_EQ(cudaMemcpy(d_data, host_data.data(), n * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+
+                MSECalibrator calibrator(true);
+                const auto result = calibrator.calibrate(d_data, n, 0);
+                ASSERT_EQ(cudaFree(d_data), cudaSuccess);
+
+                EXPECT_TRUE(std::isfinite(result.scale));
+                EXPECT_GT(result.scale, 0.0f);
+                EXPECT_LT(result.scale, 1.0f);
+                EXPECT_LE(result.scale * 127.0f, 10.0f);
+                EXPECT_FLOAT_EQ(result.scale, 3.0f / 127.0f);
+            }
+
+            TEST_F(CalibratorTest, PerChannelUsesStridedChannelExtents) {
+                // shape [batch=2, channel=2, feature=2]: channel 0 has magnitude 1,
+                // channel 1 has magnitude 10. A contiguous slice would mix both.
+                std::vector<float> data = {1.0f, -1.0f, 10.0f, -10.0f, 1.0f, -1.0f, 10.0f, -10.0f};
+                PerChannelCalibrator calibrator(1, true);
+                const auto results = calibrator.calibrate_per_channel(data.data(), {2, 2, 2}, 0);
+
+                ASSERT_EQ(results.size(), 2u);
+                EXPECT_NEAR(results[0].scale, 1.0f / 127.0f, 1e-6f);
+                EXPECT_NEAR(results[1].scale, 10.0f / 127.0f, 1e-6f);
+                EXPECT_NEAR(results[1].scale / results[0].scale, 10.0f, 1e-4f);
+            }
+
         }  // namespace test
     }  // namespace quantize
 }  // namespace nova
