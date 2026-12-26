@@ -3,6 +3,9 @@
 #include <cuda/neural/fusion/fused_matmul_bias_act.h>
 #include <cuda/neural/fusion/kernel_fusion.h>
 
+#include <atomic>
+#include <thread>
+
 namespace cuda::neural::fusion::test {
 
     class FusionEdgeCaseTest : public ::testing::Test {
@@ -88,6 +91,39 @@ namespace cuda::neural::fusion::test {
         EXPECT_EQ(static_cast<int>(ActivationType::Sigmoid), 2);
         EXPECT_EQ(static_cast<int>(ActivationType::Tanh), 3);
         EXPECT_EQ(static_cast<int>(ActivationType::GELU), 4);
+    }
+
+    TEST_F(FusionEdgeCaseTest, ConcurrentPolicyReadsAndWritesAreSafe) {
+        auto& manager = FusionPolicyManager::instance();
+        std::atomic<bool> writer_done {false};
+
+        std::thread writer([&] {
+            for (int i = 0; i < 2000; ++i) {
+                FusionPolicy policy;
+                policy.fuse_matmul_bias = (i % 2) == 0;
+                policy.fuse_matmul_bias_activation = (i % 3) != 0;
+                policy.fuse_layernorm_softmax = (i % 5) == 0;
+                policy.min_elements_for_fusion = 32 + (i % 128);
+                manager.set_policy(policy);
+                manager.enable_op("matmul_bias");
+                manager.disable_op("layernorm_softmax");
+            }
+            writer_done.store(true, std::memory_order_release);
+        });
+
+        std::thread reader([&] {
+            while (!writer_done.load(std::memory_order_acquire)) {
+                (void)manager.get_policy();
+                (void)manager.should_fuse("matmul_bias", 1024);
+                (void)manager.get_policy_summary();
+            }
+        });
+
+        writer.join();
+        reader.join();
+
+        FusionPolicy defaults;
+        manager.set_policy(defaults);
     }
 
 }  // namespace cuda::neural::fusion::test

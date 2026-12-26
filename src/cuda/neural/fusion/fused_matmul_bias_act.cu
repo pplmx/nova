@@ -56,6 +56,7 @@ namespace cuda::neural::fusion {
     }
 
     void FusedMatmulBiasAct::forward_impl(const float* A, const float* B, const float* bias, float* C, int m, int n, int k, cudaStream_t stream) {
+        std::lock_guard<std::mutex> lock(mutex_);
         cublasHandle_t handle = config_.handle ? config_.handle : owned_handle_;
 
         // Validate the element count before issuing work. Non-positive
@@ -95,10 +96,12 @@ namespace cuda::neural::fusion {
     }
 
     void FusedMatmulBiasAct::set_activation(ActivationType activation) {
+        std::lock_guard<std::mutex> lock(mutex_);
         config_.activation = activation;
     }
 
     ActivationType FusedMatmulBiasAct::get_activation() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         return config_.activation;
     }
 
@@ -108,14 +111,17 @@ namespace cuda::neural::fusion {
     }
 
     void FusionPolicyManager::set_policy(const FusionPolicy& policy) {
+        std::lock_guard<std::mutex> lock(mutex_);
         policy_ = policy;
     }
 
     FusionPolicy FusionPolicyManager::get_policy() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         return policy_;
     }
 
     bool FusionPolicyManager::should_fuse(const std::string& op_name, int element_count) const {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (element_count < policy_.min_elements_for_fusion) {
             return false;
         }
@@ -134,6 +140,7 @@ namespace cuda::neural::fusion {
     }
 
     void FusionPolicyManager::enable_op(const std::string& op_name) {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (op_name == "matmul_bias") {
             policy_.fuse_matmul_bias = true;
         } else if (op_name == "matmul_bias_activation") {
@@ -144,6 +151,7 @@ namespace cuda::neural::fusion {
     }
 
     void FusionPolicyManager::disable_op(const std::string& op_name) {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (op_name == "matmul_bias") {
             policy_.fuse_matmul_bias = false;
         } else if (op_name == "matmul_bias_activation") {
@@ -154,6 +162,7 @@ namespace cuda::neural::fusion {
     }
 
     std::string FusionPolicyManager::get_policy_summary() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         return "FusionPolicy{matmul_bias=" + std::to_string(policy_.fuse_matmul_bias) + ", matmul_bias_activation=" + std::to_string(policy_.fuse_matmul_bias_activation)
                + ", layernorm_softmax=" + std::to_string(policy_.fuse_layernorm_softmax) + "}";
     }

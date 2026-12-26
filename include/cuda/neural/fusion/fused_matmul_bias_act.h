@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <mutex>
 #include <string>
 
 namespace cuda::neural::fusion {
@@ -34,6 +35,7 @@ namespace cuda::neural::fusion {
         void forward_impl(const float* A, const float* B, const float* bias, float* C, int m, int n, int k, cudaStream_t stream);
 
         MatmulBiasActConfig config_;
+        mutable std::mutex mutex_;
         // Private cuBLAS handle used when config_.handle is null. Never use the
         // global handle: binding a caller's stream to it outlives that stream and
         // breaks later cuda::neural::matmul calls.
@@ -63,6 +65,7 @@ namespace cuda::neural::fusion {
 
     private:
         FusionPolicyManager() = default;
+        mutable std::mutex mutex_;
         FusionPolicy policy_;
     };
 
