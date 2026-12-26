@@ -216,20 +216,37 @@ Files: `include/cuda/production/`, `src/cuda/production/`,
 
 ### Reduce Workspace Across Context Resets
 
+This was the final code fix in the audit pass (commit `881ffe5e`).
+
 Files: `src/cuda/algo/reduce.cu`, `tests/testing/robustness_test.cpp`
 
+- Symptoms: `DevicePointerContractTest.ReduceMaxAndMinAgreeOnTheSameDeviceData` returned
+  `0` instead of `-5`, and
+  `ReduceNanSemanticsTest.OneNanAmongRealValuesStillSumsToNanButIsIgnoredByMax` returned
+  `2` instead of `1`. Both wrong values matched the last input element, and both tests
+  passed when run alone, pointing to cross-test state corruption rather than bad reduction
+  math.
 - Root cause: the thread-local reduce workspace was allocated with `cudaMalloc` and cached
-  across calls. `cudaDeviceReset()` destroyed the allocation, then a caller allocation
-  could reuse the same address. `cudaPointerGetAttributes()` considered that address
-  valid, so reduction wrote its partial result into the caller's input buffer. In the
-  failing tests this changed the input before `reduce_min()` and returned the last input
-  value instead of the minimum.
-- Fix: keep one workspace per device using stream-ordered `cudaMallocAsync`, which survives
-  device resets without aliasing new caller allocations. Revalidation remains in place;
-  stale pointers are dropped without freeing, and undersized blocks are freed through
-  `cudaFreeAsync`.
-- Added regression coverage after an isolated context reset, verifying both max/min
-  results and unchanged input data.
+  across calls. `TestIsolationTest.ExecuteIsolated` calls `cudaDeviceReset()`, which
+  destroyed the cached allocation; a later caller `Buffer` allocation then reused the same
+  device address. `cudaPointerGetAttributes()` considered that address valid, so the
+  reduction kernel's partial-output store aliased the caller's input buffer.
+  `reduce_max()` wrote its result into `input[0]`, so the following `reduce_min()` ran on
+  mutated input and returned the last element. The same mechanism could corrupt any
+  reduction input after a context reset.
+- Fix: store one workspace per device in a thread-local vector and allocate it with
+  stream-ordered `cudaMallocAsync`, whose blocks survive `cudaDeviceReset()` without
+  aliasing new caller allocations. Revalidation remains in place and failed pointer
+  queries clear the sticky CUDA error; stale pointers are dropped without freeing (their
+  address may now belong to a caller), and undersized valid blocks are released with
+  `cudaFreeAsync` after the replacement is allocated. The workspace is still intentionally
+  retained at thread exit to avoid unsafe CUDA calls during teardown; normal reuse keeps it
+  bounded by `MAX_REDUCE_BLOCKS * sizeof(T)` per device.
+- Regression coverage: `TestIsolationTest.ReduceWorksAfterIsolatedContextReset` warms the
+  workspace, performs an isolated context reset, and verifies both `reduce_max()` and
+  `reduce_min()` results plus complete input readback integrity. The focused reset suite
+  passed 5 consecutive runs, the full `nova-tests` suite passed twice, and
+  `property_fixes` passed 399/399 properties after the fix.
 
 ### Raytracing BVH
 
