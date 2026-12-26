@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -15,72 +16,132 @@ namespace cuda::algo {
         // input, so this only bounds the partial-result count, not the input size.
         constexpr size_t MAX_REDUCE_BLOCKS = 1024;
 
-        // Per-thread scratch for block partial results, reused across calls to avoid
-        // per-call cudaMalloc/cudaFree. Allocations come from the stream-ordered pool,
-        // whose blocks survive cudaDeviceReset (cudaMalloc blocks are destroyed, and
-        // their addresses can be reused for caller buffers, making attribute checks
-        // insufficient). One workspace is kept per device so device switches do not
-        // free another device's allocation. Intentionally never freed at thread exit:
-        // CUDA calls during teardown are unsafe. The leak is bounded by
-        // MAX_REDUCE_BLOCKS * sizeof(T) per device and calling thread.
+        // Block partial results use memory from the stream-ordered pool, whose
+        // allocations survive cudaDeviceReset() without being destroyed or reusing
+        // caller-buffer addresses. Workspaces are recycled through a process-wide
+        // per-device pool: one idle block is cached per device and extra blocks are
+        // released asynchronously. This avoids both cross-reset pointer aliasing and
+        // per-thread accumulation when short-lived threads call reductions. No CUDA
+        // calls are made in static destruction; the cached block is process-lifetime
+        // storage bounded by one MAX_REDUCE_BLOCKS * sizeof(T) block per device.
         struct ReduceWorkspace {
             void* data = nullptr;
             size_t bytes = 0;
+            int device = -1;
         };
 
-        thread_local std::vector<std::pair<int, ReduceWorkspace>> reduce_workspaces;
-
-        template <typename T>
-        auto acquire_partial_buffer(size_t count, int device) -> T* {
-            const size_t required = count * sizeof(T);
-            ReduceWorkspace* workspace = nullptr;
-            for (auto& entry : reduce_workspaces) {
-                if (entry.first == device) {
-                    workspace = &entry.second;
-                    break;
-                }
-            }
-            if (workspace == nullptr) {
-                reduce_workspaces.emplace_back(device, ReduceWorkspace {});
-                workspace = &reduce_workspaces.back().second;
+        class ReduceWorkspacePool {
+        public:
+            static auto instance() -> ReduceWorkspacePool& {
+                static ReduceWorkspacePool pool;
+                return pool;
             }
 
-            if (workspace->data != nullptr) {
-                // Revalidate the cached pointer; a block from a dead context (or a
-                // non-stream-ordered allocation) can otherwise be reused for a
-                // caller's buffer and silently alias it.
-                cudaPointerAttributes attributes {};
-                const cudaError_t status = cudaPointerGetAttributes(&attributes, workspace->data);
-                if (status == cudaSuccess && attributes.type == cudaMemoryTypeDevice && attributes.device == device) {
-                    if (workspace->bytes >= required) {
-                        return static_cast<T*>(workspace->data);
+            auto acquire(size_t required, int device) -> ReduceWorkspace {
+                ReduceWorkspace workspace {};
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    for (auto it = free_workspaces_.begin(); it != free_workspaces_.end(); ++it) {
+                        if (it->device == device) {
+                            workspace = *it;
+                            free_workspaces_.erase(it);
+                            break;
+                        }
                     }
-                } else {
+                }
+
+                if (workspace.data != nullptr && workspace.bytes >= required) {
+                    return workspace;
+                }
+
+                void* replacement = nullptr;
+                const cudaError_t alloc_status = cudaMallocAsync(&replacement, required, nullptr);
+                if (alloc_status != cudaSuccess) {
+                    release(std::move(workspace));
+                    CUDA_CHECK(alloc_status);
+                }
+                if (workspace.data != nullptr) {
+                    const cudaError_t free_status = cudaFreeAsync(workspace.data, nullptr);
+                    if (free_status != cudaSuccess) {
+                        (void)cudaFreeAsync(replacement, nullptr);
+                        release(std::move(workspace));
+                        CUDA_CHECK(free_status);
+                    }
+                }
+                return ReduceWorkspace {replacement, required, device};
+            }
+
+            void release(ReduceWorkspace workspace) {
+                if (workspace.data == nullptr) {
+                    return;
+                }
+                bool dispose = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    bool has_cached = false;
+                    for (const auto& cached : free_workspaces_) {
+                        if (cached.device == workspace.device) {
+                            has_cached = true;
+                            break;
+                        }
+                    }
+                    if (!has_cached) {
+                        free_workspaces_.push_back(workspace);
+                    } else {
+                        dispose = true;
+                    }
+                }
+                if (dispose) {
+                    const cudaError_t status = cudaFreeAsync(workspace.data, nullptr);
                     if (status != cudaSuccess) {
                         (void)cudaGetLastError();
                     }
-                    // The pointer is stale or belongs to another device; do not free it,
-                    // since its address may now be owned by a caller allocation.
-                    workspace->data = nullptr;
-                    workspace->bytes = 0;
                 }
             }
 
-            void* replacement = nullptr;
-            CUDA_CHECK(cudaMallocAsync(&replacement, required, nullptr));
-            if (workspace->data != nullptr) {
-                // Same live device; the previous block is only too small. The old
-                // block is released in stream order after prior reductions on this
-                // thread have completed (each call waits for its host copy).
-                const cudaError_t free_status = cudaFreeAsync(workspace->data, nullptr);
-                if (free_status != cudaSuccess) {
-                    (void)cudaFreeAsync(replacement, nullptr);
-                    CUDA_CHECK(free_status);
+        private:
+            std::mutex mutex_;
+            std::vector<ReduceWorkspace> free_workspaces_;
+        };
+
+        class PartialBufferLease {
+        public:
+            explicit PartialBufferLease(ReduceWorkspace workspace)
+                : workspace_(workspace) {}
+
+            PartialBufferLease(const PartialBufferLease&) = delete;
+            auto operator=(const PartialBufferLease&) -> PartialBufferLease& = delete;
+            PartialBufferLease(PartialBufferLease&&) = delete;
+            auto operator=(PartialBufferLease&&) -> PartialBufferLease& = delete;
+
+            ~PartialBufferLease() {
+                if (workspace_.data != nullptr) {
+                    // An exception interrupted the reduction; free the block in stream
+                    // order instead of returning it to the shared pool.
+                    const cudaError_t status = cudaFreeAsync(workspace_.data, nullptr);
+                    if (status != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
                 }
             }
-            workspace->data = replacement;
-            workspace->bytes = required;
-            return static_cast<T*>(replacement);
+
+            template <typename T>
+            auto data() const -> T* {
+                return static_cast<T*>(workspace_.data);
+            }
+
+            void release() {
+                ReduceWorkspacePool::instance().release(workspace_);
+                workspace_ = {};
+            }
+
+        private:
+            ReduceWorkspace workspace_;
+        };
+
+        template <typename T>
+        auto acquire_partial_buffer(size_t count, int device) -> PartialBufferLease {
+            return PartialBufferLease(ReduceWorkspacePool::instance().acquire(count * sizeof(T), device));
         }
 
         // Two-phase reduction: GPU produces block partials, CPU aggregates the result.
@@ -100,7 +161,8 @@ namespace cuda::algo {
             int device = 0;
             CUDA_CHECK(cudaGetDevice(&device));
 
-            T* output = acquire_partial_buffer<T>(gridSize, device);
+            PartialBufferLease output_lease = acquire_partial_buffer<T>(gridSize, device);
+            T* output = output_lease.data<T>();
 
             // Basic has predictable latency; optimized uses warp shuffles.
             if (optimized) {
@@ -115,6 +177,7 @@ namespace cuda::algo {
             // The synchronous copy waits for the kernel, so no explicit device-wide
             // synchronize is needed; it also reports a runtime kernel failure.
             CUDA_CHECK(cudaMemcpy(h_output.data(), output, gridSize * sizeof(T), cudaMemcpyDeviceToHost));
+            output_lease.release();
 
             // Final CPU-side aggregation.
             if (op == cuda::device::ReduceOp::SUM) {

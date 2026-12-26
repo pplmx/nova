@@ -39,33 +39,45 @@ namespace cuda::testing::test {
             GTEST_SKIP() << "no CUDA device";
         }
 
-        // Allocate the per-thread reduce workspace in the pre-reset context. The
-        // buffer must be released before the reset destroys its context.
-        {
+        auto context = TestIsolationContext::create();
+
+        // Exercise the pre-fix stale-workspace path in a fresh context: the warm
+        // buffer occupies the first small device block and the old cudaMalloc
+        // workspace the next one. The warm buffer must be released before the
+        // reset destroys its context.
+        context->execute_isolated([] {
             const std::vector<float> warm_host {1.0F, 2.0F, 3.0F, 4.0F};
             cuda::memory::Buffer<float> warm(warm_host.size());
             warm.copy_from(warm_host.data(), warm_host.size());
             EXPECT_FLOAT_EQ(cuda::algo::reduce_sum(warm.data(), warm_host.size()), 10.0F);
-        }
+        });
 
-        auto context = TestIsolationContext::create();
         context->execute_isolated([] {
+            constexpr size_t kCandidateCount = 16;
+            constexpr size_t kValueCount = 4;
+            std::vector<cuda::memory::Buffer<float>> candidates;
+            candidates.reserve(kCandidateCount);
+            for (size_t i = 0; i < kCandidateCount; ++i) {
+                candidates.emplace_back(kValueCount);
+            }
+
             const float nan_value = std::numeric_limits<float>::quiet_NaN();
-            const std::vector<float> host {1.0F, nan_value, 3.0F, 2.0F};
-            cuda::memory::Buffer<float> device(host.size());
-            device.copy_from(host.data(), host.size());
+            for (auto& device : candidates) {
+                const std::vector<float> host {1.0F, nan_value, 3.0F, 2.0F};
+                device.copy_from(host.data(), host.size());
 
-            EXPECT_FLOAT_EQ(cuda::algo::reduce_max(device.data(), host.size()), 3.0F);
-            EXPECT_FLOAT_EQ(cuda::algo::reduce_min(device.data(), host.size()), 1.0F);
+                EXPECT_FLOAT_EQ(cuda::algo::reduce_max(device.data(), host.size()), 3.0F);
+                EXPECT_FLOAT_EQ(cuda::algo::reduce_min(device.data(), host.size()), 1.0F);
 
-            // A stale workspace reusing the input's address would have overwritten
-            // element 0 while reducing.
-            std::vector<float> readback(host.size());
-            device.copy_to(readback.data(), readback.size());
-            EXPECT_FLOAT_EQ(readback[0], 1.0F);
-            EXPECT_TRUE(std::isnan(readback[1]));
-            EXPECT_FLOAT_EQ(readback[2], 3.0F);
-            EXPECT_FLOAT_EQ(readback[3], 2.0F);
+                // A stale workspace reusing one of these addresses would have
+                // overwritten element 0 while reducing.
+                std::vector<float> readback(host.size());
+                device.copy_to(readback.data(), readback.size());
+                EXPECT_FLOAT_EQ(readback[0], 1.0F);
+                EXPECT_TRUE(std::isnan(readback[1]));
+                EXPECT_FLOAT_EQ(readback[2], 3.0F);
+                EXPECT_FLOAT_EQ(readback[3], 2.0F);
+            }
         });
     }
 

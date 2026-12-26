@@ -39,7 +39,8 @@ Commands and results after the final semantic fix:
 - `CUDA_VISIBLE_DEVICES=0 ./build/bin/nova-tests --gtest_brief=1`:
     - 2893 tests from 398 test suites
     - 2790 passed, 103 skipped, 0 failed
-    - repeated twice after the reduce fix; both runs exited 0.
+    - repeated twice after the reduce fix; both runs exited 0; a follow-up re-run on a
+      free GPU after the bounded-pool fix also passed with the same counts.
 - `cmake --build build --target property_fixes -j32`: passed.
 - `./build/bin/property_fixes`:
     - 399/399 properties passed
@@ -234,19 +235,23 @@ Files: `src/cuda/algo/reduce.cu`, `tests/testing/robustness_test.cpp`
   `reduce_max()` wrote its result into `input[0]`, so the following `reduce_min()` ran on
   mutated input and returned the last element. The same mechanism could corrupt any
   reduction input after a context reset.
-- Fix: store one workspace per device in a thread-local vector and allocate it with
-  stream-ordered `cudaMallocAsync`, whose blocks survive `cudaDeviceReset()` without
-  aliasing new caller allocations. Revalidation remains in place and failed pointer
-  queries clear the sticky CUDA error; stale pointers are dropped without freeing (their
-  address may now belong to a caller), and undersized valid blocks are released with
-  `cudaFreeAsync` after the replacement is allocated. The workspace is still intentionally
-  retained at thread exit to avoid unsafe CUDA calls during teardown; normal reuse keeps it
-  bounded by `MAX_REDUCE_BLOCKS * sizeof(T)` per device.
+- Fix: allocate partial-result workspaces with stream-ordered `cudaMallocAsync`, whose
+  blocks survive `cudaDeviceReset()` without being destroyed or aliasing new caller
+  allocations, and recycle them through a process-wide per-device pool. Each reduction
+  acquires a lease and returns it after the synchronous host copy; exception paths release
+  the block asynchronously instead of returning a potentially in-flight buffer. The pool
+  caches at most one idle block per device and frees extra blocks with `cudaFreeAsync`,
+  avoiding per-thread accumulation when short-lived threads call reductions and preventing
+  repeated context resets from multiplying cached allocations. Static destruction performs
+  no CUDA calls; the retained cache is one `MAX_REDUCE_BLOCKS * sizeof(T)` block per device.
 - Regression coverage: `TestIsolationTest.ReduceWorksAfterIsolatedContextReset` warms the
-  workspace, performs an isolated context reset, and verifies both `reduce_max()` and
-  `reduce_min()` results plus complete input readback integrity. The focused reset suite
-  passed 5 consecutive runs, the full `nova-tests` suite passed twice, and
-  `property_fixes` passed 399/399 properties after the fix.
+  old allocation layout in one isolated context, resets the context, allocates 16 candidate
+  input buffers to cover the small-block slots an old `cudaMalloc` workspace could occupy,
+  and checks both `reduce_max()`/`reduce_min()` results and complete input readback after
+  every reduction. The pre-fix implementation fails this test (`min=2`, input element 0
+  becomes `2`), while the fixed implementation passes. The focused reset suite passed 5
+  consecutive runs, the full suite passed 2790/103/0 after the corrected fix, and
+  `property_fixes` passed 399/399 properties.
 
 ### Raytracing BVH
 
