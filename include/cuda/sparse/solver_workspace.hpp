@@ -63,15 +63,31 @@ namespace nova {
                     return;
                 }
 
-                // Assign size_ only after all vectors resize so a throw leaves a
-                // consistent object.
-                r_.resize(static_cast<size_t>(size));
-                p_.resize(static_cast<size_t>(size));
-                Ap_.resize(static_cast<size_t>(size));
-                r_tilde_.resize(static_cast<size_t>(size));
-                p_hat_.resize(static_cast<size_t>(size));
-                s_.resize(static_cast<size_t>(size));
-                t_.resize(static_cast<size_t>(size));
+                // Build all resized copies first so any allocation throw leaves the
+                // original vectors and size_ untouched.
+                const size_t new_size = static_cast<size_t>(size);
+                std::vector<T> new_r(r_);
+                new_r.resize(new_size);
+                std::vector<T> new_p(p_);
+                new_p.resize(new_size);
+                std::vector<T> new_Ap(Ap_);
+                new_Ap.resize(new_size);
+                std::vector<T> new_r_tilde(r_tilde_);
+                new_r_tilde.resize(new_size);
+                std::vector<T> new_p_hat(p_hat_);
+                new_p_hat.resize(new_size);
+                std::vector<T> new_s(s_);
+                new_s.resize(new_size);
+                std::vector<T> new_t(t_);
+                new_t.resize(new_size);
+
+                r_.swap(new_r);
+                p_.swap(new_p);
+                Ap_.swap(new_Ap);
+                r_tilde_.swap(new_r_tilde);
+                p_hat_.swap(new_p_hat);
+                s_.swap(new_s);
+                t_.swap(new_t);
                 size_ = size;
             }
 

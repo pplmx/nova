@@ -49,6 +49,25 @@ namespace csr_requires_upload_test {
         EXPECT_NE(graph.d_row_offsets, nullptr) << "upload() is what allocates and fills them";
     }
 
+    TEST_F(CsrRequiresUploadTest, ComputeDegreesRejectsMissingDeviceArraysAndNullOutput) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        cuda::graph::CSRGraph graph(3, 2);
+        cuda::memory::Buffer<int> degrees(3);
+        EXPECT_THROW(cuda::graph::compute_degrees(graph, degrees.data()), std::logic_error);
+
+        graph.row_offsets[0] = 0;
+        graph.row_offsets[1] = 1;
+        graph.row_offsets[2] = 2;
+        graph.row_offsets[3] = 2;
+        graph.columns[0] = 1;
+        graph.columns[1] = 2;
+        graph.upload();
+        EXPECT_THROW(cuda::graph::compute_degrees(graph, nullptr), std::invalid_argument);
+    }
+
     TEST_F(CsrRequiresUploadTest, AnUploadedGraphComputesDegreesNormally) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

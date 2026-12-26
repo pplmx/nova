@@ -252,6 +252,42 @@ namespace nova {
                 EXPECT_DOUBLE_EQ(prec.omega(), 1.0);
             }
 
+            TEST_F(JacobiPreconditionerTest, DuplicateDiagonalEntriesAreSummed) {
+                std::vector<double> values = {2.0, 2.0, 3.0};
+                std::vector<int> row_offsets = {0, 2, 3};
+                std::vector<int> col_indices = {0, 0, 1};
+                auto matrix = SparseMatrix<double>::FromHostData(values, row_offsets, col_indices, 2, 2);
+
+                JacobiPreconditioner<double> prec;
+                ASSERT_NO_THROW(prec.setup(matrix));
+                std::vector<double> in = {1.0, 1.0};
+                std::vector<double> out(2);
+                prec.apply(in.data(), out.data());
+                EXPECT_DOUBLE_EQ(out[0], 0.25);
+                EXPECT_DOUBLE_EQ(out[1], 1.0 / 3.0);
+            }
+
+            TEST_F(JacobiPreconditionerTest, CancellingDuplicateDiagonalIsRejected) {
+                std::vector<double> values = {-1.0, 1.0, 3.0};
+                std::vector<int> row_offsets = {0, 2, 3};
+                std::vector<int> col_indices = {0, 0, 1};
+                auto matrix = SparseMatrix<double>::FromHostData(values, row_offsets, col_indices, 2, 2);
+
+                JacobiPreconditioner<double> prec;
+                EXPECT_THROW(prec.setup(matrix), PreconditionerError);
+            }
+
+            TEST_F(JacobiPreconditionerTest, NonFiniteDiagonalIsRejected) {
+                const double nan_value = std::numeric_limits<double>::quiet_NaN();
+                std::vector<double> values = {nan_value, 3.0};
+                std::vector<int> row_offsets = {0, 1, 2};
+                std::vector<int> col_indices = {0, 1};
+                auto matrix = SparseMatrix<double>::FromHostData(values, row_offsets, col_indices, 2, 2);
+
+                JacobiPreconditioner<double> prec;
+                EXPECT_THROW(prec.setup(matrix), PreconditionerError);
+            }
+
             TEST_F(JacobiPreconditionerTest, OmegaBoundaryValueTwo) {
                 JacobiPreconditioner<double> prec(2.0);
                 EXPECT_DOUBLE_EQ(prec.omega(), 2.0);

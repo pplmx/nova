@@ -100,15 +100,16 @@ namespace nova::sparse {
                 const int row_end = h_row_offsets[i + 1];
                 T diag_val = T {0};
 
+                // Accumulate all duplicate diagonal entries: CSR semantics sum them,
+                // and duplicate cancellation must not be mistaken for a valid diagonal.
                 for (int idx = row_start; idx < row_end; ++idx) {
                     if (h_col_indices[idx] == i) {
-                        diag_val = h_values[idx];
-                        break;
+                        diag_val += h_values[idx];
                     }
                 }
 
-                if (std::abs(diag_val) < std::numeric_limits<T>::epsilon()) {
-                    throw PreconditionerError("JacobiPreconditioner: zero (or near-zero) diagonal entry at row " + std::to_string(i)
+                if (!std::isfinite(diag_val) || std::abs(diag_val) < std::numeric_limits<T>::epsilon()) {
+                    throw PreconditionerError("JacobiPreconditioner: zero, non-finite or near-zero diagonal entry at row " + std::to_string(i)
                                               + ". Consider using a different preconditioner or matrix reordering.");
                 }
 

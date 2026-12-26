@@ -210,13 +210,22 @@ namespace nova::sparse {
             throw std::invalid_argument("spmv: input vector has " + std::to_string(x.size()) + " elements but the matrix has " + std::to_string(A.cols()) + " columns");
         }
 
+        // Snapshot the input if x and y alias: resizing y before reading x can otherwise
+        // shrink/destroy the input vector before the device copy reads it.
+        std::vector<T> x_snapshot;
+        const T* x_data = x.data();
+        if (&x == &y) {
+            x_snapshot = x;
+            x_data = x_snapshot.data();
+        }
+
         // Size the output to A.rows(), discarding any previous contents.
         y.resize(static_cast<size_t>(A.rows()));
 
         cuda::memory::Buffer<T> d_x(A.cols());
         cuda::memory::Buffer<T> d_y(A.rows());
 
-        d_x.copy_from(x.data(), static_cast<size_t>(A.cols()));
+        d_x.copy_from(x_data, static_cast<size_t>(A.cols()));
         detail::spmv_impl(A, d_x.data(), d_y.data(), nullptr, true, CUSPARSE_OPERATION_NON_TRANSPOSE);
         d_y.copy_to(y.data(), static_cast<size_t>(A.rows()));
     }

@@ -362,6 +362,12 @@ namespace cuda::graph {
         if (graph.num_vertices <= 0) {
             return;
         }
+        if (graph.d_row_offsets == nullptr || (in_degrees != nullptr && graph.num_edges > 0 && graph.d_columns == nullptr)) {
+            throw std::logic_error("compute_degrees: graph has no device arrays; call upload() first");
+        }
+        if (out_degrees == nullptr) {
+            throw std::invalid_argument("compute_degrees: out_degrees must not be null");
+        }
 
         const int block_size = 256;
         const int vertex_grid = (graph.num_vertices + block_size - 1) / block_size;

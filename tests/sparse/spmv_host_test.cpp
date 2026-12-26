@@ -93,6 +93,20 @@ namespace nova::sparse::test {
         EXPECT_THROW(spmv(matrix, x, y), std::invalid_argument);
     }
 
+    TEST(SpmvHostTest, AliasedInputAndOutputUsesTheOriginalInput) {
+        std::vector<double> values = {1.0, 2.0, 3.0, 4.0};
+        std::vector<int> row_offsets = {0, 2, 4};
+        std::vector<int> col_indices = {0, 1, 2, 3};
+        // 2x4 matrix: rows resize the aliased vector smaller than cols().
+        auto matrix = SparseMatrix<double>::FromHostData(values, row_offsets, col_indices, 2, 4);
+
+        std::vector<double> storage = {1.0, 2.0, 3.0, 4.0};
+        ASSERT_NO_THROW(spmv(matrix, storage, storage));
+        ASSERT_EQ(storage.size(), 2u);
+        EXPECT_DOUBLE_EQ(storage[0], 5.0);
+        EXPECT_DOUBLE_EQ(storage[1], 25.0);
+    }
+
     TEST(SpmvHostTest, MatchesTheDevicePointerPathOnTheSameInput) {
         // The host overload is a copy-and-call wrapper around the device one; both
         // must agree, so a mismatch between them shows up here rather than as a

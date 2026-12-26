@@ -9,6 +9,8 @@
 #include <cuda/numeric/numeric.h>
 #include <cuda/sparse/solver_workspace.hpp>
 
+#include "cuda_alloc_injection.h"
+
 #include <gtest/gtest.h>
 #include <stdexcept>
 
@@ -300,6 +302,35 @@ namespace cuda::numeric::test {
         for (const auto* v : {&ws.r(), &ws.p(), &ws.Ap(), &ws.r_tilde(), &ws.p_hat(), &ws.s(), &ws.t()}) {
             EXPECT_EQ(v->size(), 8u) << "every workspace vector tracks size()";
         }
+    }
+
+    TEST(SolverWorkspaceTest, FailedGrowthRollsBackEveryVector) {
+        nova::sparse::SolverWorkspace<double> ws(4);
+        std::fill(ws.r().begin(), ws.r().end(), 3.0);
+        std::fill(ws.t().begin(), ws.t().end(), 7.0);
+
+        bool threw = false;
+        for (int inject = 0; inject < 24 && !threw; ++inject) {
+            cuda_test::fail_host_allocation_after(inject);
+            try {
+                ws.resize(8);
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            cuda_test::stop_failing_host_allocations();
+
+            if (threw) {
+                EXPECT_EQ(ws.size(), 4);
+                for (const auto* v : {&ws.r(), &ws.p(), &ws.Ap(), &ws.r_tilde(), &ws.p_hat(), &ws.s(), &ws.t()}) {
+                    EXPECT_EQ(v->size(), 4u) << "a failed resize must roll back every vector";
+                }
+                EXPECT_EQ(ws.r()[0], 3.0);
+                EXPECT_EQ(ws.t()[0], 7.0);
+            } else {
+                ws.resize(4);
+            }
+        }
+        EXPECT_TRUE(threw) << "the allocation-failure sweep must hit at least one resize allocation";
     }
 
     TEST(SolverWorkspaceTest, ResetZeroesEveryBuffer) {
