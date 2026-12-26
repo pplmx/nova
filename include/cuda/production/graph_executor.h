@@ -67,6 +67,17 @@ namespace cuda::production {
         void launch(cuda::stream::Stream& stream);
         void launch();
 
+        /// Bind parameter slot @p index to argument @p argument_index of a captured
+        /// kernel node. The node must belong to the graph currently held by this
+        /// executor and the argument index must be valid for its kernel.
+        void bind_kernel_param(size_t index, cudaGraphNode_t node, size_t argument_index);
+
+        /// Store parameter bytes in slot @p index. When the slot is bound to a
+        /// captured kernel argument, the graph node and, if instantiated, the
+        /// executable graph are updated as well. Bound updates require @p size to
+        /// match the kernel argument size. In a graph with exactly one kernel node,
+        /// an unbound slot is automatically bound to the argument with the same
+        /// index; graphs with multiple kernel nodes require explicit binding.
         void update_param(size_t index, const void* param, size_t size);
 
         void reset();
@@ -76,9 +87,17 @@ namespace cuda::production {
         [[nodiscard]] size_t param_count() const { return params_.size(); }
 
     private:
+        struct ParamBinding {
+            cudaGraphNode_t node {nullptr};
+            void* kernel_func {nullptr};
+            size_t argument_index {0};
+            std::vector<size_t> argument_sizes;
+        };
+
         void validate_state() const;
         void cleanup_graph();
         void cleanup_exec();
+        void ensure_param_slot(size_t index);
 
         cudaGraph_t graph_ {nullptr};
         cudaGraphExec_t exec_ {nullptr};
@@ -90,7 +109,7 @@ namespace cuda::production {
         bool instantiated_ = false;
 
         std::vector<std::vector<unsigned char>> params_;
-        std::vector<cudaGraphNode_t> param_nodes_;
+        std::vector<std::optional<ParamBinding>> param_bindings_;
     };
 
     class ScopedCapture {

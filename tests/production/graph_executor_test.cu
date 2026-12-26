@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 
 #include <gtest/gtest.h>
+#include <stdexcept>
 #include <vector>
 
 #include "cuda/production/graph_executor.h"
@@ -12,6 +13,31 @@ namespace {
 
     void reset() {
         (void)cudaDeviceSynchronize();
+    }
+
+    __global__ void write_constant_kernel(int value, int* output) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            *output = value;
+        }
+    }
+
+    cudaGraphNode_t first_kernel_node(cudaGraph_t graph) {
+        size_t node_count = 0;
+        if (cudaGraphGetNodes(graph, nullptr, &node_count) != cudaSuccess || node_count == 0) {
+            return nullptr;
+        }
+        std::vector<cudaGraphNode_t> nodes(node_count);
+        size_t actual_count = node_count;
+        if (cudaGraphGetNodes(graph, nodes.data(), &actual_count) != cudaSuccess) {
+            return nullptr;
+        }
+        for (size_t i = 0; i < actual_count; ++i) {
+            cudaGraphNodeType type {};
+            if (cudaGraphNodeGetType(nodes[i], &type) == cudaSuccess && type == cudaGraphNodeTypeKernel) {
+                return nodes[i];
+            }
+        }
+        return nullptr;
     }
 
 }  // namespace
@@ -155,6 +181,196 @@ TEST_F(GraphExecutorTest, UpdateParam) {
     executor.update_param(0, &new_value, sizeof(int));
 
     EXPECT_EQ(executor.param_count(), 1u);
+}
+
+TEST_F(GraphExecutorTest, UpdateParamUpdatesCapturedKernelArgumentAndPreservesOtherArguments) {
+    cuda::production::GraphExecutor executor;
+    cuda::stream::Stream stream;
+    int* d_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_output, sizeof(int)), cudaSuccess);
+
+    executor.begin_capture(stream);
+    write_constant_kernel<<<1, 1, 0, stream.get()>>>(7, d_output);
+    cudaGraph_t graph = executor.end_capture();
+    ASSERT_NE(graph, nullptr);
+    cudaGraphNode_t node = first_kernel_node(graph);
+    ASSERT_NE(node, nullptr) << "the capture must contain the kernel node";
+
+    ASSERT_NO_THROW(executor.bind_kernel_param(0, node, 0));
+    executor.instantiate();
+
+    auto read_output = [&]() {
+        int value = -1;
+        executor.launch(stream);
+        stream.synchronize();
+        EXPECT_EQ(cudaMemcpy(&value, d_output, sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+        return value;
+    };
+
+    EXPECT_EQ(read_output(), 7) << "launch must use the captured value before an update";
+    int value = 42;
+    executor.update_param(0, &value, sizeof(int));
+    EXPECT_EQ(read_output(), 42) << "update_param must alter the instantiated graph's kernel argument";
+
+    value = 99;
+    executor.update_param(0, &value, sizeof(int));
+    EXPECT_EQ(read_output(), 99) << "repeated updates must preserve the kernel's other arguments";
+
+    EXPECT_EQ(cudaFree(d_output), cudaSuccess);
+}
+
+TEST_F(GraphExecutorTest, UpdateParamBeforeInstantiateUpdatesCapturedGraphNode) {
+    cuda::production::GraphExecutor executor;
+    cuda::stream::Stream stream;
+    int* d_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_output, sizeof(int)), cudaSuccess);
+
+    executor.begin_capture(stream);
+    write_constant_kernel<<<1, 1, 0, stream.get()>>>(7, d_output);
+    cudaGraph_t graph = executor.end_capture();
+    cudaGraphNode_t node = first_kernel_node(graph);
+    ASSERT_NE(node, nullptr);
+    ASSERT_NO_THROW(executor.bind_kernel_param(0, node, 0));
+
+    int value = 123;
+    executor.update_param(0, &value, sizeof(int));
+    executor.instantiate();
+    executor.launch(stream);
+    stream.synchronize();
+
+    int observed = -1;
+    ASSERT_EQ(cudaMemcpy(&observed, d_output, sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(observed, 123);
+
+    EXPECT_EQ(cudaFree(d_output), cudaSuccess);
+}
+
+TEST_F(GraphExecutorTest, UpdateParamAutoBindsSingleKernelArgument) {
+    cuda::production::GraphExecutor executor;
+    cuda::stream::Stream stream;
+    int* d_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_output, sizeof(int)), cudaSuccess);
+
+    executor.begin_capture(stream);
+    write_constant_kernel<<<1, 1, 0, stream.get()>>>(7, d_output);
+    (void)executor.end_capture();
+    executor.instantiate();
+
+    int value = 55;
+    ASSERT_NO_THROW(executor.update_param(0, &value, sizeof(int)));
+    executor.launch(stream);
+    stream.synchronize();
+
+    int observed = -1;
+    ASSERT_EQ(cudaMemcpy(&observed, d_output, sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(observed, 55);
+
+    EXPECT_EQ(cudaFree(d_output), cudaSuccess);
+}
+
+TEST_F(GraphExecutorTest, UpdateParamRequiresBindingForMultiKernelGraph) {
+    cuda::production::GraphExecutor executor;
+    cuda::stream::Stream stream;
+    int* d_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_output, sizeof(int)), cudaSuccess);
+
+    executor.begin_capture(stream);
+    write_constant_kernel<<<1, 1, 0, stream.get()>>>(7, d_output);
+    write_constant_kernel<<<1, 1, 0, stream.get()>>>(8, d_output);
+    (void)executor.end_capture();
+
+    int value = 42;
+    EXPECT_THROW(executor.update_param(0, &value, sizeof(int)), std::invalid_argument);
+
+    EXPECT_EQ(cudaFree(d_output), cudaSuccess);
+}
+
+TEST_F(GraphExecutorTest, BoundUpdateParamRejectsWrongSizeWithoutChangingKernel) {
+    cuda::production::GraphExecutor executor;
+    cuda::stream::Stream stream;
+    int* d_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_output, sizeof(int)), cudaSuccess);
+
+    executor.begin_capture(stream);
+    write_constant_kernel<<<1, 1, 0, stream.get()>>>(7, d_output);
+    cudaGraph_t graph = executor.end_capture();
+    cudaGraphNode_t node = first_kernel_node(graph);
+    ASSERT_NE(node, nullptr);
+    ASSERT_NO_THROW(executor.bind_kernel_param(0, node, 0));
+    executor.instantiate();
+
+    int64_t wide_value = 123456;
+    EXPECT_THROW(executor.update_param(0, &wide_value, sizeof(wide_value)), std::invalid_argument);
+    EXPECT_THROW(executor.update_param(0, nullptr, sizeof(int)), std::invalid_argument);
+
+    executor.launch(stream);
+    stream.synchronize();
+    int observed = -1;
+    ASSERT_EQ(cudaMemcpy(&observed, d_output, sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(observed, 7) << "a rejected update must leave the captured argument unchanged";
+
+    EXPECT_EQ(cudaFree(d_output), cudaSuccess);
+}
+
+TEST_F(GraphExecutorTest, BindKernelParamValidatesNodeAndArgument) {
+    cuda::production::GraphExecutor executor;
+    cuda::stream::Stream stream;
+    int* d_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_output, sizeof(int)), cudaSuccess);
+
+    EXPECT_THROW(executor.bind_kernel_param(cuda::production::GraphExecutor::MAX_PARAMS, nullptr, 0), std::out_of_range);
+    EXPECT_THROW(executor.bind_kernel_param(0, nullptr, 0), std::invalid_argument);
+
+    executor.begin_capture(stream);
+    write_constant_kernel<<<1, 1, 0, stream.get()>>>(7, d_output);
+    cudaGraph_t graph = executor.end_capture();
+    cudaGraphNode_t node = first_kernel_node(graph);
+    ASSERT_NE(node, nullptr);
+
+    EXPECT_THROW(executor.bind_kernel_param(0, node, 2), std::out_of_range);
+    EXPECT_EQ(executor.param_count(), 0u);
+
+    EXPECT_EQ(cudaFree(d_output), cudaSuccess);
+}
+
+TEST_F(GraphExecutorTest, RecaptureClearsBoundParameterNodes) {
+    cuda::production::GraphExecutor executor;
+    cuda::stream::Stream stream;
+    int* d_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_output, sizeof(int)), cudaSuccess);
+
+    executor.begin_capture(stream);
+    write_constant_kernel<<<1, 1, 0, stream.get()>>>(7, d_output);
+    cudaGraph_t first_graph = executor.end_capture();
+    cudaGraphNode_t first_node = first_kernel_node(first_graph);
+    ASSERT_NE(first_node, nullptr);
+    ASSERT_NO_THROW(executor.bind_kernel_param(0, first_node, 0));
+    executor.instantiate();
+
+    executor.begin_capture(stream);
+    write_constant_kernel<<<1, 1, 0, stream.get()>>>(5, d_output);
+    cudaGraph_t second_graph = executor.end_capture();
+    cudaGraphNode_t second_node = first_kernel_node(second_graph);
+    ASSERT_NE(second_node, nullptr);
+    executor.instantiate();
+
+    int value = 42;
+    ASSERT_NO_THROW(executor.update_param(0, &value, sizeof(int))) << "recapture must discard bindings that point at the destroyed graph";
+    executor.launch(stream);
+    stream.synchronize();
+    int observed = -1;
+    ASSERT_EQ(cudaMemcpy(&observed, d_output, sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(observed, 42);
+
+    ASSERT_NO_THROW(executor.bind_kernel_param(0, second_node, 0));
+    value = 43;
+    executor.update_param(0, &value, sizeof(int));
+    executor.launch(stream);
+    stream.synchronize();
+    ASSERT_EQ(cudaMemcpy(&observed, d_output, sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(observed, 43);
+
+    EXPECT_EQ(cudaFree(d_output), cudaSuccess);
 }
 
 // update_param() must reject indices >= MAX_PARAMS instead of resizing the vector.
