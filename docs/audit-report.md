@@ -2,7 +2,7 @@
 
 - Date: 2026-12-27
 - Baseline: `056c15ed`
-- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-ups `7f7b988d` through `6f56d28a` (7 commits), `063e081e` through `3d691b9f`, and `f5519aecba` through `024d9962b9`
+- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-ups `7f7b988d` through `6f56d28a` (7 commits), `063e081e` through `3d691b9f`, `f5519aecba` through `024d9962b9`, and `4763e6e47e`
 - Scope: correctness, memory and stream safety, numerical edge cases, validation, and regression coverage across the Nova CUDA modules
 
 ## Executive Summary
@@ -407,11 +407,25 @@ Verification after this follow-up:
   buffer capacities and image dimensions, and scheduler request admission validates
   `max_tokens` before allocation or activation.
 
+## GraphExecutor Parameter Updates
+
+- **Captured graph updates (`4763e6e47e`)**: `GraphExecutor::bind_kernel_param()`
+  validates node membership, node type, kernel parameter metadata, and argument bounds
+  before binding a parameter slot to a captured kernel node argument. `update_param()`
+  now updates the captured graph node and, when instantiated, the executable graph via
+  `cudaGraphExecKernelNodeSetParams()`, preserving sibling arguments across repeated
+  updates. Single-kernel graphs auto-bind same-index argument slots, multi-kernel
+  unbound updates are rejected, and recapture discards bindings to the replaced graph.
+  Regression tests cover pre- and post-instantiate updates, repeated updates, wrong
+  size and null rejection, binding validation, auto-binding, multi-kernel rejection,
+  and recapture.
+
 Verification after this hardening pass:
 
-- Focused regular suite (GPUs 2 and 3): 162 tests from 12 suites, 162 passed.
-- Full regular suite (`CUDA_VISIBLE_DEVICES=2,3,4,5,6,7`): 2935 tests from 401
-  suites, 2822 passed, 113 skipped, 0 failed.
+- `GraphExecutorTest.*` (GPUs 2): 22 tests passed in both the regular and
+  NCCL-enabled builds.
+- Full regular suite (`CUDA_VISIBLE_DEVICES=2,3,4,5,6,7`): 2942 tests from 401
+  suites, 2829 passed, 113 skipped, 0 failed.
 - `./build/bin/property_fixes`: 399/399 properties passed.
 - NCCL-enabled build: targeted two-GPU suites 36 tests, 34 passed, 2 skipped;
   `PipelineCommunicatorsTest.*` on four GPUs 10 tests, 8 passed, 2 skipped.
@@ -438,9 +452,5 @@ public behavior:
   GPUs and a three-device `NCCL_SPLIT_NOCOLOR` case; larger lattices remain unverified.
 - `MultiNodeContext` inter-node NCCL bootstrap remains fail-fast and was not validated
   with multiple nodes.
-- `GraphExecutor::update_param()` still only stores parameter bytes in host storage;
-  there is no public binding from a parameter slot to a captured kernel node, so it
-  does not mutate an instantiated graph's kernel arguments. A real binding API needs
-  to be designed before callers can rely on in-place graph parameter updates.
 - 113 tests were skipped in the latest full run, primarily for unavailable NCCL/MPI
   capabilities or multi-GPU topology assumptions.
