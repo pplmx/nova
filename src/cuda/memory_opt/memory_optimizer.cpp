@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <numeric>
+#include <thread>
 
 #if NOVA_USE_ZSTD
 #include <zstd.h>
@@ -15,6 +16,21 @@
 #endif
 
 namespace cuda::memory_opt {
+
+    namespace {
+
+        /// Marks a writer as pending while it acquires the exclusive lock. It is
+        /// declared before the lock so the lock is released before the marker clears.
+        struct PendingWriter {
+            std::atomic<int>& count;
+            explicit PendingWriter(std::atomic<int>& pending)
+                : count(pending) {
+                count.fetch_add(1, std::memory_order_acq_rel);
+            }
+            ~PendingWriter() { count.fetch_sub(1, std::memory_order_acq_rel); }
+        };
+
+    }  // namespace
 
     CheckpointCompressor::CheckpointCompressor()
         : config_(),
@@ -179,7 +195,8 @@ namespace cuda::memory_opt {
         : device_id_(device_id) {}
 
     void MemoryDefragmenter::register_allocation(void* ptr, size_t size) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        PendingWriter pending {waiting_writers_};
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         MemoryBlock block;
         block.ptr = ptr;
         block.size = size;
@@ -189,7 +206,8 @@ namespace cuda::memory_opt {
     }
 
     void MemoryDefragmenter::unregister_allocation(void* ptr) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        PendingWriter pending {waiting_writers_};
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         for (auto it = blocks_.begin(); it != blocks_.end(); ++it) {
             if (it->ptr == ptr) {
                 blocks_.erase(it);
@@ -204,7 +222,8 @@ namespace cuda::memory_opt {
         std::vector<MemoryBlock> snapshot;
         ReallocateCallback callback;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            PendingWriter pending {waiting_writers_};
+            std::unique_lock<std::shared_mutex> lock(mutex_);
             snapshot = blocks_;
             callback = reallocate_callback_;
         }
@@ -232,7 +251,8 @@ namespace cuda::memory_opt {
             results.emplace_back(block.ptr, updated);
         }
 
-        std::lock_guard<std::mutex> lock(mutex_);
+        PendingWriter pending {waiting_writers_};
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         // Resolve every target against the pre-update block list before changing any
         // pointer; otherwise one updated pointer can alias another block's original one.
         std::vector<size_t> target_indices;
@@ -280,7 +300,11 @@ namespace cuda::memory_opt {
     }
 
     size_t MemoryDefragmenter::get_total_fragmentation() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_, std::defer_lock);
+        while (waiting_writers_.load(std::memory_order_acquire) > 0) {
+            std::this_thread::yield();
+        }
+        lock.lock();
         size_t total = 0;
         for (const size_t gap : free_gaps_locked()) {
             total += gap;
@@ -289,7 +313,11 @@ namespace cuda::memory_opt {
     }
 
     size_t MemoryDefragmenter::get_largest_free_block() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_, std::defer_lock);
+        while (waiting_writers_.load(std::memory_order_acquire) > 0) {
+            std::this_thread::yield();
+        }
+        lock.lock();
         size_t largest = 0;
         for (const size_t gap : free_gaps_locked()) {
             largest = std::max(largest, gap);
@@ -298,12 +326,17 @@ namespace cuda::memory_opt {
     }
 
     int MemoryDefragmenter::get_fragment_count() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock<std::shared_mutex> lock(mutex_, std::defer_lock);
+        while (waiting_writers_.load(std::memory_order_acquire) > 0) {
+            std::this_thread::yield();
+        }
+        lock.lock();
         return static_cast<int>(free_gaps_locked().size());
     }
 
     void MemoryDefragmenter::set_reallocate_callback(ReallocateCallback callback) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        PendingWriter pending {waiting_writers_};
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         reallocate_callback_ = callback;
     }
 
@@ -313,27 +346,33 @@ namespace cuda::memory_opt {
     }
 
     void MemoryOptimizationManager::enable_checkpoint_compression(bool enable) {
+        std::lock_guard<std::mutex> lock(mutex_);
         compression_enabled_ = enable;
     }
 
     void MemoryOptimizationManager::set_gradient_accumulation_steps(int steps) {
+        std::lock_guard<std::mutex> lock(mutex_);
         gradient_accumulation_steps_ = steps;
     }
 
     void MemoryOptimizationManager::enable_defragmentation(bool enable) {
+        std::lock_guard<std::mutex> lock(mutex_);
         defragmentation_enabled_ = enable;
     }
 
     void MemoryOptimizationManager::record_checkpoint_size(size_t original, size_t compressed) {
+        std::lock_guard<std::mutex> lock(mutex_);
         total_original_bytes_ += original;
         total_compressed_bytes_ += compressed;
     }
 
     void MemoryOptimizationManager::record_defragmentation() {
+        std::lock_guard<std::mutex> lock(mutex_);
         num_defragmentations_++;
     }
 
     MemoryOptimizationStats MemoryOptimizationManager::get_stats() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         MemoryOptimizationStats stats;
         stats.compressed_bytes = total_compressed_bytes_;
         stats.original_bytes = total_original_bytes_;
@@ -350,6 +389,7 @@ namespace cuda::memory_opt {
     }
 
     void MemoryOptimizationManager::reset_stats() {
+        std::lock_guard<std::mutex> lock(mutex_);
         total_compressed_bytes_ = 0;
         total_original_bytes_ = 0;
         num_defragmentations_ = 0;

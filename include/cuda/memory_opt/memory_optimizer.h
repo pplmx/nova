@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <atomic>
 #include <vector>
 #include <string>
 #include <functional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <mutex>
 
@@ -126,8 +128,10 @@ namespace cuda::memory_opt {
         std::vector<MemoryBlock> blocks_;
         ReallocateCallback reallocate_callback_;
 
-        /// Guards blocks_ and reallocate_callback_. defragment() releases it before calling out.
-        mutable std::mutex mutex_;
+        /// Guards blocks_ and reallocate_callback_. Readers share the lock; writers wait
+        /// with preference via waiting_writers_ so a tight reader loop cannot starve them.
+        mutable std::shared_mutex mutex_;
+        mutable std::atomic<int> waiting_writers_ {0};
     };
 
     struct MemoryOptimizationStats {
@@ -165,6 +169,7 @@ namespace cuda::memory_opt {
     private:
         MemoryOptimizationManager() = default;
 
+        mutable std::mutex mutex_;
         bool compression_enabled_ = true;
         bool defragmentation_enabled_ = true;
         int gradient_accumulation_steps_ = 1;
