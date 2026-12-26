@@ -343,6 +343,32 @@ namespace nova::preemption::test {
         m.set_checkpoint_callback(nullptr);
     }
 
+    TEST(PreemptionHandlerTest, ShutdownDropsCallbacksBeforeReinitialize) {
+        PreemptionManager& m = PreemptionManager::instance();
+        ShutdownConfig cfg;
+        cfg.checkpoint_on_shutdown = true;
+        cfg.shutdown_timeout = std::chrono::seconds(5);
+
+        m.initialize(cfg);
+        std::atomic<int> preemption_calls {0};
+        std::atomic<int> checkpoint_calls {0};
+        m.set_preemption_callback([&](int) { preemption_calls.fetch_add(1); });
+        m.set_checkpoint_callback([&] {
+            checkpoint_calls.fetch_add(1);
+            return true;
+        });
+        m.shutdown();
+
+        m.initialize(cfg);
+        m.on_preemption_signal(SIGTERM);
+        wait_complete(ShutdownCoordinator::instance());
+        EXPECT_EQ(preemption_calls.load(), 0) << "shutdown must drop the previous preemption callback";
+        EXPECT_EQ(checkpoint_calls.load(), 0) << "reinitialize must not resurrect a stale checkpoint callback";
+
+        m.shutdown();
+        ShutdownCoordinator::instance().shutdown();
+    }
+
     // The shutdown worker is a joined member; the singleton must support repeated shutdown
     // rounds (request, complete, reset, request again).
     TEST(PreemptionHandlerTest, ConsecutiveShutdownRoundsDoNotTerminate) {

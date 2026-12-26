@@ -355,4 +355,38 @@ namespace nova::comm::test {
         EXPECT_GT(observed.size(), 1u) << "jitter must still spread the delay across a range";
     }
 
+    TEST(RetryHandlerTest, ConcurrentFailuresAndConfigReadsAreSynchronized) {
+        auto& handler = RetryHandler::instance();
+        RetryHandler::RetryConfig config;
+        config.max_attempts = 1;
+        config.initial_delay = std::chrono::milliseconds(0);
+        config.max_delay = std::chrono::milliseconds(0);
+        config.use_jitter = false;
+        handler.set_config(config);
+        handler.reset_circuit_breaker();
+
+        std::atomic<bool> writer_done {false};
+        std::thread writer([&] {
+            for (int i = 0; i < 100; ++i) {
+                try {
+                    handler.execute_with_retry([]() -> int { throw std::runtime_error("synthetic failure"); }, "race-test");
+                } catch (const std::runtime_error&) {}
+                (void)handler.get_config();
+            }
+            writer_done.store(true, std::memory_order_release);
+        });
+        std::thread reader([&] {
+            while (!writer_done.load(std::memory_order_acquire)) {
+                (void)handler.get_config();
+                (void)handler.is_circuit_open();
+            }
+        });
+
+        writer.join();
+        reader.join();
+
+        handler.reset_circuit_breaker();
+        handler.set_config(RetryHandler::RetryConfig {});
+    }
+
 }  // namespace nova::comm::test

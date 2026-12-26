@@ -70,6 +70,32 @@ TEST_F(GraphExecutorTest, BeginEndCapture) {
     EXPECT_FALSE(executor.is_capturing());
 }
 
+TEST_F(GraphExecutorTest, FailedEndCaptureClearsTheCapturingState) {
+    cuda::production::GraphExecutor executor;
+    cuda::stream::Stream stream;
+
+    executor.begin_capture(stream);
+    int* invalid = nullptr;
+    const cudaError_t alloc_status = cudaMalloc(&invalid, sizeof(int));
+    EXPECT_NE(alloc_status, cudaSuccess) << "cudaMalloc must fail during stream capture";
+
+    EXPECT_THROW((void)executor.end_capture(), cuda::device::CudaException);
+    EXPECT_FALSE(executor.is_capturing()) << "a failed end_capture must not leave the executor stuck capturing";
+
+    cudaGraph_t abandoned = nullptr;
+    if (cudaStreamEndCapture(stream.get(), &abandoned) == cudaSuccess && abandoned != nullptr) {
+        cudaGraphDestroy(abandoned);
+    }
+    (void)cudaGetLastError();
+    (void)cudaDeviceSynchronize();
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
+    executor.begin_capture();
+    auto graph = executor.end_capture();
+    EXPECT_NE(graph, nullptr);
+    EXPECT_FALSE(executor.is_capturing());
+}
+
 TEST_F(GraphExecutorTest, CaptureAndLaunch) {
     cuda::production::GraphExecutor executor;
     cuda::stream::Stream stream;

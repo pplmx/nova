@@ -6,6 +6,7 @@
 #include <functional>
 #include <type_traits>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -94,18 +95,45 @@ namespace nova::comm {
             std::chrono::steady_clock::time_point circuit_opened_at;
             std::chrono::seconds circuit_breaker_window {60};
             std::default_random_engine rng {std::random_device {}()};
+            mutable std::mutex mutex;
 
-            void record_success() { consecutive_failures.store(0); }
+            void record_success() {
+                std::lock_guard<std::mutex> lock(mutex);
+                consecutive_failures.store(0, std::memory_order_relaxed);
+            }
 
             void record_failure() {
-                consecutive_failures.fetch_add(1);
-                if (consecutive_failures.load() >= 5) {
-                    circuit_open.store(true);
+                std::lock_guard<std::mutex> lock(mutex);
+                consecutive_failures.fetch_add(1, std::memory_order_relaxed);
+                if (consecutive_failures.load(std::memory_order_relaxed) >= 5) {
+                    // Publish the timestamp before the flag so a reader cannot see an
+                    // open breaker with an epoch-zero timestamp.
                     circuit_opened_at = std::chrono::steady_clock::now();
+                    circuit_open.store(true, std::memory_order_release);
                 }
             }
 
+            int get_max_attempts() const {
+                std::lock_guard<std::mutex> lock(mutex);
+                return config.max_attempts;
+            }
+
+            bool is_circuit_open() {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!circuit_open.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                const auto elapsed = std::chrono::steady_clock::now() - circuit_opened_at;
+                if (elapsed > circuit_breaker_window) {
+                    circuit_open.store(false, std::memory_order_release);
+                    consecutive_failures.store(0, std::memory_order_relaxed);
+                    return false;
+                }
+                return true;
+            }
+
             int get_retry_delay_ms(int attempt) {
+                std::lock_guard<std::mutex> lock(mutex);
                 const int base_delay = static_cast<int>(config.initial_delay.count());
                 const int ceiling = static_cast<int>(config.max_delay.count());
 
@@ -134,6 +162,7 @@ namespace nova::comm {
                 throw std::runtime_error("Circuit breaker is open for: " + operation_name);
             }
 
+            const int max_attempts = impl_->get_max_attempts();
             int attempt = 0;
             while (true) {
                 try {
@@ -150,7 +179,7 @@ namespace nova::comm {
                     }
                 } catch (const std::exception&) {
                     ++attempt;
-                    if (attempt >= impl_->config.max_attempts) {
+                    if (attempt >= max_attempts) {
                         impl_->record_failure();
                         throw;
                     }

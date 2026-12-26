@@ -604,6 +604,9 @@ namespace nova::preemption {
 
         impl_->signal_handler->uninstall_handlers();
         impl_->shutdown_coordinator->shutdown();
+        impl_->signal_handler->set_shutdown_callback(nullptr);
+        impl_->preemption_callback = nullptr;
+        impl_->checkpoint_callback = nullptr;
         impl_->initialized.store(false);
     }
 

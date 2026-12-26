@@ -52,9 +52,11 @@ namespace cuda::production {
     }
 
     bool AsyncErrorTracker::check() {
-        cudaError_t error = cudaPeekAtLastError();
+        // Consume the sticky error: PeekAtLastError would report the same failure
+        // on every subsequent check and append duplicate records.
+        const cudaError_t error = cudaGetLastError();
         if (error != cudaSuccess) {
-            record(error, "cudaPeekAtLastError");
+            record(error, "cudaGetLastError");
             return false;
         }
         return true;

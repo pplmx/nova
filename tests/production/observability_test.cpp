@@ -101,6 +101,20 @@ TEST_F(AsyncErrorTrackerTest, ScopedErrorTracking) {
     ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
+TEST_F(AsyncErrorTrackerTest, CheckConsumesTheStickyErrorWithoutDuplicates) {
+    cuda::production::AsyncErrorTracker tracker;
+
+    int* pointer = nullptr;
+    ASSERT_NE(cudaMalloc(&pointer, static_cast<size_t>(-1)), cudaSuccess);
+
+    EXPECT_FALSE(tracker.check());
+    EXPECT_EQ(tracker.error_count(), 1u);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "check() must consume the error it reported";
+
+    EXPECT_TRUE(tracker.check()) << "the same sticky error must not be reported twice";
+    EXPECT_EQ(tracker.error_count(), 1u);
+}
+
 class HealthMonitorTest : public ::testing::Test {
 protected:
     void SetUp() override { reset(); }

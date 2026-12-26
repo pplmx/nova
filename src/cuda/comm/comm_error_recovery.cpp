@@ -204,31 +204,23 @@ namespace nova::comm {
     }
 
     void RetryHandler::set_config(const RetryConfig& config) {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->config = config;
     }
 
     RetryHandler::RetryConfig RetryHandler::get_config() const {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
         return impl_->config;
     }
 
     void RetryHandler::reset_circuit_breaker() {
-        impl_->consecutive_failures.store(0);
-        impl_->circuit_open.store(false);
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->consecutive_failures.store(0, std::memory_order_relaxed);
+        impl_->circuit_open.store(false, std::memory_order_release);
     }
 
     bool RetryHandler::is_circuit_open() const {
-        if (!impl_->circuit_open.load()) {
-            return false;
-        }
-
-        auto elapsed = std::chrono::steady_clock::now() - impl_->circuit_opened_at;
-        if (elapsed > impl_->circuit_breaker_window) {
-            impl_->circuit_open.store(false);
-            impl_->consecutive_failures.store(0);
-            return false;
-        }
-
-        return true;
+        return impl_->is_circuit_open();
     }
 
     ErrorClassifier& ErrorClassifier::instance() {

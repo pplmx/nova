@@ -75,9 +75,17 @@ namespace cuda::production {
         }
 
         // Release any previous graph before cudaStreamEndCapture() overwrites graph_.
+        // Clear the flag even when EndCapture rejects an invalidated capture, or the
+        // executor remains permanently stuck in the capturing state.
         cudaGraph_t captured = nullptr;
-        CUDA_CHECK(cudaStreamEndCapture(capture_stream_, &captured));
+        const cudaError_t end_status = cudaStreamEndCapture(capture_stream_, &captured);
         capturing_ = false;
+        if (end_status != cudaSuccess) {
+            if (captured != nullptr) {
+                (void)cudaGraphDestroy(captured);
+            }
+            CUDA_CHECK(end_status);
+        }
 
         cleanup_exec();
         cleanup_graph();
