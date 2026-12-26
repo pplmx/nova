@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cuda/testing/test_isolation.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -401,6 +402,131 @@ namespace cuda::linalg::test {
 
         EXPECT_THROW(svd(matrix.data(), 2, 2, result, SVDMode::Randomized), std::invalid_argument)
             << "an unimplemented mode must be reported, not silently answered with a different one";
+    }
+
+    TEST(SvdScaleTest, TinyFullRankMatrixReconstructsAndKeepsRank) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const float tiny = 1e-10f;
+        DeviceMatrix matrix = {tiny, 0.0f, 0.0f, tiny};
+
+        SVDResult result;
+        ASSERT_NO_THROW(svd(matrix.data(), 2, 2, result));
+        EXPECT_EQ(result.actual_rank, 2u);
+
+        std::vector<float> u(4), s(2), vt(4);
+        result.U.copy_to(u.data(), 4);
+        result.S.copy_to(s.data(), 2);
+        result.Vt.copy_to(vt.data(), 4);
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 2; ++j) {
+                float reconstructed = 0.0f;
+                for (int k = 0; k < 2; ++k) {
+                    reconstructed += u[static_cast<size_t>(i) * 2 + k] * s[k] * vt[static_cast<size_t>(k) * 2 + j];
+                }
+                const float expected = (i == j) ? tiny : 0.0f;
+                EXPECT_NEAR(reconstructed, expected, 1e-15f) << "U*S*Vt differs at (" << i << "," << j << ")";
+            }
+        }
+    }
+
+    TEST(SvdScaleTest, TinyWideMatrixReconstructs) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const float tiny = 1e-10f;
+        DeviceMatrix matrix = {tiny, tiny};
+
+        SVDResult result;
+        ASSERT_NO_THROW(svd(matrix.data(), 1, 2, result));
+        EXPECT_EQ(result.actual_rank, 1u);
+
+        std::vector<float> u(1), s(1), vt(2);
+        result.U.copy_to(u.data(), 1);
+        result.S.copy_to(s.data(), 1);
+        result.Vt.copy_to(vt.data(), 2);
+        EXPECT_NEAR(u[0] * s[0] * vt[0], tiny, 1e-15f);
+        EXPECT_NEAR(u[0] * s[0] * vt[1], tiny, 1e-15f);
+    }
+
+    TEST(SvdModeTest, FullModeCompletesBasisForRankDeficientMatrix) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        DeviceMatrix matrix = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        SVDResult result;
+        ASSERT_NO_THROW(svd(matrix.data(), 3, 2, result, SVDMode::Full));
+        EXPECT_EQ(result.actual_rank, 1u);
+
+        std::vector<float> u(result.U.size());
+        result.U.copy_to(u.data(), u.size());
+        for (size_t a = 0; a < 3; ++a) {
+            for (size_t b = a; b < 3; ++b) {
+                float dot = 0.0f;
+                for (size_t i = 0; i < 3; ++i) {
+                    dot += u[i * 3 + a] * u[i * 3 + b];
+                }
+                EXPECT_NEAR(dot, a == b ? 1.0f : 0.0f, 1e-4f) << "columns " << a << " and " << b;
+            }
+        }
+    }
+
+    TEST(EigenDecompositionTest, TinySymmetricMatrixStillRotates) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const float tiny = 1e-10f;
+        DeviceMatrix matrix = {tiny, tiny, tiny, tiny};
+
+        EVDResult result;
+        ASSERT_NO_THROW(eigenvalue_decomposition(matrix.data(), 2, result));
+
+        std::vector<float> values(2);
+        std::vector<float> vectors(4);
+        result.eigenvalues.copy_to(values.data(), 2);
+        result.eigenvectors.copy_to(vectors.data(), 4);
+        EXPECT_NEAR(values[0], 0.0f, 1e-15f);
+        EXPECT_NEAR(values[1], 2.0f * tiny, 1e-15f);
+
+        for (size_t j = 0; j < 2; ++j) {
+            const float x = vectors[j * 2];
+            const float y = vectors[j * 2 + 1];
+            const float ax = tiny * (x + y);
+            const float ay = tiny * (x + y);
+            EXPECT_NEAR(ax, values[j] * x, 1e-15f);
+            EXPECT_NEAR(ay, values[j] * y, 1e-15f);
+        }
+    }
+
+    TEST(LinalgContextResetTest, QrAndCholeskyWorkAfterIsolatedReset) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        // Prime the process-wide solver path in the pre-reset context.
+        {
+            DeviceMatrix warm = {4.0f, 2.0f, 2.0f, 3.0f};
+            QRResult qr;
+            ASSERT_NO_THROW(qr_decomposition(warm.data(), 2, 2, qr));
+            CholeskyResult cholesky;
+            ASSERT_NO_THROW(cholesky_decomposition(warm.data(), 2, cholesky));
+        }
+
+        auto context = cuda::testing::TestIsolationContext::create();
+        context->execute_isolated([] {
+            DeviceMatrix matrix = {4.0f, 2.0f, 2.0f, 3.0f};
+            QRResult qr;
+            EXPECT_NO_THROW(qr_decomposition(matrix.data(), 2, 2, qr));
+            CholeskyResult cholesky;
+            EXPECT_NO_THROW(cholesky_decomposition(matrix.data(), 2, cholesky));
+            EXPECT_TRUE(cholesky.is_positive_definite);
+        });
     }
 
 }  // namespace cuda::linalg::test

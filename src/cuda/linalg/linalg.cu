@@ -13,15 +13,6 @@ namespace cuda::linalg {
 
     namespace {
 
-        cusolverDnHandle_t get_cusolver_handle() {
-            static cusolverDnHandle_t handle = [] {
-                cusolverDnHandle_t h;
-                cusolverDnCreate(&h);
-                return h;
-            }();
-            return handle;
-        }
-
         namespace {
 
             /// cuSOLVER exposes no name lookup; map enumerators manually.
@@ -67,6 +58,29 @@ namespace cuda::linalg {
 
 #define CUSOLVER_CHECK(call) check_cusolver(call, __FILE__, __LINE__)
 
+        class CusolverHandle {
+        public:
+            CusolverHandle() {
+                cusolverDnHandle_t handle = nullptr;
+                CUSOLVER_CHECK(cusolverDnCreate(&handle));
+                handle_ = handle;
+            }
+
+            ~CusolverHandle() {
+                if (handle_ != nullptr) {
+                    (void)cusolverDnDestroy(handle_);
+                }
+            }
+
+            CusolverHandle(const CusolverHandle&) = delete;
+            auto operator=(const CusolverHandle&) -> CusolverHandle& = delete;
+
+            [[nodiscard]] auto get() const -> cusolverDnHandle_t { return handle_; }
+
+        private:
+            cusolverDnHandle_t handle_ = nullptr;
+        };
+
         float compute_condition_number(const float* s, size_t rank) {
             // sigma_max / sigma_min: singular reports infinity, empty spectrum NaN.
             if (rank == 0) {
@@ -91,62 +105,82 @@ namespace cuda::linalg {
         SymEigen jacobi_symmetric_eigen(int n, std::vector<float> M) {
             SymEigen out;
             out.V.assign(static_cast<size_t>(n) * n, 0.0f);
+            out.w.assign(static_cast<size_t>(n), 0.0f);
+            if (n <= 0) {
+                return out;
+            }
+
+            // Run rotations in double precision with a scale-relative convergence
+            // threshold so tiny matrices are not mistaken for already diagonal.
+            std::vector<double> matrix(M.begin(), M.end());
+            std::vector<double> vectors(static_cast<size_t>(n) * n, 0.0);
             for (int i = 0; i < n; ++i) {
-                out.V[static_cast<size_t>(i) * n + i] = 1.0f;
+                vectors[static_cast<size_t>(i) * n + i] = 1.0;
+            }
+
+            double scale = 0.0;
+            for (double value : matrix) {
+                scale = std::max(scale, std::fabs(value));
+            }
+            if (scale == 0.0) {
+                for (int i = 0; i < n; ++i) {
+                    out.V[static_cast<size_t>(i) * n + i] = 1.0f;
+                }
+                return out;
             }
 
             constexpr int kMaxSweeps = 60;
-            constexpr float kTol = 1e-14f;
+            const double tolerance = 1e-12 * scale;
             for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
-                float off = 0.0f;
+                bool rotated = false;
                 for (int p = 0; p < n; ++p) {
                     for (int q = p + 1; q < n; ++q) {
-                        off += M[static_cast<size_t>(p) * n + q] * M[static_cast<size_t>(p) * n + q];
-                    }
-                }
-                if (off < kTol) {
-                    break;
-                }
-                for (int p = 0; p < n; ++p) {
-                    for (int q = p + 1; q < n; ++q) {
-                        const float apq = M[static_cast<size_t>(p) * n + q];
-                        if (std::fabs(apq) <= kTol) {
+                        const double apq = matrix[static_cast<size_t>(p) * n + q];
+                        if (std::fabs(apq) <= tolerance) {
                             continue;
                         }
-                        const float app = M[static_cast<size_t>(p) * n + p];
-                        const float aqq = M[static_cast<size_t>(q) * n + q];
-                        const float theta = (aqq - app) / (2.0f * apq);
-                        const float t = copysignf(1.0f, theta) / (std::fabs(theta) + std::sqrt(theta * theta + 1.0f));
-                        const float c = 1.0f / std::sqrt(t * t + 1.0f);
-                        const float s = t * c;
+                        rotated = true;
+                        const double app = matrix[static_cast<size_t>(p) * n + p];
+                        const double aqq = matrix[static_cast<size_t>(q) * n + q];
+                        const double theta = (aqq - app) / (2.0 * apq);
+                        const double t = std::copysign(1.0, theta) / (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
+                        const double c = 1.0 / std::sqrt(t * t + 1.0);
+                        const double s = t * c;
                         for (int k = 0; k < n; ++k) {
                             const size_t pk = static_cast<size_t>(p) * n + k;
                             const size_t qk = static_cast<size_t>(q) * n + k;
-                            const float a_pk = M[pk], a_qk = M[qk];
-                            M[pk] = c * a_pk - s * a_qk;
-                            M[qk] = s * a_pk + c * a_qk;
+                            const double a_pk = matrix[pk], a_qk = matrix[qk];
+                            matrix[pk] = c * a_pk - s * a_qk;
+                            matrix[qk] = s * a_pk + c * a_qk;
                         }
                         for (int k = 0; k < n; ++k) {
                             const size_t kp = static_cast<size_t>(k) * n + p;
                             const size_t kq = static_cast<size_t>(k) * n + q;
-                            const float a_kp = M[kp], a_kq = M[kq];
-                            M[kp] = c * a_kp - s * a_kq;
-                            M[kq] = s * a_kp + c * a_kq;
+                            const double a_kp = matrix[kp], a_kq = matrix[kq];
+                            matrix[kp] = c * a_kp - s * a_kq;
+                            matrix[kq] = s * a_kp + c * a_kq;
                         }
                         for (int k = 0; k < n; ++k) {
                             const size_t kp = static_cast<size_t>(k) * n + p;
                             const size_t kq = static_cast<size_t>(k) * n + q;
-                            const float v_kp = out.V[kp], v_kq = out.V[kq];
-                            out.V[kp] = c * v_kp - s * v_kq;
-                            out.V[kq] = s * v_kp + c * v_kq;
+                            const double v_kp = vectors[kp], v_kq = vectors[kq];
+                            vectors[kp] = c * v_kp - s * v_kq;
+                            vectors[kq] = s * v_kp + c * v_kq;
                         }
                     }
                 }
+                if (!rotated) {
+                    break;
+                }
             }
 
-            out.w.resize(static_cast<size_t>(n));
             for (int i = 0; i < n; ++i) {
-                out.w[static_cast<size_t>(i)] = M[static_cast<size_t>(i) * n + i];
+                out.w[static_cast<size_t>(i)] = static_cast<float>(matrix[static_cast<size_t>(i) * n + i]);
+            }
+            for (int i = 0; i < n; ++i) {
+                for (int j = 0; j < n; ++j) {
+                    out.V[static_cast<size_t>(i) * n + j] = static_cast<float>(vectors[static_cast<size_t>(i) * n + j]);
+                }
             }
 
             // Ascending eigenvalues with the matching eigenvector columns.
@@ -161,6 +195,68 @@ namespace cuda::linalg {
                 }
             }
             return out;
+        }
+
+        void complete_columns(std::vector<float>& basis, size_t rows, size_t cols, size_t first_missing) {
+            size_t next = first_missing;
+            for (size_t axis = 0; axis < rows && next < cols; ++axis) {
+                std::vector<float> candidate(rows, 0.0f);
+                candidate[axis] = 1.0f;
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (size_t col = 0; col < next; ++col) {
+                        float projection = 0.0f;
+                        for (size_t row = 0; row < rows; ++row) {
+                            projection += candidate[row] * basis[row * cols + col];
+                        }
+                        for (size_t row = 0; row < rows; ++row) {
+                            candidate[row] -= projection * basis[row * cols + col];
+                        }
+                    }
+                }
+                float norm = 0.0f;
+                for (float value : candidate) {
+                    norm += value * value;
+                }
+                norm = std::sqrt(norm);
+                if (norm < 1e-5f) {
+                    continue;
+                }
+                for (size_t row = 0; row < rows; ++row) {
+                    basis[row * cols + next] = candidate[row] / norm;
+                }
+                ++next;
+            }
+        }
+
+        void complete_rows(std::vector<float>& basis, size_t rows, size_t cols, size_t first_missing) {
+            size_t next = first_missing;
+            for (size_t axis = 0; axis < cols && next < rows; ++axis) {
+                std::vector<float> candidate(cols, 0.0f);
+                candidate[axis] = 1.0f;
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (size_t row = 0; row < next; ++row) {
+                        float projection = 0.0f;
+                        for (size_t col = 0; col < cols; ++col) {
+                            projection += candidate[col] * basis[row * cols + col];
+                        }
+                        for (size_t col = 0; col < cols; ++col) {
+                            candidate[col] -= projection * basis[row * cols + col];
+                        }
+                    }
+                }
+                float norm = 0.0f;
+                for (float value : candidate) {
+                    norm += value * value;
+                }
+                norm = std::sqrt(norm);
+                if (norm < 1e-5f) {
+                    continue;
+                }
+                for (size_t col = 0; col < cols; ++col) {
+                    basis[next * cols + col] = candidate[col] / norm;
+                }
+                ++next;
+            }
         }
 
     }  // namespace
@@ -214,7 +310,9 @@ namespace cuda::linalg {
                 order.emplace_back(std::sqrt(std::max(0.0f, sg.w[k])), k);
             }
             std::sort(order.begin(), order.end(), std::greater<>());
-            const float tol = 1e-9f * std::max(1.0f, order[0].first);
+            const float largest_sigma = order.front().first;
+            const float tol = largest_sigma * static_cast<float>(min_dim) * std::numeric_limits<float>::epsilon();
+            size_t nonzero_count = 0;
             for (size_t k = 0; k < n; ++k) {
                 hS[k] = order[k].first;
                 const size_t c = order[k].second;
@@ -226,10 +324,14 @@ namespace cuda::linalg {
                         }
                         hU[i * u_cols + k] = acc / hS[k];
                     }
+                    ++nonzero_count;
                 }
                 for (size_t j = 0; j < n; ++j) {
                     hVt[k * n + j] = sg.V[j * n + c];
                 }
+            }
+            if (nonzero_count < u_cols) {
+                complete_columns(hU, m, u_cols, nonzero_count);
             }
         } else {
             // Left singular vectors from AAᵀ (m×m); v_kᵀ = u_kᵀ·A / σ_k.
@@ -249,7 +351,9 @@ namespace cuda::linalg {
                 order.emplace_back(std::sqrt(std::max(0.0f, sg.w[k])), k);
             }
             std::sort(order.begin(), order.end(), std::greater<>());
-            const float tol = 1e-9f * std::max(1.0f, order[0].first);
+            const float largest_sigma = order.front().first;
+            const float tol = largest_sigma * static_cast<float>(min_dim) * std::numeric_limits<float>::epsilon();
+            size_t nonzero_count = 0;
             for (size_t k = 0; k < m; ++k) {
                 hS[k] = order[k].first;
                 const size_t c = order[k].second;
@@ -264,41 +368,11 @@ namespace cuda::linalg {
                         }
                         hVt[k * n + j] = acc / hS[k];
                     }
+                    ++nonzero_count;
                 }
             }
-        }
-
-        if (full && u_cols > min_dim) {
-            // Complete the orthonormal basis by Gram-Schmidt over canonical axes.
-            size_t next = min_dim;
-            for (size_t axis = 0; axis < m && next < m; ++axis) {
-                std::vector<float> candidate(m, 0.0f);
-                candidate[axis] = 1.0f;
-
-                for (size_t pass = 0; pass < 2; ++pass) {
-                    for (size_t col = 0; col < next; ++col) {
-                        float proj = 0.0f;
-                        for (size_t i = 0; i < m; ++i) {
-                            proj += candidate[i] * hU[i * u_cols + col];
-                        }
-                        for (size_t i = 0; i < m; ++i) {
-                            candidate[i] -= proj * hU[i * u_cols + col];
-                        }
-                    }
-                }
-
-                float norm = 0.0f;
-                for (size_t i = 0; i < m; ++i) {
-                    norm += candidate[i] * candidate[i];
-                }
-                norm = std::sqrt(norm);
-                if (norm < 1e-5f) {
-                    continue;  // this axis is already spanned
-                }
-                for (size_t i = 0; i < m; ++i) {
-                    hU[i * u_cols + next] = candidate[i] / norm;
-                }
-                ++next;
+            if (nonzero_count < min_dim) {
+                complete_rows(hVt, min_dim, n, nonzero_count);
             }
         }
 
@@ -370,14 +444,14 @@ namespace cuda::linalg {
     }
 
     void qr_decomposition(const float* A, size_t m, size_t n, QRResult& result) {
-        cusolverDnHandle_t handle = get_cusolver_handle();
-
         if (m == 0 || n == 0) {
             result.Q = memory::Buffer<float>(0);
             result.R = memory::Buffer<float>(0);
             return;
         }
 
+        CusolverHandle cusolver;
+        cusolverDnHandle_t handle = cusolver.get();
         const size_t k = (m < n) ? m : n;
 
         // cuSOLVER is column-major while this header is row-major, so transpose the
@@ -442,8 +516,6 @@ namespace cuda::linalg {
     }
 
     void cholesky_decomposition(const float* A, size_t n, CholeskyResult& result) {
-        cusolverDnHandle_t handle = get_cusolver_handle();
-
         if (n == 0) {
             result.L = memory::Buffer<float>(0);
             // A 0x0 matrix is trivially positive definite; there is simply no factor to
@@ -453,6 +525,8 @@ namespace cuda::linalg {
             return;
         }
 
+        CusolverHandle cusolver;
+        cusolverDnHandle_t handle = cusolver.get();
         memory::Buffer<float> Acopy(n * n);
         CUDA_CHECK(cudaMemcpy(Acopy.data(), A, n * n * sizeof(float), cudaMemcpyDeviceToDevice));
 
