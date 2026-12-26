@@ -9,6 +9,8 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -235,6 +237,10 @@ namespace cuda::inference {
     }
 
     inline int64_t Scheduler::add_request(int max_tokens) {
+        if (max_tokens <= 0 || max_tokens > config_.max_sequence_length) {
+            throw std::invalid_argument("Scheduler::add_request: max_tokens " + std::to_string(max_tokens) + " must be in [1, " + std::to_string(config_.max_sequence_length)
+                                        + "]");
+        }
         const int64_t seq_id = seq_manager_.add_sequence(max_tokens);
         try {
             block_manager_.create_sequence(seq_id, max_tokens);

@@ -205,6 +205,9 @@ namespace cuda::neural {
     }
 
     void transpose(const float* input, float* output, int rows, int cols, cudaStream_t stream) {
+        if (rows < 0 || cols < 0) {
+            throw std::invalid_argument("transpose: rows and cols must be non-negative");
+        }
         // Multiply in 64-bit and reject counts that overflow int.
         const long long total_elements = static_cast<long long>(rows) * cols;
         if (total_elements > static_cast<long long>(0x7fffffff)) {

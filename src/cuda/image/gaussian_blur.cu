@@ -1,4 +1,5 @@
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,11 +23,13 @@ namespace {
         for (int c = 0; c < 3; ++c) {
             float sum = 0.0f;
             float weight_sum = 0.0f;
+            const long long max_x = static_cast<long long>(width) - 1;
 
             for (int k = -half; k <= half; ++k) {
-                int sx = min(max(static_cast<int>(x) + k, 0), static_cast<int>(width) - 1);
+                long long sx = static_cast<long long>(x) + k;
+                sx = sx < 0 ? 0 : (sx > max_x ? max_x : sx);
                 float weight = kernel[k + half];
-                sum += static_cast<float>(input[(y * width + sx) * 3 + c]) * weight;
+                sum += static_cast<float>(input[(y * width + static_cast<size_t>(sx)) * 3 + c]) * weight;
                 weight_sum += weight;
             }
 
@@ -46,11 +49,13 @@ namespace {
         for (int c = 0; c < 3; ++c) {
             float sum = 0.0f;
             float weight_sum = 0.0f;
+            const long long max_y = static_cast<long long>(height) - 1;
 
             for (int k = -half; k <= half; ++k) {
-                int sy = min(max(static_cast<int>(y) + k, 0), static_cast<int>(height) - 1);
+                long long sy = static_cast<long long>(y) + k;
+                sy = sy < 0 ? 0 : (sy > max_y ? max_y : sy);
                 float weight = kernel[k + half];
-                sum += temp[(sy * width + x) * 3 + c] * weight;
+                sum += temp[(static_cast<size_t>(sy) * width + x) * 3 + c] * weight;
                 weight_sum += weight;
             }
 
@@ -68,29 +73,48 @@ namespace cuda::image {
         if (width == 0 || height == 0) {
             return;
         }
-        if (!(sigma > 0.0f)) {
-            throw std::invalid_argument("gaussianBlur: sigma must be positive, got " + std::to_string(sigma));
+        if (!std::isfinite(sigma) || !(sigma > 0.0f)) {
+            throw std::invalid_argument("gaussianBlur: sigma must be finite and positive, got " + std::to_string(sigma));
         }
         if (kernel_size <= 0 || kernel_size % 2 == 0) {
             throw std::invalid_argument("gaussianBlur: kernel size must be odd and positive, got " + std::to_string(kernel_size));
         }
+        constexpr size_t kChannelCount = 3;
+        if (width > static_cast<size_t>(std::numeric_limits<int>::max()) || height > static_cast<size_t>(std::numeric_limits<int>::max())
+            || width > std::numeric_limits<size_t>::max() / height) {
+            throw std::invalid_argument("gaussianBlur: image dimensions are too large");
+        }
+        const size_t pixel_count = width * height;
+        if (pixel_count > std::numeric_limits<size_t>::max() / kChannelCount) {
+            throw std::invalid_argument("gaussianBlur: image element count overflows size_t");
+        }
+        const size_t element_count = pixel_count * kChannelCount;
+        if (input.size() < element_count || output.size() < element_count) {
+            throw std::invalid_argument("gaussianBlur: input and output buffers must hold width * height * 3 = " + std::to_string(element_count) + " bytes");
+        }
         const int half = kernel_size / 2;
 
         std::vector<float> h_kernel(kernel_size);
-        float sum = 0.0f;
+        const double sigma_value = static_cast<double>(sigma);
+        const double denominator = 2.0 * sigma_value * sigma_value;
+        double sum = 0.0;
         for (int i = 0; i < kernel_size; ++i) {
-            const int x = i - half;
-            h_kernel[i] = expf(-(x * x) / (2.0f * sigma * sigma));
-            sum += h_kernel[i];
+            const double x = static_cast<double>(i - half);
+            const double weight = std::exp(-(x * x) / denominator);
+            h_kernel[i] = static_cast<float>(weight);
+            sum += weight;
+        }
+        if (!(sum > 0.0) || !std::isfinite(sum)) {
+            throw std::invalid_argument("gaussianBlur: sigma produces an invalid Gaussian kernel");
         }
         for (int i = 0; i < kernel_size; ++i) {
-            h_kernel[i] /= sum;
+            h_kernel[i] = static_cast<float>(static_cast<double>(h_kernel[i]) / sum);
         }
 
         memory::Buffer<float> d_kernel(kernel_size);
         d_kernel.copy_from(h_kernel.data(), kernel_size);
 
-        memory::Buffer<float> d_temp(width * height * 3);
+        memory::Buffer<float> d_temp(element_count);
 
         detail::KernelLauncher launcher;
         launcher.block({16, 16, 1});

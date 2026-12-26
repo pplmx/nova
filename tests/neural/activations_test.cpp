@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <cmath>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "cuda/neural/activations.h"
@@ -188,6 +189,12 @@ TEST_F(ActivationTest, ElementwiseAddMatchesReference) {
     for (int i = 0; i < size; ++i) {
         EXPECT_FLOAT_EQ(a[i], ref[i]);
     }
+}
+
+TEST_F(ActivationTest, TransposeRejectsNegativeDimensions) {
+    cuda::memory::Buffer<float> data(4);
+    EXPECT_THROW(cuda::neural::transpose(data.data(), data.data(), -1, -4), std::invalid_argument);
+    EXPECT_THROW(cuda::neural::transpose(data.data(), data.data(), 2, -1), std::invalid_argument);
 }
 
 TEST_F(ActivationTest, TransposeMatchesReference) {

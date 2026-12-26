@@ -6,6 +6,7 @@
 #include <memory>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "cuda/memory/buffer.h"
@@ -160,4 +161,43 @@ TEST_F(GaussianBlurTest, AnEmptyOrEvenKernelSizeIsRejected) {
 
 TEST_F(GaussianBlurTest, TheOrdinaryArgumentsStillWork) {
     EXPECT_NO_THROW(cuda::image::gaussianBlur(d_input_, d_output_, width_, height_, 1.0f, 5));
+}
+
+TEST_F(GaussianBlurTest, TinySigmaDegradesToIdentityInsteadOfNaN) {
+    for (size_t i = 0; i < size_; ++i) {
+        h_input_[i] = static_cast<uint8_t>((i * 37) % 256);
+    }
+
+    runAndDownload(1e-30f, 3);
+
+    for (size_t i = 0; i < size_; ++i) {
+        EXPECT_EQ(h_output_[i], h_input_[i]) << "sample " << i;
+    }
+}
+
+TEST_F(GaussianBlurTest, LargeOddKernelDoesNotOverflowWeightArithmetic) {
+    constexpr size_t width = 2;
+    constexpr size_t height = 2;
+    constexpr size_t size = width * height * 3;
+    Buffer<uint8_t> input(size);
+    Buffer<uint8_t> output(size);
+    std::vector<uint8_t> pixels(size, 100);
+    input.copy_from(pixels.data(), size);
+
+    EXPECT_NO_THROW(cuda::image::gaussianBlur(input, output, width, height, 1.0f, 92683));
+
+    output.copy_to(pixels.data(), size);
+    for (uint8_t value : pixels) {
+        EXPECT_NEAR(value, 100, 2);
+    }
+}
+
+TEST_F(GaussianBlurTest, UndersizedBuffersAndOverflowingDimensionsAreRejected) {
+    Buffer<uint8_t> tiny_input(3);
+    Buffer<uint8_t> tiny_output(3);
+
+    EXPECT_THROW(cuda::image::gaussianBlur(tiny_input, d_output_, width_, height_, 1.0f, 3), std::invalid_argument);
+    EXPECT_THROW(cuda::image::gaussianBlur(d_input_, tiny_output, width_, height_, 1.0f, 3), std::invalid_argument);
+    EXPECT_THROW(cuda::image::gaussianBlur(d_input_, d_output_, std::numeric_limits<size_t>::max() / 2, 2, 1.0f, 3), std::invalid_argument);
+    EXPECT_THROW(cuda::image::gaussianBlur(d_input_, d_output_, static_cast<size_t>(std::numeric_limits<int>::max()) + 1, 2, 1.0f, 3), std::invalid_argument);
 }

@@ -158,6 +158,21 @@ namespace cuda::inference::test {
         EXPECT_GE(seq_id, 0);
     }
 
+    TEST_F(SchedulerEdgeTest, AddRequestRejectsMaxTokensOutsideTheSequenceLimit) {
+        SchedulerConfig config = config_;
+        config.max_sequence_length = 64;
+        auto scheduler = std::make_unique<Scheduler>(config);
+        const size_t active_before = scheduler->get_sequence_manager().get_num_active_sequences();
+
+        EXPECT_THROW(scheduler->add_request(0), std::invalid_argument);
+        EXPECT_THROW(scheduler->add_request(-1), std::invalid_argument);
+        EXPECT_THROW(scheduler->add_request(config.max_sequence_length + 1), std::invalid_argument);
+
+        EXPECT_EQ(scheduler->get_sequence_manager().get_num_active_sequences(), active_before);
+        EXPECT_TRUE(scheduler->get_batch().empty());
+        EXPECT_EQ(scheduler->get_sequence_manager().get_num_active_sequences(), active_before);
+    }
+
     TEST_F(SchedulerEdgeTest, MaxSequenceLengthConfiguration) {
         auto scheduler = std::make_unique<Scheduler>(config_);
 
