@@ -88,7 +88,6 @@ namespace nova {
             int out_features_;
             int num_heads_;
             std::vector<float> weights_;
-            std::vector<float> attention_scores_;
 
             float compute_attention(int src, int dst, const float* features);
         };
@@ -124,30 +123,27 @@ namespace nova {
                 }
             }
 
-            attention_scores_.resize(num_nodes * num_nodes, 0.0f);
-
+            // Per-row scores avoid an O(V^2) score matrix for sparse graphs.
             for (int i = 0; i < num_nodes; ++i) {
-                for (int idx = graph.row_offsets()[i]; idx < graph.row_offsets()[i + 1]; ++idx) {
-                    int neighbor = graph.col_indices()[idx];
-                    attention_scores_[i * num_nodes + neighbor] = compute_attention(neighbor, i, node_features);
-                }
-            }
-
-            for (int i = 0; i < num_nodes; ++i) {
+                const int begin = graph.row_offsets()[i];
+                const int end = graph.row_offsets()[i + 1];
+                std::vector<float> row_scores(static_cast<size_t>(end - begin));
                 float sum = 0.0f;
 
-                for (int idx = graph.row_offsets()[i]; idx < graph.row_offsets()[i + 1]; ++idx) {
-                    int neighbor = graph.col_indices()[idx];
-                    sum += attention_scores_[i * num_nodes + neighbor];
+                for (int idx = begin; idx < end; ++idx) {
+                    const int neighbor = graph.col_indices()[idx];
+                    const float score = compute_attention(neighbor, i, node_features);
+                    row_scores[static_cast<size_t>(idx - begin)] = score;
+                    sum += score;
                 }
 
-                float normalizer = (sum > 0.0f) ? sum : 1.0f;
+                const float normalizer = (sum != 0.0f) ? sum : 1.0f;
 
                 for (int o = 0; o < out_features_; ++o) {
                     float weighted_sum = 0.0f;
-                    for (int idx = graph.row_offsets()[i]; idx < graph.row_offsets()[i + 1]; ++idx) {
-                        int neighbor = graph.col_indices()[idx];
-                        float attn_weight = attention_scores_[i * num_nodes + neighbor] / normalizer;
+                    for (int idx = begin; idx < end; ++idx) {
+                        const int neighbor = graph.col_indices()[idx];
+                        const float attn_weight = row_scores[static_cast<size_t>(idx - begin)] / normalizer;
                         weighted_sum += attn_weight * node_features[neighbor * in_features_ + o % in_features_];
                     }
                     output[i * out_features_ + o] = weighted_sum;

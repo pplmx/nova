@@ -20,6 +20,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace nova {
@@ -142,8 +143,15 @@ namespace nova {
                 }
             }
 
-            std::vector<int> frontier = seed_nodes;
-            std::vector<int> visited(frontier.begin(), frontier.end());
+            std::vector<int> visited;
+            std::unordered_set<int> seen;
+            visited.reserve(seed_nodes.size());
+            for (const int seed : seed_nodes) {
+                if (seen.insert(seed).second) {
+                    visited.push_back(seed);
+                }
+            }
+            std::vector<int> frontier = visited;
 
             for (int hop = 0; hop < k; ++hop) {
                 std::vector<int> next_frontier;
@@ -151,7 +159,11 @@ namespace nova {
                 for (int node : frontier) {
                     for (int idx = graph.row_offsets()[node]; idx < graph.row_offsets()[node + 1]; ++idx) {
                         int neighbor = graph.col_indices()[idx];
-                        if (std::find(visited.begin(), visited.end(), neighbor) == visited.end()) {
+                        if (neighbor < 0 || neighbor >= num_nodes) {
+                            throw std::out_of_range("GraphSampler::k_hop_aggregation: row " + std::to_string(node) + " references column " + std::to_string(neighbor)
+                                                    + ", outside [0, " + std::to_string(num_nodes) + ")");
+                        }
+                        if (seen.insert(neighbor).second) {
                             next_frontier.push_back(neighbor);
                             visited.push_back(neighbor);
                         }
@@ -159,6 +171,9 @@ namespace nova {
                 }
 
                 frontier = std::move(next_frontier);
+                if (frontier.empty()) {
+                    break;
+                }
             }
 
             return visited;
