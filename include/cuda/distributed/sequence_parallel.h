@@ -406,27 +406,14 @@ namespace cuda::distributed {
 
     inline void RingSequenceParallelism::ring_attention(
         memory::Buffer<float>& query, memory::Buffer<float>& key, memory::Buffer<float>& value, memory::Buffer<float>& output, const Stream& stream) {
-        if (!has_ring_parallelism()) {
-            if (output.size() < query.size()) {
-                output = memory::Buffer<float>(query.size());
-            }
-            if (query.size() > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(output.data(), query.data(), query.size() * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()));
-            }
-            return;
-        }
-
-        // Each rank owns a local Q/K/V shard; the ring walks the other P-1 blocks
-        // and accumulates each with online softmax, producing attention over the
-        // full KV sequence.
         const int hidden = config_.hidden_dim;
         if (hidden <= 0) {
             throw std::invalid_argument(
                 "RingSequenceParallelism::ring_attention: config.hidden_dim must be "
-                "> 0 for multi-GPU ring attention");
+                "> 0 to compute attention");
         }
         const size_t elems = query.size();
-        if (elems == 0 || elems % static_cast<size_t>(hidden) != 0 || key.size() != elems || value.size() != elems) {
+        if (elems % static_cast<size_t>(hidden) != 0 || key.size() != elems || value.size() != elems) {
             throw std::invalid_argument(
                 "RingSequenceParallelism::ring_attention: query/key/value must have "
                 "equal sizes divisible by config.hidden_dim");
@@ -434,12 +421,43 @@ namespace cuda::distributed {
         // The ring must walk the full parallelism degree; a mismatch would silently
         // attend only a prefix of the sequence.
         const int sp = config_.world_size;
-        if (sp < 2 || sp != config_.sequence_parallel_size) {
+        if (sp < 1 || sp != config_.sequence_parallel_size) {
             throw std::invalid_argument(
                 "RingSequenceParallelism::ring_attention: world_size and "
-                "sequence_parallel_size must be equal and >= 2 for the multi-GPU "
-                "ring");
+                "sequence_parallel_size must be equal and >= 1");
         }
+        if (elems == 0) {
+            if (sp == 1) {
+                return;
+            }
+            throw std::invalid_argument(
+                "RingSequenceParallelism::ring_attention: query/key/value must be "
+                "non-empty for multi-GPU ring attention");
+        }
+        if (output.data() == query.data() || output.data() == key.data() || output.data() == value.data()) {
+            throw std::invalid_argument("RingSequenceParallelism::ring_attention: output must not alias query, key or value");
+        }
+        const size_t local_seq_sz = elems / static_cast<size_t>(hidden);
+        if (local_seq_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument(
+                "RingSequenceParallelism::ring_attention: local sequence size "
+                "exceeds the supported int range");
+        }
+        const int local_seq = static_cast<int>(local_seq_sz);
+        if (output.size() < elems) {
+            output = memory::Buffer<float>(elems);
+        }
+
+        if (sp == 1) {
+            memory::Buffer<float> running_max(local_seq);
+            memory::Buffer<float> running_l(local_seq);
+            const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(hidden));
+            ring_attn_init(output.data(), running_max.data(), running_l.data(), local_seq, hidden, stream.get());
+            ring_attn_block(query.data(), key.data(), value.data(), output.data(), running_max.data(), running_l.data(), local_seq, local_seq, hidden, inv_sqrt, stream.get());
+            ring_attn_finalize(output.data(), running_l.data(), local_seq, hidden, stream.get());
+            return;
+        }
+
         if (config_.comm == nullptr) {
             throw std::invalid_argument(
                 "RingSequenceParallelism::ring_attention: multi-GPU ring requires "
@@ -452,16 +470,6 @@ namespace cuda::distributed {
 #else
         throw std::runtime_error("RingSequenceParallelism::ring_attention: multi-GPU ring requires NCCL, but this build has NOVA_NCCL_ENABLED=0");
 #endif
-        const size_t local_seq_sz = elems / static_cast<size_t>(hidden);
-        if (local_seq_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
-            throw std::invalid_argument(
-                "RingSequenceParallelism::ring_attention: local sequence size "
-                "exceeds the supported int range");
-        }
-        const int local_seq = static_cast<int>(local_seq_sz);
-        if (output.size() < elems) {
-            output = memory::Buffer<float>(elems);
-        }
 
         // Buffer geometry in size_t to avoid int overflow.
         const size_t block_elems = static_cast<size_t>(local_seq) * hidden;

@@ -3,7 +3,9 @@
 #include <cuda/stream/stream.h>
 #include <cuda/device/error.h>
 
+#include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace cuda::distributed::test {
 
@@ -129,7 +131,7 @@ namespace cuda::distributed::test {
     }
 
     TEST_F(SequenceParallelEdgeTest, RingAttentionSingleGPU) {
-        SequenceParallelConfig config {.sequence_parallel_size = 1, .rank = 0, .world_size = 1};
+        SequenceParallelConfig config {.sequence_parallel_size = 1, .rank = 0, .world_size = 1, .hidden_dim = 8};
 
         auto ring_attn = std::make_unique<RingSequenceParallelism>(config);
 
@@ -143,7 +145,7 @@ namespace cuda::distributed::test {
     }
 
     TEST_F(SequenceParallelEdgeTest, RingAttentionWithLargerBuffers) {
-        SequenceParallelConfig config {.sequence_parallel_size = 1, .rank = 0, .world_size = 1};
+        SequenceParallelConfig config {.sequence_parallel_size = 1, .rank = 0, .world_size = 1, .hidden_dim = 8};
 
         auto ring_attn = std::make_unique<RingSequenceParallelism>(config);
 
@@ -160,6 +162,53 @@ namespace cuda::distributed::test {
 
         EXPECT_NO_THROW(ring_attn->ring_attention(query, key, value, output, *stream_));
         CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
+
+        std::vector<float> result(size);
+        output.copy_to(result.data(), size);
+        for (size_t i = 0; i < size; ++i) {
+            EXPECT_NEAR(result[i], 2.0f, 1e-4f) << "attention output at index " << i;
+        }
+    }
+
+    TEST_F(SequenceParallelEdgeTest, RingAttentionSingleGpuMatchesLocalAttention) {
+        SequenceParallelConfig config {.sequence_parallel_size = 1, .rank = 0, .world_size = 1, .hidden_dim = 2};
+
+        auto ring_attn = std::make_unique<RingSequenceParallelism>(config);
+
+        const std::vector<float> host_q {1.0f, 0.0f, 1.0f, 0.0f};
+        const std::vector<float> host_k {1.0f, 0.0f, 0.0f, 1.0f};
+        const std::vector<float> host_v {10.0f, 0.0f, 0.0f, 20.0f};
+        memory::Buffer<float> query(host_q.size());
+        memory::Buffer<float> key(host_k.size());
+        memory::Buffer<float> value(host_v.size());
+        memory::Buffer<float> output(host_q.size());
+        query.copy_from(host_q.data(), host_q.size());
+        key.copy_from(host_k.data(), host_k.size());
+        value.copy_from(host_v.data(), host_v.size());
+
+        ring_attn->ring_attention(query, key, value, output, *stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_->get()));
+
+        std::vector<float> result(host_q.size());
+        output.copy_to(result.data(), result.size());
+        const float e_scaled = std::exp(1.0f / std::sqrt(2.0f));
+        const float weight0 = e_scaled / (e_scaled + 1.0f);
+        for (size_t token = 0; token < 2; ++token) {
+            EXPECT_NEAR(result[token * 2], 10.0f * weight0, 1e-4f);
+            EXPECT_NEAR(result[token * 2 + 1], 20.0f * (1.0f - weight0), 1e-4f);
+        }
+    }
+
+    TEST_F(SequenceParallelEdgeTest, RingAttentionRejectsInvalidSingleGpuConfigAndAliasing) {
+        memory::Buffer<float> query(4), key(4), value(4), output(4);
+        const SequenceParallelConfig missing_hidden {.sequence_parallel_size = 1, .rank = 0, .world_size = 1};
+        RingSequenceParallelism missing_hidden_ring(missing_hidden);
+        EXPECT_THROW(missing_hidden_ring.ring_attention(query, key, value, output, *stream_), std::invalid_argument);
+
+        const SequenceParallelConfig config {.sequence_parallel_size = 1, .rank = 0, .world_size = 1, .hidden_dim = 2};
+        RingSequenceParallelism ring(config);
+        EXPECT_THROW(ring.ring_attention(query, key, value, query, *stream_), std::invalid_argument);
+        EXPECT_THROW(ring.ring_attention(query, key, value, key, *stream_), std::invalid_argument);
     }
 
     TEST_F(SequenceParallelEdgeTest, ConfigEqualityCheck) {
