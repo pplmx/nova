@@ -18,11 +18,21 @@ namespace cuda::neural::loss {
                 "positive, got batch_size="
                 + std::to_string(batch_size) + " num_classes=" + std::to_string(num_classes));
         }
+        if (!std::isfinite(config.label_smoothing) || config.label_smoothing < 0.0f || config.label_smoothing > 1.0f) {
+            throw std::invalid_argument("cross_entropy_loss: label_smoothing must be in [0, 1], got " + std::to_string(config.label_smoothing));
+        }
         if (batch_size == 0) {
             return 0.0f;
         }
+        if (predictions == nullptr || targets == nullptr || output == nullptr) {
+            throw std::invalid_argument("cross_entropy_loss: predictions, targets and output must all be non-null");
+        }
 
-        std::vector<float> log_probs(batch_size * num_classes);
+        const auto total_wide = static_cast<long long>(batch_size) * static_cast<long long>(num_classes);
+        if (total_wide > static_cast<long long>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("cross_entropy_loss: batch_size * num_classes = " + std::to_string(total_wide) + " does not fit the int element count the kernel uses");
+        }
+        std::vector<float> log_probs(static_cast<size_t>(total_wide));
         float total_loss = 0.0f;
 
         // Validate targets before indexing log_probs.
@@ -53,6 +63,14 @@ namespace cuda::neural::loss {
 
             int target_class = targets[b];
             float loss = -log_probs[b * num_classes + target_class];
+            if (config.label_smoothing > 0.0f) {
+                float uniform_loss = 0.0f;
+                for (int c = 0; c < num_classes; ++c) {
+                    uniform_loss += -log_probs[b * num_classes + c];
+                }
+                uniform_loss /= static_cast<float>(num_classes);
+                loss = (1.0f - config.label_smoothing) * loss + config.label_smoothing * uniform_loss;
+            }
 
             if (config.reduction_mean) {
                 output[b] = loss / static_cast<float>(batch_size);
@@ -71,7 +89,7 @@ namespace cuda::neural::loss {
     // with scale = 1/B for reduction_mean, 1 otherwise. One thread per (b, c);
     // per-row max/sum is recomputed per class.
     template <typename T>
-    __global__ void cross_entropy_logits_backward_kernel(const T* logits, const int* targets, T* grad_logits, int batch_size, int num_classes, T scale) {
+    __global__ void cross_entropy_logits_backward_kernel(const T* logits, const int* targets, T* grad_logits, int batch_size, int num_classes, T scale, T label_smoothing) {
         int idx = blockIdx.x * blockDim.x + threadIdx.x;
         const int total = batch_size * num_classes;
         if (idx >= total) {
@@ -93,7 +111,9 @@ namespace cuda::neural::loss {
 
         const T softmax_c = exp(logits[idx] - max_logit) / sum_exp;
         const T onehot = (c == targets[b]) ? static_cast<T>(1.0) : static_cast<T>(0.0);
-        grad_logits[idx] = (softmax_c - onehot) * scale;
+        const T uniform = static_cast<T>(1.0) / static_cast<T>(num_classes);
+        const T target = (static_cast<T>(1.0) - label_smoothing) * onehot + label_smoothing * uniform;
+        grad_logits[idx] = (softmax_c - target) * scale;
     }
 
     void cross_entropy_logits_backward(
@@ -103,18 +123,24 @@ namespace cuda::neural::loss {
                 "cross_entropy_logits_backward requires positive batch_size and "
                 "num_classes");
         }
+        if (!std::isfinite(config.label_smoothing) || config.label_smoothing < 0.0f || config.label_smoothing > 1.0f) {
+            throw std::invalid_argument("cross_entropy_logits_backward: label_smoothing must be in [0, 1], got " + std::to_string(config.label_smoothing));
+        }
         // Reject batch_size * num_classes products that overflow int.
         const auto total_wide = static_cast<long long>(batch_size) * static_cast<long long>(num_classes);
         if (total_wide > static_cast<long long>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument("cross_entropy_logits_backward: batch_size * num_classes = " + std::to_string(total_wide)
                                         + " does not fit the int element count the launch and the kernel use");
         }
+        if (logits == nullptr || targets == nullptr || grad_logits == nullptr) {
+            throw std::invalid_argument("cross_entropy_logits_backward: logits, targets and grad_logits must all be non-null");
+        }
 
         const float scale = config.reduction_mean ? 1.0f / static_cast<float>(batch_size) : 1.0f;
         const int block_size = 256;
         const int total = static_cast<int>(total_wide);
         const int grid_size = (total + block_size - 1) / block_size;
-        cross_entropy_logits_backward_kernel<float><<<grid_size, block_size, 0, stream>>>(logits, targets, grad_logits, batch_size, num_classes, scale);
+        cross_entropy_logits_backward_kernel<float><<<grid_size, block_size, 0, stream>>>(logits, targets, grad_logits, batch_size, num_classes, scale, config.label_smoothing);
         // async launch errors surface on the next sync; check immediately so a
         // bad launch is reported here, not in a caller's later cudaStreamSync.
         CUDA_CHECK(cudaGetLastError());
@@ -176,7 +202,7 @@ namespace cuda::neural::loss {
 
         // Mean/sum CE loss over a logits matrix: one block per row, block-reduced
         // max and exp-sum, then thread 0 atomicAdds -log_softmax(target) into out[0].
-        __global__ void ce_loss_rows_kernel(const float* logits, const int* targets, float* out, int batch, int C, float loss_scale, int* bad_target) {
+        __global__ void ce_loss_rows_kernel(const float* logits, const int* targets, float* out, int batch, int C, float loss_scale, float label_smoothing, int* bad_target) {
             extern __shared__ float red[];
             const int b = blockIdx.x;
             if (b >= batch) {
@@ -206,11 +232,25 @@ namespace cuda::neural::loss {
             }
             sum_exp = ce_block_reduce_sum(sum_exp, red);
 
+            const float log_sum_exp = logf(sum_exp);
+            float neg_log_sum = 0.0f;
+            if (label_smoothing > 0.0f) {
+                for (int c = threadIdx.x; c < C; c += kCeLossBlock) {
+                    neg_log_sum += -(row[c] - mx - log_sum_exp);
+                }
+                neg_log_sum = ce_block_reduce_sum(neg_log_sum, red);
+            }
+
             if (threadIdx.x == 0) {
                 const int t = targets[b];
                 if (t >= 0 && t < C) {
-                    const float log_prob = row[t] - mx - logf(sum_exp);
-                    atomicAdd(&out[0], -log_prob * loss_scale);
+                    const float log_prob = row[t] - mx - log_sum_exp;
+                    float loss = -log_prob;
+                    if (label_smoothing > 0.0f) {
+                        const float uniform_loss = neg_log_sum / static_cast<float>(C);
+                        loss = (1.0f - label_smoothing) * loss + label_smoothing * uniform_loss;
+                    }
+                    atomicAdd(&out[0], loss * loss_scale);
                 }
             }
         }
@@ -248,6 +288,12 @@ namespace cuda::neural::loss {
                 "cross_entropy_loss_device requires positive batch_size and "
                 "num_classes");
         }
+        if (!std::isfinite(config.label_smoothing) || config.label_smoothing < 0.0f || config.label_smoothing > 1.0f) {
+            throw std::invalid_argument("cross_entropy_loss_device: label_smoothing must be in [0, 1], got " + std::to_string(config.label_smoothing));
+        }
+        if (logits == nullptr || targets == nullptr || loss_out == nullptr) {
+            throw std::invalid_argument("cross_entropy_loss_device: logits, targets and loss_out must all be non-null");
+        }
         const float loss_scale = config.reduction_mean ? 1.0f / static_cast<float>(batch_size) : 1.0f;
         const size_t shmem = (kCeLossBlock / 32) * sizeof(float);
 
@@ -271,7 +317,7 @@ namespace cuda::neural::loss {
             CUDA_CHECK(scratch_err);
         }
 
-        ce_loss_rows_kernel<<<batch_size, kCeLossBlock, shmem, stream>>>(logits, targets, loss_out, batch_size, num_classes, loss_scale, bad_target);
+        ce_loss_rows_kernel<<<batch_size, kCeLossBlock, shmem, stream>>>(logits, targets, loss_out, batch_size, num_classes, loss_scale, config.label_smoothing, bad_target);
         // async launch errors surface on the next sync; check immediately so a
         // bad launch is reported here, not in a caller's later cudaStreamSync.
         const cudaError_t launch_err = cudaGetLastError();
@@ -304,20 +350,32 @@ namespace cuda::neural::loss {
         if (batch_size <= 0 || num_classes <= 0) {
             throw std::invalid_argument("accuracy_device requires positive batch_size and num_classes");
         }
+        if (logits == nullptr || targets == nullptr || correct_out == nullptr) {
+            throw std::invalid_argument("accuracy_device: logits, targets and correct_out must all be non-null");
+        }
         // Zero the counter on the same stream before the kernel.
         CUDA_CHECK(cudaMemsetAsync(correct_out, 0, sizeof(float), stream));
         int* bad_target = nullptr;
         CUDA_CHECK(cudaMallocAsync(&bad_target, sizeof(int), stream));
+        struct ScratchFree {
+            int*& ptr;
+            cudaStream_t stream;
+            ~ScratchFree() {
+                if (ptr != nullptr) {
+                    (void)cudaFreeAsync(ptr, stream);
+                    ptr = nullptr;
+                }
+            }
+        } scratch_guard {bad_target, stream};
         CUDA_CHECK(cudaMemsetAsync(bad_target, 0, sizeof(int), stream));
         const int block_size = 256;
-        const int grid_size = (batch_size + block_size - 1) / block_size;
+        const int grid_size = static_cast<int>((static_cast<long long>(batch_size) + block_size - 1) / block_size);
         accuracy_rows_kernel<<<grid_size, block_size, 0, stream>>>(logits, targets, correct_out, batch_size, num_classes, bad_target);
         CUDA_CHECK(cudaGetLastError());
 
         int offending = 0;
         CUDA_CHECK(cudaMemcpyAsync(&offending, bad_target, sizeof(int), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaFreeAsync(bad_target, stream));
         if (offending != 0) {
             throw std::invalid_argument("accuracy_device: a target is outside [0, " + std::to_string(num_classes) + ")");
         }
@@ -344,7 +402,11 @@ namespace cuda::neural::loss {
             }
         }
 
-        std::vector<float> probs(batch_size * num_classes);
+        const size_t total = static_cast<size_t>(batch_size) * static_cast<size_t>(num_classes);
+        if (total > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("focal_loss: batch_size * num_classes = " + std::to_string(total) + " does not fit the int element count");
+        }
+        std::vector<float> probs(total);
 
         for (int b = 0; b < batch_size; ++b) {
             float max_logit = -INFINITY;
@@ -358,14 +420,14 @@ namespace cuda::neural::loss {
                 sum_exp += expf(predictions[b * num_classes + c] - max_logit);
             }
             for (int c = 0; c < num_classes; ++c) {
-                probs[b * num_classes + c] = expf(predictions[b * num_classes + c] - max_logit) / sum_exp;
+                probs[static_cast<size_t>(b) * num_classes + c] = expf(predictions[b * num_classes + c] - max_logit) / sum_exp;
             }
         }
 
         float total_loss = 0.0f;
         for (int b = 0; b < batch_size; ++b) {
             int target_class = targets[b];
-            float p = probs[b * num_classes + target_class];
+            float p = probs[static_cast<size_t>(b) * num_classes + target_class];
             p = std::max(std::min(p, 1.0f - config.epsilon), config.epsilon);
 
             float focal_weight = powf(1.0f - p, config.gamma);
@@ -388,70 +450,67 @@ namespace cuda::neural::loss {
         if (batch_size < 0) {
             throw std::invalid_argument("contrastive_loss: batch_size must not be negative, got " + std::to_string(batch_size));
         }
+        if (embedding_dim <= 0) {
+            throw std::invalid_argument("contrastive_loss: embedding_dim must be positive, got " + std::to_string(embedding_dim));
+        }
         if (batch_size == 0) {
             return 0.0f;
         }
-
-        std::vector<float> similarities(static_cast<size_t>(batch_size));
-
-        for (int b = 0; b < batch_size; ++b) {
-            float dot = 0.0f;
-            float norm1 = 0.0f;
-            float norm2 = 0.0f;
-
-            for (int i = 0; i < embedding_dim; ++i) {
-                float a = embeddings1[b * embedding_dim + i];
-                float b_emb = embeddings2[b * embedding_dim + i];
-                dot += a * b_emb;
-                norm1 += a * a;
-                norm2 += b_emb * b_emb;
-            }
-
-            norm1 = sqrtf(norm1);
-            norm2 = sqrtf(norm2);
-
-            float cos_sim = (norm1 > 0.0f && norm2 > 0.0f) ? dot / (norm1 * norm2) : 0.0f;
-            similarities[b] = cos_sim / config.temperature;
+        if (embeddings1 == nullptr || embeddings2 == nullptr || output == nullptr) {
+            throw std::invalid_argument("contrastive_loss: embeddings1, embeddings2 and output must all be non-null");
         }
 
-        float sum_exp_pos = 0.0f;
-        float sum_exp_neg = 0.0f;
-
-        for (int b = 0; b < batch_size; ++b) {
-            sum_exp_pos += expf(similarities[b]);
-
-            float neg_sim = 0.0f;
-            for (int j = 0; j < batch_size; ++j) {
-                if (b != j) {
-                    float dot = 0.0f;
-                    float norm1 = 0.0f;
-                    float norm2 = 0.0f;
-
-                    for (int i = 0; i < embedding_dim; ++i) {
-                        float a = embeddings1[b * embedding_dim + i];
-                        float b_emb = embeddings1[j * embedding_dim + i];
-                        dot += a * b_emb;
-                        norm1 += a * a;
-                        norm2 += b_emb * b_emb;
-                    }
-
-                    norm1 = sqrtf(norm1);
-                    norm2 = sqrtf(norm2);
-
-                    float cos_sim = (norm1 > 0.0f && norm2 > 0.0f) ? dot / (norm1 * norm2) : 0.0f;
-                    neg_sim += expf(cos_sim / config.temperature);
+        const float inv_temperature = 1.0f / config.temperature;
+        const bool normalize = config.normalize_embeddings || config.use_cosine_similarity;
+        auto similarity = [&](const float* a, const float* b) -> float {
+            double dot = 0.0;
+            double norm_a = 0.0;
+            double norm_b = 0.0;
+            for (int i = 0; i < embedding_dim; ++i) {
+                dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+                if (normalize) {
+                    norm_a += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+                    norm_b += static_cast<double>(b[i]) * static_cast<double>(b[i]);
                 }
             }
-            sum_exp_neg += neg_sim;
-        }
+            if (!normalize) {
+                return static_cast<float>(dot);
+            }
+            if (!(norm_a > 0.0) || !(norm_b > 0.0)) {
+                return 0.0f;
+            }
+            return static_cast<float>(dot / (std::sqrt(norm_a) * std::sqrt(norm_b)));
+        };
 
-        float loss = -logf(sum_exp_pos / (sum_exp_pos + sum_exp_neg));
-
+        std::vector<float> neg_logits(static_cast<size_t>(batch_size));
+        float total_loss = 0.0f;
         for (int b = 0; b < batch_size; ++b) {
+            const float* anchor = embeddings1 + static_cast<size_t>(b) * embedding_dim;
+            const float pos_logit = similarity(anchor, embeddings2 + static_cast<size_t>(b) * embedding_dim) * inv_temperature;
+            float max_logit = pos_logit;
+            int neg_count = 0;
+            for (int j = 0; j < batch_size; ++j) {
+                if (j == b) {
+                    continue;
+                }
+                const float neg_logit = similarity(anchor, embeddings1 + static_cast<size_t>(j) * embedding_dim) * inv_temperature;
+                neg_logits[static_cast<size_t>(neg_count++)] = neg_logit;
+                max_logit = std::max(max_logit, neg_logit);
+            }
+
+            double denom = std::exp(static_cast<double>(pos_logit - max_logit));
+            for (int k = 0; k < neg_count; ++k) {
+                denom += std::exp(static_cast<double>(neg_logits[static_cast<size_t>(k)] - max_logit));
+            }
+            float loss = static_cast<float>(std::log(denom)) + max_logit - pos_logit;
+            if (loss < 0.0f) {
+                loss = 0.0f;
+            }
             output[b] = loss;
+            total_loss += loss;
         }
 
-        return loss;
+        return total_loss / static_cast<float>(batch_size);
     }
 
     CrossEntropyLossFunction::CrossEntropyLossFunction(const CrossEntropyConfig& config)

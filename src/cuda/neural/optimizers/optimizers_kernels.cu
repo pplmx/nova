@@ -101,6 +101,14 @@ namespace cuda::neural::optimizers {
             auto partials = std::make_unique<float[]>(partials_count);
             float* d_partials = nullptr;
             CUDA_CHECK(cudaMalloc(&d_partials, partials_count * sizeof(float)));
+            struct DeviceFree {
+                float* ptr;
+                ~DeviceFree() {
+                    if (ptr != nullptr) {
+                        (void)cudaFree(ptr);
+                    }
+                }
+            } partials_guard {d_partials};
             const int grid = static_cast<int>(partials_count);
             if (norm_type == GradientClipConfig::NormType::Inf) {
                 inf_partial_kernel<<<grid, 1, 0, stream>>>(grads, n, d_partials, partials_count);
@@ -108,8 +116,12 @@ namespace cuda::neural::optimizers {
                 l2_partial_kernel<<<grid, 1, 0, stream>>>(grads, n, d_partials, partials_count);
             }
             CUDA_CHECK(cudaGetLastError());
+            if (stream == nullptr) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+            } else {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
             CUDA_CHECK(cudaMemcpy(partials.get(), d_partials, partials_count * sizeof(float), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaFree(d_partials));
             float result = 0.0f;
             for (size_t i = 0; i < partials_count; ++i) {
                 result = (norm_type == GradientClipConfig::NormType::Inf) ? std::max(result, partials[i]) : result + partials[i];

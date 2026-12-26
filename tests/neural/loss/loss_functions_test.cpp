@@ -155,6 +155,83 @@ namespace cuda::neural::loss::test {
         EXPECT_NEAR(mean, static_cast<float>(ref_total / batch_size), 1e-3f) << "mean focal loss must match the reference mean";
     }
 
+    TEST_F(LossFunctionsTest, LabelSmoothingMatchesHostDeviceAndGradients) {
+        CrossEntropyConfig config;
+        config.num_classes = 3;
+        config.label_smoothing = 0.2f;
+        config.reduction_mean = true;
+
+        const int batch = 2;
+        const int C = 3;
+        const std::vector<float> logits = {1.0f, 0.5f, -0.5f, -1.0f, 0.2f, 1.5f};
+        const std::vector<int> targets = {0, 2};
+
+        std::vector<float> host_output(batch);
+        const float host_loss = cross_entropy_loss(logits.data(), targets.data(), host_output.data(), batch, C, config, stream_);
+
+        std::vector<double> ref_grad(static_cast<size_t>(batch) * C, 0.0);
+        double ref_total = 0.0;
+        for (int b = 0; b < batch; ++b) {
+            const float* row = logits.data() + static_cast<size_t>(b) * C;
+            double max_logit = row[0];
+            for (int c = 1; c < C; ++c) {
+                max_logit = std::max(max_logit, static_cast<double>(row[c]));
+            }
+            double sum_exp = 0.0;
+            for (int c = 0; c < C; ++c) {
+                sum_exp += std::exp(static_cast<double>(row[c]) - max_logit);
+            }
+            const double log_sum = std::log(sum_exp);
+            double uniform_loss = 0.0;
+            for (int c = 0; c < C; ++c) {
+                uniform_loss += -(static_cast<double>(row[c]) - max_logit - log_sum);
+            }
+            uniform_loss /= C;
+            const double target_loss = -(static_cast<double>(row[targets[b]]) - max_logit - log_sum);
+            ref_total += (1.0 - config.label_smoothing) * target_loss + config.label_smoothing * uniform_loss;
+            for (int c = 0; c < C; ++c) {
+                const double prob = std::exp(static_cast<double>(row[c]) - max_logit) / sum_exp;
+                const double q = (1.0 - config.label_smoothing) * (c == targets[b] ? 1.0 : 0.0) + config.label_smoothing / C;
+                ref_grad[static_cast<size_t>(b) * C + c] = (prob - q) / batch;
+            }
+        }
+
+        cuda::memory::Buffer<float> d_logits(logits.size()), d_loss(1), d_grad(logits.size());
+        cuda::memory::Buffer<int> d_targets(targets.size());
+        d_logits.copy_from(logits.data(), logits.size());
+        d_targets.copy_from(targets.data(), targets.size());
+        cross_entropy_loss_device(d_logits.data(), d_targets.data(), d_loss.data(), batch, C, config, stream_);
+        float device_loss = 0.0f;
+        d_loss.copy_to(&device_loss, 1);
+        cross_entropy_logits_backward(d_logits.data(), d_targets.data(), d_grad.data(), batch, C, config, stream_);
+        std::vector<float> device_grad(logits.size());
+        d_grad.copy_to(device_grad.data(), device_grad.size());
+
+        EXPECT_NEAR(host_loss, static_cast<float>(ref_total / batch), 1e-4f);
+        EXPECT_NEAR(device_loss, static_cast<float>(ref_total / batch), 1e-4f);
+        for (size_t i = 0; i < device_grad.size(); ++i) {
+            EXPECT_NEAR(device_grad[i], static_cast<float>(ref_grad[i]), 1e-4f) << "gradient mismatch at " << i;
+        }
+    }
+
+    TEST_F(LossFunctionsTest, ContrastiveLossIsPerAnchor) {
+        ContrastiveLossConfig config;
+        config.temperature = 1.0f;
+        config.embedding_dim = 2;
+        config.normalize_embeddings = true;
+        config.use_cosine_similarity = true;
+
+        // Anchor 0 matches itself positively and is orthogonal to anchor 1.
+        const std::vector<float> embeddings = {1.0f, 0.0f, 0.0f, 1.0f};
+        std::vector<float> output(2, -1.0f);
+        const float loss = contrastive_loss(embeddings.data(), embeddings.data(), output.data(), 2, 2, config, stream_);
+
+        const float expected = std::log(1.0f + std::exp(-1.0f));
+        EXPECT_NEAR(output[0], expected, 1e-5f);
+        EXPECT_NEAR(output[1], expected, 1e-5f);
+        EXPECT_NEAR(loss, expected, 1e-5f);
+    }
+
     TEST_F(LossFunctionsTest, ContrastiveLoss) {
         ContrastiveLossConfig config;
         config.temperature = 0.1f;

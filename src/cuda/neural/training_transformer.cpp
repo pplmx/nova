@@ -179,6 +179,13 @@ namespace cuda::neural::training {
         }
         final_ln_->forward(h_prev, d_logits_->data(), m);
         d_targets_->copy_from(targets, static_cast<size_t>(m));
+
+        // Compute and validate the loss before any backward/optimizer work so an
+        // out-of-range target cannot partially update the weights.
+        loss::cross_entropy_loss_device(d_logits_->data(), d_targets_->data(), d_loss_->data(), m, hidden_, ce_cfg_, nullptr);
+        float dev_loss = 0.0f;
+        d_loss_->copy_to(&dev_loss, 1);
+
         loss::cross_entropy_logits_backward(d_logits_->data(), d_targets_->data(), d_dlogits_->data(), m, hidden_, ce_cfg_, nullptr);
 
         // Backward: final LN into block N-1's grad-input, then per-block chain.
@@ -238,10 +245,6 @@ namespace cuda::neural::training {
                                                   step_no);
         }
 
-        // Reduce the loss on-device and read back one float.
-        loss::cross_entropy_loss_device(d_logits_->data(), d_targets_->data(), d_loss_->data(), m, hidden_, ce_cfg_, nullptr);
-        float dev_loss = 0.0f;
-        d_loss_->copy_to(&dev_loss, 1);
         return dev_loss;
     }
 

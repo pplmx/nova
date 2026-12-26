@@ -68,14 +68,16 @@ namespace cuda::neural::training {
 
         mlp_->forward(input, logits_->data(), batch, seq);
         d_targets_->copy_from(targets, static_cast<size_t>(m));
-        loss::cross_entropy_logits_backward(logits_->data(), d_targets_->data(), dlogits_->data(), m, hidden_dim_, ce_cfg_, nullptr);
-        mlp_->backward(input, dlogits_->data(), dX_->data(), dWg_->data(), dWu_->data(), dWd_->data(), batch, seq);
-        mlp_->step(*opt_gate_, *opt_up_, *opt_down_, dWg_->data(), dWu_->data(), dWd_->data(), step_no, nullptr);
 
-        // Reduce the loss on-device and read back one float.
+        // Compute and validate the loss before any backward/optimizer work so an
+        // out-of-range target cannot partially update the weights.
         loss::cross_entropy_loss_device(logits_->data(), d_targets_->data(), d_loss_->data(), m, hidden_dim_, ce_cfg_, nullptr);
         float dev_loss = 0.0f;
         d_loss_->copy_to(&dev_loss, 1);
+
+        loss::cross_entropy_logits_backward(logits_->data(), d_targets_->data(), dlogits_->data(), m, hidden_dim_, ce_cfg_, nullptr);
+        mlp_->backward(input, dlogits_->data(), dX_->data(), dWg_->data(), dWu_->data(), dWd_->data(), batch, seq);
+        mlp_->step(*opt_gate_, *opt_up_, *opt_down_, dWg_->data(), dWu_->data(), dWd_->data(), step_no, nullptr);
         return dev_loss;
     }
 

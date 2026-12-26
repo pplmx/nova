@@ -21,15 +21,17 @@ namespace cuda::neural::loss {
     /**
      * @brief Device cross-entropy-with-logits backward
      *
-     * grad_logits[b*C + c] = (softmax_c(logits_b) - [c == targets[b]]) / B
-     * for mean reduction (no /B for sum), with max-subtracted softmax.
+     * With label_smoothing `ls`, the target distribution is
+     * q_c = (1 - ls) * [c == targets[b]] + ls / C, and
+     * grad_logits[b*C + c] = (softmax_c(logits_b) - q_c) / B for mean reduction
+     * (no /B for sum), with max-subtracted softmax.
      *
      * @param logits Device logits [batch_size x num_classes]
      * @param targets Device targets [batch_size]
      * @param grad_logits Output device buffer [batch_size x num_classes]
      * @param batch_size Batch size
      * @param num_classes Number of classes
-     * @param config Cross-entropy config (reduction must match the forward pass)
+     * @param config Cross-entropy config (reduction and label_smoothing must match the forward pass)
      * @param stream CUDA stream (default null = current stream)
      */
     void cross_entropy_logits_backward(

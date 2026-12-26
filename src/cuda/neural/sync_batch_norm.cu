@@ -294,7 +294,6 @@ namespace cuda::neural {
           eps_(eps),
           momentum_(momentum),
           training_(true),
-          initialized_(false),
           running_mean_(nullptr),
           running_var_(nullptr),
           gamma_(nullptr),
@@ -303,7 +302,8 @@ namespace cuda::neural {
           saved_var_(nullptr),
           saved_input_(nullptr),
           normalized_(nullptr),
-          saved_output_(nullptr) {
+          saved_output_(nullptr),
+          initialized_(false) {
         // eps must be positive to keep sqrt(variance + eps) away from zero.
         if (eps_ <= 0.0f) {
             throw ::std::invalid_argument("SyncBatchNorm: eps must be positive, got " + ::std::to_string(eps_));
@@ -429,6 +429,7 @@ namespace cuda::neural {
         scale_bias_kernel<float><<<(n + block_size - 1) / block_size, block_size, 0, stream>>>(output, gamma_, beta_, output, batch_size, num_features_, spatial_size);
 
         update_running_stats_kernel<<<grid_size, block_size, 0, stream>>>(running_mean_, saved_mean_, running_var_, saved_var_, num_features_, momentum_);
+        CUDA_CHECK(cudaGetLastError());
 
         initialized_ = true;
     }
@@ -470,7 +471,7 @@ namespace cuda::neural {
                 "all be non-null");
         }
 
-        // Check the int element count product for overflow.
+        // Check the int element count product for overflow before any launch.
         const int n = checked_element_count("SyncBatchNorm::backward", batch_size, num_features_, spatial_size);
         int block_size = 256;
         int grid_size = (num_features_ + block_size - 1) / block_size;
@@ -490,6 +491,18 @@ namespace cuda::neural {
         cuda::memory::unique_ptr<float> d_var(num_features_);
         cuda::memory::unique_ptr<float> d_mean(num_features_);
         cuda::memory::unique_ptr<float> d_xhat_sum(num_features_);
+        // The kernels are asynchronous; keep the scratch buffers alive until the
+        // caller's stream has finished reading them.
+        struct StreamDrain {
+            cudaStream_t stream;
+            ~StreamDrain() {
+                if (stream == nullptr) {
+                    (void)cudaDeviceSynchronize();
+                } else {
+                    (void)cudaStreamSynchronize(stream);
+                }
+            }
+        } drain {stream};
 
         compute_centered_kernel<float>
             <<<(n + block_size - 1) / block_size, block_size, 0, stream>>>(input, saved_mean_, centered_input.get(), batch_size, num_features_, spatial_size);
@@ -524,6 +537,7 @@ namespace cuda::neural {
         backward_dgamma_kernel<float><<<grid_size, block_size, 0, stream>>>(d_output, normalized_tmp.get(), d_gamma, batch_size, num_features_, spatial_size);
 
         backward_dbeta_kernel<float><<<grid_size, block_size, 0, stream>>>(d_output, d_beta, batch_size, num_features_, spatial_size);
+        CUDA_CHECK(cudaGetLastError());
 
         if (device_count > 1) {
             distributed::DistributedReduce::all_reduce_async(d_gamma, d_gamma, num_features_, distributed::ReductionOp::Sum, stream);
@@ -563,6 +577,13 @@ namespace cuda::neural {
         CUDA_CHECK(cudaMemcpyAsync(saved_var, bn.mutable_saved_var(), state_bytes, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(running_mean, bn.mutable_running_mean(), state_bytes, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(running_var, bn.mutable_running_var(), state_bytes, cudaMemcpyDeviceToDevice, stream));
+        // bn owns the temporary device state; drain the caller's stream before its
+        // destructor releases those buffers.
+        if (stream == nullptr) {
+            CUDA_CHECK(cudaDeviceSynchronize());
+        } else {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
     }
 
     void sync_batch_norm_forward_inference(const float* input,

@@ -31,19 +31,16 @@ namespace cuda::neural::optimizers {
         if (step < 1) {
             throw std::invalid_argument("AdamWOptimizer::step: step must be >= 1 (it is the bias-correction exponent)");
         }
-        if (!initialized_) {
-            m_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
-            v_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
-            m_data_->fill(0.0f);
-            v_data_->fill(0.0f);
+        if (!initialized_ || m_data_->size() < num_elements) {
+            // Allocate and initialize both moments before publishing either so a
+            // failed allocation leaves the previous optimizer state intact.
+            auto new_m = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
+            auto new_v = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
+            new_m->fill(0.0f);
+            new_v->fill(0.0f);
+            m_data_ = std::move(new_m);
+            v_data_ = std::move(new_v);
             initialized_ = true;
-        }
-        // Grow moments if the parameter buffer grew; new region starts at zero.
-        if (m_data_->size() < num_elements) {
-            m_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
-            v_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
-            m_data_->fill(0.0f);
-            v_data_->fill(0.0f);
         }
 
         float lr = config_.learning_rate;
@@ -104,14 +101,15 @@ namespace cuda::neural::optimizers {
                 "AdamWOptimizer::copy_moments_from: n below the existing capacity "
                 "would leave a stale tail the next step() reads");
         }
-        if (!initialized_ || momentum_capacity() < n) {
-            m_data_ = std::make_unique<cuda::memory::Buffer<float>>(n);
-            v_data_ = std::make_unique<cuda::memory::Buffer<float>>(n);
-            initialized_ = true;
-            // copy_from overwrites every element; no zero-fill needed.
-        }
-        m_data_->copy_from(m, n);
-        v_data_->copy_from(v, n);
+        auto new_m = std::make_unique<cuda::memory::Buffer<float>>(n);
+        auto new_v = std::make_unique<cuda::memory::Buffer<float>>(n);
+        // Copy into the fresh buffers before replacing the owned state so a failed
+        // copy leaves the existing moments untouched.
+        new_m->copy_from(m, n);
+        new_v->copy_from(v, n);
+        m_data_ = std::move(new_m);
+        v_data_ = std::move(new_v);
+        initialized_ = true;
     }
 
     LAMBOptimizer::LAMBOptimizer(const LAMBConfig& config)
@@ -127,18 +125,14 @@ namespace cuda::neural::optimizers {
         if (step < 1) {
             throw std::invalid_argument("LAMBOptimizer::step: step must be >= 1 (it is the bias-correction exponent)");
         }
-        if (!initialized_) {
-            m_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
-            v_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
-            m_data_->fill(0.0f);
-            v_data_->fill(0.0f);
+        if (!initialized_ || m_data_->size() < num_elements) {
+            auto new_m = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
+            auto new_v = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
+            new_m->fill(0.0f);
+            new_v->fill(0.0f);
+            m_data_ = std::move(new_m);
+            v_data_ = std::move(new_v);
             initialized_ = true;
-        }
-        if (m_data_->size() < num_elements) {
-            m_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
-            v_data_ = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
-            m_data_->fill(0.0f);
-            v_data_->fill(0.0f);
         }
 
         // Host-computed layer-adaptation ratio (phi_1/phi_2) passed to the kernel.

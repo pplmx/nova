@@ -2,23 +2,37 @@
 
 #include "cuda/device/error.h"
 
+#include <mutex>
 #include <stdexcept>
 
 namespace cuda::neural {
 
     namespace {
+        std::mutex g_handle_mutex;
         cublasHandle_t g_cublas_handle = nullptr;
-    }
+
+        cublasHandle_t ensure_handle_locked() {
+            if (!g_cublas_handle) {
+                CUBLAS_CHECK(cublasCreate(&g_cublas_handle));
+            }
+            return g_cublas_handle;
+        }
+    }  // namespace
 
     cublasHandle_t get_cublas_handle() {
-        if (!g_cublas_handle) {
-            CUBLAS_CHECK(cublasCreate(&g_cublas_handle));
-        }
-        return g_cublas_handle;
+        std::lock_guard<std::mutex> lock(g_handle_mutex);
+        return ensure_handle_locked();
     }
 
     void matmul(const float* A, const float* B, float* C, int m, int n, int k, MatmulOptions options) {
-        cublasHandle_t handle = options.handle ? options.handle : get_cublas_handle();
+        // The process-wide default handle is shared; serialize its stream binding and
+        // GEMM while caller-provided handles remain independent.
+        std::unique_lock<std::mutex> default_handle_lock;
+        cublasHandle_t handle = options.handle;
+        if (handle == nullptr) {
+            default_handle_lock = std::unique_lock<std::mutex>(g_handle_mutex);
+            handle = ensure_handle_locked();
+        }
 
         // Bind the requested stream and restore the handle's previous stream on every path.
         cudaStream_t previous_stream = nullptr;
@@ -43,7 +57,12 @@ namespace cuda::neural {
     }
 
     void matmul_batch(const float* A, const float* B, float* C, int batch_count, int m, int n, int k, MatmulOptions options) {
-        cublasHandle_t handle = options.handle ? options.handle : get_cublas_handle();
+        std::unique_lock<std::mutex> default_handle_lock;
+        cublasHandle_t handle = options.handle;
+        if (handle == nullptr) {
+            default_handle_lock = std::unique_lock<std::mutex>(g_handle_mutex);
+            handle = ensure_handle_locked();
+        }
 
         // Bind the requested stream and restore the handle's previous stream on every path.
         cudaStream_t previous_stream = nullptr;

@@ -243,7 +243,14 @@ namespace cuda::neural::fusion {
 
     FusedLayerNormSoftmax::FusedLayerNormSoftmax(int hidden_size, float eps)
         : hidden_size_(hidden_size),
-          eps_(eps) {}
+          eps_(eps) {
+        if (hidden_size_ <= 0) {
+            throw ::std::invalid_argument("FusedLayerNormSoftmax: hidden_size must be positive, got " + ::std::to_string(hidden_size_));
+        }
+        if (!(eps_ > 0.0f) || !std::isfinite(eps_)) {
+            throw ::std::invalid_argument("FusedLayerNormSoftmax: eps must be finite and positive, got " + ::std::to_string(eps_));
+        }
+    }
 
     FusedLayerNormSoftmax::~FusedLayerNormSoftmax() {}
 
@@ -267,6 +274,18 @@ namespace cuda::neural::fusion {
         }
 
         memory::Buffer<float> row_sum(static_cast<size_t>(batch_size) * static_cast<size_t>(seq_len));
+        // The kernels are asynchronous; keep row_sum alive until the caller's
+        // stream has finished reading it.
+        struct StreamDrain {
+            cudaStream_t stream;
+            ~StreamDrain() {
+                if (stream == nullptr) {
+                    (void)cudaDeviceSynchronize();
+                } else {
+                    (void)cudaStreamSynchronize(stream);
+                }
+            }
+        } drain {stream};
 
         dim3 block(256);
         dim3 grid(batch_size, seq_len);
@@ -285,7 +304,10 @@ namespace cuda::neural::fusion {
         auto& registry = FusionKernelRegistry::instance();
         auto config = registry.get_config();
 
-        int total_elements = batch_size * num_features;
+        if (batch_size <= 0 || num_features <= 0) {
+            return false;
+        }
+        const long long total_elements = static_cast<long long>(batch_size) * static_cast<long long>(num_features);
         if (total_elements < config.min_elements_for_fusion) {
             return false;
         }
