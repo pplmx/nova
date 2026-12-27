@@ -302,6 +302,29 @@ namespace cuda::neural::fusion::test {
         EXPECT_NEAR(total, 1.0f, 1e-4f) << "each row's weights must sum to one";
     }
 
+    TEST(FusedLayerNormSoftmaxTest, RunsOnAnExplicitNonBlockingStream) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+        cudaStream_t stream = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+
+        const std::vector<float> input = {-2.0f, -1.0f, 1.0f, 2.0f};
+        const std::vector<float> gamma(4, 1.0f), beta(4, 0.0f);
+        DeviceArray d_input(input), d_gamma(gamma), d_beta(beta), d_out(input.size());
+        FusedLayerNormSoftmax fusion(4);
+        ASSERT_NO_THROW(fusion.forward(d_input.data(), d_out.data(), d_gamma.data(), d_beta.data(), 1, 1, stream));
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+
+        const auto result = d_out.read();
+        float total = 0.0f;
+        for (const float value : result) {
+            total += value;
+        }
+        EXPECT_NEAR(total, 1.0f, 1e-4f);
+    }
+
     // forward() must reject non-positive extents before cudaMalloc, otherwise the launch
     // failure leaks the scratch buffer.
     TEST(FusedLayerNormSoftmaxTest, AZeroExtentIsRefusedAndLeavesNoScratchBehind) {

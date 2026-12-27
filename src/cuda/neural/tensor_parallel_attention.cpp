@@ -10,6 +10,7 @@
 #include "cuda/neural/tensor_parallel_attention.h"
 
 #include "cuda/device/error.h"
+#include "cuda/memory/stream_buffer.h"
 #include "cuda/neural/activations.h"
 
 #include <algorithm>
@@ -172,7 +173,10 @@ namespace cuda::neural {
         const int local_heads = num_heads_ / tp_degree();
         const size_t head_block = static_cast<size_t>(m) * local_heads * head_dim_;
 
-        cuda::memory::Buffer<float> d_q(head_block), d_k(head_block), d_v(head_block), d_qkv(head_block);
+        // All backward kernels below execute on the legacy default stream (projection layers
+        // synchronize their own blocking stream), so stream-ordered scratch frees stay ordered
+        // with the final elementwise_add without forcing a host synchronization.
+        cuda::memory::StreamBuffer<float> d_q(head_block, nullptr), d_k(head_block, nullptr), d_v(head_block, nullptr), d_qkv(head_block, nullptr);
 
         // Output row-layer backward: local head-grads (sharded), grad-wo slice.
         out_proj_->backward(qkv_out_->data(), grad_output, d_qkv.data(), grad_wo, batch, seq);
@@ -182,7 +186,7 @@ namespace cuda::neural {
         // and AllReduces the full replicated grad-input; a temporary full-width
         // buffer holds each layer's [m x hidden] result, then they are summed.
         const size_t gi_elems = static_cast<size_t>(hidden_elements);
-        cuda::memory::Buffer<float> gi_q(gi_elems), gi_k(gi_elems), gi_v(gi_elems);
+        cuda::memory::StreamBuffer<float> gi_q(gi_elems, nullptr), gi_k(gi_elems, nullptr), gi_v(gi_elems, nullptr);
         q_proj_->backward(input, d_q.data(), gi_q.data(), grad_wq, batch, seq);
         k_proj_->backward(input, d_k.data(), gi_k.data(), grad_wk, batch, seq);
         v_proj_->backward(input, d_v.data(), gi_v.data(), grad_wv, batch, seq);

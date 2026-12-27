@@ -3,6 +3,7 @@
 #include "cuda/device/error.h"
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
+#include "cuda/memory/stream_buffer.h"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -294,19 +295,9 @@ namespace cuda::neural::fusion {
                                           + " does not fit the int element count the second launch is sized with");
         }
 
-        memory::Buffer<float> row_sum(static_cast<size_t>(batch_size) * static_cast<size_t>(seq_len));
-        // The kernels are asynchronous; keep row_sum alive until the caller's
-        // stream has finished reading it.
-        struct StreamDrain {
-            cudaStream_t stream;
-            ~StreamDrain() {
-                if (stream == nullptr) {
-                    (void)cudaDeviceSynchronize();
-                } else {
-                    (void)cudaStreamSynchronize(stream);
-                }
-            }
-        } drain {stream};
+        // Keep row_sum alive through the caller's stream without synchronizing the host:
+        // cudaFreeAsync is queued after the two kernels on the same stream.
+        memory::StreamBuffer<float> row_sum(static_cast<size_t>(batch_size) * static_cast<size_t>(seq_len), stream);
 
         dim3 block(256);
         dim3 grid(batch_size, seq_len);

@@ -12,6 +12,7 @@
 #include "cuda/neural/tensor_parallel_layers.h"
 
 #include "cuda/device/error.h"
+#include "cuda/memory/stream_buffer.h"
 #include "cuda/neural/activations.h"
 
 #include <algorithm>
@@ -234,8 +235,8 @@ namespace cuda::neural {
         const size_t shard_elems = static_cast<size_t>(in_features_) * n_local;
 
         // Extract the rank's column slice of grad_weight into a contiguous shard
-        // buffer for AdamW.
-        cuda::memory::Buffer<float> shard_grad(shard_elems);
+        // buffer for AdamW. Keep it ordered on the caller's stream through optimizer.step().
+        cuda::memory::StreamBuffer<float> shard_grad(shard_elems, stream);
         if (tp <= 1) {
             CUDA_CHECK(cudaMemcpyAsync(shard_grad.data(), grad_weight, shard_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         } else {
@@ -249,7 +250,6 @@ namespace cuda::neural {
                                          cudaMemcpyDeviceToDevice,
                                          stream));
         }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
         optimizer.step(weight_->data(), shard_grad.data(), shard_elems, step_no, stream);
     }
 
@@ -422,11 +422,11 @@ namespace cuda::neural {
         const int k_local = tp <= 1 ? in_features_ : in_features_ / tp;
         const size_t shard_elems = static_cast<size_t>(k_local) * out_features_;
 
-        // Extract the rank's contiguous row block of grad_weight for AdamW.
-        cuda::memory::Buffer<float> shard_grad(shard_elems);
+        // Extract the rank's contiguous row block of grad_weight for AdamW. Keep it
+        // ordered on the caller's stream through optimizer.step().
+        cuda::memory::StreamBuffer<float> shard_grad(shard_elems, stream);
         const size_t row_off = static_cast<size_t>(tp <= 1 ? 0 : active_rank(ctx_)) * k_local;
         CUDA_CHECK(cudaMemcpyAsync(shard_grad.data(), grad_weight + row_off * static_cast<size_t>(out_features_), shard_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
         optimizer.step(weight_->data(), shard_grad.data(), shard_elems, step_no, stream);
     }
 
@@ -535,11 +535,11 @@ namespace cuda::neural {
         const int inter_elements = checked_element_count("TensorParallelMLP::backward", m, inter_local);
         const int hidden_elements = checked_element_count("TensorParallelMLP::backward", m, hidden_dim_);
 
-        cuda::memory::Buffer<float> dsub(static_cast<size_t>(m) * inter_local);
-        cuda::memory::Buffer<float> dgate(static_cast<size_t>(m) * inter_local);
-        cuda::memory::Buffer<float> dup(static_cast<size_t>(m) * inter_local);
-        cuda::memory::Buffer<float> dXg(static_cast<size_t>(m) * hidden_dim_);
-        cuda::memory::Buffer<float> dXu(static_cast<size_t>(m) * hidden_dim_);
+        cuda::memory::StreamBuffer<float> dsub(static_cast<size_t>(m) * inter_local, nullptr);
+        cuda::memory::StreamBuffer<float> dgate(static_cast<size_t>(m) * inter_local, nullptr);
+        cuda::memory::StreamBuffer<float> dup(static_cast<size_t>(m) * inter_local, nullptr);
+        cuda::memory::StreamBuffer<float> dXg(static_cast<size_t>(m) * hidden_dim_, nullptr);
+        cuda::memory::StreamBuffer<float> dXu(static_cast<size_t>(m) * hidden_dim_, nullptr);
 
         // 1) down projection (row-parallel): grad-sub sharded, grad-down-weight.
         down_proj_->backward(sub_buf_->data(), grad_output, dsub.data(), grad_down_weight, batch, seq);
