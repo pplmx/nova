@@ -2,7 +2,7 @@
 
 - Date: 2026-12-27
 - Baseline: `056c15ed`
-- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-ups `7f7b988d` through `6f56d28a` (7 commits), `063e081e` through `3d691b9f`, `f5519aecba` through `024d9962b9`, and `4763e6e47e`
+- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-ups `7f7b988d` through `6f56d28a` (7 commits), `063e081e` through `3d691b9f`, `f5519aecba` through `024d9962b9`, `4763e6e47e`, `7e2ec9cdf0`, `5cf6011743`, `990457018c`, and `43a56c2d44`
 - Scope: correctness, memory and stream safety, numerical edge cases, validation, and regression coverage across the Nova CUDA modules
 
 ## Executive Summary
@@ -420,14 +420,36 @@ Verification after this follow-up:
   size and null rejection, binding validation, auto-binding, multi-kernel rejection,
   and recapture.
 
+## Runtime, Quantization, Performance, and Image Hardening
+
+- **Runtime lifecycle hardening (`7e2ec9cdf0`)**: serialized shutdown lifecycle
+  transitions and callback replacement, clamped retry backoff in double precision,
+  overflow-checked hierarchical identity all-reduce, and made pipeline scheduler event
+  operations device-safe while preserving callback devices. Added concurrent shutdown
+  and callback, large-attempt retry, overflow, and multi-device event tests.
+- **Quantization and numeric validation (`5cf6011743`)**: rejected null per-channel
+  calibration data, made QAT cache loading length- and precision-validated with atomic
+  replacement, validated FP8 workspace dimensions and overflow, and scaled Monte Carlo
+  standard error by interval width. Added corresponding regression tests.
+- **Performance and observability aggregation (`990457018c`)**: cleared sticky errors
+  on failed bandwidth allocations, summed all matched operations in multi-op fusion
+  opportunities, weighted dashboard bandwidth aggregates by sample count, and fixed
+  `PROFILE_SCOPED` line expansion for multiple timers. Added regression tests.
+- **Image and algorithm grid safety (`43a56c2d44`)**: flattened brightness, morphology,
+  Sobel, Gaussian blur, and conv2d kernels onto checked 1D grids so tall images stay
+  within CUDA's `gridDim.y` limit, validated image byte counts, and added tall-image
+  regression tests.
+
 Verification after this hardening pass:
 
-- `GraphExecutorTest.*` (GPUs 2): 22 tests passed in both the regular and
+- Focused runtime tests (GPUs 2 and 3): 82 tests from 7 suites, 79 passed, 3 skipped.
+- Focused validation/aggregation tests (GPU 2): 205 tests from 17 suites, 205 passed.
+- `GraphExecutorTest.*` (GPU 2): 22 tests passed in both the regular and
   NCCL-enabled builds.
-- Full regular suite (`CUDA_VISIBLE_DEVICES=2,3,4,5,6,7`): 2942 tests from 401
-  suites, 2829 passed, 113 skipped, 0 failed.
+- Full regular suite (`CUDA_VISIBLE_DEVICES=2,3,4,5,6,7`): 2958 tests from 401
+  suites, 2845 passed, 113 skipped, 0 failed.
 - `./build/bin/property_fixes`: 399/399 properties passed.
-- NCCL-enabled build: targeted two-GPU suites 36 tests, 34 passed, 2 skipped;
+- NCCL-enabled build: targeted two-GPU suites 54 tests, 52 passed, 2 skipped;
   `PipelineCommunicatorsTest.*` on four GPUs 10 tests, 8 passed, 2 skipped.
 
 ## Intentionally Retained Contracts
@@ -452,5 +474,11 @@ public behavior:
   GPUs and a three-device `NCCL_SPLIT_NOCOLOR` case; larger lattices remain unverified.
 - `MultiNodeContext` inter-node NCCL bootstrap remains fail-fast and was not validated
   with multiple nodes.
+- In codec-enabled builds (`NOVA_USE_ZSTD` or `NOVA_USE_LZ4`),
+  `CheckpointCompressor` still has no raw-versus-compressed frame marker. A raw copy
+  emitted while compression is disabled or below the minimum size can itself be a
+  valid codec stream, so `decompress()` may decode it instead of returning the copied
+  bytes. Fixing this requires a versioned frame format and a compatibility decision;
+  the default build has no codec and uses the copy path in both directions.
 - 113 tests were skipped in the latest full run, primarily for unavailable NCCL/MPI
   capabilities or multi-GPU topology assumptions.
