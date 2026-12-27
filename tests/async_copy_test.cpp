@@ -184,6 +184,21 @@ TEST_F(AsyncCopyTest, CopyingToPinnedRejectsAnOutOfRangeSpan) {
     cudaFree(d_ptr);
 }
 
+TEST_F(AsyncCopyTest, CopyHelpersRejectEmptyPinnedAndNullDevicePointers) {
+    cuda::async::PinnedMemory<int> empty;
+    cuda::async::PinnedMemory<int> valid(8);
+    int* d_ptr = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_ptr, sizeof(int)), cudaSuccess);
+    cuda::stream::Stream stream;
+
+    EXPECT_THROW(cuda::async::async_copy_from_pinned(d_ptr, empty, 0, 1, stream.get()), std::invalid_argument);
+    EXPECT_THROW(cuda::async::async_copy_from_pinned(static_cast<int*>(nullptr), valid, 0, 1, stream.get()), std::invalid_argument);
+    EXPECT_THROW(cuda::async::async_copy_to_pinned(empty, d_ptr, 0, 1, stream.get()), std::invalid_argument);
+    EXPECT_THROW(cuda::async::async_copy_to_pinned(valid, static_cast<const int*>(nullptr), 0, 1, stream.get()), std::invalid_argument);
+
+    cudaFree(d_ptr);
+}
+
 // In-range offset still works; existing cases all used offset 0.
 TEST_F(AsyncCopyTest, CopyingFromPinnedHonoursTheOffset) {
     constexpr size_t N = 64;

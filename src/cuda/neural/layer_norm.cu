@@ -17,6 +17,9 @@ namespace cuda::neural {
           d_mean(nullptr),
           d_variance(nullptr),
           size(size) {
+        if (size < 0) {
+            throw std::invalid_argument("LayerNormResult: size must be non-negative, got " + std::to_string(size));
+        }
         // Release partial allocations if a later allocation throws, since a
         // throwing constructor does not run the destructor. clear() is safe on a
         // partly-built object.
@@ -80,10 +83,16 @@ namespace cuda::neural {
     }
 
     void LayerNormResult::upload() {
+        if (size <= 0) {
+            return;
+        }
         CUDA_CHECK(cudaMemcpy(d_output, output, size * sizeof(float), cudaMemcpyHostToDevice));
     }
 
     void LayerNormResult::download() {
+        if (size <= 0) {
+            return;
+        }
         CUDA_CHECK(cudaMemcpy(output, d_output, size * sizeof(float), cudaMemcpyDeviceToHost));
     }
 
@@ -108,6 +117,7 @@ namespace cuda::neural {
         d_output = nullptr;
         d_mean = nullptr;
         d_variance = nullptr;
+        size = 0;
     }
 
     namespace {
@@ -291,11 +301,13 @@ namespace cuda::neural {
             }
             sdx = ln_block_reduce_sum(sdx, red);
             sdxh = ln_block_reduce_sum(sdxh, red);
-            float* s = stats + static_cast<size_t>(row) * 4;
-            s[0] = mean;
-            s[1] = inv;
-            s[2] = sdx;
-            s[3] = sdxh;
+            if (threadIdx.x == 0) {
+                float* s = stats + static_cast<size_t>(row) * 4;
+                s[0] = mean;
+                s[1] = inv;
+                s[2] = sdx;
+                s[3] = sdxh;
+            }
         }
 
         // Backward pass 2 (element-wise): dL/dx = inv*(dxhat - mean(dxhat) -

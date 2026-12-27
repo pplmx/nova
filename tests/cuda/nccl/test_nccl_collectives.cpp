@@ -704,6 +704,26 @@ namespace cuda::nccl {
         });
     }
 
+    TEST_F(NcclCollectivesTest, HierarchicalBarrierWaitUsesLocalCommunicator) {
+        const int ndev = context_->device_count();
+
+        run_per_rank(ndev, [&](int d) {
+            const ncclComm_t comm = context_->get_comm(d);
+            cudaStream_t stream = context_->get_stream(d);
+            multinode::HierarchicalBarrier barrier(comm, nullptr, stream);
+
+            if (d == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            }
+            const auto start = std::chrono::steady_clock::now();
+            ASSERT_NO_THROW(barrier.wait());
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+            if (d != 0) {
+                EXPECT_GE(elapsed.count(), 50) << "rank " << d << " returned from the barrier before rank 0 arrived";
+            }
+        });
+    }
+
     // Unified ops API tests
 
     TEST_F(NcclCollectivesTest, UnifiedOpsHasNccl) {

@@ -136,9 +136,12 @@ namespace cuda::async {
         using PinnedMemory<T>::PinnedMemory;
 
         void copy_from(const std::vector<T>& host_data) {
-            size_t count = std::min(host_data.size(), this->size());
-            if (count > 0 && this->data()) {
-                std::copy(host_data.begin(), host_data.begin() + count, this->data());
+            if (host_data.size() > this->size()) {
+                throw std::invalid_argument("PinnedBuffer::copy_from: input has " + std::to_string(host_data.size()) + " elements but the buffer holds "
+                                            + std::to_string(this->size()));
+            }
+            if (!host_data.empty() && this->data()) {
+                std::copy(host_data.begin(), host_data.end(), this->data());
             }
         }
 

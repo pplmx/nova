@@ -268,8 +268,21 @@ namespace cuda::multinode {
           global_stream_(global_stream) {}
 
     void HierarchicalAllReduce::all_reduce(const void* send_buf, void* recv_buf, size_t count, int dtype, int op) {
+        if (count == 0) {
+            return;
+        }
+        const size_t element_size = nccl_type_size(dtype);
+        if (count > std::numeric_limits<size_t>::max() / element_size) {
+            throw std::invalid_argument("HierarchicalAllReduce::all_reduce: count " + std::to_string(count) + " overflows the byte count for dtype " + std::to_string(dtype));
+        }
+        if (send_buf == nullptr || recv_buf == nullptr) {
+            throw std::invalid_argument("HierarchicalAllReduce::all_reduce: send and receive buffers must not be null");
+        }
 #if NOVA_NCCL_ENABLED
         if (local_comm_ || global_comm_) {
+            // Distinct comms contract: local_comm reduces within a node, then global_comm
+            // reduces the same local-rank slots across nodes. This requires every rank to
+            // participate in both collectives; see the header contract.
             const bool has_both_distinct = local_comm_ && global_comm_ && local_comm_ != global_comm_;
             void* first_comm = local_comm_ ? local_comm_ : global_comm_;
             cudaStream_t first_stream = local_comm_ ? local_stream_ : global_stream_;
@@ -313,20 +326,55 @@ namespace cuda::multinode {
         if (stream_) {
             CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
-        if (global_comm_) {
-            // NCCL requires device memory; a host stack int is invalid here.
-            void* dummy = nullptr;
-            CUDA_CHECK(cudaMalloc(&dummy, sizeof(int)));
-            struct FreeGuard {
-                void* ptr;
-                ~FreeGuard() {
-                    if (ptr != nullptr) {
-                        (void)cudaFree(ptr);
-                    }
+        if (local_comm_ == nullptr && global_comm_ == nullptr) {
+            return;
+        }
+
+        int previous_device = -1;
+        CUDA_CHECK(cudaGetDevice(&previous_device));
+        int stream_device = previous_device;
+        if (stream_ != nullptr) {
+            CUDA_CHECK(cudaStreamGetDevice(stream_, &stream_device));
+        }
+        struct DeviceRestore {
+            int previous;
+            bool active;
+            ~DeviceRestore() {
+                if (active && cudaSetDevice(previous) != cudaSuccess) {
+                    (void)cudaGetLastError();
                 }
-            } guard {dummy};
-            CUDA_CHECK(cudaMemsetAsync(dummy, 0, sizeof(int), stream_));
+            }
+        } restore {previous_device, stream_device != previous_device};
+        if (stream_device != previous_device) {
+            CUDA_CHECK(cudaSetDevice(stream_device));
+        }
+
+        // NCCL requires device memory; a host stack int is invalid here. Allocate on the
+        // stream's device so a non-default stream cannot receive a cross-device pointer.
+        void* dummy = nullptr;
+        CUDA_CHECK(cudaMalloc(&dummy, sizeof(int)));
+        struct FreeGuard {
+            void* ptr;
+            ~FreeGuard() {
+                if (ptr != nullptr) {
+                    (void)cudaFree(ptr);
+                }
+            }
+        } guard {dummy};
+        CUDA_CHECK(cudaMemsetAsync(dummy, 0, sizeof(int), stream_));
+        if (local_comm_ != nullptr) {
+            NCCL_CHECK(ncclAllReduce(dummy, dummy, 1, ncclInt, ncclMin, static_cast<ncclComm_t>(local_comm_), stream_));
+        }
+        if (global_comm_ != nullptr && global_comm_ != local_comm_) {
             NCCL_CHECK(ncclAllReduce(dummy, dummy, 1, ncclInt, ncclMin, static_cast<ncclComm_t>(global_comm_), stream_));
+        }
+        if (stream_ != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+        } else {
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+#else
+        if (stream_) {
             CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
 #endif

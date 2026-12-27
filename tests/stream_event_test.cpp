@@ -52,6 +52,15 @@ TEST_F(StreamTest, MoveAssignment) {
     EXPECT_EQ(stream2.get(), handle1);
 }
 
+TEST_F(StreamTest, MovedFromStreamRejectsOperations) {
+    cuda::stream::Stream source;
+    cuda::stream::Stream moved(std::move(source));
+
+    EXPECT_EQ(source.get(), nullptr);
+    EXPECT_THROW(source.synchronize(), std::logic_error);
+    EXPECT_THROW((void)source.query(), std::logic_error);
+}
+
 TEST_F(StreamTest, GetReturnsStreamHandle) {
     cuda::stream::Stream stream;
     EXPECT_NE(stream.get(), nullptr);
@@ -146,6 +155,21 @@ TEST_F(EventTest, MoveAssignment) {
 
     event2 = std::move(event1);
     EXPECT_EQ(event2.get(), handle1);
+}
+
+TEST_F(EventTest, MovedFromEventAndStreamRejectOperations) {
+    cuda::stream::Event source_event;
+    cuda::stream::Event moved_event(std::move(source_event));
+    cuda::stream::Stream source_stream;
+    cuda::stream::Stream moved_stream(std::move(source_stream));
+    EXPECT_NE(moved_stream.get(), nullptr);
+    cuda::stream::Event fresh_event;
+
+    EXPECT_EQ(source_event.get(), nullptr);
+    EXPECT_THROW(source_event.synchronize(), std::logic_error);
+    EXPECT_THROW((void)source_event.query(), std::logic_error);
+    EXPECT_THROW(fresh_event.record(source_stream), std::logic_error);
+    EXPECT_THROW((void)cuda::stream::Event::elapsed_time(source_event, moved_event), std::logic_error);
 }
 
 TEST_F(EventTest, GetReturnsEventHandle) {

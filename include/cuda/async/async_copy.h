@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -68,13 +69,19 @@ namespace cuda::async {
 
     template <typename T>
     inline void async_copy_from_pinned(T* device_ptr, const PinnedMemory<T>& pinned, size_t offset, size_t count, cudaStream_t stream) {
-        if (!pinned.data() || !device_ptr || count == 0) {
+        if (count == 0) {
             return;
         }
         // Span [offset, offset + count) must fit inside the pinned allocation.
         if (offset > pinned.size() || count > pinned.size() - offset) {
             throw std::invalid_argument("async_copy_from_pinned: span [" + std::to_string(offset) + ", " + std::to_string(offset) + " + " + std::to_string(count)
                                         + ") does not fit in the pinned buffer of " + std::to_string(pinned.size()) + " elements");
+        }
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::invalid_argument("async_copy_from_pinned: element count overflows byte size");
+        }
+        if (!pinned.data() || !device_ptr) {
+            throw std::invalid_argument("async_copy_from_pinned: source and destination must not be null");
         }
         const T* src = pinned.data() + offset;
         size_t bytes = count * sizeof(T);
@@ -83,13 +90,19 @@ namespace cuda::async {
 
     template <typename T>
     inline void async_copy_to_pinned(PinnedMemory<T>& pinned, const T* device_ptr, size_t offset, size_t count, cudaStream_t stream) {
-        if (!pinned.data() || !device_ptr || count == 0) {
+        if (count == 0) {
             return;
         }
         // Same bounds check as async_copy_from_pinned().
         if (offset > pinned.size() || count > pinned.size() - offset) {
             throw std::invalid_argument("async_copy_to_pinned: span [" + std::to_string(offset) + ", " + std::to_string(offset) + " + " + std::to_string(count)
                                         + ") does not fit in the pinned buffer of " + std::to_string(pinned.size()) + " elements");
+        }
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::invalid_argument("async_copy_to_pinned: element count overflows byte size");
+        }
+        if (!pinned.data() || !device_ptr) {
+            throw std::invalid_argument("async_copy_to_pinned: source and destination must not be null");
         }
         T* dst = pinned.data() + offset;
         size_t bytes = count * sizeof(T);

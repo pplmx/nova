@@ -35,6 +35,13 @@ TEST_F(LayerNormTest, LayerNormResultClearFreesMemory) {
     EXPECT_EQ(result.d_output, nullptr);
     EXPECT_EQ(result.d_mean, nullptr);
     EXPECT_EQ(result.d_variance, nullptr);
+    EXPECT_EQ(result.size, 0);
+    EXPECT_NO_THROW(result.upload());
+    EXPECT_NO_THROW(result.download());
+}
+
+TEST_F(LayerNormTest, LayerNormResultRejectsNegativeSize) {
+    EXPECT_THROW((void)LayerNormResult(-1), std::invalid_argument);
 }
 
 // LayerNormResult owns six raw host/device buffers; it must be non-copyable to

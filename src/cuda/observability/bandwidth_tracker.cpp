@@ -1,6 +1,7 @@
 #include "cuda/observability/bandwidth_tracker.h"
 
 #include <cuda_runtime.h>
+#include <cmath>
 #include "cuda/device/error.h"
 
 namespace cuda::observability {
@@ -41,6 +42,9 @@ namespace cuda::observability {
         BandwidthResult result {};
         result.type = type;
         result.bytes_transferred = size_bytes;
+        if (size_bytes == 0) {
+            return result;
+        }
 
         TransferResources owned;
         void*& d_ptr = owned.device;
@@ -66,6 +70,9 @@ namespace cuda::observability {
         CUDA_CHECK(cudaEventCreate(&owned.start));
         CUDA_CHECK(cudaEventCreate(&owned.end));
 
+        // Keep the optional D2D second buffer alive until after the end event and stream
+        // synchronization, rather than relying on cudaFree's implicit synchronization.
+        TransferResources second;
         CUDA_CHECK(cudaEventRecord(owned.start, stream));
 
         if (type == MemoryTransferType::HostToDevice) {
@@ -73,9 +80,6 @@ namespace cuda::observability {
         } else if (type == MemoryTransferType::DeviceToHost) {
             CUDA_CHECK(cudaMemcpyAsync(h_ptr, d_ptr, size_bytes, cudaMemcpyDeviceToHost, stream));
         } else {
-            // The second device buffer is local: the guard above does not cover it, so it has its
-            // own. Released even when the copy throws.
-            TransferResources second;
             if (cudaMalloc(&second.device, size_bytes) != cudaSuccess) {
                 // Clear the sticky error and return the default result without touching totals.
                 (void)cudaGetLastError();
@@ -91,10 +95,15 @@ namespace cuda::observability {
         CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, owned.start, owned.end));
 
         result.elapsed_ms = elapsed_ms;
-        result.bandwidth_gbps = (size_bytes * 1000.0) / (elapsed_ms * 1e9);
+        if (elapsed_ms > 0.0f && std::isfinite(elapsed_ms)) {
+            result.bandwidth_gbps = (size_bytes * 1000.0) / (elapsed_ms * 1e9);
+            total_time_ns_ += static_cast<uint64_t>(elapsed_ms * 1e6);
+        } else {
+            result.elapsed_ms = 0.0;
+            result.bandwidth_gbps = 0.0;
+        }
 
         total_bytes_transferred_ += size_bytes;
-        total_time_ns_ += static_cast<uint64_t>(elapsed_ms * 1e6);
 
         return result;
     }

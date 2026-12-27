@@ -169,6 +169,43 @@ namespace cuda::neural::optimizers::test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     }
 
+    TEST_F(OptimizersTest, ShrinkingStepResetsMomentsInsteadOfLeavingStaleTail) {
+        OptimizerConfig cfg;
+        cfg.learning_rate = 0.01f;
+        AdamWOptimizer opt(cfg);
+
+        const size_t big = 64, small = 32;
+        std::vector<float> w_big(big, 1.0f), g_big(big, 0.01f);
+        std::vector<float> w_small(small, 1.0f), g_small(small, 0.01f);
+        cuda::memory::Buffer<float> d_w_big(big), d_g_big(big), d_w_small(small), d_g_small(small);
+        d_w_big.copy_from(w_big.data(), big);
+        d_g_big.copy_from(g_big.data(), big);
+        d_w_small.copy_from(w_small.data(), small);
+        d_g_small.copy_from(g_small.data(), small);
+
+        opt.step(d_w_big.data(), d_g_big.data(), big, 1);
+        ASSERT_EQ(opt.momentum_capacity(), big);
+
+        opt.step(d_w_small.data(), d_g_small.data(), small, 2);
+        EXPECT_EQ(opt.momentum_capacity(), small) << "a shrink must not retain a stale tail";
+        std::vector<float> m(small, -1.0f), v(small, -1.0f);
+        opt.copy_moments_to(m.data(), v.data(), small);
+        for (size_t i = 0; i < small; ++i) {
+            EXPECT_NEAR(m[i], 1e-3f, 1e-5f) << "shrunk-step cold m at " << i;
+            EXPECT_NEAR(v[i], 1e-7f, 1e-9f) << "shrunk-step cold v at " << i;
+        }
+
+        // Growing back must also start cold rather than reviving pre-shrink values.
+        opt.step(d_w_big.data(), d_g_big.data(), big, 3);
+        EXPECT_EQ(opt.momentum_capacity(), big);
+        std::vector<float> m_big(big, -1.0f), v_big(big, -1.0f);
+        opt.copy_moments_to(m_big.data(), v_big.data(), big);
+        for (size_t i = 0; i < big; ++i) {
+            EXPECT_NEAR(m_big[i], 1e-3f, 1e-5f) << "regrown cold m at " << i;
+            EXPECT_NEAR(v_big[i], 1e-7f, 1e-9f) << "regrown cold v at " << i;
+        }
+    }
+
     TEST_F(OptimizersTest, LAMBOptimizerConstruction) {
         LAMBConfig config;
         config.learning_rate = 0.001f;

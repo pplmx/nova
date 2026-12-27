@@ -49,12 +49,20 @@ namespace cuda::stream {
         cudaEvent_t get() const { return event_; }
         cudaEvent_t operator*() const { return event_; }
 
-        void record(const Stream& stream) { CUDA_CHECK(cudaEventRecord(event_, stream.get())); }
+        void record(const Stream& stream) {
+            if (event_ == nullptr) {
+                throw std::logic_error("Event::record: operation on a moved-from event (handle is null)");
+            }
+            if (stream.get() == nullptr) {
+                throw std::logic_error("Event::record: operation on a moved-from stream (handle is null)");
+            }
+            CUDA_CHECK(cudaEventRecord(event_, stream.get()));
+        }
 
-        void synchronize() const { CUDA_CHECK(cudaEventSynchronize(event_)); }
+        void synchronize() const { CUDA_CHECK(cudaEventSynchronize(require_handle())); }
 
         bool query() const {
-            cudaError_t err = cudaEventQuery(event_);
+            cudaError_t err = cudaEventQuery(require_handle());
             if (err == cudaSuccess) {
                 return true;
             }
@@ -68,11 +76,18 @@ namespace cuda::stream {
 
         [[nodiscard]] static float elapsed_time(const Event& start, const Event& end) {
             float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, start.event_, end.event_));
+            CUDA_CHECK(cudaEventElapsedTime(&ms, start.require_handle(), end.require_handle()));
             return ms;
         }
 
     private:
+        cudaEvent_t require_handle() const {
+            if (event_ == nullptr) {
+                throw std::logic_error("Event: operation on a moved-from event (handle is null)");
+            }
+            return event_;
+        }
+
         cudaEvent_t event_ {nullptr};
     };
 

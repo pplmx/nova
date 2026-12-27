@@ -111,8 +111,14 @@ namespace cuda::neural {
     TensorParallelMultiHeadAttention::~TensorParallelMultiHeadAttention() = default;
 
     void TensorParallelMultiHeadAttention::ensure_scratch(int m) {
-        const size_t need = static_cast<size_t>(m) * (static_cast<size_t>(num_heads_) / static_cast<size_t>(tp_degree())) * static_cast<size_t>(head_dim_);
-        if (q_buf_ != nullptr && static_cast<size_t>(scratch_m_) >= static_cast<size_t>(m)) {
+        const int tp = tp_degree();
+        if (num_heads_ % tp != 0) {
+            throw std::runtime_error("TensorParallelMultiHeadAttention: the active TP degree " + std::to_string(tp) + " no longer divides num_heads " + std::to_string(num_heads_));
+        }
+        const size_t need = static_cast<size_t>(m) * static_cast<size_t>(num_heads_ / tp) * static_cast<size_t>(head_dim_);
+        const bool has_capacity = q_buf_ != nullptr && k_buf_ != nullptr && v_buf_ != nullptr && qkv_out_ != nullptr && q_buf_->size() >= need && k_buf_->size() >= need
+                                  && v_buf_->size() >= need && qkv_out_->size() >= need && static_cast<size_t>(scratch_m_) >= static_cast<size_t>(m);
+        if (has_capacity) {
             return;
         }
         q_buf_ = std::make_unique<cuda::memory::Buffer<float>>(need);

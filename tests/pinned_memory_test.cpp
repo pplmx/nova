@@ -155,6 +155,15 @@ TEST_F(PinnedBufferTest, CopyFromVector) {
     EXPECT_EQ(buf.data()[4], 5);
 }
 
+TEST_F(PinnedBufferTest, CopyFromRejectsInputLargerThanTheBuffer) {
+    cuda::async::PinnedBuffer<int> buf(2);
+    buf.copy_from(std::vector<int> {1, 2});
+
+    EXPECT_THROW(buf.copy_from(std::vector<int> {9, 1, 2}), std::invalid_argument);
+    EXPECT_EQ(buf.data()[0], 1) << "a rejected copy must not partially overwrite the buffer";
+    EXPECT_EQ(buf.data()[1], 2);
+}
+
 TEST_F(PinnedBufferTest, CopyToVector) {
     cuda::async::PinnedBuffer<int> buf(5);
     for (int i = 0; i < 5; ++i) {

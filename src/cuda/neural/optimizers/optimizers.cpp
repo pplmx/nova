@@ -31,9 +31,11 @@ namespace cuda::neural::optimizers {
         if (step < 1) {
             throw std::invalid_argument("AdamWOptimizer::step: step must be >= 1 (it is the bias-correction exponent)");
         }
-        if (!initialized_ || m_data_->size() < num_elements) {
+        if (!initialized_ || m_data_->size() != num_elements) {
             // Allocate and initialize both moments before publishing either so a
-            // failed allocation leaves the previous optimizer state intact.
+            // failed allocation leaves the previous optimizer state intact. Any shape
+            // change resumes cold, matching copy_moments_from()'s rejection of partial
+            // overwrites and avoiding stale tails after a shrink.
             auto new_m = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
             auto new_v = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
             new_m->fill(0.0f);
@@ -125,7 +127,7 @@ namespace cuda::neural::optimizers {
         if (step < 1) {
             throw std::invalid_argument("LAMBOptimizer::step: step must be >= 1 (it is the bias-correction exponent)");
         }
-        if (!initialized_ || m_data_->size() < num_elements) {
+        if (!initialized_ || m_data_->size() != num_elements) {
             auto new_m = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
             auto new_v = std::make_unique<cuda::memory::Buffer<float>>(num_elements);
             new_m->fill(0.0f);

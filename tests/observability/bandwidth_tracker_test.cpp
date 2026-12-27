@@ -140,6 +140,18 @@ namespace cuda::observability::test {
         }
     }
 
+    TEST_F(BandwidthTrackerTest, ZeroByteTransferIsANoOpWithoutDivisionByZero) {
+        BandwidthTracker tracker;
+
+        const auto result = tracker.measure_host_to_device(0);
+
+        EXPECT_EQ(result.bandwidth_gbps, 0.0);
+        EXPECT_EQ(result.elapsed_ms, 0.0);
+        EXPECT_EQ(result.bytes_transferred, 0u);
+        EXPECT_EQ(tracker.total_bytes_transferred(), 0u);
+        EXPECT_EQ(tracker.total_time_ns(), 0u);
+    }
+
     TEST_F(BandwidthTrackerTest, ResetClearsAccumulation) {
         BandwidthTracker tracker;
 

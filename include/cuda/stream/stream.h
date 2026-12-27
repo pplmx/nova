@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <memory>
+#include <stdexcept>
 
 #include "cuda/device/error.h"
 
@@ -21,7 +22,7 @@ namespace cuda::stream {
 
         explicit Stream(unsigned int flags) { CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, flags)); }
 
-        Stream(unsigned int priority, unsigned int flags) { CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, flags, priority)); }
+        Stream(int priority, unsigned int flags) { CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, flags, priority)); }
 
         ~Stream() {
             if (stream_) {
@@ -51,10 +52,10 @@ namespace cuda::stream {
         cudaStream_t get() const { return stream_; }
         cudaStream_t operator*() const { return stream_; }
 
-        void synchronize() const { CUDA_CHECK(cudaStreamSynchronize(stream_)); }
+        void synchronize() const { CUDA_CHECK(cudaStreamSynchronize(require_handle())); }
 
         bool query() const {
-            cudaError_t err = cudaStreamQuery(stream_);
+            cudaError_t err = cudaStreamQuery(require_handle());
             if (err == cudaSuccess) {
                 return true;
             }
@@ -67,6 +68,13 @@ namespace cuda::stream {
         }
 
     private:
+        cudaStream_t require_handle() const {
+            if (stream_ == nullptr) {
+                throw std::logic_error("Stream: operation on a moved-from stream (handle is null)");
+            }
+            return stream_;
+        }
+
         cudaStream_t stream_ {nullptr};
     };
 

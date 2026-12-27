@@ -84,6 +84,14 @@ namespace cuda::multinode {
 
     class HierarchicalAllReduce {
     public:
+        /**
+         * @param local_comm Intra-node communicator spanning one local group; may be null.
+         * @param global_comm Cross-node communicator. When distinct from local_comm, it must
+         *        group the same local-rank slot across nodes and every rank calls both
+         *        collectives; passing a full-world communicator alongside a distinct
+         *        local_comm would reduce the data twice. For a single communicator covering
+         *        the whole world, pass the same handle for both arguments to reduce once.
+         */
         HierarchicalAllReduce(void* local_comm, void* global_comm, cudaStream_t local_stream, cudaStream_t global_stream);
 
         void all_reduce(const void* send_buf, void* recv_buf, size_t count, int dtype, int op);
@@ -99,6 +107,8 @@ namespace cuda::multinode {
 
     class HierarchicalBarrier {
     public:
+        /// Barriers every non-null communicator once (local_comm and global_comm when
+        /// distinct), then synchronizes @p stream.
         explicit HierarchicalBarrier(void* local_comm, void* global_comm, cudaStream_t stream);
 
         void wait();

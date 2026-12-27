@@ -204,15 +204,16 @@ namespace cuda::mpi {
     }
 
     int MpiContext::get_local_device_id() const {
-        const char* cuda_visible = std::getenv("CUDA_VISIBLE_DEVICES");
-        if (cuda_visible && strlen(cuda_visible) > 0) {
-            return local_rank_;
-        }
-
+        // Always query visible device count: CUDA_VISIBLE_DEVICES may expose fewer
+        // devices than the host has local ranks (or the variable may be empty).
         int device_count = 0;
-        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        const cudaError_t status = cudaGetDeviceCount(&device_count);
+        if (status != cudaSuccess || device_count <= 0) {
+            if (status != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
             // Cannot determine device count: fall back to device 0 instead of
-            // reading an uninitialized count / dividing by zero.
+            // returning an out-of-range local_rank_ or dividing by zero.
             return 0;
         }
         return local_rank_ % device_count;
