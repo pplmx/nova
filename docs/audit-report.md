@@ -510,6 +510,54 @@ Verification for this iteration:
   single-GPU filter 491 passed / 7 skipped, and two-GPU pipeline/health/pool/tensor-parallel
   filter 77 passed / 18 skipped.
 
+## Image, Signal and Async Hardening Follow-up (2026-12-27)
+
+This iteration closed the next set of host-side validation, 32-bit indexing, resource-lifetime,
+and distributed-contract gaps:
+
+- **Image and histogram bounds**: histogram and packed-RGB image kernels now compute flat
+  indices in 64-bit, reject null device pointers for non-empty images, validate dimension
+  overflow, and reject histogram workloads whose bucket/cdf accumulator cannot represent the
+  sample count in `uint32_t`. Brightness, Sobel, morphology, and Gaussian blur kernels use
+  64-bit flat indices; validation tests cover null pointers and unrepresentable dimensions.
+- **FFT and signal resource safety**: `FFTPlan` validates 2D/3D element-count multiplication
+  before narrowing, spectrum helpers validate null pointers and grid limits, and signal
+  convolution plans are owned by an RAII guard so partial creation or mid-pipeline failures
+  destroy every cuFFT handle. Signal convolution rejects length overflow, oversized FFT
+  dimensions, and null inputs; wavelet/FIR/spectrum launch grids are checked.
+- **Async and stream contracts**: pinned copy helpers validate spans before null checks and
+  reject null/empty sources for non-zero copies; `PinnedBuffer::copy_from()` refuses
+  truncation instead of silently dropping elements; moved-from `Stream`/`Event` operations
+  throw `std::logic_error` instead of silently targeting the default stream; stream priority
+  constructors accept signed CUDA priorities.
+- **Layer norm, bandwidth, tensor parallelism and optimizers**: `LayerNormResult::clear()`
+  resets `size`, negative sizes are rejected, and backward stats are written by one thread
+  instead of every lane. `BandwidthTracker` keeps its optional D2D buffer alive through
+  synchronization, makes zero-byte measurements no-ops, and guards zero/non-finite elapsed
+  timing. Tensor-parallel attention scratch checks the full required element capacity and
+  active TP-degree divisibility; AdamW/LAMB step resets moments to cold state whenever the
+  element count changes, including shrink/regrow. Bandwidth and LayerNorm tests cover the new
+  edge cases.
+- **MPI and hierarchical collectives**: `MpiContext::get_local_device_id()` always queries the
+  visible device count (so `CUDA_VISIBLE_DEVICES` subsets cannot return out-of-range IDs) and
+  clears failed query errors. `HierarchicalBarrier` now barriers every distinct non-null
+  communicator and allocates its scratch on the stream's device; `HierarchicalAllReduce`
+  validates dtype/count/buffer arguments before either branch and documents the distinct
+  local/global communicator contract. A real NCCL test verifies that a local-only barrier blocks
+  until the delayed rank arrives.
+
+Verification for this iteration:
+
+- `CUDA_VISIBLE_DEVICES=2 ./build-ninja/bin/nova-tests --gtest_brief=1`: 3024 tests from 403
+  suites, 2918 passed, 106 skipped, 0 failed.
+- `CUDA_VISIBLE_DEVICES=2 ./build-ninja/bin/property_fixes`: 399/399 properties passed.
+- `cmake --build build-nccl --target nova-tests -j32`: passed with NCCL enabled; focused
+  single-GPU filter 270 passed / 9 skipped, and two-GPU hierarchical barrier/all-reduce plus
+  pipeline scheduler filter 10/10 passed.
+- `NOVA_ENABLE_MPI=OFF` in both available build trees; the MPI device-id fix is compiled and
+  exercised through the non-MPI fallback/property path, while real MPI launch behavior remains
+  an unverified environment gap.
+
 ## Intentionally Retained Contracts
 
 Some behavior is retained because existing tests or property contracts define it as the
