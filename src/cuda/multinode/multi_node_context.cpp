@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -55,6 +56,20 @@ namespace cuda::multinode {
             }
             CUDA_CHECK(cudaMemcpy(recv_buf, send_buf, bytes, cudaMemcpyDeviceToDevice));
             CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        }
+
+        void identity_all_reduce(const void* send_buf, void* recv_buf, size_t count, int dtype) {
+            if (count == 0 || send_buf == recv_buf) {
+                return;
+            }
+            const size_t element_size = nccl_type_size(dtype);
+            if (element_size == 0 || count > std::numeric_limits<size_t>::max() / element_size) {
+                throw std::invalid_argument("HierarchicalAllReduce::all_reduce: count " + std::to_string(count) + " overflows the byte count for dtype " + std::to_string(dtype));
+            }
+            if (send_buf == nullptr || recv_buf == nullptr) {
+                throw std::invalid_argument("HierarchicalAllReduce::all_reduce: send and receive buffers must not be null");
+            }
+            copy_for_identity(recv_buf, send_buf, count * element_size);
         }
 
     }  // namespace
@@ -270,13 +285,9 @@ namespace cuda::multinode {
         }
         // Null comms (e.g. single-rank or test stubs): all_reduce is the identity,
         // so fall back to a local copy of the correct element count.
-        if (send_buf != recv_buf && count > 0) {
-            copy_for_identity(recv_buf, send_buf, count * nccl_type_size(dtype));
-        }
+        identity_all_reduce(send_buf, recv_buf, count, dtype);
 #else
-        if (send_buf != recv_buf && count > 0) {
-            copy_for_identity(recv_buf, send_buf, count * nccl_type_size(dtype));
-        }
+        identity_all_reduce(send_buf, recv_buf, count, dtype);
         (void)op;
 #endif
     }

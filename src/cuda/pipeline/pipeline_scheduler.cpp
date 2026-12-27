@@ -29,12 +29,31 @@ namespace cuda::pipeline {
         if (microbatch_size <= 0) {
             throw std::invalid_argument("PipelineScheduler: microbatch_size must be positive, got " + std::to_string(microbatch_size));
         }
+        CUDA_CHECK(cudaGetDevice(&device_));
         CUDA_CHECK(cudaEventCreate(&completion_event_));
     }
 
     PipelineScheduler::~PipelineScheduler() {
-        // Not using CUDA_CHECK here: throwing in a destructor is undefined behavior
-        cudaEventDestroy(completion_event_);
+        // Not using CUDA_CHECK here: throwing in a destructor is undefined behavior.
+        int previous_device = -1;
+        const bool have_previous = cudaGetDevice(&previous_device) == cudaSuccess;
+        if (!have_previous) {
+            (void)cudaGetLastError();
+        }
+        bool switched = false;
+        if (have_previous && previous_device != device_) {
+            if (cudaSetDevice(device_) == cudaSuccess) {
+                switched = true;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        if (completion_event_ != nullptr && cudaEventDestroy(completion_event_) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+        if (switched && cudaSetDevice(previous_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
     }
 
     void PipelineScheduler::set_forward_fn(ForwardFn fn) {
@@ -55,14 +74,44 @@ namespace cuda::pipeline {
         } else {
             schedule_interleaved();
         }
+
+        int previous_device = -1;
+        CUDA_CHECK(cudaGetDevice(&previous_device));
+        struct DeviceRestore {
+            int previous;
+            bool active;
+            ~DeviceRestore() {
+                if (active && cudaSetDevice(previous) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            }
+        } restore {previous_device, previous_device != device_};
+        if (previous_device != device_) {
+            CUDA_CHECK(cudaSetDevice(device_));
+        }
         CUDA_CHECK(cudaEventRecord(completion_event_, 0));
         completed_ = true;
     }
 
     void PipelineScheduler::wait() {
-        if (completed_) {
-            CUDA_CHECK(cudaEventSynchronize(completion_event_));
+        if (!completed_) {
+            return;
         }
+        int previous_device = -1;
+        CUDA_CHECK(cudaGetDevice(&previous_device));
+        struct DeviceRestore {
+            int previous;
+            bool active;
+            ~DeviceRestore() {
+                if (active && cudaSetDevice(previous) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            }
+        } restore {previous_device, previous_device != device_};
+        if (previous_device != device_) {
+            CUDA_CHECK(cudaSetDevice(device_));
+        }
+        CUDA_CHECK(cudaEventSynchronize(completion_event_));
     }
 
     void PipelineScheduler::schedule_1f1b() {

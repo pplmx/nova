@@ -136,7 +136,8 @@ namespace cuda::pipeline {
         ScheduleType schedule_type_;
         ForwardFn forward_fn_;
         BackwardFn backward_fn_;
-        cudaEvent_t completion_event_;
+        cudaEvent_t completion_event_ = nullptr;
+        int device_ = 0;
         bool completed_ = false;
     };
 

@@ -417,6 +417,77 @@ namespace nova::preemption::test {
         coordinator.shutdown();
     }
 
+    TEST(PreemptionHandlerTest, ConcurrentShutdownRequestsStartOnlyOneWorker) {
+        ShutdownCoordinator& coordinator = ShutdownCoordinator::instance();
+        coordinator.shutdown();
+
+        ShutdownConfig config;
+        config.checkpoint_on_shutdown = false;
+        config.shutdown_timeout = std::chrono::seconds {5};
+
+        for (int round = 0; round < 20; ++round) {
+            coordinator.initialize(config);
+            std::atomic<int> signaling_calls {0};
+            coordinator.set_stage_callback([&signaling_calls](ShutdownPhase phase) {
+                if (phase == ShutdownPhase::Signaling) {
+                    signaling_calls.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+
+            std::atomic<int> ready {0};
+            auto request = [&]() {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (ready.load(std::memory_order_acquire) < 2) {
+                    std::this_thread::yield();
+                }
+                coordinator.request_shutdown(SIGTERM);
+            };
+            std::thread first(request);
+            std::thread second(request);
+            first.join();
+            second.join();
+
+            wait_complete(coordinator);
+            ASSERT_TRUE(coordinator.is_shutdown_complete()) << "round " << round << " did not reach Complete";
+            EXPECT_EQ(signaling_calls.load(std::memory_order_relaxed), 1) << "round " << round << " started more than one shutdown worker";
+            coordinator.shutdown();
+        }
+        coordinator.set_stage_callback(nullptr);
+    }
+
+    TEST(PreemptionHandlerTest, PreemptionCallbacksSurviveConcurrentReplacementAndDispatch) {
+        PreemptionManager& manager = PreemptionManager::instance();
+        manager.shutdown();
+        ShutdownCoordinator::instance().shutdown();
+
+        ShutdownConfig config;
+        config.checkpoint_on_shutdown = false;
+        config.shutdown_timeout = std::chrono::seconds {5};
+        manager.initialize(config);
+
+        std::atomic<bool> stop {false};
+        std::thread replacer([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                manager.set_preemption_callback([](int) {});
+                manager.set_checkpoint_callback(nullptr);
+                manager.set_checkpoint_callback([] { return true; });
+            }
+        });
+
+        for (int i = 0; i < 200; ++i) {
+            manager.on_preemption_signal(SIGTERM);
+        }
+
+        wait_complete(ShutdownCoordinator::instance());
+        stop.store(true, std::memory_order_release);
+        replacer.join();
+
+        manager.set_preemption_callback(nullptr);
+        manager.set_checkpoint_callback(nullptr);
+        manager.shutdown();
+        ShutdownCoordinator::instance().shutdown();
+    }
+
     // extend_timeout() must reject negative values rather than shrinking the budget, and report
     // whether the budget changed.
     TEST(PreemptionHandlerTest, ExtendTimeoutOnlyGrowsTheBudget) {

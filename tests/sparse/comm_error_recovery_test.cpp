@@ -331,16 +331,25 @@ namespace nova::comm::test {
         EXPECT_EQ(state.get_retry_delay_ms(3), 400);
         EXPECT_EQ(state.get_retry_delay_ms(6), 500) << "the clamp caps the exponential growth";
 
-        // With jitter every draw must still respect the same ceiling.
+        // With jitter every draw must still respect the same ceiling, including
+        // attempts far beyond the point where the old int conversion overflowed.
         state.config.use_jitter = true;
         const int ceiling = static_cast<int>(state.config.max_delay.count());
-        for (int attempt = 1; attempt <= 8; ++attempt) {
+        for (int attempt = 1; attempt <= 64; ++attempt) {
             for (int draw = 0; draw < 200; ++draw) {
                 const int delay = state.get_retry_delay_ms(attempt);
                 EXPECT_LE(delay, ceiling) << "attempt " << attempt << " draw " << draw << " returned " << delay << " ms, above the " << ceiling << " ms maximum";
                 EXPECT_GE(delay, 0);
             }
         }
+
+        state.config.use_jitter = false;
+        for (int attempt = 1; attempt <= 64; ++attempt) {
+            const int delay = state.get_retry_delay_ms(attempt);
+            EXPECT_GE(delay, 0) << "attempt " << attempt;
+            EXPECT_LE(delay, ceiling) << "attempt " << attempt;
+        }
+        EXPECT_EQ(state.get_retry_delay_ms(64), ceiling) << "large attempts must stay clamped to max_delay";
 
         // The backoff must still grow, and jitter must still vary the result: a "fix" that dropped
         // jitter entirely would satisfy the bound while losing the feature.

@@ -371,6 +371,45 @@ TEST_F(PipelineTest, SchedulerRunsEveryStageAndMicrobatchOnce) {
     }
 }
 
+TEST_F(PipelineTest, SchedulerHandlesCallerDeviceSwitchAroundEventOperations) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+        (void)cudaGetLastError();
+        GTEST_SKIP() << "requires at least two CUDA devices";
+    }
+    int original_device = 0;
+    ASSERT_EQ(cudaGetDevice(&original_device), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    {
+        auto& ctx = cuda::nccl::NcclContext::instance();
+        PipelineScheduler scheduler(ctx, 2, 2, 1);
+        std::atomic<int> callback_device {-1};
+        scheduler.set_forward_fn([&](int, int) {
+            int device = -1;
+            if (cudaGetDevice(&device) == cudaSuccess) {
+                callback_device.store(device, std::memory_order_relaxed);
+            }
+        });
+        scheduler.set_backward_fn([](int, int) {});
+
+        ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+        EXPECT_NO_THROW(scheduler.run());
+        EXPECT_NO_THROW(scheduler.wait());
+        int current_device = -1;
+        ASSERT_EQ(cudaGetDevice(&current_device), cudaSuccess);
+        EXPECT_EQ(current_device, 1);
+        EXPECT_EQ(callback_device.load(std::memory_order_relaxed), 1);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
+    int after_destruction_device = -1;
+    ASSERT_EQ(cudaGetDevice(&after_destruction_device), cudaSuccess);
+    EXPECT_EQ(after_destruction_device, 1);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(original_device), cudaSuccess);
+}
+
 // With no callbacks the schedule does nothing, but it must still report completion rather
 // than leaving wait() to block on an event that was never recorded.
 TEST_F(PipelineTest, SchedulerCompletesWhenNoCallbacksAreSet) {

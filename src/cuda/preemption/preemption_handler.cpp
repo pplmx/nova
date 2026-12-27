@@ -244,6 +244,7 @@ namespace nova::preemption {
     }
 
     void SignalHandler::set_shutdown_callback(ShutdownCallback callback) {
+        std::lock_guard<std::mutex> lock(g_signal_mutex);
         impl_->callback = std::move(callback);
     }
 
@@ -272,6 +273,7 @@ namespace nova::preemption {
 
         std::condition_variable shutdown_cv;
         std::mutex shutdown_mutex;
+        mutable std::mutex lifecycle_mutex;
 
         /// Worker for begin -> checkpoint -> finalize; joined before destruction.
         std::thread shutdown_thread;
@@ -292,18 +294,20 @@ namespace nova::preemption {
         : impl_(std::make_unique<Impl>()) {}
 
     void ShutdownCoordinator::initialize(const ShutdownConfig& config) {
+        std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
         impl_->config = config;
         impl_->timeout_remaining.store(config.shutdown_timeout.count());
     }
 
     void ShutdownCoordinator::shutdown() {
+        std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
         // Refuse to reset state while a shutdown round is still in progress.
         if (impl_->shutdown_in_progress.load() && !impl_->shutdown_complete.load()) {
             return;
         }
         // Drop caller callbacks so they cannot outlive captured state.
         {
-            std::lock_guard lock(impl_->callback_mutex);
+            std::lock_guard callback_lock(impl_->callback_mutex);
             impl_->checkpoint_callback = nullptr;
             impl_->stage_callback = nullptr;
         }
@@ -313,6 +317,7 @@ namespace nova::preemption {
     }
 
     void ShutdownCoordinator::request_shutdown(int signal) {
+        std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
         if (impl_->shutdown_in_progress.load()) {
             return;
         }
@@ -439,6 +444,7 @@ namespace nova::preemption {
     std::chrono::seconds ShutdownCoordinator::get_remaining_timeout() const {
         // Compute remaining budget from the active deadline, clamped at zero.
         if (!impl_->shutdown_in_progress.load()) {
+            std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
             return std::chrono::seconds(impl_->config.shutdown_timeout.count());
         }
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - impl_->shutdown_start.load());
@@ -565,6 +571,7 @@ namespace nova::preemption {
         ShutdownConfig config;
         PreemptionCallback preemption_callback;
         CheckpointCallback checkpoint_callback;
+        mutable std::mutex callback_mutex;
         std::atomic<bool> initialized {false};
 
         std::thread shutdown_waiter;
@@ -587,8 +594,13 @@ namespace nova::preemption {
         impl_->shutdown_coordinator->initialize(config);
 
         // Forward a callback registered before initialize(); coordinator owns the shared slot.
-        if (impl_->checkpoint_callback) {
-            impl_->shutdown_coordinator->set_checkpoint_callback(impl_->checkpoint_callback);
+        CheckpointCallback initial_checkpoint_callback;
+        {
+            std::lock_guard lock(impl_->callback_mutex);
+            initial_checkpoint_callback = impl_->checkpoint_callback;
+        }
+        if (initial_checkpoint_callback) {
+            impl_->shutdown_coordinator->set_checkpoint_callback(std::move(initial_checkpoint_callback));
         }
 
         impl_->signal_handler->set_shutdown_callback([this](int signal) { this->on_preemption_signal(signal); });
@@ -605,16 +617,24 @@ namespace nova::preemption {
         impl_->signal_handler->uninstall_handlers();
         impl_->shutdown_coordinator->shutdown();
         impl_->signal_handler->set_shutdown_callback(nullptr);
-        impl_->preemption_callback = nullptr;
-        impl_->checkpoint_callback = nullptr;
+        {
+            std::lock_guard lock(impl_->callback_mutex);
+            impl_->preemption_callback = nullptr;
+            impl_->checkpoint_callback = nullptr;
+        }
         impl_->initialized.store(false);
     }
 
     void PreemptionManager::on_preemption_signal(int signal) {
         std::cout << "[Preemption] Received signal " << signal << std::endl;
 
-        if (impl_->preemption_callback) {
-            impl_->preemption_callback(signal);
+        PreemptionCallback callback;
+        {
+            std::lock_guard lock(impl_->callback_mutex);
+            callback = impl_->preemption_callback;
+        }
+        if (callback) {
+            callback(signal);
         }
 
         impl_->shutdown_coordinator->request_shutdown(signal);
@@ -638,14 +658,20 @@ namespace nova::preemption {
     }
 
     void PreemptionManager::set_preemption_callback(PreemptionCallback callback) {
+        std::lock_guard lock(impl_->callback_mutex);
         impl_->preemption_callback = std::move(callback);
     }
 
     void PreemptionManager::set_checkpoint_callback(CheckpointCallback callback) {
-        impl_->checkpoint_callback = std::move(callback);
+        CheckpointCallback forwarded;
+        {
+            std::lock_guard lock(impl_->callback_mutex);
+            impl_->checkpoint_callback = std::move(callback);
+            forwarded = impl_->checkpoint_callback;
+        }
         // Forward by value; forwarding nullptr reports the misconfiguration.
         if (impl_->shutdown_coordinator) {
-            impl_->shutdown_coordinator->set_checkpoint_callback(impl_->checkpoint_callback);
+            impl_->shutdown_coordinator->set_checkpoint_callback(std::move(forwarded));
         }
     }
 

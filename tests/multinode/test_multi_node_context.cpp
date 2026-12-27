@@ -18,6 +18,7 @@
 #include "cuda_alloc_injection.h"
 
 #include <cuda_runtime.h>
+#include <limits>
 #include <stdexcept>
 
 namespace cuda::multinode {
@@ -290,6 +291,19 @@ namespace cuda::multinode {
         for (size_t i = 0; i < kCount; ++i) {
             ASSERT_EQ(host_recv[i], 3.5f) << "element " << i << " was not copied";
         }
+    }
+
+    TEST_F(HierarchicalAllReduceTest, NullCommsRejectsOverflowingByteCountAndNullBuffers) {
+        HierarchicalAllReduce reducer(nullptr, nullptr, nullptr, nullptr);
+        float send_value = 1.0f;
+        float recv_value = 0.0f;
+        constexpr size_t overflowing_count = std::numeric_limits<size_t>::max() / sizeof(float) + 1;
+
+        EXPECT_THROW(reducer.all_reduce(&send_value, &recv_value, overflowing_count, ::ncclFloat32, 0), std::invalid_argument);
+        EXPECT_THROW(reducer.all_reduce(nullptr, &recv_value, 1, ::ncclFloat32, 0), std::invalid_argument);
+        EXPECT_THROW(reducer.all_reduce(&send_value, nullptr, 1, ::ncclFloat32, 0), std::invalid_argument);
+        EXPECT_NO_THROW(reducer.all_reduce(&send_value, &recv_value, 0, ::ncclFloat32, 0));
+        EXPECT_EQ(recv_value, 0.0f);
     }
 
     TEST_F(HierarchicalAllReduceTest, AllReduceWithNullComms) {

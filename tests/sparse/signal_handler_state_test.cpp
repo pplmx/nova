@@ -133,6 +133,29 @@ namespace signal_handler_state_test {
         handler.uninstall_handlers();
     }
 
+    TEST(SignalHandlerDispatchTest, CallbackCanBeReplacedWhileSignalsDispatch) {
+        nova::preemption::SignalHandler& handler = nova::preemption::SignalHandler::instance();
+        handler.install_handlers();
+
+        std::atomic<bool> stop {false};
+        std::thread replacer([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                handler.set_shutdown_callback([](int) {});
+                handler.set_shutdown_callback(nullptr);
+            }
+        });
+
+        for (int i = 0; i < 100; ++i) {
+            std::raise(kUserSignal);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        stop.store(true, std::memory_order_release);
+        replacer.join();
+        handler.uninstall_handlers();
+        handler.set_shutdown_callback(nullptr);
+    }
+
     TEST(SignalHandlerDispatchTest, InstallAndUninstallAreRepeatable) {
         nova::preemption::SignalHandler& handler = nova::preemption::SignalHandler::instance();
 

@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -134,12 +135,20 @@ namespace nova::comm {
 
             int get_retry_delay_ms(int attempt) {
                 std::lock_guard<std::mutex> lock(mutex);
-                const int base_delay = static_cast<int>(config.initial_delay.count());
-                const int ceiling = static_cast<int>(config.max_delay.count());
+                const double base_delay = static_cast<double>(config.initial_delay.count());
+                const double ceiling = std::max(0.0, static_cast<double>(config.max_delay.count()));
 
-                // Grow then clamp to max_delay before applying jitter.
-                auto delay = static_cast<int>(base_delay * std::pow(config.backoff_multiplier, attempt - 1));
-                delay = std::min(delay, ceiling);
+                // Grow in double and clamp before narrowing so large attempts cannot
+                // overflow int or turn the delay negative.
+                double raw_delay = base_delay;
+                if (attempt > 1) {
+                    raw_delay *= std::pow(config.backoff_multiplier, static_cast<double>(attempt - 1));
+                }
+                if (!std::isfinite(raw_delay) || raw_delay > ceiling) {
+                    raw_delay = ceiling;
+                }
+                raw_delay = std::max(0.0, raw_delay);
+                int delay = static_cast<int>(std::min(raw_delay, static_cast<double>(std::numeric_limits<int>::max())));
 
                 if (config.use_jitter) {
                     // Subtract a jitter spread downward so the delay never exceeds the ceiling.
