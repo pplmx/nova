@@ -652,6 +652,36 @@ Verification for this iteration:
     - `property_fixes`: 399/399 properties passed with one visible GPU and with six visible
       GPUs.
 
+## Result Container and Graph Resource-Safety Follow-up (2026-12-27)
+
+- **StreamBuffer device ownership**: `StreamBuffer` now resolves the owning device from
+  its stream (or current device for the legacy null stream), temporarily switches to it for
+  `cudaMallocAsync`, restores the caller's device, and frees from the owning device even if
+  the caller switches devices before destruction. A cross-device test verifies both pointer
+  ownership and caller-device restoration.
+- **SoftmaxResult state**: `clear()` resets `size`, `outer_dim`, and `inner_dim`; zero-sized
+  `upload()`/`download()` are no-ops instead of copying from null buffers. Tests assert the
+  reset state and safe transfers.
+- **BFS/PageRank result safety**: constructors reject negative vertex counts and place all
+  host/device allocations under a single cleanup path; upload/download on cleared, empty or
+  moved-from results are no-ops. Tests cover negative counts and cleared transfers.
+- **CSRGraph partial allocation rollback**: `allocate_device()` allocates into temporaries and
+  frees any partial device allocations on failure before publishing them, so a retry after a
+  failed upload starts from a clean state; regression test injects a second-allocation failure.
+- **Small ownership fixes**: `cuda::memory::unique_ptr::reset()` treats resetting with its
+  currently owned pointer as a no-op matching `std::unique_ptr`; `SyncBatchNorm` nulls every
+  owned pointer after releasing its buffers. Both have focused coverage.
+
+Verification for this iteration:
+
+- `cmake --build build-ninja --target nova-tests property_fixes -j32` and
+  `cmake --build build-nccl --target nova-tests -j32`: passed.
+- `CUDA_VISIBLE_DEVICES=2 ./build-ninja/bin/nova-tests --gtest_brief=1`: 3037 tests from 404
+  suites, 2930 passed, 107 skipped, 0 failed.
+- `CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 ./build-nccl/bin/nova-tests --gtest_brief=1`: 3057 tests
+  from 404 suites, 2925 passed, 132 skipped, 0 failed.
+- `property_fixes`: 399/399 properties passed with one visible GPU and with six visible GPUs.
+
 ## Intentionally Retained Contracts
 
 Some behavior is retained because existing tests or property contracts define it as the
