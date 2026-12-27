@@ -60,7 +60,11 @@ nova::quantize::FP8GEMM::forward(a, b, output, m, k, n, config);
 ## QAT
 
 `nova::quantize::FakeQuantize` simulates quantization during training. Configure its
-`Config` with the target `Precision` and `quant_bits`; see `qat.hpp`.
+`Config` with the target `Precision` and `quant_bits`; see `qat.hpp`. INT8 uses a
+symmetric range derived from `quant_bits` (2-16), FP16 rounds to half precision, and FP8
+modes round through the software FP8 formats. The scalar API rejects `per_channel = true`
+because per-channel quantization needs a channel axis; use the per-channel calibrator for
+that case.
 
 ## Best Practices
 

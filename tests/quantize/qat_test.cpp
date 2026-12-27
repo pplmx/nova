@@ -251,6 +251,55 @@ namespace nova {
                 EXPECT_FALSE(retrieved_config.per_channel);
             }
 
+            TEST_F(QATTest, FakeQuantizeHonorsQuantBits) {
+                FakeQuantize::Config config;
+                config.precision = Precision::INT8;
+                config.scale = 0.5f;
+                config.quant_bits = 4;
+                FakeQuantize fq(config);
+
+                EXPECT_FLOAT_EQ(fq.forward(100.0f), 7.0f * 0.5f);
+                EXPECT_FLOAT_EQ(fq.forward(-100.0f), -7.0f * 0.5f);
+                EXPECT_FLOAT_EQ(fq.forward(2.3f), 5.0f * 0.5f);
+            }
+
+            TEST_F(QATTest, FakeQuantizeHonorsPrecisionModes) {
+                FakeQuantize::Config fp32_config;
+                fp32_config.precision = Precision::FP32;
+                FakeQuantize fp32(fp32_config);
+                EXPECT_FLOAT_EQ(fp32.forward(1.234567f), 1.234567f);
+
+                FakeQuantize::Config fp16_config;
+                fp16_config.precision = Precision::FP16;
+                FakeQuantize fp16(fp16_config);
+                EXPECT_FLOAT_EQ(fp16.forward(1.0001f), 1.0f) << "FP16 has 10 mantissa bits";
+
+                FakeQuantize::Config fp8_config;
+                fp8_config.precision = Precision::FP8_E4M3;
+                FakeQuantize fp8(fp8_config);
+                EXPECT_FLOAT_EQ(fp8.forward(1.1f), static_cast<float>(FP8E4M3(1.1f)));
+                EXPECT_FLOAT_EQ(fp8.forward(1000.0f), static_cast<float>(FP8E4M3(1000.0f)));
+            }
+
+            TEST_F(QATTest, FakeQuantizeRejectsInvalidConfiguration) {
+                FakeQuantize::Config config;
+                config.per_channel = true;
+                EXPECT_THROW((void)FakeQuantize(config), std::invalid_argument);
+
+                FakeQuantize::Config bad_bits;
+                bad_bits.quant_bits = 1;
+                EXPECT_THROW((void)FakeQuantize(bad_bits), std::invalid_argument);
+
+                FakeQuantize::Config bad_scale;
+                bad_scale.scale = 0.0f;
+                EXPECT_THROW((void)FakeQuantize(bad_scale), std::invalid_argument);
+
+                FakeQuantize::Config valid;
+                FakeQuantize fq(valid);
+                EXPECT_THROW(fq.update_scale(std::numeric_limits<float>::quiet_NaN()), std::invalid_argument);
+                EXPECT_THROW(fq.update_zero_point(std::numeric_limits<float>::infinity()), std::invalid_argument);
+            }
+
             TEST_F(QATTest, FakeQuantizeClampingBehavior) {
                 FakeQuantize::Config config;
                 config.scale = 0.1f;
