@@ -196,6 +196,21 @@ namespace nova::memory::test {
         EXPECT_EQ(handler.get_telemetry().total_errors, 0);
     }
 
+    TEST(MemoryErrorHandlerTest, TelemetryRecordsPeakMemoryUsageAtErrorTime) {
+        if (!has_cuda_device()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+        auto& handler = MemoryErrorHandler::instance();
+        handler.reset_telemetry();
+
+        handler.handle_error(CudaErrorDetector::instance().create_error(cudaErrorInvalidValue, 0, 0));
+        const auto telemetry = handler.get_telemetry();
+        EXPECT_GT(telemetry.peak_memory_usage, 0u) << "peak_memory_usage must record observed device usage";
+
+        handler.reset_telemetry();
+        EXPECT_EQ(handler.get_telemetry().peak_memory_usage, 0u);
+    }
+
     TEST(MemoryErrorHandlerTest, CallbacksFireForHandledErrors) {
         auto& handler = MemoryErrorHandler::instance();
         handler.reset_telemetry();

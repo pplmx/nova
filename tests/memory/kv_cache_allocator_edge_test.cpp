@@ -781,6 +781,39 @@ namespace cuda::memory::test {
         EXPECT_NO_THROW(allocator->configure_l2_persistence(KVCacheAllocator::L2PersistenceScope::Persistent));
     }
 
+    TEST_F(KVCacheAllocatorEdgeTest, ConfigureL2PersistenceAppliesAndClearsAccessPolicyWindow) {
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "no CUDA device";
+        }
+        cudaDeviceProp prop {};
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            GTEST_SKIP() << "cannot query device properties";
+        }
+        if (prop.persistingL2CacheMaxSize == 0 || prop.accessPolicyMaxWindowSize <= 0) {
+            GTEST_SKIP() << "device does not support persisting L2 access policy windows";
+        }
+
+        auto config = config_;
+        config.enable_l2_persistence = true;
+        auto allocator = std::make_unique<KVCacheAllocator>(config);
+        allocator->allocate(1, 32);
+
+        ASSERT_NO_THROW(allocator->configure_l2_persistence(KVCacheAllocator::L2PersistenceScope::Persistent));
+        cudaStreamAttrValue active {};
+        ASSERT_EQ(cudaStreamGetAttribute(nullptr, cudaStreamAttributeAccessPolicyWindow, &active), cudaSuccess);
+        EXPECT_EQ(active.accessPolicyWindow.base_ptr, allocator->get_gpu_memory());
+        EXPECT_GT(active.accessPolicyWindow.num_bytes, 0u);
+        EXPECT_EQ(active.accessPolicyWindow.hitProp, cudaAccessPropertyPersisting);
+
+        ASSERT_NO_THROW(allocator->configure_l2_persistence(KVCacheAllocator::L2PersistenceScope::None));
+        cudaStreamAttrValue cleared {};
+        ASSERT_EQ(cudaStreamGetAttribute(nullptr, cudaStreamAttributeAccessPolicyWindow, &cleared), cudaSuccess);
+        EXPECT_EQ(cleared.accessPolicyWindow.num_bytes, 0u);
+    }
+
     TEST_F(KVCacheAllocatorEdgeTest, EvictionWithZeroThreshold) {
         auto config = config_;
         config.eviction_threshold_pct = 0;

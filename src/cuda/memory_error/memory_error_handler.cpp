@@ -22,6 +22,37 @@ namespace nova::memory {
         int64_t steady_now_ns() {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         }
+
+        size_t query_device_used_memory(int device_id) {
+            if (device_id < 0) {
+                return 0;
+            }
+            int previous_device = -1;
+            if (cudaGetDevice(&previous_device) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return 0;
+            }
+            const bool switched = previous_device != device_id;
+            if (switched && cudaSetDevice(device_id) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return 0;
+            }
+
+            size_t free_memory = 0;
+            size_t total_memory = 0;
+            size_t used_memory = 0;
+            if (cudaMemGetInfo(&free_memory, &total_memory) == cudaSuccess && total_memory >= free_memory) {
+                used_memory = total_memory - free_memory;
+            } else {
+                (void)cudaGetLastError();
+            }
+
+            if (switched && cudaSetDevice(previous_device) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            return used_memory;
+        }
+
     }  // namespace
 
     struct DeviceHealthMonitor::Impl {
@@ -322,6 +353,14 @@ namespace nova::memory {
 
         if (should_reduce_parallelism(error)) {
             impl_->reductions_triggered.fetch_add(1);
+        }
+
+        // Record the observed device usage at the error point; peak_memory_usage is a
+        // telemetry high-water mark rather than a placeholder.
+        const size_t used_memory = query_device_used_memory(error.device_id);
+        if (used_memory > 0) {
+            size_t current_peak = impl_->peak_memory_usage.load();
+            while (used_memory > current_peak && !impl_->peak_memory_usage.compare_exchange_weak(current_peak, used_memory)) {}
         }
 
         // Copy the callback out and invoke it outside callback_mutex to allow re-entry.

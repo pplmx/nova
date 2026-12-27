@@ -148,8 +148,12 @@ namespace cuda::memory {
         void compact();
 
         enum class L2PersistenceScope { None = 0, Iterative = 1, Persistent = 2 };
-        void set_l2_persistence_hint(void* ptr, size_t size, bool persist);
-        void configure_l2_persistence(L2PersistenceScope scope);
+        /// Set the CUDA stream access-policy window for a memory range (best effort on
+        /// devices without persisting L2); @p stream defaults to the legacy stream.
+        void set_l2_persistence_hint(void* ptr, size_t size, bool persist, cudaStream_t stream = nullptr);
+        /// Configure one access-policy window over the allocator's GPU memory and set the
+        /// persisting-L2 device limit. None clears the window and restores the prior limit.
+        void configure_l2_persistence(L2PersistenceScope scope, cudaStream_t stream = nullptr);
 
         void promote_to_sink(int block_idx, int position);
         void demote_from_sink(int block_idx);
@@ -207,6 +211,11 @@ namespace cuda::memory {
 
         std::vector<KVCacheBlock*> sink_blocks_;
         L2PersistenceScope l2_scope_ = L2PersistenceScope::None;
+        std::optional<size_t> saved_l2_limit_;
+        bool l2_window_configured_ = false;
+        cudaStream_t l2_stream_ = nullptr;
+        int l2_device_ = -1;
+        void reset_l2_persistence_locked();
     };
 
     inline KVCacheAllocator::KVCacheAllocator(const KVCacheAllocatorConfig& config)
@@ -227,6 +236,9 @@ namespace cuda::memory {
         }
         if (config_.num_blocks <= 0) {
             throw std::invalid_argument("num_blocks must be positive, got " + std::to_string(config_.num_blocks));
+        }
+        if (config_.l2_persistence_scope < 0 || config_.l2_persistence_scope > 2) {
+            throw std::invalid_argument("l2_persistence_scope must be 0 (None), 1 (Iterative), or 2 (Persistent), got " + std::to_string(config_.l2_persistence_scope));
         }
 
         size_t block_memory_size = static_cast<size_t>(config_.num_layers);
@@ -264,9 +276,16 @@ namespace cuda::memory {
         stats_.total_blocks = config_.num_blocks;
         stats_.free_blocks = config_.num_blocks;
         stats_.total_memory = total_memory;
+
+        if (config_.enable_l2_persistence && config_.l2_persistence_scope != 0) {
+            configure_l2_persistence(static_cast<L2PersistenceScope>(config_.l2_persistence_scope));
+        }
     }
 
-    inline KVCacheAllocator::~KVCacheAllocator() = default;
+    inline KVCacheAllocator::~KVCacheAllocator() {
+        std::unique_lock lock(mutex_);
+        reset_l2_persistence_locked();
+    }
 
     inline std::vector<KVCacheBlock*> KVCacheAllocator::allocate(int64_t sequence_id, int num_tokens) {
         if (num_tokens < 0) {
@@ -1210,36 +1229,155 @@ namespace cuda::memory {
         }
     }
 
-    inline void KVCacheAllocator::set_l2_persistence_hint(void* ptr, size_t size, bool persist) {
-        if (!config_.enable_l2_persistence) {
+    inline void KVCacheAllocator::set_l2_persistence_hint(void* ptr, size_t size, bool persist, cudaStream_t stream) {
+        if (!config_.enable_l2_persistence || ptr == nullptr || size == 0) {
             return;
         }
 
-#if defined(CUDA_FOUND)
-        cudaMemAccessDesc desc;
-        desc.location.type = cudaMemLocationTypeDevice;
-        desc.location.id = 0;
-        if (persist) {
-            desc.flags = cudaMemAccessFlagsPersistDefault;
-        } else {
-            desc.flags = cudaMemAccessFlagsProtNone;
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        cudaDeviceProp prop {};
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        if (prop.persistingL2CacheMaxSize == 0 || prop.accessPolicyMaxWindowSize <= 0) {
+            return;
         }
 
-        cudaMemSetAccess(ptr, size, &desc, 1);
-#endif
+        cudaStreamAttrValue value {};
+        value.accessPolicyWindow.base_ptr = ptr;
+        value.accessPolicyWindow.num_bytes = std::min(size, static_cast<size_t>(prop.accessPolicyMaxWindowSize));
+        value.accessPolicyWindow.hitRatio = persist ? 1.0f : 0.0f;
+        value.accessPolicyWindow.hitProp = persist ? cudaAccessPropertyPersisting : cudaAccessPropertyNormal;
+        value.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+        if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &value) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
     }
 
-    inline void KVCacheAllocator::configure_l2_persistence(L2PersistenceScope scope) {
-        std::unique_lock lock(mutex_);
-        l2_scope_ = scope;
+    inline void KVCacheAllocator::reset_l2_persistence_locked() {
+        if (!l2_window_configured_ && !saved_l2_limit_.has_value()) {
+            l2_scope_ = L2PersistenceScope::None;
+            l2_device_ = -1;
+            return;
+        }
 
-        if (scope != L2PersistenceScope::None) {
-            for (auto& block : blocks_) {
-                if (block.in_use && block.data) {
-                    set_l2_persistence_hint(block.data, block_memory_size_, true);
-                }
+        int caller_device = -1;
+        const bool have_caller = cudaGetDevice(&caller_device) == cudaSuccess;
+        if (!have_caller) {
+            (void)cudaGetLastError();
+        }
+        bool switched = false;
+        if (have_caller && l2_device_ >= 0 && caller_device != l2_device_) {
+            if (cudaSetDevice(l2_device_) == cudaSuccess) {
+                switched = true;
+            } else {
+                (void)cudaGetLastError();
             }
         }
+
+        if (l2_window_configured_) {
+            cudaStreamAttrValue value {};
+            value.accessPolicyWindow.base_ptr = nullptr;
+            value.accessPolicyWindow.num_bytes = 0;
+            value.accessPolicyWindow.hitRatio = 0.0f;
+            value.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+            value.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+            if (cudaStreamSetAttribute(l2_stream_, cudaStreamAttributeAccessPolicyWindow, &value) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            l2_window_configured_ = false;
+            l2_stream_ = nullptr;
+        }
+        if (saved_l2_limit_.has_value()) {
+            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, saved_l2_limit_.value()) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            saved_l2_limit_.reset();
+        }
+        if (switched && cudaSetDevice(caller_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+        l2_scope_ = L2PersistenceScope::None;
+        l2_device_ = -1;
+    }
+
+    inline void KVCacheAllocator::configure_l2_persistence(L2PersistenceScope scope, cudaStream_t stream) {
+        std::unique_lock lock(mutex_);
+        if (scope == L2PersistenceScope::None || !config_.enable_l2_persistence) {
+            reset_l2_persistence_locked();
+            return;
+        }
+        if (gpu_memory_.data() == nullptr || gpu_memory_.size() == 0) {
+            l2_scope_ = scope;
+            return;
+        }
+
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            l2_scope_ = scope;
+            return;
+        }
+        cudaDeviceProp prop {};
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            l2_scope_ = scope;
+            return;
+        }
+        if (prop.persistingL2CacheMaxSize == 0 || prop.accessPolicyMaxWindowSize <= 0) {
+            // The device exposes no persisting L2 cache; keep the requested scope
+            // observable but leave the device and stream untouched.
+            l2_scope_ = scope;
+            return;
+        }
+
+        if (l2_window_configured_ || saved_l2_limit_.has_value()) {
+            reset_l2_persistence_locked();
+        }
+        if (!saved_l2_limit_.has_value()) {
+            size_t current_limit = 0;
+            if (cudaDeviceGetLimit(&current_limit, cudaLimitPersistingL2CacheSize) == cudaSuccess) {
+                saved_l2_limit_ = current_limit;
+            } else {
+                (void)cudaGetLastError();
+                saved_l2_limit_ = size_t {0};
+            }
+            l2_device_ = device;
+        }
+
+        size_t desired_limit = std::min(gpu_memory_.size(), static_cast<size_t>(prop.persistingL2CacheMaxSize));
+        if (scope == L2PersistenceScope::Iterative) {
+            desired_limit /= 2;
+        }
+        const cudaError_t limit_status = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, desired_limit);
+        if (limit_status != cudaSuccess) {
+            (void)cudaGetLastError();
+            reset_l2_persistence_locked();
+            throw ::cuda::device::CudaException(limit_status, __FILE__, __LINE__);
+        }
+
+        cudaStreamAttrValue value {};
+        value.accessPolicyWindow.base_ptr = gpu_memory_.data();
+        value.accessPolicyWindow.num_bytes = std::min(gpu_memory_.size(), static_cast<size_t>(prop.accessPolicyMaxWindowSize));
+        value.accessPolicyWindow.hitRatio = (scope == L2PersistenceScope::Iterative) ? 0.5f : 1.0f;
+        value.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        value.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+        const cudaError_t attr_status = cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &value);
+        if (attr_status != cudaSuccess) {
+            (void)cudaGetLastError();
+            reset_l2_persistence_locked();
+            throw ::cuda::device::CudaException(attr_status, __FILE__, __LINE__);
+        }
+
+        l2_window_configured_ = true;
+        l2_stream_ = stream;
+        l2_device_ = device;
+        l2_scope_ = scope;
     }
 
     inline void KVCacheAllocator::promote_to_sink(int block_idx, int position) {
