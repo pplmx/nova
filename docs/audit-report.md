@@ -2,7 +2,7 @@
 
 - Date: 2026-12-27
 - Baseline: `056c15ed`
-- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-ups `7f7b988d` through `6f56d28a` (7 commits), `063e081e` through `3d691b9f`, `f5519aecba` through `024d9962b9`, `4763e6e47e`, `7e2ec9cdf0`, `5cf6011743`, `990457018c`, and `43a56c2d44`
+- Fix range: `3b3fe7ce` through `2b57f91e` (15 commits), plus follow-ups `7f7b988d` through `6f56d28a` (7 commits), `063e081e` through `3d691b9f`, `f5519aecba` through `024d9962b9`, `4763e6e47e`, `7e2ec9cdf0`, `5cf6011743`, `990457018c`, `43a56c2d44`, `e43b9b17`, `666c7365`, `7d133bc4`, `14751958`, `b1484998`, `12d7b829`, and `a51923e0`
 - Scope: correctness, memory and stream safety, numerical edge cases, validation, and regression coverage across the Nova CUDA modules
 
 ## Executive Summary
@@ -439,17 +439,23 @@ Verification after this follow-up:
   Sobel, Gaussian blur, and conv2d kernels onto checked 1D grids so tall images stay
   within CUDA's `gridDim.y` limit, validated image byte counts, and added tall-image
   regression tests.
+- **Additional validation and API fixes**:
+    - `e43b9b17` validates calibrator cache files with exact-length reads and atomic state replacement.
+    - `666c7365` rejects image allocation overflow, non-positive gradient steps, and clamps pool tuner overflow.
+    - `7d133bc4` hardens stream cleanup, overflowing graph buffers, signed-zero determinism, boundary error state, and enabled/disabled integration test execution.
+    - `14751958` validates occupancy block sizes before device queries and clears failed device/attribute query errors while preserving caller devices.
+    - `b1484998` and `12d7b829` preserve inherited timeout deadlines, avoid empty-callback termination, honor MemoryPool non-throwing failure policy, initialize tuner stats, and include sampled KV hash tails.
+    - `a51923e0` reports profiler bandwidth in GB/s, anchors timeline timestamps before export, fixes dashboard formatting and additive fusion aggregation, and returns the smallest zero-occupancy block candidate.
 
-Verification after this hardening pass:
+Verification after all hardening passes:
 
-- Focused runtime tests (GPUs 2 and 3): 82 tests from 7 suites, 79 passed, 3 skipped.
-- Focused validation/aggregation tests (GPU 2): 205 tests from 17 suites, 205 passed.
-- `GraphExecutorTest.*` (GPU 2): 22 tests passed in both the regular and
-  NCCL-enabled builds.
-- Full regular suite (`CUDA_VISIBLE_DEVICES=2,3,4,5,6,7`): 2958 tests from 401
-  suites, 2845 passed, 113 skipped, 0 failed.
+- Focused suites: `CalibratorTest.*` 29/29; memory/image validation 51/51;
+  production/testing 55/55; occupancy/bandwidth/kernel stats 43/43;
+  timeout/memory/KV 172/172; profiler/tools/dashboard/occupancy 65/65.
+- Full regular suite (`CUDA_VISIBLE_DEVICES=2,3,4,5,6,7`): 2983 tests from 402
+  suites, 2870 passed, 113 skipped, 0 failed.
 - `./build/bin/property_fixes`: 399/399 properties passed.
-- NCCL-enabled build: targeted two-GPU suites 54 tests, 52 passed, 2 skipped;
+- NCCL-enabled build: targeted two-GPU suites 51 tests, 49 passed, 2 skipped;
   `PipelineCommunicatorsTest.*` on four GPUs 10 tests, 8 passed, 2 skipped.
 
 ## Intentionally Retained Contracts
