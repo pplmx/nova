@@ -168,6 +168,20 @@ namespace cuda::observability::test {
         EXPECT_EQ(cuda_test::live_event_count(), 0);
     }
 
+    TEST_F(KernelStatsTest, MeasureOccupancyInvalidDeviceDegradesAndClearsError) {
+        struct Dummy {
+            static void fn() {}
+        };
+
+        (void)cudaGetLastError();
+        cuda::observability::OccupancyMetrics metrics;
+        EXPECT_NO_THROW(metrics = cuda::observability::measure_occupancy(reinterpret_cast<const void*>(&Dummy::fn), 0, 9999));
+        EXPECT_EQ(metrics.active_blocks_per_sm, 0u);
+        EXPECT_EQ(metrics.max_blocks_per_sm, 0u);
+        EXPECT_DOUBLE_EQ(metrics.theoretical_occupancy, 0.0);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
     // Unknown kernels must report zeros, not the DBL_MAX minimum sentinel.
     TEST_F(KernelStatsTest, GetStatsReportsNoTimingForUnknown) {
         auto stats = collector_.get_stats("nonexistent");

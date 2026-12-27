@@ -9,16 +9,17 @@
 namespace cuda::performance {
 
     float OccupancyCalculator::calculate_theoretical_occupancy(int threads_per_block, int registers_per_thread, int shared_mem_bytes, int device_id) {
-        cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, device_id) != cudaSuccess) {
-            return 0.0f;
-        }
-
         if (threads_per_block <= 0) {
             throw std::invalid_argument(
                 "calculate_theoretical_occupancy: threads_per_block must be positive, "
                 "got "
                 + std::to_string(threads_per_block));
+        }
+
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, device_id) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0.0f;
         }
 
         const int threads_per_block_clamped = std::min(threads_per_block, prop.maxThreadsPerBlock);
@@ -53,6 +54,7 @@ namespace cuda::performance {
     int OccupancyCalculator::recommended_block_size(int registers_per_thread, int shared_mem_bytes, int device_id) {
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, device_id) != cudaSuccess) {
+            (void)cudaGetLastError();
             return 256;
         }
 

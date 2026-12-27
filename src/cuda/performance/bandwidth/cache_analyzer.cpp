@@ -24,6 +24,7 @@ namespace cuda::performance::bandwidth {
 
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, device_id) != cudaSuccess) {
+            (void)cudaGetLastError();
             metrics.error_message = "Failed to get device properties";
             return metrics;
         }
@@ -45,6 +46,7 @@ namespace cuda::performance::bandwidth {
 
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, device_id) != cudaSuccess) {
+            (void)cudaGetLastError();
             metrics.error_message = "Failed to get device properties";
             return metrics;
         }

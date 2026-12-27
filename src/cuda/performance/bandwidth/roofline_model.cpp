@@ -12,12 +12,14 @@ namespace cuda::performance::bandwidth {
         DevicePeaks peaks;
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, device_id) != cudaSuccess) {
+            (void)cudaGetLastError();
             return peaks;
         }
         int memory_clock_khz = 0;
         int clock_rate_khz = 0;
         if (cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device_id) != cudaSuccess
             || cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, device_id) != cudaSuccess) {
+            (void)cudaGetLastError();
             return peaks;
         }
 

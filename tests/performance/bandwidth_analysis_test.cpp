@@ -99,6 +99,15 @@ namespace cuda::performance::bandwidth::test {
 
     class DevicePeaksTest : public ::testing::Test {};
 
+    TEST_F(DevicePeaksTest, QueryInvalidDeviceReportsZeroAndClearsError) {
+        (void)cudaGetLastError();
+        const auto peaks = DevicePeaks::query(9999);
+        EXPECT_DOUBLE_EQ(peaks.fp64_gflops, 0.0);
+        EXPECT_DOUBLE_EQ(peaks.fp32_gflops, 0.0);
+        EXPECT_DOUBLE_EQ(peaks.hbm_bandwidth_gbs, 0.0);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
     TEST_F(DevicePeaksTest, QueryDevice) {
         auto peaks = DevicePeaks::query(0);
         EXPECT_GE(peaks.fp64_gflops, 0.0);

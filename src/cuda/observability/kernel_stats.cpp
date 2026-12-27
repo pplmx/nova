@@ -131,8 +131,9 @@ namespace cuda::observability {
 
         int old_device;
         CUDA_CHECK(cudaGetDevice(&old_device));
-        if (device >= 0) {
-            CUDA_CHECK(cudaSetDevice(device));
+        if (device >= 0 && cudaSetDevice(device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return metrics;
         }
 
         // A negative device means the caller's current device, matching the conditional switch.
@@ -161,17 +162,23 @@ namespace cuda::observability {
                 if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks, kernel_func, recommended_block_size, dynamic_smem) == cudaSuccess) {
                     metrics.max_blocks_per_sm = static_cast<size_t>(max_blocks);
                     const int max_threads_per_sm = prop.maxThreadsPerMultiProcessor;
-                    const int threads_per_block_for_occupancy = recommended_block_size * max_blocks;
-                    metrics.theoretical_occupancy = static_cast<double>(threads_per_block_for_occupancy) / max_threads_per_sm;
+                    if (max_threads_per_sm > 0 && recommended_block_size > 0 && max_blocks > 0) {
+                        const long long threads_for_occupancy = static_cast<long long>(recommended_block_size) * max_blocks;
+                        metrics.theoretical_occupancy = std::min(1.0, static_cast<double>(threads_for_occupancy) / static_cast<double>(max_threads_per_sm));
+                    }
                 } else {
                     (void)cudaGetLastError();
                 }
             } else {
                 (void)cudaGetLastError();
             }
+        } else {
+            (void)cudaGetLastError();
         }
 
-        CUDA_CHECK(cudaSetDevice(old_device));
+        if (cudaSetDevice(old_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
         return metrics;
     }
 

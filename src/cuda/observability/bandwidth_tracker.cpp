@@ -117,37 +117,51 @@ namespace cuda::observability {
         result.d2h_gbps = 0;
         result.d2d_gbps = 0;
 
-        // Start from a known value: if cudaGetDevice failed, CUDA_CHECK throws before
-        // the restore site, so this only guards against a future non-throwing form.
         int old_device = 0;
         CUDA_CHECK(cudaGetDevice(&old_device));
-        CUDA_CHECK(cudaSetDevice(device));
-
-        cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
-            int memory_clock_khz = 0;
-            int memory_bus_width = 0;
-            CUDA_CHECK(cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device));
-            CUDA_CHECK(cudaDeviceGetAttribute(&memory_bus_width, cudaDevAttrGlobalMemoryBusWidth, device));
-
-            // Peak bandwidth = clock * bus width * 2 / 8; the factor of two is DDR.
-            const double memory_clock_ghz = memory_clock_khz / 1e6;
-            const double bus_width_bytes = memory_bus_width / 8.0;
-
-            // Retain the hardware figures for the accessors below.
-            result.memory_clock_ghz = memory_clock_ghz;
-            result.memory_bus_width_bits_value = static_cast<double>(memory_bus_width);
-
-            const double peak_bandwidth = memory_clock_ghz * bus_width_bytes * 2.0;
-
-            // Achieving a fixed fraction of peak differs by direction: device-to-device
-            // copies avoid the PCIe link entirely.
-            result.h2d_gbps = peak_bandwidth * 0.9;
-            result.d2h_gbps = peak_bandwidth * 0.9;
-            result.d2d_gbps = peak_bandwidth * 0.95;
+        if (cudaSetDevice(device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return result;
         }
 
-        CUDA_CHECK(cudaSetDevice(old_device));
+        struct DeviceRestore {
+            int previous;
+            ~DeviceRestore() {
+                if (cudaSetDevice(previous) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            }
+        } restore {old_device};
+
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return result;
+        }
+        int memory_clock_khz = 0;
+        int memory_bus_width = 0;
+        if (cudaDeviceGetAttribute(&memory_clock_khz, cudaDevAttrMemoryClockRate, device) != cudaSuccess
+            || cudaDeviceGetAttribute(&memory_bus_width, cudaDevAttrGlobalMemoryBusWidth, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return result;
+        }
+
+        // Peak bandwidth = clock * bus width * 2 / 8; the factor of two is DDR.
+        const double memory_clock_ghz = memory_clock_khz / 1e6;
+        const double bus_width_bytes = memory_bus_width / 8.0;
+
+        // Retain the hardware figures for the accessors below.
+        result.memory_clock_ghz = memory_clock_ghz;
+        result.memory_bus_width_bits_value = static_cast<double>(memory_bus_width);
+
+        const double peak_bandwidth = memory_clock_ghz * bus_width_bytes * 2.0;
+
+        // Achieving a fixed fraction of peak differs by direction: device-to-device
+        // copies avoid the PCIe link entirely.
+        result.h2d_gbps = peak_bandwidth * 0.9;
+        result.d2h_gbps = peak_bandwidth * 0.9;
+        result.d2d_gbps = peak_bandwidth * 0.95;
+
         return result;
     }
 

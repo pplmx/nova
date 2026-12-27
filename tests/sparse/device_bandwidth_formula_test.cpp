@@ -124,6 +124,23 @@ namespace cuda::observability::test {
         EXPECT_EQ(after, before) << "query(device) must restore the caller's device";
     }
 
+    TEST(DeviceBandwidthFormulaTest, InvalidDeviceLeavesCallerDeviceAndClearsError) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        int before = -1;
+        ASSERT_EQ(cudaGetDevice(&before), cudaSuccess);
+        (void)cudaGetLastError();
+        const auto bandwidth = DeviceMemoryBandwidth::query(9999);
+        EXPECT_DOUBLE_EQ(bandwidth.h2d_gbps, 0.0);
+        EXPECT_DOUBLE_EQ(bandwidth.d2d_gbps, 0.0);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        int after = -1;
+        ASSERT_EQ(cudaGetDevice(&after), cudaSuccess);
+        EXPECT_EQ(after, before);
+    }
+
     TEST(DeviceBandwidthFormulaTest, QueryingANonExistentDeviceReportsZero) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

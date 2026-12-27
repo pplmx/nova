@@ -129,6 +129,19 @@ namespace cuda::performance::test {
         EXPECT_LE(occupancy, 1.0f);
     }
 
+    TEST(OccupancyCalculatorTest, InvalidDeviceClearsQueryErrorAndStillValidatesBlockSize) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        (void)OccupancyCalculator::calculate_theoretical_occupancy(256, 32, 0, 9999);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        EXPECT_THROW((void)OccupancyCalculator::calculate_theoretical_occupancy(0, 32, 0, 9999), std::invalid_argument);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        EXPECT_EQ(OccupancyCalculator::recommended_block_size(32, 0, 9999), 256);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
     TEST(OccupancyCalculatorTest, InvalidDeviceReportsZeroRatherThanThrowing) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
