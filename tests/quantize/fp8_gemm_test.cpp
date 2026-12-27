@@ -392,6 +392,14 @@ namespace nova {
                 cudaFree(d_c);
             }
 
+            TEST_F(FP8GEMMTest, WorkspaceSizeRejectsInvalidDimensionsAndOverflow) {
+                FP8GEMM::Config config;
+                EXPECT_THROW((void)FP8GEMM::get_workspace_size(0, 4, 4, config), std::invalid_argument);
+                EXPECT_THROW((void)FP8GEMM::get_workspace_size(4, -1, 4, config), std::invalid_argument);
+                EXPECT_THROW((void)FP8GEMM::get_workspace_size(std::numeric_limits<int>::max(), std::numeric_limits<int>::max(), std::numeric_limits<int>::max(), config),
+                             std::invalid_argument);
+            }
+
             TEST_F(FP8GEMMTest, WorkspaceSizeQuery) {
                 int m = 128, k = 256, n = 128;
 

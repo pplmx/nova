@@ -43,7 +43,7 @@ namespace cuda::numeric {
         }
         variance /= static_cast<float>(samples);
         result.variance = variance;
-        result.std_error = std::sqrt(variance / static_cast<float>(samples));
+        result.std_error = std::abs(b - a) * std::sqrt(variance / static_cast<float>(samples));
         result.converged = result.std_error < tolerance;
 
         return result;

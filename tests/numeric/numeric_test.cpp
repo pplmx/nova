@@ -39,6 +39,13 @@ namespace {
         EXPECT_LT(c1.std_error, 1e-3f);
     }
 
+    TEST_F(NumericTest, MonteCarloStdErrorScalesWithIntervalWidth) {
+        auto result = monte_carlo_integration([](float x) { return x; }, 0.0f, 2.0f, 100000);
+        const float expected = 2.0f * std::sqrt(result.variance / static_cast<float>(result.samples));
+        EXPECT_NEAR(result.std_error, expected, 1e-6f);
+        EXPECT_GT(result.std_error, 0.0f);
+    }
+
     TEST_F(NumericTest, MonteCarloZeroSamplesNoCrash) {
         auto result = monte_carlo_integration([](float x) { return x; }, 0.0f, 1.0f, 0);
         EXPECT_EQ(result.samples, 0u);

@@ -419,6 +419,9 @@ namespace nova {
         }
 
         std::vector<CalibrationResult> PerChannelCalibrator::calibrate_per_channel(const float* data, const std::vector<int>& shape, cudaStream_t stream) {
+            if (data == nullptr) {
+                throw ::std::invalid_argument("PerChannelCalibrator::calibrate_per_channel: data must not be null");
+            }
             channel_results_.clear();
 
             // Validate channel_dim against the shape rank.

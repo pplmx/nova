@@ -245,14 +245,39 @@ namespace nova {
         }  // namespace detail
 
         size_t FP8GEMM::get_workspace_size(int m, int k, int n, const Config& config) {
-            size_t a_size = static_cast<size_t>(m) * k * sizeof(FP8E4M3);
-            size_t b_size = static_cast<size_t>(k) * n * sizeof(FP8E4M3);
-            size_t c_size = static_cast<size_t>(m) * n * sizeof(float);
+            (void)config;
+            if (m <= 0 || k <= 0 || n <= 0) {
+                throw std::invalid_argument("FP8GEMM::get_workspace_size: m, k and n must be positive, got m=" + std::to_string(m) + " k=" + std::to_string(k)
+                                            + " n=" + std::to_string(n));
+            }
+            const auto checked_mul = [](size_t lhs, size_t rhs, const char* what) {
+                if (lhs != 0 && rhs > std::numeric_limits<size_t>::max() / lhs) {
+                    throw std::invalid_argument(std::string("FP8GEMM::get_workspace_size: ") + what + " overflows size_t");
+                }
+                return lhs * rhs;
+            };
+            const size_t a_size = checked_mul(checked_mul(static_cast<size_t>(m), static_cast<size_t>(k), "A element count"), sizeof(FP8E4M3), "A byte size");
+            const size_t b_size = checked_mul(checked_mul(static_cast<size_t>(k), static_cast<size_t>(n), "B element count"), sizeof(FP8E4M3), "B byte size");
+            const size_t c_size = checked_mul(checked_mul(static_cast<size_t>(m), static_cast<size_t>(n), "C element count"), sizeof(float), "C byte size");
 
-            size_t alignment = 256;
-            size_t total =
-                ((a_size + alignment - 1) / alignment) * alignment + ((b_size + alignment - 1) / alignment) * alignment + ((c_size + alignment - 1) / alignment) * alignment;
-            return total;
+            constexpr size_t alignment = 256;
+            const auto align = [&](size_t bytes, const char* what) {
+                if (bytes > std::numeric_limits<size_t>::max() - (alignment - 1)) {
+                    throw std::invalid_argument(std::string("FP8GEMM::get_workspace_size: ") + what + " alignment overflows size_t");
+                }
+                return ((bytes + alignment - 1) / alignment) * alignment;
+            };
+            const size_t aligned_a = align(a_size, "A");
+            const size_t aligned_b = align(b_size, "B");
+            const size_t aligned_c = align(c_size, "C");
+            if (aligned_a > std::numeric_limits<size_t>::max() - aligned_b) {
+                throw std::invalid_argument("FP8GEMM::get_workspace_size: workspace size overflows size_t");
+            }
+            const size_t ab_sum = aligned_a + aligned_b;
+            if (aligned_c > std::numeric_limits<size_t>::max() - ab_sum) {
+                throw std::invalid_argument("FP8GEMM::get_workspace_size: workspace size overflows size_t");
+            }
+            return ab_sum + aligned_c;
         }
 
         namespace {

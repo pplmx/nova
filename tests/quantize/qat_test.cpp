@@ -1,6 +1,10 @@
 #include <cuda/quantize/qat.hpp>
 
 #include <gtest/gtest.h>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 #include <cmath>
 #include <cuda_runtime.h>
@@ -117,6 +121,36 @@ namespace nova {
                 EXPECT_EQ(amp2.get_precision("layer2"), Precision::INT8);
                 EXPECT_NEAR(amp2.get_config("layer1").scale, 0.1f, 0.001f);
                 EXPECT_NEAR(amp2.get_config("layer2").scale, 0.05f, 0.001f);
+            }
+
+            TEST_F(QATTest, AMPManagerLoadConfigRejectsTruncatedOrCorruptFiles) {
+                const std::string path = "/tmp/nova_amp_config_truncated.bin";
+                AMPManager amp;
+                amp.add_layer("keep", Precision::FP16);
+
+                { std::ofstream file(path, std::ios::binary); }
+                EXPECT_THROW(amp.load_config(path), std::runtime_error);
+                EXPECT_EQ(amp.num_layers(), 1u);
+                EXPECT_EQ(amp.get_precision("keep"), Precision::FP16);
+
+                {
+                    std::ofstream file(path, std::ios::binary);
+                    const size_t one_layer = 1;
+                    file.write(reinterpret_cast<const char*>(&one_layer), sizeof(one_layer));
+                }
+                EXPECT_THROW(amp.load_config(path), std::runtime_error);
+                EXPECT_EQ(amp.num_layers(), 1u);
+
+                {
+                    std::ofstream file(path, std::ios::binary);
+                    const size_t one_layer = 1;
+                    const size_t huge_name = std::numeric_limits<size_t>::max();
+                    file.write(reinterpret_cast<const char*>(&one_layer), sizeof(one_layer));
+                    file.write(reinterpret_cast<const char*>(&huge_name), sizeof(huge_name));
+                }
+                EXPECT_THROW(amp.load_config(path), std::runtime_error);
+                EXPECT_EQ(amp.num_layers(), 1u);
+                std::filesystem::remove(path);
             }
 
             TEST_F(QATTest, SensitivityAnalyzer) {

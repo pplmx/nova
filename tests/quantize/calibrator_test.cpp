@@ -260,6 +260,11 @@ namespace nova {
             }
 
             // A null buffer with a non-zero count must be rejected, not fail inside CUDA.
+            TEST_F(CalibratorTest, PerChannelCalibratorRejectsNullData) {
+                PerChannelCalibrator calibrator(0, true);
+                EXPECT_THROW(calibrator.calibrate_per_channel(nullptr, {2, 4}, nullptr), std::invalid_argument);
+            }
+
             TEST_F(CalibratorTest, AllCalibratorsRejectNullData) {
                 MinMaxCalibrator minmax;
                 HistogramCalibrator histogram;
