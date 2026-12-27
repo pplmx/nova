@@ -150,8 +150,8 @@ Files: `include/cuda/neural/`, `src/cuda/neural/`, `tests/neural/loss/`
   the existing contract that allows backward directly from mutable saved statistics.
 - Optimizer buffer allocation is exception-safe, `copy_moments_from()` commits through a
   temporary buffer, and gradient-norm scratch is released after stream synchronization.
-- `FusedLayerNormSoftmax` validates hidden size and epsilon, drains scratch, and guards
-  fusion eligibility overflow.
+- `FusedLayerNormSoftmax` validates hidden size and epsilon, keeps scratch alive on the
+  caller stream without a host drain, and guards fusion eligibility overflow.
 - The default global cuBLAS handle serializes stream binding and GEMM; caller-provided
   handles remain unlocked.
 - Added tests cover label smoothing and per-anchor contrastive behavior.
@@ -630,6 +630,27 @@ Verification for this iteration:
 - `property_fixes`: 399/399 properties passed with one visible GPU and with six visible GPUs.
 - `NCCL_TESTS_AVAILABLE=1 CUDA_VISIBLE_DEVICES=2,3 ./build-nccl/bin/nova-tests --gtest_filter='SequenceParallelMultiGpuTest.MultiGpu_RingAttention*'`:
   2/2 passed, covering the multi-GPU ring path with stream-ordered scratch.
+
+## Additional Asynchronous Scratch Cleanup (2026-12-27)
+
+- **Fused LayerNorm+Softmax**: replaced the `Buffer` scratch plus explicit stream drain with
+  `StreamBuffer` on the caller's stream, removing the hidden host synchronization from every
+  fused call; added a test running the fusion on an explicit non-blocking stream.
+- **Tensor-parallel backward and step scratch**: `TensorParallelMultiHeadAttention` and
+  `TensorParallelMLP` backward temporaries now use stream-ordered `StreamBuffer` storage on
+  the legacy default stream instead of `cudaFree`-synchronized `Buffer` locals.
+  `ColumnParallelLayer::step()` and `RowParallelLayer::step()` use a `StreamBuffer` for the
+  extracted gradient shard and no longer synchronize the caller stream before queuing the
+  AdamW update, keeping copy -> optimizer step -> scratch release ordered on that stream.
+- **Verification**:
+    - `cmake --build build-ninja --target nova-tests property_fixes -j32` and
+      `cmake --build build-nccl --target nova-tests -j32`: passed.
+    - `CUDA_VISIBLE_DEVICES=2 ./build-ninja/bin/nova-tests --gtest_brief=1`: 3032 tests from
+      404 suites, 2926 passed, 106 skipped, 0 failed.
+    - `CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 ./build-nccl/bin/nova-tests --gtest_brief=1`: 3052
+      tests from 404 suites, 2920 passed, 132 skipped, 0 failed.
+    - `property_fixes`: 399/399 properties passed with one visible GPU and with six visible
+      GPUs.
 
 ## Intentionally Retained Contracts
 
