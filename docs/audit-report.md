@@ -558,6 +558,46 @@ Verification for this iteration:
   exercised through the non-MPI fallback/property path, while real MPI launch behavior remains
   an unverified environment gap.
 
+## Quantization, KV L2 and Multi-GPU Test Portability Follow-up (2026-12-27)
+
+This iteration completed the quantization and KV-cache persistence contracts that were still
+partially simulated, and removed the remaining multi-GPU test portability failures:
+
+- **FakeQuantize semantics**: `FakeQuantize` now honors `quant_bits` for INT8 symmetric
+  ranges, rounds through FP16 or the software FP8 formats for FP16/FP8 precisions, treats
+  FP32 as identity, validates scale/zero-point/bit-width inputs, and rejects scalar
+  `per_channel = true` instead of silently sharing one scale. `update_scale()`/`update_zero_point()`
+  validate their inputs. `docs/QUANTIZATION.md` documents the scalar contract.
+- **KV-cache L2 persistence**: replaced the dead `CUDA_FOUND`/`cudaMemSetAccess` placeholder
+  (which used non-persistence virtual-memory protection flags) with CUDA stream access-policy
+  windows and the persisting-L2 device limit. `configure_l2_persistence()` configures one
+  window over the allocator's GPU memory, supports Iterative/Persistent hit ratios and an
+  explicit stream, saves/restores the prior device limit, clears the window on `None`, and
+  cleans up in the destructor. Configuration validation checks the scope enum, and a new
+  test verifies the applied and cleared default-stream window.
+- **Memory error telemetry**: `MemoryErrorHandler::handle_error()` now samples
+  `cudaMemGetInfo()` on the error's device (preserving the caller's device and clearing query
+  errors) and updates `Telemetry::peak_memory_usage`; regression coverage checks recording and
+  reset.
+- **Multi-GPU test portability**: single-device fallback tests and the documented matmul
+  example now skip explicitly on hosts with multiple visible devices, where the documented
+  `matmul()`/`matmul_async()` contract intentionally enters the NCCL rank-split path. The
+  `MatmulAsyncQueuesOnTheStreamItIsGiven` property applies only to the single-device dispatch
+  path and is guarded accordingly. This removes the previously known 10 failures from a full
+  multi-GPU NCCL run.
+
+Verification for this iteration:
+
+- `CUDA_VISIBLE_DEVICES=2 ./build-ninja/bin/nova-tests --gtest_brief=1`: 3029 tests from 403
+  suites, 2923 passed, 106 skipped, 0 failed.
+- `CUDA_VISIBLE_DEVICES=2 ./build-ninja/bin/property_fixes`: 399/399 properties passed.
+- `CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 ./build-nccl/bin/nova-tests --gtest_brief=1`: 3049 tests
+  from 403 suites, 2917 passed, 132 skipped, 0 failed.
+- `CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 ./build-ninja/bin/property_fixes`: 399/399 properties
+  passed.
+- Both `build-ninja` and `build-nccl` `nova-tests` targets built successfully after the
+  changes; focused quantization/KV/telemetry/distributed tests passed.
+
 ## Intentionally Retained Contracts
 
 Some behavior is retained because existing tests or property contracts define it as the
