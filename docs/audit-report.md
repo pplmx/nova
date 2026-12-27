@@ -598,6 +598,39 @@ Verification for this iteration:
 - Both `build-ninja` and `build-nccl` `nova-tests` targets built successfully after the
   changes; focused quantization/KV/telemetry/distributed tests passed.
 
+## Stream-Ordered Scratch Follow-up (2026-12-27)
+
+This iteration removed host-synchronizing scratch frees from asynchronous caller-stream paths
+and fixed the matching tensor-parallel scratch geometry check:
+
+- **Stream-ordered buffer primitive**: added `cuda::memory::StreamBuffer<T>` built on
+  `cudaMallocAsync`/`cudaFreeAsync`, with count-overflow validation, move-only ownership, a
+  stream accessor, and noexcept stream-ordered cleanup. Tests cover allocation/copy, zero
+  count, move assignment, and swap behavior.
+- **LayerNorm backward scratch**: `detail::layer_norm_backward_trainable()` now allocates its
+  per-call row-stat scratch with `StreamBuffer` on the caller's stream instead of a
+  host-synchronizing `Buffer` destructor, preserving the asynchronous stream contract.
+- **Ring-attention scratch**: `RingSequenceParallelism::ring_attention()` uses `StreamBuffer`
+  for running-softmax and ring KV scratch in both single-rank and multi-GPU branches;
+  `send_recv_kv()` now accepts raw device pointers so stream-ordered buffers can participate
+  without a host sync.
+- **Tensor-parallel MLP scratch**: `TensorParallelMLP::ensure_scratch()` validates that the
+  active TP degree still divides `intermediate_size_` and checks the actual element capacity
+  of all three scratch buffers, matching the earlier attention scratch fix.
+
+Verification for this iteration:
+
+- `cmake --build build-ninja --target nova-tests property_fixes -j32` and
+  `cmake --build build-nccl --target nova-tests -j32`: passed after adding the new header and
+  test.
+- `CUDA_VISIBLE_DEVICES=2 ./build-ninja/bin/nova-tests --gtest_brief=1`: 3031 tests from 404
+  suites, 2925 passed, 106 skipped, 0 failed.
+- `CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 ./build-nccl/bin/nova-tests --gtest_brief=1`: 3051 tests
+  from 404 suites, 2919 passed, 132 skipped, 0 failed.
+- `property_fixes`: 399/399 properties passed with one visible GPU and with six visible GPUs.
+- `NCCL_TESTS_AVAILABLE=1 CUDA_VISIBLE_DEVICES=2,3 ./build-nccl/bin/nova-tests --gtest_filter='SequenceParallelMultiGpuTest.MultiGpu_RingAttention*'`:
+  2/2 passed, covering the multi-GPU ring path with stream-ordered scratch.
+
 ## Intentionally Retained Contracts
 
 Some behavior is retained because existing tests or property contracts define it as the

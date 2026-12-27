@@ -47,6 +47,9 @@ directory.
 - Use `CUDA_CHECK`/`CUBLAS_CHECK` from the device headers for runtime errors; error
   categories and timeout/retry helpers live in `nova::error`.
 - `cuda::memory::Buffer` owns device memory and is move-only; it is not thread-safe.
+  `cuda::memory::StreamBuffer` provides stream-ordered scratch storage using
+  `cudaMallocAsync`/`cudaFreeAsync` so per-call temporaries do not implicitly synchronize
+  the host on destruction.
 - `MemoryPool` and `DistributedMemoryPool` synchronize their internal state as
   documented in their headers; raw CUDA handles appear only at API boundaries.
 
