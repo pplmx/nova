@@ -76,9 +76,9 @@ test-one: build
 test-patterns: build
 	@./build/bin/test_patterns-tests
 
-# run benchmark demo
+# run benchmark binary
 benchmark: build
-	@./build/bin/$(APP_NAME)
+	@./build/bin/nova_benchmarks
 
 # build docker image
 image:
@@ -105,7 +105,7 @@ help:
 	@echo "    make run-ninja          Run demo (Ninja build)"
 	@echo "    make test               Run tests (16 parallel)"
 	@echo "    make test-ninja         Run tests (Ninja build)"
-	@echo "    make benchmark          Build, then run the nova binary"
+	@echo "    make benchmark          Build, then run nova_benchmarks"
 	@echo ""
 	@echo "Quality Targets:"
 	@echo "    make init               Install the prek git hooks"

@@ -63,6 +63,7 @@ namespace cuda::neural {
 
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
+            (void)cudaGetLastError();
             // Pure sizing computation: fall back to assuming the requested
             // degree is satisfiable instead of failing without a live device.
             device_count = tp_degree;
@@ -79,6 +80,7 @@ namespace cuda::neural {
         require_positive("recommend_tp_degree", "hidden_dim", hidden_dim);
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
+            (void)cudaGetLastError();
             // Device count unavailable: conservatively assume a single device.
             return 1;
         }
@@ -87,7 +89,12 @@ namespace cuda::neural {
             return 1;
         }
 
-        size_t total_memory = available_memory(0);
+        int current_device = 0;
+        if (cudaGetDevice(&current_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 1;
+        }
+        size_t total_memory = available_memory(current_device);
         constexpr size_t SAFETY_MARGIN = 2;
         size_t usable_memory = total_memory / SAFETY_MARGIN;
 
@@ -128,6 +135,7 @@ namespace cuda::neural {
         size_t free_mem = 0;
         size_t total_mem = 0;
         if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) {
+            (void)cudaGetLastError();
             return 0;
         }
 
@@ -139,6 +147,7 @@ namespace cuda::neural {
         require_positive("max_tp_for_budget", "hidden_dim", hidden_dim);
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
+            (void)cudaGetLastError();
             // Device count unavailable: conservatively assume a single device.
             return 1;
         }

@@ -158,6 +158,7 @@ namespace cuda::neural::fusion {
     }
 
     void FusionKernelRegistry::register_fusion(const std::string& name, bool enabled) {
+        std::lock_guard<std::mutex> lock(mutex_);
         // Keep per-fusion flags and config_ in sync.
         if (name == "matmul_bias") {
             matmul_bias_enabled_ = enabled;
@@ -180,6 +181,7 @@ namespace cuda::neural::fusion {
     }
 
     bool FusionKernelRegistry::is_fusion_enabled(const std::string& name) const {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (name == "matmul_bias") {
             return matmul_bias_enabled_;
         } else if (name == "matmul_bias_activation") {
@@ -191,6 +193,7 @@ namespace cuda::neural::fusion {
     }
 
     void FusionKernelRegistry::set_config(const FusionConfig& config) {
+        std::lock_guard<std::mutex> lock(mutex_);
         // Update both config_ and the per-fusion flags.
         config_ = config;
         matmul_bias_enabled_ = config.fuse_matmul_bias;
@@ -199,7 +202,25 @@ namespace cuda::neural::fusion {
     }
 
     FusionConfig FusionKernelRegistry::get_config() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         return config_;
+    }
+
+    bool FusionKernelRegistry::should_use_fusion(const std::string& op, long long total_elements) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (total_elements < config_.min_elements_for_fusion) {
+            return false;
+        }
+        if (op == "matmul_bias") {
+            return config_.fuse_matmul_bias && matmul_bias_enabled_;
+        }
+        if (op == "matmul_bias_activation") {
+            return config_.fuse_matmul_bias_activation && matmul_bias_activation_enabled_;
+        }
+        if (op == "layernorm_softmax") {
+            return config_.fuse_layernorm_softmax && layernorm_softmax_enabled_;
+        }
+        return false;
     }
 
     void fused_matmul_bias(const float* matmul_out, const float* bias, float* output, int batch_size, int num_features, cudaStream_t stream) {
@@ -301,26 +322,11 @@ namespace cuda::neural::fusion {
     }
 
     bool should_use_fused_kernel(const std::string& op, int batch_size, int num_features) {
-        auto& registry = FusionKernelRegistry::instance();
-        auto config = registry.get_config();
-
         if (batch_size <= 0 || num_features <= 0) {
             return false;
         }
         const long long total_elements = static_cast<long long>(batch_size) * static_cast<long long>(num_features);
-        if (total_elements < config.min_elements_for_fusion) {
-            return false;
-        }
-
-        if (op == "matmul_bias" && config.fuse_matmul_bias) {
-            return registry.is_fusion_enabled("matmul_bias");
-        } else if (op == "matmul_bias_activation" && config.fuse_matmul_bias_activation) {
-            return registry.is_fusion_enabled("matmul_bias_activation");
-        } else if (op == "layernorm_softmax" && config.fuse_layernorm_softmax) {
-            return registry.is_fusion_enabled("layernorm_softmax");
-        }
-
-        return false;
+        return FusionKernelRegistry::instance().should_use_fusion(op, total_elements);
     }
 
 }  // namespace cuda::neural::fusion

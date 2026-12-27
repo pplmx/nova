@@ -119,6 +119,13 @@ TEST_F(TensorParallelTest, LargeDimensionsRejectOrReturnZeroOnOverflow) {
     EXPECT_THROW((void)TensorParallelProfiler::profile(2000000, 2000000, 2000000, 1), std::invalid_argument);
 }
 
+TEST_F(TensorParallelTest, FreeRecommendTpDegreeValidatesItsDimensions) {
+    EXPECT_THROW((void)recommend_tp_degree(0, 8, 8), std::invalid_argument);
+    EXPECT_THROW((void)recommend_tp_degree(8, 0, 8), std::invalid_argument);
+    EXPECT_THROW((void)recommend_tp_degree(8, 8, 0), std::invalid_argument);
+    EXPECT_THROW((void)recommend_tp_degree(-1, 8, 8), std::invalid_argument);
+}
+
 TEST_F(TensorParallelTest, StrategyEnumValues) {
     EXPECT_EQ(static_cast<int>(TensorParallelStrategy::ColumnParallel), 0);
     EXPECT_EQ(static_cast<int>(TensorParallelStrategy::RowParallel), 1);

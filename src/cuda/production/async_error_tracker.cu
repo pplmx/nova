@@ -9,8 +9,11 @@ namespace cuda::production {
             return;
         }
 
-        int device_id = 0;
-        cudaGetDevice(&device_id);
+        int device_id = -1;
+        if (cudaGetDevice(&device_id) != cudaSuccess) {
+            device_id = -1;
+            (void)cudaGetLastError();
+        }
 
         auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
 
@@ -33,8 +36,11 @@ namespace cuda::production {
             return;
         }
 
-        int device_id = 0;
-        cudaGetDevice(&device_id);
+        int device_id = -1;
+        if (cudaGetDevice(&device_id) != cudaSuccess) {
+            device_id = -1;
+            (void)cudaGetLastError();
+        }
 
         auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
 
@@ -105,11 +111,10 @@ namespace cuda::production {
 
     void ScopedErrorTracking::check_and_throw() {
         needs_check_ = false;
-        if (!tracker_.check()) {
-            auto last = tracker_.get_last_error();
-            if (last.has_value()) {
-                throw device::CudaException(last->error, __FILE__, __LINE__);
-            }
+        const cudaError_t error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            tracker_.record(error, "ScopedErrorTracking::check_and_throw");
+            throw device::CudaException(error, __FILE__, __LINE__);
         }
     }
 

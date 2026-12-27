@@ -164,7 +164,11 @@ namespace nova::memory {
                         callback = impl_->health_callback;
                     }
                     if (callback) {
-                        callback(health);
+                        try {
+                            callback(health);
+                        } catch (...) {
+                            // A user health callback must not terminate the monitor thread.
+                        }
                     }
                 }
 
@@ -432,6 +436,12 @@ namespace nova::memory {
         if (is_allocation_failure(error)) {
             return MemoryErrorCategory::AllocationFailure;
         }
+        if (error == cudaErrorECCUncorrectable) {
+            return MemoryErrorCategory::ECCError;
+        }
+        if (error == cudaErrorIllegalAddress || error == cudaErrorMisalignedAddress) {
+            return MemoryErrorCategory::MemoryCorruption;
+        }
         if (is_peer_access_error(error)) {
             return MemoryErrorCategory::PeerAccessError;
         }
@@ -440,6 +450,9 @@ namespace nova::memory {
 
     MemoryErrorSeverity CudaErrorDetector::classify_severity(MemoryErrorCategory category, cudaError_t error) {
         if (category == MemoryErrorCategory::MemoryCorruption) {
+            return MemoryErrorSeverity::Fatal;
+        }
+        if (category == MemoryErrorCategory::ECCError) {
             return MemoryErrorSeverity::Fatal;
         }
 
@@ -466,7 +479,8 @@ namespace nova::memory {
     }
 
     bool CudaErrorDetector::is_memory_related(cudaError_t error) {
-        return is_out_of_memory(error) || error == cudaErrorMemoryAllocation || error == cudaErrorInitializationError;
+        return is_out_of_memory(error) || error == cudaErrorMemoryAllocation || error == cudaErrorInitializationError || error == cudaErrorECCUncorrectable
+               || error == cudaErrorIllegalAddress || error == cudaErrorMisalignedAddress;
     }
 
     bool CudaErrorDetector::is_allocation_failure(cudaError_t error) {

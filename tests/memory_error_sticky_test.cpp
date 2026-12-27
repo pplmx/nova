@@ -55,6 +55,18 @@ namespace cuda::memory::test {
         }
     }
 
+    // Direct CUDA_CHECK callers must not inherit the consumed error either.
+    TEST(MemoryErrorStickyTest, FailedCudaCheckLeavesNoPendingError) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no device";
+        }
+        (void)cudaGetLastError();
+
+        void* pointer = nullptr;
+        EXPECT_THROW(CUDA_CHECK(cudaMalloc(&pointer, static_cast<size_t>(1) << 46)), std::exception);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "CUDA_CHECK must clear the pending error before throwing";
+    }
+
     // The same for the typed buffer, which goes through the same check.
     TEST(MemoryErrorStickyTest, AFailedTypedBufferAllocationLeavesNoPendingError) {
         if (!device_available()) {

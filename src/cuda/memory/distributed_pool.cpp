@@ -118,26 +118,31 @@ namespace cuda::memory {
 
         // cudaMalloc inside the pool acts on the calling thread's current device, which
         // may differ from the device whose pool is receiving the request after clear() or
-        // lazy growth. Route the allocation on the owning device and restore the caller.
+        // lazy growth. Hold ownership_mutex_ across pool allocation and publication so a
+        // concurrent clear() cannot free the block before it appears in ownership_map_.
+        std::lock_guard<std::mutex> lock(ownership_mutex_);
         void* ptr = nullptr;
         {
             DeviceRestore restore;
             restore.select(device_id);
             ptr = pools_[device_id].allocate(bytes, stream_id);
-        }
-        if (ptr == nullptr) {
-            return nullptr;
-        }
+            if (ptr == nullptr) {
+                return nullptr;
+            }
 
-        // Track ownership so deallocate() can find the owning device.
-        OwnershipRecord record;
-        record.ptr = ptr;
-        record.bytes = bytes;
-        record.owning_device = device_id;
-        record.requesting_device = device_id;
+            OwnershipRecord record;
+            record.ptr = ptr;
+            record.bytes = bytes;
+            record.owning_device = device_id;
+            record.requesting_device = device_id;
 
-        std::lock_guard<std::mutex> lock(ownership_mutex_);
-        ownership_map_[ptr] = record;
+            try {
+                ownership_map_[ptr] = record;
+            } catch (...) {
+                pools_[device_id].deallocate(ptr);
+                throw;
+            }
+        }
 
         NOVA_LOG_INFO("operation=allocate", ("bytes=" + std::to_string(bytes) + " device=" + std::to_string(device_id) + " stream=" + std::to_string(stream_id)).c_str());
 

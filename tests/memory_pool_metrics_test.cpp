@@ -3,6 +3,8 @@
 
 #include "cuda_alloc_injection.h"
 
+#include <cstdint>
+
 class MemoryPoolMetricsTest : public ::testing::Test {
 protected:
     void SetUp() override { (void)cudaDeviceSynchronize(); }
@@ -163,6 +165,56 @@ TEST_F(MemoryPoolMetricsTest, DefragmentCompactsMemory) {
     EXPECT_TRUE(ptr2 != nullptr);
 
     pool.deallocate(ptr2);
+}
+
+TEST_F(MemoryPoolMetricsTest, TypedAllocationsHonorTypeAlignment) {
+    cuda::memory::MemoryPool::Config config;
+    config.block_size = 4096;
+    config.max_blocks = 1;
+    config.preallocate = true;
+    cuda::memory::ScopedMemoryPool pool(config);
+
+    char* first = pool.allocate<char>(1);
+    ASSERT_NE(first, nullptr);
+    double* second = pool.allocate<double>(1);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(second) % alignof(double), 0u) << "a typed allocation after an odd-sized request must still be aligned";
+
+    pool.deallocate(second);
+    pool.deallocate(first);
+}
+
+TEST_F(MemoryPoolMetricsTest, PartialFreeDoesNotOverstateAvailableBytes) {
+    cuda::memory::MemoryPool::Config config;
+    config.block_size = 1024;
+    config.max_blocks = 1;
+    config.preallocate = false;
+    cuda::memory::MemoryPool pool(config);
+
+    void* first = pool.allocate(256);
+    void* second = pool.allocate(256);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    pool.deallocate(first);
+
+    EXPECT_EQ(pool.total_available(), 512u) << "only the tail above the bump offset is available until the block empties";
+    EXPECT_EQ(pool.get_metrics().fragmentation_bytes, 256u) << "the freed interior slot is fragmentation, not available capacity";
+    EXPECT_THROW((void)pool.allocate(600), std::runtime_error);
+
+    pool.deallocate(second);
+    EXPECT_EQ(pool.total_available(), 1024u);
+}
+
+TEST_F(MemoryPoolMetricsTest, FreshPreallocatedPoolHasNoFragmentation) {
+    cuda::memory::MemoryPool::Config config;
+    config.block_size = 1024;
+    config.max_blocks = 2;
+    config.preallocate = true;
+    cuda::memory::MemoryPool pool(config);
+
+    const auto metrics = pool.get_metrics();
+    EXPECT_EQ(metrics.fragmentation_bytes, 0u);
+    EXPECT_DOUBLE_EQ(metrics.fragmentation_percent, 0.0);
 }
 
 TEST_F(MemoryPoolMetricsTest, FragmentationPercentageCalculated) {

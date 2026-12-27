@@ -393,6 +393,37 @@ namespace nova {
                     EXPECT_THROW(benchmark_fp8_gemm_throughput(65536, 65536, 65536, 1), std::invalid_argument) << "the element total does not fit BenchmarkResult::batch_size";
                 }
 
+                TEST_F(QuantizationBenchmarkIntegrationTest, PublicBenchmarkMethodsRecordOnceAndRunAllDoesNotDuplicate) {
+                    QuantizationBenchmark bench(QuantizationBenchmark::Config {0, 1, 64, true, false});
+                    auto data = bench.generate_random_data(64);
+
+                    (void)bench.benchmark_fp8_quantization(data);
+                    (void)bench.benchmark_int8_quantization(data);
+                    (void)bench.benchmark_fp8_gemm(16, 32, 16);
+                    MinMaxCalibrator calibrator;
+                    (void)bench.benchmark_calibration(data, calibrator);
+                    (void)bench.benchmark_accuracy_comparison(data, data, "l2");
+                    EXPECT_EQ(bench.get_results().size(), 5u) << "each direct public benchmark call should append exactly one result";
+
+                    bench.run_all_benchmarks();
+                    EXPECT_EQ(bench.get_results().size(), 6u) << "run_all_benchmarks must not duplicate results already recorded by the methods";
+                }
+
+                TEST_F(QuantizationBenchmarkIntegrationTest, ZeroBenchmarkRunsAreRejected) {
+                    QuantizationBenchmark bench(QuantizationBenchmark::Config {0, 0, 64, false, false});
+                    auto data = bench.generate_random_data(64);
+
+                    EXPECT_THROW((void)bench.benchmark_fp8_quantization(data), std::invalid_argument);
+                    EXPECT_THROW((void)bench.benchmark_int8_quantization(data), std::invalid_argument);
+                    EXPECT_THROW((void)bench.benchmark_fp8_gemm(16, 32, 16), std::invalid_argument);
+                    EXPECT_THROW(bench.run_all_benchmarks(), std::invalid_argument);
+                }
+
+                TEST_F(QuantizationBenchmarkIntegrationTest, Fp8GemmThroughputRejectsNonPositiveRunCounts) {
+                    EXPECT_THROW((void)benchmark_fp8_gemm_throughput(32, 64, 32, 0), std::invalid_argument);
+                    EXPECT_THROW((void)benchmark_fp8_gemm_throughput(32, 64, 32, -4), std::invalid_argument);
+                }
+
                 TEST_F(QuantizationBenchmarkIntegrationTest, BenchmarkCalibrationProducesResult) {
                     QuantizationBenchmark bench(QuantizationBenchmark::Config {1, 1, 256, false, false});
                     auto data = bench.generate_random_data(256);

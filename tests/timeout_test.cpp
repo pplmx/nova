@@ -201,6 +201,39 @@ TEST_F(TimeoutTest, TimeoutCallbackIsInvoked) {
     manager.end_operation(id);
 }
 
+TEST_F(TimeoutTest, ThrowingWatchdogCallbackDoesNotKillTheWatchdog) {
+    auto& manager = timeout_manager::instance();
+
+    std::atomic<int> throwing_calls {0};
+    manager.set_callback([&](operation_id, std::error_code) {
+        throwing_calls.fetch_add(1);
+        throw std::runtime_error("callback failure");
+    });
+    auto config = timeout_config {};
+    config.watchdog_enabled = true;
+    config.watchdog_interval = std::chrono::milliseconds {10};
+    manager.set_config(config);
+
+    const auto first = manager.start_operation("throwing", std::chrono::milliseconds {5});
+    const auto wait_until = [](auto&& condition, std::chrono::milliseconds budget) {
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        while (!condition() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {5});
+        }
+        return condition();
+    };
+    ASSERT_TRUE(wait_until([&] { return throwing_calls.load() > 0; }, std::chrono::seconds {5}));
+
+    std::atomic<bool> second_called {false};
+    manager.set_callback([&](operation_id, std::error_code) { second_called.store(true); });
+    const auto second = manager.start_operation("after-throw", std::chrono::milliseconds {5});
+    EXPECT_TRUE(wait_until([&] { return second_called.load(); }, std::chrono::seconds {5}));
+
+    manager.end_operation(first);
+    manager.end_operation(second);
+    manager.set_callback(nullptr);
+}
+
 // The watchdog calls the callback after releasing mutex_; a callback that re-enters the
 // manager must not deadlock. Run the call in a thread with a deadline so a regression fails
 // rather than stalling the suite.

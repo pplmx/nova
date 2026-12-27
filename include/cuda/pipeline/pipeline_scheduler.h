@@ -137,6 +137,7 @@ namespace cuda::pipeline {
         ForwardFn forward_fn_;
         BackwardFn backward_fn_;
         cudaEvent_t completion_event_ = nullptr;
+        /// Device that owns completion_event_; updated to the execution device in run().
         int device_ = 0;
         bool completed_ = false;
     };

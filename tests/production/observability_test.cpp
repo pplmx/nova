@@ -101,6 +101,22 @@ TEST_F(AsyncErrorTrackerTest, ScopedErrorTracking) {
     ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
+TEST_F(AsyncErrorTrackerTest, CheckAndThrowReportsEvenWhenDisabled) {
+    cuda::production::AsyncErrorTracker tracker;
+    tracker.set_enabled(false);
+    (void)cudaGetLastError();
+
+    {
+        cuda::production::ScopedErrorTracking scope(tracker);
+        int* pointer = nullptr;
+        (void)cudaMalloc(&pointer, static_cast<size_t>(-1));
+        EXPECT_THROW(scope.check_and_throw(), cuda::device::CudaException);
+    }
+
+    EXPECT_EQ(tracker.error_count(), 0u) << "a disabled tracker stays disabled, but check_and_throw() must still throw";
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "the scope must consume the sticky error it reported";
+}
+
 TEST_F(AsyncErrorTrackerTest, CheckConsumesTheStickyErrorWithoutDuplicates) {
     cuda::production::AsyncErrorTracker tracker;
 

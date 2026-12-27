@@ -279,7 +279,11 @@ namespace nova::error {
             return;
         }
         for (const auto& id : expired) {
-            callback(id, make_timeout_error(timeout_error_code::operation_timed_out));
+            try {
+                callback(id, make_timeout_error(timeout_error_code::operation_timed_out));
+            } catch (...) {
+                // A callback exception must not terminate the watchdog thread.
+            }
         }
     }
 

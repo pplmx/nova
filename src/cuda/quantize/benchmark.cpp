@@ -21,7 +21,24 @@ namespace nova {
     namespace quantize {
         namespace benchmark {
 
+            namespace {
+
+                void validate_benchmark_config(const QuantizationBenchmark::Config& config, const char* function) {
+                    if (config.warmup_runs < 0) {
+                        throw std::invalid_argument(std::string(function) + ": warmup_runs must be non-negative");
+                    }
+                    if (config.benchmark_runs <= 0) {
+                        throw std::invalid_argument(std::string(function) + ": benchmark_runs must be positive");
+                    }
+                    if (config.batch_size <= 0) {
+                        throw std::invalid_argument(std::string(function) + ": batch_size must be positive");
+                    }
+                }
+
+            }  // namespace
+
             BenchmarkResult QuantizationBenchmark::benchmark_fp8_quantization(const std::vector<float>& data, Precision precision) {
+                validate_benchmark_config(config_, "benchmark_fp8_quantization");
                 BenchmarkResult result;
                 result.name = "FP8 Quantization";
                 result.batch_size = static_cast<int>(data.size());
@@ -95,6 +112,7 @@ namespace nova {
             }
 
             BenchmarkResult QuantizationBenchmark::benchmark_int8_quantization(const std::vector<float>& data) {
+                validate_benchmark_config(config_, "benchmark_int8_quantization");
                 BenchmarkResult result;
                 result.name = "INT8 Quantization";
                 result.batch_size = static_cast<int>(data.size());
@@ -152,6 +170,7 @@ namespace nova {
             }
 
             BenchmarkResult QuantizationBenchmark::benchmark_dequantization(const std::vector<int8_t>& data, Precision precision) {
+                validate_benchmark_config(config_, "benchmark_dequantization");
                 BenchmarkResult result;
                 result.name = "Dequantization";
                 result.batch_size = static_cast<int>(data.size());
@@ -228,13 +247,16 @@ namespace nova {
 
                 BenchmarkResult result;
                 result.name = "FP8 GEMM " + std::to_string(m) + "x" + std::to_string(k) + "x" + std::to_string(n);
-                // Check the 64-bit total fits BenchmarkResult::batch_size before narrowing.
+                // Reject a shape whose combined element count cannot be represented in the
+                // int-sized result metadata, while reporting the output element count in
+                // batch_size consistently with benchmark_fp8_gemm_throughput().
                 const size_t total_elements = elements_a + elements_b + elements_c;
                 if (total_elements > static_cast<size_t>(std::numeric_limits<int>::max())) {
                     throw std::invalid_argument("benchmark_fp8_gemm: shape " + std::to_string(m) + "x" + std::to_string(k) + "x" + std::to_string(n) + " needs "
                                                 + std::to_string(total_elements) + " elements, which does not fit BenchmarkResult::batch_size");
                 }
-                result.batch_size = static_cast<int>(total_elements);
+                validate_benchmark_config(config_, "benchmark_fp8_gemm");
+                result.batch_size = static_cast<int>(elements_c);
 
                 result.num_samples = config_.benchmark_runs;
 
@@ -290,10 +312,12 @@ namespace nova {
                 result.throughput_gbps = total_bytes / (static_cast<float>(duration.count()) * 1e3f);
                 result.latency_us = static_cast<float>(duration.count()) / config_.benchmark_runs;
 
+                results_.push_back(result);
                 return result;
             }
 
             BenchmarkResult QuantizationBenchmark::benchmark_calibration(const std::vector<float>& data, Calibrator& calibrator) {
+                validate_benchmark_config(config_, "benchmark_calibration");
                 BenchmarkResult result;
                 result.name = "Calibration (" + calibrator.name() + ")";
                 result.batch_size = static_cast<int>(data.size());
@@ -328,6 +352,7 @@ namespace nova {
 
                 result.latency_us = static_cast<float>(duration.count()) / config_.benchmark_runs;
 
+                results_.push_back(result);
                 return result;
             }
 
@@ -347,6 +372,7 @@ namespace nova {
                     throw ::std::invalid_argument("benchmark_accuracy_comparison: unknown metric \"" + metric + "\"; the recognised names are \"l2\" and \"kl\"");
                 }
 
+                results_.push_back(result);
                 return result;
             }
 
@@ -382,22 +408,23 @@ namespace nova {
             }
 
             void QuantizationBenchmark::run_all_benchmarks() {
+                validate_benchmark_config(config_, "run_all_benchmarks");
                 results_.clear();
 
-                auto data = generate_random_data(config_.batch_size, 1.0f);
+                auto data = generate_random_data(static_cast<size_t>(config_.batch_size), 1.0f);
 
-                results_.push_back(benchmark_fp8_quantization(data));
-                results_.push_back(benchmark_int8_quantization(data));
+                (void)benchmark_fp8_quantization(data);
+                (void)benchmark_int8_quantization(data);
 
                 MinMaxCalibrator minmax_cal;
-                results_.push_back(benchmark_calibration(data, minmax_cal));
+                (void)benchmark_calibration(data, minmax_cal);
 
-                results_.push_back(benchmark_fp8_gemm(128, 256, 128));
-                results_.push_back(benchmark_fp8_gemm(256, 512, 256));
+                (void)benchmark_fp8_gemm(128, 256, 128);
+                (void)benchmark_fp8_gemm(256, 512, 256);
 
                 if (config_.verify_accuracy) {
-                    auto quantized = generate_random_data(config_.batch_size, 0.9f);
-                    results_.push_back(benchmark_accuracy_comparison(data, quantized, "l2"));
+                    auto quantized = generate_random_data(static_cast<size_t>(config_.batch_size), 0.9f);
+                    (void)benchmark_accuracy_comparison(data, quantized, "l2");
                 }
             }
 
@@ -429,6 +456,9 @@ namespace nova {
             BenchmarkResult benchmark_fp8_roundtrip(const float* data, size_t n, Precision precision) {
                 if (data == nullptr && n > 0) {
                     throw std::invalid_argument("benchmark_fp8_roundtrip: data must not be null when n > 0");
+                }
+                if (n > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                    throw std::invalid_argument("benchmark_fp8_roundtrip: n does not fit BenchmarkResult::batch_size");
                 }
                 BenchmarkResult result;
                 result.name = "FP8 Roundtrip";
@@ -469,6 +499,9 @@ namespace nova {
 
             BenchmarkResult benchmark_fp8_gemm_throughput(int m, int k, int n, int num_runs) {
                 // Validate dimensions and compute element counts in 64-bit to avoid overflow.
+                if (num_runs <= 0) {
+                    throw std::invalid_argument("benchmark_fp8_gemm_throughput: num_runs must be positive, got " + std::to_string(num_runs));
+                }
                 if (m <= 0 || k <= 0 || n <= 0) {
                     throw std::invalid_argument("benchmark_fp8_gemm_throughput: dimensions must be positive, got " + std::to_string(m) + "x" + std::to_string(k) + "x"
                                                 + std::to_string(n));

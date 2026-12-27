@@ -410,6 +410,57 @@ TEST_F(PipelineTest, SchedulerHandlesCallerDeviceSwitchAroundEventOperations) {
     ASSERT_EQ(cudaSetDevice(original_device), cudaSuccess);
 }
 
+TEST_F(PipelineTest, WaitBlocksOnWorkQueuedByCallbackOnTheExecutionDevice) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+        (void)cudaGetLastError();
+        GTEST_SKIP() << "requires at least two CUDA devices";
+    }
+    int original_device = 0;
+    ASSERT_EQ(cudaGetDevice(&original_device), cudaSuccess);
+    struct DeviceRestore {
+        int device;
+        ~DeviceRestore() { (void)cudaSetDevice(device); }
+    } restore {original_device};
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    auto& ctx = cuda::nccl::NcclContext::instance();
+    PipelineScheduler scheduler(ctx, 1, 1, 1);
+    std::atomic<bool> release {false};
+    std::atomic<bool> callback_added {false};
+    scheduler.set_forward_fn([&](int, int) {
+        if (cudaStreamAddCallback(nullptr, block_stream_callback, &release, 0) == cudaSuccess) {
+            callback_added.store(true, std::memory_order_release);
+        } else {
+            (void)cudaGetLastError();
+        }
+    });
+    scheduler.set_backward_fn([](int, int) {});
+    struct ReleaseGuard {
+        std::atomic<bool>& flag;
+        ~ReleaseGuard() { flag.store(true, std::memory_order_release); }
+    } release_guard {release};
+
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    ASSERT_NO_THROW(scheduler.run());
+    if (!callback_added.load(std::memory_order_acquire)) {
+        GTEST_SKIP() << "cudaStreamAddCallback is unavailable";
+    }
+
+    std::atomic<bool> returned {false};
+    std::thread waiter([&] {
+        scheduler.wait();
+        returned.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool returned_while_blocked = returned.load(std::memory_order_acquire);
+    release.store(true, std::memory_order_release);
+    waiter.join();
+
+    EXPECT_FALSE(returned_while_blocked) << "wait() returned before the blocking work queued on the execution device's stream completed";
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+}
+
 // With no callbacks the schedule does nothing, but it must still report completion rather
 // than leaving wait() to block on an event that was never recorded.
 TEST_F(PipelineTest, SchedulerCompletesWhenNoCallbacksAreSet) {

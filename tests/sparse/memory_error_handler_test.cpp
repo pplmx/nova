@@ -54,6 +54,19 @@ namespace nova::memory::test {
         EXPECT_FALSE(detector.is_allocation_failure(cudaErrorInvalidValue));
     }
 
+    TEST(CudaErrorDetectorTest, EccAndIllegalAddressesAreClassifiedAsMemoryFaults) {
+        auto& detector = CudaErrorDetector::instance();
+
+        EXPECT_EQ(detector.classify_error(cudaErrorECCUncorrectable), MemoryErrorCategory::ECCError);
+        EXPECT_EQ(detector.classify_error(cudaErrorIllegalAddress), MemoryErrorCategory::MemoryCorruption);
+        EXPECT_EQ(detector.classify_error(cudaErrorMisalignedAddress), MemoryErrorCategory::MemoryCorruption);
+        EXPECT_TRUE(detector.is_memory_related(cudaErrorECCUncorrectable));
+        EXPECT_TRUE(detector.is_memory_related(cudaErrorIllegalAddress));
+
+        EXPECT_EQ(detector.classify_severity(MemoryErrorCategory::ECCError, cudaErrorECCUncorrectable), MemoryErrorSeverity::Fatal);
+        EXPECT_TRUE(detector.create_error(cudaErrorIllegalAddress, 0, 0).severity == MemoryErrorSeverity::Fatal);
+    }
+
     TEST(CudaErrorDetectorTest, SeverityEscalatesForOutOfMemory) {
         auto& detector = CudaErrorDetector::instance();
 

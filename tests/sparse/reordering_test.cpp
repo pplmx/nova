@@ -169,6 +169,33 @@ namespace nova {
                 EXPECT_THROW(reorderer.reorder(matrix), ReorderingError);
             }
 
+            TEST_F(RCMReordererTest, RejectsMalformedCsrStoredInPreallocatedMatrix) {
+                // SparseMatrix's preallocated constructor and mutable buffers allow a caller
+                // to publish malformed CSR; RCM must reject it before indexing host arrays.
+                std::vector<double> values = {1.0, 1.0};
+                std::vector<int> offsets = {0, 1, 2};
+                std::vector<int> bad_cols = {0, 99};
+                SparseMatrix<double> bad_col(2, 2, 2);
+                bad_col.values_buffer().copy_from(values.data(), values.size());
+                bad_col.row_offsets_buffer().copy_from(offsets.data(), offsets.size());
+                bad_col.col_indices_buffer().copy_from(bad_cols.data(), bad_cols.size());
+
+                RCMReorderer<double> reorderer;
+                ReorderingResult identity;
+                identity.permutation = {0, 1};
+                EXPECT_THROW(reorderer.reorder(bad_col), ReorderingError);
+                EXPECT_THROW(reorderer.compute_bandwidth(bad_col), ReorderingError);
+                EXPECT_THROW(reorderer.apply_reordering(bad_col, identity), ReorderingError);
+
+                std::vector<int> bad_offsets = {0, 2, 1};
+                std::vector<int> cols = {0, 1};
+                SparseMatrix<double> bad_rows(2, 2, 2);
+                bad_rows.values_buffer().copy_from(values.data(), values.size());
+                bad_rows.row_offsets_buffer().copy_from(bad_offsets.data(), bad_offsets.size());
+                bad_rows.col_indices_buffer().copy_from(cols.data(), cols.size());
+                EXPECT_THROW(reorderer.compute_bandwidth(bad_rows), ReorderingError);
+            }
+
             TEST_F(RCMReordererTest, ApplyReorderingRejectsWrongSizedPermutation) {
                 auto matrix = create_tridiagonal_matrix(4);
                 ReorderingResult result;

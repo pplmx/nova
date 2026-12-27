@@ -109,6 +109,7 @@ namespace cuda::device {
     do {                                                                  \
         cudaError_t err = call;                                           \
         if (err != cudaSuccess) {                                         \
+            (void)cudaGetLastError();                                     \
             throw ::cuda::device::CudaException(err, __FILE__, __LINE__); \
         }                                                                 \
     } while (0)

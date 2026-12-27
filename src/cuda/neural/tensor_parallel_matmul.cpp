@@ -8,7 +8,9 @@
 #include "cuda/device/error.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace cuda::neural {
 
@@ -80,8 +82,9 @@ namespace cuda::neural {
 
         int tp_degree = ctx_.device_count();
         if (tp_degree <= 1) {
+            // Leave options.handle null so neural::matmul uses the process-wide handle
+            // under its mutex; passing get_cublas_handle() here would bypass that lock.
             MatmulOptions opts;
-            opts.handle = get_cublas_handle();
             opts.stream = stream;
             cuda::neural::matmul(A, B, C, m, n, k, opts);
             return;
@@ -154,14 +157,30 @@ namespace cuda::neural {
     }
 
     int recommend_tp_degree(int m, int n, int k) {
-        int device_count = 0;
-        CUDA_CHECK(cudaGetDeviceCount(&device_count));
-
+        if (m <= 0 || n <= 0 || k <= 0) {
+            throw std::invalid_argument("recommend_tp_degree: m, n and k must be positive");
+        }
         constexpr size_t MIN_MEMORY_PER_GPU = 256 * 1024 * 1024;  // 256 MB minimum
         constexpr size_t BYTES_PER_ELEMENT = sizeof(float);
+        constexpr size_t MAX_SIZE = std::numeric_limits<size_t>::max();
+        const size_t m_size = static_cast<size_t>(m);
+        const size_t n_size = static_cast<size_t>(n);
+        const size_t k_size = static_cast<size_t>(k);
+        if (n_size > MAX_SIZE / k_size || n_size * k_size > MAX_SIZE / BYTES_PER_ELEMENT) {
+            throw std::invalid_argument("recommend_tp_degree: weight element count overflows size_t");
+        }
+        if (m_size > MAX_SIZE / k_size || m_size * k_size > MAX_SIZE / BYTES_PER_ELEMENT) {
+            throw std::invalid_argument("recommend_tp_degree: activation element count overflows size_t");
+        }
 
-        size_t weight_size = static_cast<size_t>(n) * static_cast<size_t>(k) * BYTES_PER_ELEMENT;
-        size_t activation_size = static_cast<size_t>(m) * static_cast<size_t>(k) * BYTES_PER_ELEMENT;
+        int device_count = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&device_count));
+        if (device_count <= 0) {
+            return 1;
+        }
+
+        const size_t weight_size = n_size * k_size * BYTES_PER_ELEMENT;
+        const size_t activation_size = m_size * k_size * BYTES_PER_ELEMENT;
 
         for (int tp = device_count; tp >= 1; --tp) {
             size_t weight_per_gpu = weight_size / tp;

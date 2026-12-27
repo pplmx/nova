@@ -3,6 +3,7 @@
 
 #include <random>
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -19,6 +20,10 @@ namespace nova::comm {
     struct HealthMonitor::Impl {
         std::atomic<bool> running {false};
         std::thread monitor_thread;
+        /// Serializes start/stop and coordinates a joiner with a concurrent caller.
+        std::mutex lifecycle_mutex;
+        std::condition_variable lifecycle_cv;
+        bool joining {false};
         std::chrono::seconds timeout_threshold {60};
         /// Milliseconds. Atomic because the monitor thread reads it outside state_mutex
         /// while set_check_interval() writes it under the lock.
@@ -56,86 +61,128 @@ namespace nova::comm {
     }
 
     void HealthMonitor::start() {
-        if (impl_->running.load()) {
+        std::unique_lock<std::mutex> lifecycle(impl_->lifecycle_mutex);
+        impl_->lifecycle_cv.wait(lifecycle, [this] { return !impl_->joining; });
+        if (impl_->running.load() && impl_->monitor_thread.joinable()) {
             return;
         }
 
+        if (impl_->monitor_thread.joinable()) {
+            std::thread stale = std::move(impl_->monitor_thread);
+            if (stale.get_id() == std::this_thread::get_id()) {
+                stale.detach();
+            } else {
+                impl_->joining = true;
+                lifecycle.unlock();
+                stale.join();
+                lifecycle.lock();
+                impl_->joining = false;
+                impl_->lifecycle_cv.notify_all();
+            }
+        }
+
         impl_->running.store(true);
-        impl_->monitor_thread = std::thread([this]() {
-            while (impl_->running.load()) {
-                // Collect callbacks under the lock, then invoke them after
-                // releasing it to avoid self-deadlock if a callback re-enters.
-                ErrorCallback callback;
-                std::vector<CommError> to_report;
-                {
-                    // Unique lock: this loop writes every field of CommState, so
-                    // a shared lock would race concurrent get_status() readers.
-                    std::unique_lock lock(impl_->state_mutex);
-                    callback = impl_->error_callback;
-                    const auto now = std::chrono::steady_clock::now();
-                    for (auto& [comm_id, state] : impl_->comm_states) {
-                        (void)comm_id;
-                        cudaError_t result = cudaStreamQuery(state.stream);
-                        if (result == cudaErrorNotReady) {
-                            state.consecutive_not_ready++;
-                            const auto elapsed = now - state.last_check;
-                            if (elapsed > impl_->timeout_threshold && state.consecutive_not_ready >= impl_->stall_confirmations_required) {
-                                if (!state.is_stalled) {
+        try {
+            impl_->monitor_thread = std::thread([this]() {
+                while (impl_->running.load()) {
+                    // Collect callbacks under the lock, then invoke them after
+                    // releasing it to avoid self-deadlock if a callback re-enters.
+                    ErrorCallback callback;
+                    std::vector<CommError> to_report;
+                    {
+                        // Unique lock: this loop writes every field of CommState, so
+                        // a shared lock would race concurrent get_status() readers.
+                        std::unique_lock lock(impl_->state_mutex);
+                        callback = impl_->error_callback;
+                        const auto now = std::chrono::steady_clock::now();
+                        for (auto& [comm_id, state] : impl_->comm_states) {
+                            (void)comm_id;
+                            cudaError_t result = cudaStreamQuery(state.stream);
+                            if (result == cudaErrorNotReady) {
+                                state.consecutive_not_ready++;
+                                const auto elapsed = now - state.last_check;
+                                if (elapsed > impl_->timeout_threshold && state.consecutive_not_ready >= impl_->stall_confirmations_required) {
+                                    if (!state.is_stalled) {
+                                        state.is_healthy = false;
+                                        state.is_stalled = true;
+
+                                        CommError error;
+                                        error.category = ErrorCategory::Timeout;
+                                        error.severity = ErrorSeverity::Recoverable;
+                                        error.message = "Communicator stalled for " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count()) + "s ("
+                                                        + std::to_string(state.consecutive_not_ready) + " confirmations)";
+                                        error.device_id = 0;
+                                        error.stream = state.stream;
+                                        error.timestamp = now;
+                                        to_report.push_back(std::move(error));
+                                    }
+                                }
+                            } else if (result == cudaSuccess) {
+                                state.last_check = now;
+                                state.is_healthy = true;
+                                state.is_stalled = false;
+                                state.consecutive_not_ready = 0;
+                            } else {
+                                // Any other query result is a real stream error, not "not ready".
+                                const bool report_error = state.is_healthy || state.is_stalled;
+                                state.consecutive_not_ready = 0;
+                                state.is_stalled = false;
+                                if (report_error) {
                                     state.is_healthy = false;
-                                    state.is_stalled = true;
 
                                     CommError error;
-                                    error.category = ErrorCategory::Timeout;
-                                    error.severity = ErrorSeverity::Recoverable;
-                                    error.message = "Communicator stalled for " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count()) + "s ("
-                                                    + std::to_string(state.consecutive_not_ready) + " confirmations)";
+                                    error.category = (result == cudaErrorInvalidValue || result == cudaErrorInvalidResourceHandle) ? ErrorCategory::InvalidArgument
+                                                                                                                                   : ErrorCategory::HardwareError;
+                                    error.severity = ErrorSeverity::Permanent;
+                                    error.message = std::string("Communicator stream error: ") + cudaGetErrorString(result);
                                     error.device_id = 0;
                                     error.stream = state.stream;
                                     error.timestamp = now;
                                     to_report.push_back(std::move(error));
                                 }
                             }
-                        } else if (result == cudaSuccess) {
-                            state.last_check = now;
-                            state.is_healthy = true;
-                            state.is_stalled = false;
-                            state.consecutive_not_ready = 0;
-                        } else {
-                            // Any other query result is a real stream error, not "not ready".
-                            const bool report_error = state.is_healthy || state.is_stalled;
-                            state.consecutive_not_ready = 0;
-                            state.is_stalled = false;
-                            if (report_error) {
-                                state.is_healthy = false;
-
-                                CommError error;
-                                error.category =
-                                    (result == cudaErrorInvalidValue || result == cudaErrorInvalidResourceHandle) ? ErrorCategory::InvalidArgument : ErrorCategory::HardwareError;
-                                error.severity = ErrorSeverity::Permanent;
-                                error.message = std::string("Communicator stream error: ") + cudaGetErrorString(result);
-                                error.device_id = 0;
-                                error.stream = state.stream;
-                                error.timestamp = now;
-                                to_report.push_back(std::move(error));
+                        }
+                    }
+                    for (const auto& error : to_report) {
+                        if (callback) {
+                            try {
+                                callback(error);
+                            } catch (...) {
+                                // A user callback must not terminate the monitor thread.
                             }
                         }
                     }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(impl_->check_interval_ms.load()));
                 }
-                for (const auto& error : to_report) {
-                    if (callback) {
-                        callback(error);
-                    }
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(impl_->check_interval_ms.load()));
-            }
-        });
+            });
+        } catch (...) {
+            impl_->running.store(false);
+            throw;
+        }
     }
 
     void HealthMonitor::stop() {
-        impl_->running.store(false);
-        if (impl_->monitor_thread.joinable()) {
-            impl_->monitor_thread.join();
+        std::unique_lock<std::mutex> lifecycle(impl_->lifecycle_mutex);
+        impl_->lifecycle_cv.wait(lifecycle, [this] { return !impl_->joining; });
+        if (impl_->monitor_thread.joinable() && impl_->monitor_thread.get_id() == std::this_thread::get_id()) {
+            impl_->running.store(false);
+            return;
         }
+        impl_->running.store(false);
+
+        std::thread to_join;
+        if (impl_->monitor_thread.joinable()) {
+            to_join = std::move(impl_->monitor_thread);
+            impl_->joining = true;
+        }
+        if (!to_join.joinable()) {
+            return;
+        }
+        lifecycle.unlock();
+        to_join.join();
+        lifecycle.lock();
+        impl_->joining = false;
+        impl_->lifecycle_cv.notify_all();
     }
 
     bool HealthMonitor::is_running() const {

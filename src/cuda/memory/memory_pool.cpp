@@ -1,6 +1,9 @@
 #include "cuda/memory/memory_pool.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <unordered_set>
 
 #include "cuda/device/error.h"
@@ -111,9 +114,37 @@ namespace cuda::memory {
         return &blocks_.back();
     }
 
-    MemoryPool::Block* MemoryPool::find_block_for_size(size_t bytes) {
+    void MemoryPool::recompute_available_locked() {
+        total_available_ = 0;
+        for (const auto& block : blocks_) {
+            if (block.ptr && block.offset <= block.size) {
+                total_available_ += block.size - block.offset;
+            }
+        }
+    }
+
+    MemoryPool::Block* MemoryPool::find_block_for_size(size_t bytes, size_t alignment) {
+        const auto aligned_offset = [bytes](const Block& block, size_t offset, size_t align, size_t* out_offset) -> bool {
+            if (!block.ptr || offset > block.size) {
+                return false;
+            }
+            const uintptr_t address = reinterpret_cast<uintptr_t>(static_cast<char*>(block.ptr) + offset);
+            const uintptr_t mask = static_cast<uintptr_t>(align - 1);
+            const uintptr_t aligned = (address + mask) & ~mask;
+            if (aligned < address) {
+                return false;
+            }
+            const size_t padding = static_cast<size_t>(aligned - address);
+            if (padding > block.size - offset || bytes > block.size - offset - padding) {
+                return false;
+            }
+            *out_offset = offset + padding;
+            return true;
+        };
+
         for (auto& block : blocks_) {
-            if (block.ptr && (block.size - block.offset) >= bytes) {
+            size_t offset = 0;
+            if (aligned_offset(block, block.offset, alignment, &offset)) {
                 return &block;
             }
         }
@@ -142,20 +173,36 @@ namespace cuda::memory {
                 }
                 continue;
             }
-            const size_t old_size = block.size;
             block.ptr = new_ptr;
             block.size = config_.block_size;
-            total_available_ += config_.block_size - old_size;
-            return &block;
+            recompute_available_locked();
+            size_t offset = 0;
+            if (aligned_offset(block, 0, alignment, &offset)) {
+                return &block;
+            }
         }
         return nullptr;
     }
 
     void* MemoryPool::allocate(size_t bytes, int stream_id) {
+        return allocate_aligned_impl(bytes, 1, stream_id);
+    }
+
+    void* MemoryPool::allocate_aligned(size_t bytes, size_t alignment, int stream_id) {
+        return allocate_aligned_impl(bytes, alignment, stream_id);
+    }
+
+    void* MemoryPool::allocate_aligned_impl(size_t bytes, size_t alignment, int stream_id) {
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (bytes == 0) {
             return nullptr;
+        }
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+            throw std::invalid_argument("MemoryPool::allocate_aligned: alignment must be a non-zero power of two");
+        }
+        if (alignment > config_.block_size) {
+            throw std::invalid_argument("MemoryPool: alignment " + std::to_string(alignment) + " exceeds block size " + std::to_string(config_.block_size));
         }
 
         // Check size before allocate_block() updates total_available_.
@@ -166,7 +213,7 @@ namespace cuda::memory {
             throw std::runtime_error("MemoryPool: request of " + std::to_string(bytes) + " bytes exceeds the block size of " + std::to_string(config_.block_size) + " bytes");
         }
 
-        Block* block = find_block_for_size(bytes);
+        Block* block = find_block_for_size(bytes, alignment);
 
         if (block) {
             ++hits_;
@@ -179,15 +226,33 @@ namespace cuda::memory {
                 }
                 throw std::runtime_error("MemoryPool: failed to allocate block");
             }
+            // A freshly cudaMalloc'd block has sufficient base alignment for normal typed
+            // requests; check the requested span anyway so a huge alignment cannot overrun.
+            const uintptr_t address = reinterpret_cast<uintptr_t>(block->ptr);
+            const uintptr_t mask = static_cast<uintptr_t>(alignment - 1);
+            const uintptr_t aligned = (address + mask) & ~mask;
+            if (aligned < address || static_cast<size_t>(aligned - address) > block->size || bytes > block->size - static_cast<size_t>(aligned - address)) {
+                throw std::runtime_error("MemoryPool: newly allocated block cannot satisfy the requested alignment");
+            }
         }
 
-        void* result = static_cast<char*>(block->ptr) + block->offset;
-        allocation_map_[result] = {static_cast<size_t>(block - blocks_.data()), stream_id, bytes};
-        block->offset += bytes;
+        const uintptr_t address = reinterpret_cast<uintptr_t>(static_cast<char*>(block->ptr) + block->offset);
+        const uintptr_t mask = static_cast<uintptr_t>(alignment - 1);
+        const uintptr_t aligned = (address + mask) & ~mask;
+        const size_t offset = block->offset + static_cast<size_t>(aligned - address);
+        void* result = static_cast<char*>(block->ptr) + offset;
+        const size_t previous_offset = block->offset;
+        try {
+            allocation_map_[result] = {static_cast<size_t>(block - blocks_.data()), stream_id, bytes};
+        } catch (...) {
+            block->offset = previous_offset;
+            throw;
+        }
+        block->offset = offset + bytes;
         block->high_water = std::max(block->high_water, block->offset);
         block->stream_id = stream_id;
         total_allocated_ += bytes;
-        total_available_ -= bytes;
+        recompute_available_locked();
 
         peak_allocated_bytes_ = std::max(peak_allocated_bytes_, total_allocated_);
 
@@ -221,11 +286,12 @@ namespace cuda::memory {
             } else {
                 total_allocated_ = 0;
             }
-            total_available_ += released;
 
             allocation_map_.erase(it);
 
             // Rewind the bump offset only when no live allocations remain in this block.
+            // Freeing an interior allocation leaves an unreclaimable hole below offset;
+            // total_available_ is derived from block tails, not incremented by released.
             size_t live_in_block = 0;
             for (const auto& entry : allocation_map_) {
                 if (entry.second.block_idx == block_idx) {
@@ -236,6 +302,7 @@ namespace cuda::memory {
                 block.offset = 0;
                 block.stream_id = -1;
             }
+            recompute_available_locked();
         } else {
             allocation_map_.erase(it);
         }
@@ -295,26 +362,40 @@ namespace cuda::memory {
         metrics.peak_allocated_bytes = peak_allocated_bytes_;
 
         std::unordered_set<int> active_streams;
+        std::vector<size_t> live_bytes(blocks_.size(), 0);
         size_t total_block_space = 0;
-        size_t total_free_space = 0;
+        size_t total_fragmentation = 0;
         for (const auto& block : blocks_) {
             if (block.ptr) {
                 total_block_space += block.size;
-                total_free_space += (block.size - block.offset);
             }
         }
 
         for (const auto& [ptr, info] : allocation_map_) {
             (void)ptr;
+            if (info.block_idx < blocks_.size()) {
+                live_bytes[info.block_idx] += info.bytes;
+            }
             if (info.stream_id >= 0) {
                 active_streams.insert(info.stream_id);
             }
         }
         metrics.num_active_streams = static_cast<int>(active_streams.size());
 
+        for (size_t i = 0; i < blocks_.size(); ++i) {
+            const auto& block = blocks_[i];
+            if (!block.ptr) {
+                continue;
+            }
+            // Space below the bump pointer that is not live is unreclaimable until the
+            // block is fully empty; the tail above offset is still available.
+            if (block.offset > live_bytes[i]) {
+                total_fragmentation += block.offset - live_bytes[i];
+            }
+        }
+        metrics.fragmentation_bytes = total_fragmentation;
         if (total_block_space > 0) {
-            metrics.fragmentation_bytes = total_free_space;
-            metrics.fragmentation_percent = static_cast<double>(total_free_space) / static_cast<double>(total_block_space) * 100.0;
+            metrics.fragmentation_percent = static_cast<double>(total_fragmentation) / static_cast<double>(total_block_space) * 100.0;
         }
 
         return metrics;

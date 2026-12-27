@@ -78,11 +78,13 @@ namespace nova::sparse {
         static int compute_bandwidth(const SparseMatrix<T>& A);
 
     private:
-        int find_starting_node(const SparseMatrix<T>& A);
+        static void validate_csr_host(const std::vector<int>& row_offsets, const std::vector<int>& col_indices, int rows, int cols, int nnz);
 
-        std::vector<int> bfs_level_order(const SparseMatrix<T>& A, int start_node);
+        static int find_starting_node(const std::vector<int>& row_offsets, int n);
 
-        static int compute_matrix_bandwidth(const SparseMatrix<T>& A);
+        static std::vector<int> bfs_level_order(const std::vector<int>& row_offsets, const std::vector<int>& col_indices, int n, int start_node);
+
+        static int compute_matrix_bandwidth(const std::vector<int>& row_offsets, const std::vector<int>& col_indices, int n);
 
         void apply_permutation(std::vector<T>& values, std::vector<int>& row_offsets, std::vector<int>& col_indices, const std::vector<int>& perm);
     };
@@ -102,10 +104,20 @@ namespace nova::sparse {
             return result;
         }
 
-        result.original_bandwidth = compute_matrix_bandwidth(A);
+        // Stage host data once, validate the current CSR contents, and reuse it for
+        // starting-node selection and every BFS component. A preallocated/mutated
+        // SparseMatrix has no guarantee that its row offsets and columns are valid.
+        const int nnz = A.nnz();
+        std::vector<T> h_values(nnz);
+        std::vector<int> h_row_offsets;
+        std::vector<int> h_col_indices;
+        A.copy_to_host(h_values, h_row_offsets, h_col_indices);
+        validate_csr_host(h_row_offsets, h_col_indices, n, n, nnz);
 
-        int start = find_starting_node(A);
-        std::vector<int> level_order = bfs_level_order(A, start);
+        result.original_bandwidth = compute_matrix_bandwidth(h_row_offsets, h_col_indices, n);
+
+        int start = find_starting_node(h_row_offsets, n);
+        std::vector<int> level_order = bfs_level_order(h_row_offsets, h_col_indices, n, start);
 
         // Continue BFS from each unvisited node so disconnected graphs are covered.
         std::vector<char> visited(n, 0);
@@ -114,7 +126,7 @@ namespace nova::sparse {
         }
         for (int i = 0; i < n; ++i) {
             if (!visited[i]) {
-                for (int v : bfs_level_order(A, i)) {
+                for (int v : bfs_level_order(h_row_offsets, h_col_indices, n, i)) {
                     if (!visited[v]) {
                         level_order.push_back(v);
                         visited[v] = 1;
@@ -134,7 +146,7 @@ namespace nova::sparse {
 
         auto reordered_matrix = apply_reordering(A, result);
 
-        result.reordered_bandwidth = compute_matrix_bandwidth(reordered_matrix);
+        result.reordered_bandwidth = compute_bandwidth(reordered_matrix);
 
         if (result.original_bandwidth > 0) {
             result.bandwidth_reduction_ratio = 1.0 - static_cast<double>(result.reordered_bandwidth) / result.original_bandwidth;
@@ -176,9 +188,10 @@ namespace nova::sparse {
         const int nnz = A.nnz();
 
         std::vector<T> h_values(nnz);
-        std::vector<int> h_row_offsets(n + 1);
-        std::vector<int> h_col_indices(nnz);
+        std::vector<int> h_row_offsets;
+        std::vector<int> h_col_indices;
         A.copy_to_host(h_values, h_row_offsets, h_col_indices);
+        validate_csr_host(h_row_offsets, h_col_indices, n, n, nnz);
 
         apply_permutation(h_values, h_row_offsets, h_col_indices, result.permutation);
 
@@ -186,20 +199,34 @@ namespace nova::sparse {
     }
 
     template <SparseScalar T>
-    int RCMReorderer<T>::find_starting_node(const SparseMatrix<T>& A) {
-        const int n = A.rows();
+    void RCMReorderer<T>::validate_csr_host(const std::vector<int>& row_offsets, const std::vector<int>& col_indices, int rows, int cols, int nnz) {
+        if (nnz < 0 || static_cast<int>(row_offsets.size()) != rows + 1 || static_cast<int>(col_indices.size()) != nnz) {
+            throw ReorderingError("RCMReorderer: CSR array sizes do not describe a " + std::to_string(rows) + "x" + std::to_string(cols) + " matrix with " + std::to_string(nnz)
+                                  + " non-zeros");
+        }
+        if (row_offsets.front() != 0 || row_offsets.back() != nnz) {
+            throw ReorderingError("RCMReorderer: row_offsets must run 0..nnz");
+        }
+        for (int r = 0; r < rows; ++r) {
+            if (row_offsets[r + 1] < row_offsets[r] || row_offsets[r + 1] > nnz) {
+                throw ReorderingError("RCMReorderer: row_offsets are not monotonic at row " + std::to_string(r));
+            }
+        }
+        for (int k = 0; k < nnz; ++k) {
+            if (col_indices[k] < 0 || col_indices[k] >= cols) {
+                throw ReorderingError("RCMReorderer: column index " + std::to_string(col_indices[k]) + " at position " + std::to_string(k) + " is outside [0, "
+                                      + std::to_string(cols) + ")");
+            }
+        }
+    }
 
-        // SparseMatrix accessors return device pointers; stage a host copy.
-        std::vector<T> h_values;
-        std::vector<int> h_row_offsets;
-        std::vector<int> h_col_indices;
-        A.copy_to_host(h_values, h_row_offsets, h_col_indices);
-
+    template <SparseScalar T>
+    int RCMReorderer<T>::find_starting_node(const std::vector<int>& row_offsets, int n) {
         int min_degree = std::numeric_limits<int>::max();
         int start_node = 0;
 
         for (int i = 0; i < n; ++i) {
-            int degree = h_row_offsets[i + 1] - h_row_offsets[i];
+            int degree = row_offsets[i + 1] - row_offsets[i];
             if (degree > 0 && degree < min_degree) {
                 min_degree = degree;
                 start_node = i;
@@ -210,15 +237,7 @@ namespace nova::sparse {
     }
 
     template <SparseScalar T>
-    std::vector<int> RCMReorderer<T>::bfs_level_order(const SparseMatrix<T>& A, int start_node) {
-        const int n = A.rows();
-
-        // Stage a host copy; SparseMatrix accessors return device pointers.
-        std::vector<T> h_values;
-        std::vector<int> h_row_offsets;
-        std::vector<int> h_col_indices;
-        A.copy_to_host(h_values, h_row_offsets, h_col_indices);
-
+    std::vector<int> RCMReorderer<T>::bfs_level_order(const std::vector<int>& row_offsets, const std::vector<int>& col_indices, int n, int start_node) {
         std::vector<int> visited(n, 0);
         std::vector<int> level_order;
         level_order.reserve(n);
@@ -235,11 +254,11 @@ namespace nova::sparse {
                 queue.pop();
                 level_order.push_back(node);
 
-                const int row_start = h_row_offsets[node];
-                const int row_end = h_row_offsets[node + 1];
+                const int row_start = row_offsets[node];
+                const int row_end = row_offsets[node + 1];
 
                 for (int idx = row_start; idx < row_end; ++idx) {
-                    int neighbor = h_col_indices[idx];
+                    int neighbor = col_indices[idx];
                     if (!visited[neighbor]) {
                         visited[neighbor] = 1;
                         current_level.push_back(neighbor);
@@ -259,32 +278,30 @@ namespace nova::sparse {
 
     template <SparseScalar T>
     int RCMReorderer<T>::compute_bandwidth(const SparseMatrix<T>& A) {
-        return compute_matrix_bandwidth(A);
-    }
-
-    template <SparseScalar T>
-    int RCMReorderer<T>::compute_matrix_bandwidth(const SparseMatrix<T>& A) {
-        const int n = A.rows();
-
-        // Nothing to measure; skip staging empty buffers.
-        if (n == 0) {
+        const int rows = A.rows();
+        const int cols = A.cols();
+        if (rows == 0) {
             return 0;
         }
-
-        // Stage a host copy; SparseMatrix accessors return device pointers.
-        std::vector<T> h_values;
+        const int nnz = A.nnz();
+        std::vector<T> h_values(nnz);
         std::vector<int> h_row_offsets;
         std::vector<int> h_col_indices;
         A.copy_to_host(h_values, h_row_offsets, h_col_indices);
+        validate_csr_host(h_row_offsets, h_col_indices, rows, cols, nnz);
+        return compute_matrix_bandwidth(h_row_offsets, h_col_indices, rows);
+    }
 
+    template <SparseScalar T>
+    int RCMReorderer<T>::compute_matrix_bandwidth(const std::vector<int>& row_offsets, const std::vector<int>& col_indices, int n) {
         int max_bandwidth = 0;
 
         for (int i = 0; i < n; ++i) {
-            const int row_start = h_row_offsets[i];
-            const int row_end = h_row_offsets[i + 1];
+            const int row_start = row_offsets[i];
+            const int row_end = row_offsets[i + 1];
 
             for (int idx = row_start; idx < row_end; ++idx) {
-                int j = h_col_indices[idx];
+                int j = col_indices[idx];
                 int bandwidth = std::abs(i - j);
                 max_bandwidth = std::max(max_bandwidth, bandwidth);
             }

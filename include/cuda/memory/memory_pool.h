@@ -43,6 +43,9 @@ namespace cuda::memory {
         MemoryPool& operator=(MemoryPool&& other) noexcept;
 
         void* allocate(size_t bytes, int stream_id = -1);
+        /// Allocate storage aligned to @p alignment (a power of two); alignment padding is
+        /// included in the block's occupied span and excluded from total_allocated().
+        void* allocate_aligned(size_t bytes, size_t alignment, int stream_id = -1);
         void deallocate(void* ptr);
 
         /// Bytes currently handed out.
@@ -82,7 +85,10 @@ namespace cuda::memory {
         void synchronize();
 
         void set_throw_on_failure(bool throw_on_failure);
-        bool get_throw_on_failure() const { return throw_on_failure_; }
+        bool get_throw_on_failure() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return throw_on_failure_;
+        }
 
         /// Release every block, throwing on cudaFree failure.
         void clear();
@@ -119,7 +125,9 @@ namespace cuda::memory {
         bool throw_on_failure_ = true;
 
         Block* allocate_block();
-        Block* find_block_for_size(size_t bytes);
+        Block* find_block_for_size(size_t bytes, size_t alignment);
+        void* allocate_aligned_impl(size_t bytes, size_t alignment, int stream_id);
+        void recompute_available_locked();
     };
 
     class ScopedMemoryPool {
@@ -145,7 +153,7 @@ namespace cuda::memory {
             if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
                 throw std::length_error("ScopedMemoryPool::allocate: element count overflows byte size");
             }
-            return static_cast<T*>(pool_.allocate(count * sizeof(T)));
+            return static_cast<T*>(pool_.allocate_aligned(count * sizeof(T), alignof(T)));
         }
 
         template <typename T>

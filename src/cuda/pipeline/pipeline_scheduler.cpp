@@ -69,25 +69,32 @@ namespace cuda::pipeline {
     }
 
     void PipelineScheduler::run() {
+        completed_ = false;
         if (schedule_type_ == ScheduleType::OneForwardOneBackward) {
             schedule_1f1b();
         } else {
             schedule_interleaved();
         }
 
-        int previous_device = -1;
-        CUDA_CHECK(cudaGetDevice(&previous_device));
-        struct DeviceRestore {
-            int previous;
-            bool active;
-            ~DeviceRestore() {
-                if (active && cudaSetDevice(previous) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                }
-            }
-        } restore {previous_device, previous_device != device_};
-        if (previous_device != device_) {
+        // Callbacks run on the caller's active device. Record the completion event on that
+        // device so wait() synchronizes the stream where the pipeline work actually ran.
+        int execution_device = -1;
+        CUDA_CHECK(cudaGetDevice(&execution_device));
+        if (completion_event_ == nullptr) {
+            CUDA_CHECK(cudaEventCreate(&completion_event_));
+            device_ = execution_device;
+        } else if (device_ != execution_device) {
+            // Destroy the previous event on its owning device, then create a new one on the
+            // execution device. The constructor still creates an event eagerly so allocation
+            // failures surface at construction time.
             CUDA_CHECK(cudaSetDevice(device_));
+            const cudaError_t destroy_status = cudaEventDestroy(completion_event_);
+            completion_event_ = nullptr;
+            (void)cudaGetLastError();
+            CUDA_CHECK(cudaSetDevice(execution_device));
+            CUDA_CHECK(destroy_status);
+            CUDA_CHECK(cudaEventCreate(&completion_event_));
+            device_ = execution_device;
         }
         CUDA_CHECK(cudaEventRecord(completion_event_, 0));
         completed_ = true;

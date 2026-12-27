@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <mutex>
 #include <string>
 
 namespace cuda::neural::fusion {
@@ -25,9 +26,13 @@ namespace cuda::neural::fusion {
         void set_config(const FusionConfig& config);
         FusionConfig get_config() const;
 
+        /// Atomically evaluates whether @p op should use its fused kernel.
+        [[nodiscard]] bool should_use_fusion(const std::string& op, long long total_elements) const;
+
     private:
         FusionKernelRegistry() = default;
 
+        mutable std::mutex mutex_;
         FusionConfig config_;
         bool matmul_bias_enabled_ = true;
         bool matmul_bias_activation_enabled_ = true;

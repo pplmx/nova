@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -47,6 +48,7 @@ namespace cuda::async {
 
         /// Drop every cached stream, destroying handles; call while the CUDA context is alive.
         void release() {
+            std::lock_guard<std::mutex> lock(mutex_);
             streams_.clear();
             priority_to_index_.clear();
         }
@@ -62,11 +64,11 @@ namespace cuda::async {
 
         StreamManager(const StreamManager&) = delete;
         StreamManager& operator=(const StreamManager&) = delete;
-
-        StreamManager(StreamManager&&) = default;
-        StreamManager& operator=(StreamManager&&) = default;
+        StreamManager(StreamManager&&) = delete;
+        StreamManager& operator=(StreamManager&&) = delete;
 
         cudaStream_t get_stream(int requested_priority = 0) {
+            std::lock_guard<std::mutex> lock(mutex_);
             auto range = get_stream_priority_range();
             const int clamped_priority = std::clamp(requested_priority, range.min_priority, range.max_priority);
 
@@ -105,12 +107,14 @@ namespace cuda::async {
         }
 
         void synchronize_all() {
+            std::lock_guard<std::mutex> lock(mutex_);
             for (auto& stream : streams_) {
                 stream->synchronize();
             }
         }
 
         std::vector<bool> query_all() const {
+            std::lock_guard<std::mutex> lock(mutex_);
             std::vector<bool> results;
             results.reserve(streams_.size());
             for (const auto& stream : streams_) {
@@ -129,9 +133,13 @@ namespace cuda::async {
             return get_stream(range.max_priority);
         }
 
-        size_t num_streams() const { return streams_.size(); }
+        size_t num_streams() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return streams_.size();
+        }
 
     private:
+        mutable std::mutex mutex_;
         std::vector<std::unique_ptr<cuda::stream::Stream>> streams_;
         std::unordered_map<int, size_t> priority_to_index_;
     };
