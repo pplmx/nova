@@ -458,6 +458,58 @@ Verification after all hardening passes:
 - NCCL-enabled build: targeted two-GPU suites 51 tests, 49 passed, 2 skipped;
   `PipelineCommunicatorsTest.*` on four GPUs 10 tests, 8 passed, 2 skipped.
 
+## Correctness and Concurrency Follow-up (2026-12-27)
+
+This follow-up addressed hidden correctness defects, lifetime races, and validation gaps found
+after the earlier hardening passes. The changes are intentionally split across independent
+subsystems:
+
+- **Quantization and benchmarking**: `QuantizedMatmul::forward()` now computes the expanded
+  affine product including non-zero zero points and validates finite positive scales instead
+  of silently substituting a unit scale. `QuantizationBenchmark` validates run/batch counts,
+  records each public benchmark method exactly once, avoids duplicate entries in
+  `run_all_benchmarks()`, rejects non-positive throughput run counts, and reports the output
+  element count consistently in `batch_size`.
+- **Linear algebra, raytracing, numeric, scan and graph boundaries**: `SVDMode::Full` now
+  completes both `U` and `Vt` for wide matrices (`n x n`), with the public layout documented
+  in `linalg.h`; `Sphere::intersect()` intersects the sphere interval with the ray's
+  `[t_min, t_max]` interval; `bisection()` normalizes reversed brackets and rejects non-finite
+  inputs; numerical integration/interpolation uses RAII and validates pointers and size
+  arithmetic; scan entry points reject undersized input/output buffers; and `BFSResult`
+  accessors throw `std::out_of_range` for empty, moved-from, or out-of-range vertices.
+- **Occupancy, memory pools and synchronization**: `OccupancyAnalyzer::recommend()` no longer
+  multiplies CUDA's already device-wide `minGridSize` by the SM count again. `MemoryPool`
+  adds aligned typed allocation, derives available capacity from block tails rather than
+  crediting unreusable holes, reports fragmentation from live-vs-occupied spans, and locks
+  the failure-policy getter. `DistributedMemoryPool::allocate()` publishes ownership under
+  the same lock as pool allocation and rolls back on map insertion failure.
+- **Runtime lifecycle and callbacks**: `PipelineScheduler` records and synchronizes its
+  completion event on the callback execution device instead of its construction device.
+  `StreamManager` and `FusionKernelRegistry` are mutex-protected, with `FusionKernelRegistry`
+  evaluating config and flags from one snapshot. `HealthMonitor` serializes start/stop and
+  thread joining, and background timeout, communicator, and device-health callbacks cannot
+  terminate their worker threads with an escaping exception. `ScopedErrorTracking` consumes
+  and reports the exact sticky error even when tracking is disabled, and `CUDA_CHECK` clears
+  the pending CUDA error before throwing.
+- **RCM and tensor parallelism**: `RCMReorderer` validates CSR buffers loaded from
+  preallocated/mutated `SparseMatrix` instances and stages host data once per reorder;
+  tensor-parallel profiling uses the caller's current device, clears failed CUDA queries,
+  and validates free-function dimension inputs; single-GPU tensor-parallel matmul no longer
+  bypasses the shared cuBLAS handle mutex. `make benchmark` now runs `nova_benchmarks`.
+
+Verification for this iteration:
+
+- `cmake --build build-ninja --target nova-tests property_fixes -j32`: passed with
+  `-Werror` (NCCL off).
+- `CUDA_VISIBLE_DEVICES=2 ./build-ninja/bin/nova-tests --gtest_brief=1`: 3011 tests from
+  403 suites, 2905 passed, 106 skipped, 0 failed.
+- `CUDA_VISIBLE_DEVICES=2 ./build-ninja/bin/property_fixes`: 399/399 properties passed.
+- `CUDA_VISIBLE_DEVICES=2,3 ./build-ninja/bin/nova-tests --gtest_filter='PipelineTest.Scheduler*:PipelineTest.WaitBlocks*'`:
+  8/8 passed, including both device-switch and blocking-stream synchronization cases.
+- `cmake --build build-nccl --target nova-tests -j32`: passed with NCCL enabled; focused
+  single-GPU filter 491 passed / 7 skipped, and two-GPU pipeline/health/pool/tensor-parallel
+  filter 77 passed / 18 skipped.
+
 ## Intentionally Retained Contracts
 
 Some behavior is retained because existing tests or property contracts define it as the
