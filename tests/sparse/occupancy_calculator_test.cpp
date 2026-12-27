@@ -195,6 +195,15 @@ namespace cuda::performance::test {
         EXPECT_EQ(OccupancyCalculator::recommended_block_size(32, 0, 0), expected) << "the recommendation must be the smallest block size reaching occupancy " << best;
     }
 
+    TEST(OccupancyCalculatorContractTest, RecommendedBlockSizeReturnsSmallestCandidateWhenAllAreZero) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        EXPECT_EQ(OccupancyCalculator::recommended_block_size(1 << 20, 0, 0), 32);
+        EXPECT_EQ(OccupancyCalculator::recommended_block_size(32, 1 << 30, 0), 32);
+    }
+
     // A budget that changes achievable occupancy must change the answer. If the search were
     // short-circuited to a constant this would fail on any device where 8 and 255 registers per
     // thread do not reach the same occupancy.

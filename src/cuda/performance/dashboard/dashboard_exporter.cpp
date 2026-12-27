@@ -24,7 +24,7 @@ namespace cuda::performance::dashboard {
     }
 
     void DashboardExporter::add_fusion_data(const std::vector<fusion::FusionRecommendation>& recommendations) {
-        fusion_recommendations_ = recommendations;
+        fusion_recommendations_.insert(fusion_recommendations_.end(), recommendations.begin(), recommendations.end());
     }
 
     void DashboardExporter::add_bandwidth_data(const bandwidth::BandwidthUtilizationTracker& tracker) {
@@ -152,6 +152,7 @@ namespace cuda::performance::dashboard {
         const auto data = get_data();
 
         std::ostringstream oss;
+        oss << std::fixed;
         oss << "{\n";
         oss << "  \"header\": {\n";
         oss << "    \"title\": \"" << cuda::utility::escape_json_string(data.header.title) << "\",\n";
@@ -209,6 +210,7 @@ namespace cuda::performance::dashboard {
 
     std::string DashboardExporter::to_csv() const {
         std::ostringstream oss;
+        oss << std::fixed;
         oss << "section,metric,value\n";
 
         const auto data = get_data();

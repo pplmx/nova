@@ -195,10 +195,11 @@ namespace cuda::tools {
         CUDA_CHECK(cudaEventCreate(&end));
         CUDA_CHECK(cudaEventRecord(start));
 
+        const auto start_time = std::chrono::steady_clock::now();
         try {
             start_events_.emplace(name, start);
             end_events_.emplace(name, end);
-            cpu_starts_.emplace(name, std::chrono::steady_clock::now());
+            cpu_starts_.emplace(name, start_time);
         } catch (...) {
             start_events_.erase(name);
             end_events_.erase(name);
@@ -209,7 +210,7 @@ namespace cuda::tools {
         pending_end.handed_off = true;
 
         if (base_timestamp_ == 0) {
-            base_timestamp_ = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            base_timestamp_ = std::chrono::duration_cast<std::chrono::microseconds>(start_time.time_since_epoch()).count();
         }
     }
 
@@ -275,11 +276,15 @@ namespace cuda::tools {
             return;
         }
 
+        const auto now = std::chrono::steady_clock::now();
         KernelEvent event;
         event.name = name;
         event.gpu_duration_ms = duration_ms;
-        event.cpu_start = std::chrono::steady_clock::now();
+        event.cpu_start = now;
         events_.push_back(event);
+        if (base_timestamp_ == 0) {
+            base_timestamp_ = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+        }
     }
 
     void TimelineVisualizer::record_memory_op(const std::string& name, size_t bytes, float duration_ms) {
@@ -287,19 +292,26 @@ namespace cuda::tools {
             return;
         }
 
+        const auto now = std::chrono::steady_clock::now();
         KernelEvent event;
         event.name = name;
         event.bytes_transferred = bytes;
         event.gpu_duration_ms = duration_ms;
         event.bandwidth_gbps = bytes > 0 && duration_ms > 0 ? (bytes / (1e9)) / (duration_ms / 1e3) : 0.0f;
-        event.cpu_start = std::chrono::steady_clock::now();
+        event.cpu_start = now;
         events_.push_back(event);
+        if (base_timestamp_ == 0) {
+            base_timestamp_ = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+        }
     }
 
     std::vector<TimelineVisualizer::TraceEvent> TimelineVisualizer::get_trace_events() const {
         std::vector<TraceEvent> traces;
 
         long long base_ts = base_timestamp_;
+        if (base_ts == 0 && !events_.empty()) {
+            base_ts = std::chrono::duration_cast<std::chrono::microseconds>(events_.front().cpu_start.time_since_epoch()).count();
+        }
         if (base_ts == 0) {
             base_ts = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         }

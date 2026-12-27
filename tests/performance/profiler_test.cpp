@@ -126,6 +126,16 @@ namespace cuda::performance {
         EXPECT_GT(metrics[0].bandwidth_gbps, 0.0f);
     }
 
+    TEST_F(ProfilerTest, TotalMemoryBandwidthIsInGigabytesPerSecond) {
+        auto& profiler = Profiler::instance();
+        profiler.reset();
+        profiler.record_memory_op("one_gb", 1'000'000'000ULL, 1.0f);
+        EXPECT_NEAR(profiler.get_total_memory_bandwidth(), 1000.0f, 1e-3f);
+
+        profiler.record_memory_op("another_gb", 1'000'000'000ULL, 3.0f);
+        EXPECT_NEAR(profiler.get_total_memory_bandwidth(), 500.0f, 1e-3f) << "two GB over four ms is 500 GB/s";
+    }
+
     TEST_F(ProfilerTest, RecordCollective) {
         Profiler::instance().record_collective("all_reduce", "NCCL", 2.0f, 4);
 

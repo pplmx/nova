@@ -170,6 +170,35 @@ namespace cuda::tools::test {
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "no event may be destroyed twice or leaked";
     }
 
+    TEST_F(ToolsTest, TimelineTraceTimestampsAreNonNegativeAndStable) {
+        auto& visualizer = TimelineVisualizer::instance();
+        visualizer.clear();
+        visualizer.enable();
+
+        visualizer.record_kernel("kernel1", 1.0f);
+        std::this_thread::sleep_for(std::chrono::milliseconds {2});
+        const auto first = visualizer.get_trace_events();
+        ASSERT_EQ(first.size(), 1u);
+        EXPECT_GE(first.front().ts, 0);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds {2});
+        const auto second = visualizer.get_trace_events();
+        ASSERT_EQ(second.size(), 1u);
+        EXPECT_EQ(second.front().ts, first.front().ts) << "exporting must not shift recorded timestamps";
+    }
+
+    TEST_F(ToolsTest, TimelineBeginEndTimestampIsNonNegative) {
+        auto& visualizer = TimelineVisualizer::instance();
+        visualizer.clear();
+        visualizer.enable();
+
+        visualizer.begin_event("probe");
+        visualizer.end_event("probe");
+        const auto traces = visualizer.get_trace_events();
+        ASSERT_EQ(traces.size(), 1u);
+        EXPECT_GE(traces.front().ts, 0);
+    }
+
     TEST_F(ToolsTest, TimelineVisualizerRecordKernel) {
         TimelineVisualizer& visualizer = TimelineVisualizer::instance();
         visualizer.clear();

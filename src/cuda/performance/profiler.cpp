@@ -216,11 +216,21 @@ namespace cuda::performance {
 
     float Profiler::get_total_memory_bandwidth() const {
         std::lock_guard lock(mutex_);
-        float total = 0.0f;
+        double total_bytes = 0.0;
+        double total_time_ms = 0.0;
         for (const auto& m : kernel_metrics_) {
-            total += m.bandwidth_gbps * (m.time_ms / 1000.0f);
+            if (m.bytes_transferred == 0) {
+                continue;
+            }
+            total_bytes += static_cast<double>(m.bytes_transferred);
+            if (m.time_ms > 0.0f) {
+                total_time_ms += static_cast<double>(m.time_ms);
+            }
         }
-        return total;
+        if (total_time_ms <= 0.0) {
+            return 0.0f;
+        }
+        return static_cast<float>((total_bytes / 1e9) / (total_time_ms / 1e3));
     }
 
     float Profiler::get_total_collective_time() const {

@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <cmath>
 #include <cuda/performance/dashboard/dashboard_exporter.h>
 #include <cuda/performance/dashboard/flame_graph.h>
 
@@ -216,6 +218,40 @@ namespace cuda::performance::dashboard::test {
         config.output_format = "json";
         exporter.set_config(config);
         EXPECT_EQ(exporter.serialize(), exporter.to_json());
+    }
+
+    TEST_F(DashboardExporterTest, AddFusionDataAccumulatesAndFormattingIsFixedWithoutRoofline) {
+        const fusion::Operation first_a {"a", fusion::OpType::Conv, 200000, 1000, 100, 1, 1, 1, 128, 1, 1, 0.75f, false};
+        const fusion::Operation first_b {"b", fusion::OpType::ElementWise, 100000, 100, 100, 1, 1, 1, 128, 1, 1, 0.75f, false};
+        const fusion::Operation second_a {"c", fusion::OpType::Matmul, 400000, 2000, 100, 1, 1, 1, 128, 1, 1, 0.75f, false};
+        const fusion::Operation second_b {"d", fusion::OpType::ElementWise, 100000, 100, 100, 1, 1, 1, 128, 1, 1, 0.75f, false};
+        const fusion::FusionPattern pattern {"test_pattern", {fusion::OpType::Conv, fusion::OpType::ElementWise}, "test", 1.25};
+        const fusion::FusionRecommendation first(fusion::FusionOpportunity(first_a, first_b, pattern, 0), fusion::ConfidenceLevel::HIGH, 0.9);
+        const fusion::FusionRecommendation second(fusion::FusionOpportunity(second_a, second_b, pattern, 1), fusion::ConfidenceLevel::MEDIUM, 0.8);
+
+        DashboardConfig config;
+        config.include_roofline = false;
+        DashboardExporter filtered(config);
+        filtered.add_fusion_data({first});
+        filtered.add_fusion_data({second});
+
+        bandwidth::BandwidthUtilizationTracker tracker;
+        tracker.set_peak_bandwidth(1000.0, 1000.0, 1000.0);
+        tracker.add_d2d_sample(123.45, 1e9, 1e9);
+        filtered.add_bandwidth_data(tracker);
+
+        const auto data = filtered.get_data();
+        EXPECT_EQ(data.fusion.opportunity_count, 2u);
+        EXPECT_DOUBLE_EQ(data.fusion.total_latency_saved_us, static_cast<double>(first.latency_saved_us() + second.latency_saved_us()));
+        EXPECT_DOUBLE_EQ(data.fusion.best_speedup, std::max(first.speedup_factor(), second.speedup_factor()));
+
+        const long long expected_latency = std::llround(data.fusion.total_latency_saved_us);
+        const std::string json = filtered.to_json();
+        EXPECT_NE(json.find("\"total_latency_saved_us\": " + std::to_string(expected_latency)), std::string::npos) << json;
+        EXPECT_NE(json.find("\"average_gbs\": 123.45"), std::string::npos) << json;
+        const std::string csv = filtered.to_csv();
+        EXPECT_NE(csv.find("fusion,total_latency_saved_us," + std::to_string(expected_latency)), std::string::npos) << csv;
+        EXPECT_NE(csv.find("bandwidth,average_gbs,123.45"), std::string::npos) << csv;
     }
 
     TEST_F(DashboardExporterTest, BandwidthSectionsCombineTrackersBySampleCount) {

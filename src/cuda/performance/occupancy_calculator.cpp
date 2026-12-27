@@ -59,7 +59,7 @@ namespace cuda::performance {
         }
 
         int best_block_size = 256;
-        float best_occupancy = 0.0f;
+        float best_occupancy = -1.0f;
 
         for (int bs = 32; bs <= prop.maxThreadsPerBlock; bs += 32) {
             float occ = calculate_theoretical_occupancy(bs, registers_per_thread, shared_mem_bytes, device_id);
