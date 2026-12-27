@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 
 #include <gtest/gtest.h>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -545,6 +546,15 @@ TEST_F(MemoryNodeTest, Cleanup) {
     EXPECT_EQ(manager.allocation_count(), 1u);
     manager.cleanup();
     EXPECT_EQ(manager.allocation_count(), 0u);
+}
+
+TEST_F(MemoryNodeTest, ScopedGraphBufferRejectsOverflowingElementCount) {
+    cuda::production::GraphExecutor executor;
+    cuda::production::GraphMemoryManager manager;
+
+    EXPECT_THROW((cuda::production::ScopedGraphBuffer<float>(manager, executor, nullptr, std::numeric_limits<size_t>::max() / sizeof(float) + 2)), std::length_error);
+    EXPECT_EQ(manager.allocation_count(), 0u);
+    EXPECT_EQ(manager.total_allocated(), 0u);
 }
 
 TEST_F(MemoryNodeTest, ScopedGraphBuffer) {

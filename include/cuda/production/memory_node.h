@@ -2,8 +2,10 @@
 
 #include <cuda_runtime.h>
 
+#include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -111,6 +113,9 @@ namespace cuda::production {
               executor_(&executor),
               graph_(graph),
               count_(count) {
+            if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+                throw std::length_error("ScopedGraphBuffer: element count overflows byte size");
+            }
             auto node = manager_->add_device_allocation(graph_, count * sizeof(T));
             ptr_ = static_cast<T*>(node.ptr());
         }

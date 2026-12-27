@@ -52,7 +52,13 @@ namespace cuda::production {
 
         explicit PriorityStreamPool(size_t pool_size);
 
-        ~PriorityStreamPool() { cleanup(); }
+        ~PriorityStreamPool() {
+            try {
+                cleanup();
+            } catch (...) {
+                // Destructors must not propagate cleanup failures.
+            }
+        }
 
         PriorityStreamPool(const PriorityStreamPool&) = delete;
         PriorityStreamPool& operator=(const PriorityStreamPool&) = delete;

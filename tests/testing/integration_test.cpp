@@ -79,6 +79,37 @@ namespace cuda::testing::test {
         FPDeterminismControl::instance().reset();
     }
 
+    TEST_F(ProfilingIntegrationTest, RunAllIncludesDisabledTests) {
+        IntegrationTestRunner runner;
+        int enabled_calls = 0;
+        int disabled_calls = 0;
+
+        runner.add_test({"enabled_case",
+                         "Enabled case",
+                         [&] {
+                             ++enabled_calls;
+                             return true;
+                         },
+                         true});
+        runner.add_test({"disabled_case",
+                         "Disabled case",
+                         [&] {
+                             ++disabled_calls;
+                             return true;
+                         },
+                         false});
+
+        const auto enabled_results = runner.run_enabled();
+        EXPECT_EQ(enabled_results.size(), 1u);
+        EXPECT_EQ(enabled_calls, 1);
+        EXPECT_EQ(disabled_calls, 0);
+
+        const auto all_results = runner.run_all();
+        EXPECT_EQ(all_results.size(), 2u);
+        EXPECT_EQ(enabled_calls, 2);
+        EXPECT_EQ(disabled_calls, 1);
+    }
+
     TEST_F(ProfilingIntegrationTest, IntegrationTestRunner) {
         IntegrationTestRunner runner;
 

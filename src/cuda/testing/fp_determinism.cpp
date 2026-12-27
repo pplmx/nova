@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace cuda::testing {
@@ -101,8 +102,12 @@ namespace cuda::testing {
 
         double max_diff = 0.0;
         double sum_diff = 0.0;
+        bool bits_equal = true;
 
         for (size_t i = 1; i < samples; ++i) {
+            if (std::memcmp(&values[i], &values[0], sizeof(double)) != 0) {
+                bits_equal = false;
+            }
             double diff = std::fabs(values[i] - values[0]);
             if (!std::isfinite(diff)) {
                 // NaN or infinite difference cannot establish determinism; report it as
@@ -117,7 +122,7 @@ namespace cuda::testing {
 
         result.max_difference = max_diff;
         result.mean_difference = sum_diff / static_cast<double>(samples - 1);
-        result.deterministic = std::isfinite(max_diff) && (max_diff == 0.0);
+        result.deterministic = std::isfinite(max_diff) && (max_diff == 0.0) && bits_equal;
 
         return result;
     }

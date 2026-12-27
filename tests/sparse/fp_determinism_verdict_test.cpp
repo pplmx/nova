@@ -107,6 +107,14 @@ namespace cuda::testing::test {
         }
     }
 
+    TEST(FpDeterminismVerdictTest, SignedZerosAreDistinctBitPatterns) {
+        for (const std::vector<double>& values : {std::vector<double> {0.0, -0.0}, std::vector<double> {0.0, -0.0, 0.0}}) {
+            const auto result = check(values, values.size());
+            ASSERT_TRUE(result.verified);
+            EXPECT_FALSE(result.deterministic) << "+0.0 and -0.0 differ in their sign bit";
+        }
+    }
+
     TEST(FpDeterminismVerdictTest, ExactBitEqualityIsTheCriterion) {
         // Floating-point determinism here means bit-identical, not "close enough": a
         // difference at the last bit counts.

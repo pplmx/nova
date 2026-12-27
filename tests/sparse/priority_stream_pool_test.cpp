@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <cuda_runtime.h>
+#include "cuda_alloc_injection.h"
 
 namespace priority_stream_pool_test {
 
@@ -75,6 +76,35 @@ namespace priority_stream_pool_test {
         // rather than storing a null handle the destructor would then try to destroy.
         EXPECT_NO_THROW(pool.release(cuda::production::PriorityStream {}));
         EXPECT_EQ(pool.total_available(), before);
+    }
+
+    TEST(PriorityStreamPoolTest, CleanupFailureDropsAllHandlesAndDoesNotRetry) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        auto pool = std::make_unique<cuda::production::PriorityStreamPool>(1);
+        cuda_test::fail_stream_destroy_after(1);
+        EXPECT_THROW(pool->cleanup(), cuda::device::CudaException);
+        EXPECT_EQ(cuda_test::stream_destroy_attempts(), 3) << "cleanup must attempt every pooled stream even after a failure";
+        cuda_test::stop_failing_stream_destroys();
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
+        EXPECT_NO_THROW(pool->cleanup());
+        EXPECT_EQ(cuda_test::stream_destroy_attempts(), 0) << "already-destroyed handles must not be destroyed again";
+        EXPECT_NO_THROW(pool.reset());
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
+    TEST(PriorityStreamPoolTest, DestructorIgnoresCleanupFailures) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        cuda_test::fail_stream_destroy_after(0);
+        { cuda::production::PriorityStreamPool pool(1); }
+        cuda_test::stop_failing_stream_destroys();
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     }
 
     TEST(PriorityStreamPoolTest, CleanupIsSafeToCallTwice) {

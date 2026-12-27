@@ -23,14 +23,18 @@ namespace cuda::testing {
     }
 
     std::vector<IntegrationTestRunner::TestResult> IntegrationTestRunner::run_all() {
-        return run_enabled();
+        return run_tests(true);
     }
 
     std::vector<IntegrationTestRunner::TestResult> IntegrationTestRunner::run_enabled() {
+        return run_tests(false);
+    }
+
+    std::vector<IntegrationTestRunner::TestResult> IntegrationTestRunner::run_tests(bool include_disabled) {
         std::vector<TestResult> results;
 
         for (const auto& test : tests_) {
-            if (!test.enabled) {
+            if (!include_disabled && !test.enabled) {
                 continue;
             }
 

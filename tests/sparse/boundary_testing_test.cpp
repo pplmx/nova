@@ -54,6 +54,22 @@ namespace cuda::testing::test {
         }
     }
 
+    TEST(BoundaryConditionHarnessTest, ExpectedAllocationFailuresClearCudaErrors) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        BoundaryConditionTest harness;
+        (void)cudaGetLastError();
+        EXPECT_FALSE(harness.test_allocation(0));
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        EXPECT_FALSE(harness.test_allocation(SIZE_MAX));
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
+        (void)harness.run_all_boundaries();
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
     TEST(BoundaryConditionHarnessTest, AllocationBoundariesHaveTheExpectedOutcomes) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

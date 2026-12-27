@@ -79,6 +79,9 @@ namespace cuda::testing {
             return true;
         }
 
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
         return false;
     }
 

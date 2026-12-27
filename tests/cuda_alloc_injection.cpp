@@ -121,6 +121,8 @@ namespace {
     std::atomic<int> g_synchronize_attempts {0};
     std::atomic<int> g_event_destroy_fail_from {-1};
     std::atomic<int> g_event_destroy_attempts {0};
+    std::atomic<int> g_stream_destroy_fail_from {-1};
+    std::atomic<int> g_stream_destroy_attempts {0};
     std::atomic<int> g_mem_get_info_fail_from {-1};
     std::atomic<int> g_mem_get_info_attempts {0};
     std::atomic<int> g_sync_memset_fail_from {-1};
@@ -310,6 +312,11 @@ extern "C" cudaError_t __wrap_cudaStreamCreate(cudaStream_t* stream) {
 }
 
 extern "C" cudaError_t __wrap_cudaStreamDestroy(cudaStream_t stream) {
+    const int attempt = g_stream_destroy_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int fail_from = g_stream_destroy_fail_from.load(std::memory_order_relaxed);
+    if (fail_from >= 0 && attempt >= fail_from) {
+        return cudaErrorInvalidResourceHandle;
+    }
     const cudaError_t status = __real_cudaStreamDestroy(stream);
     if (status == cudaSuccess) {
         --g_live_streams;
@@ -786,6 +793,20 @@ namespace cuda_test {
 // Process-global arms for non-allocation CUDA entry points; see the header.
 
 namespace cuda_test {
+
+    void fail_stream_destroy_after(int n) {
+        g_stream_destroy_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);
+        g_stream_destroy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    void stop_failing_stream_destroys() {
+        g_stream_destroy_fail_from.store(-1, std::memory_order_relaxed);
+        g_stream_destroy_attempts.store(0, std::memory_order_relaxed);
+    }
+
+    int stream_destroy_attempts() {
+        return g_stream_destroy_attempts.load(std::memory_order_relaxed);
+    }
 
     void fail_synchronization_after(int n) {
         g_synchronize_fail_from.store(n < 0 ? 0 : n, std::memory_order_relaxed);

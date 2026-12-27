@@ -127,28 +127,36 @@ namespace cuda::production {
     }
 
     void PriorityStreamPool::cleanup() {
-        std::lock_guard<std::mutex> lock(mutex_);
-
-        for (auto& stream : low_priority_pool_) {
-            if (stream) {
-                // cleanup() is public, so throwing via CUDA_CHECK is safe.
-                CUDA_CHECK(cudaStreamDestroy(stream.get()));
-            }
-        }
-        for (auto& stream : normal_priority_pool_) {
-            if (stream) {
-                CUDA_CHECK(cudaStreamDestroy(stream.get()));
-            }
-        }
-        for (auto& stream : high_priority_pool_) {
-            if (stream) {
-                CUDA_CHECK(cudaStreamDestroy(stream.get()));
-            }
+        std::vector<PriorityStream> streams;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            streams.reserve(low_priority_pool_.size() + normal_priority_pool_.size() + high_priority_pool_.size());
+            streams.insert(streams.end(), low_priority_pool_.begin(), low_priority_pool_.end());
+            streams.insert(streams.end(), normal_priority_pool_.begin(), normal_priority_pool_.end());
+            streams.insert(streams.end(), high_priority_pool_.begin(), high_priority_pool_.end());
+            // Drop ownership before destroying so a partial failure can never double-destroy
+            // handles during a later cleanup or destructor call.
+            low_priority_pool_.clear();
+            normal_priority_pool_.clear();
+            high_priority_pool_.clear();
         }
 
-        low_priority_pool_.clear();
-        normal_priority_pool_.clear();
-        high_priority_pool_.clear();
+        cudaError_t first_error = cudaSuccess;
+        for (const auto& stream : streams) {
+            if (!stream) {
+                continue;
+            }
+            const cudaError_t status = cudaStreamDestroy(stream.get());
+            if (status != cudaSuccess) {
+                if (first_error == cudaSuccess) {
+                    first_error = status;
+                }
+                (void)cudaGetLastError();
+            }
+        }
+        if (first_error != cudaSuccess) {
+            throw device::CudaException(first_error, __FILE__, __LINE__);
+        }
     }
 
 }  // namespace cuda::production

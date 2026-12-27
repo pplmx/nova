@@ -34,6 +34,8 @@ namespace cuda::testing {
         size_t enabled_tests() const;
 
     private:
+        std::vector<TestResult> run_tests(bool include_disabled);
+
         std::vector<IntegrationTestCase> tests_;
     };
 

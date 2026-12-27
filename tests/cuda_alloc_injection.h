@@ -130,6 +130,16 @@ namespace cuda_test {
     // can run on a library-owned thread (e.g. DeviceHealthMonitor); each arm covers one entry
     // point and properties disarm via RAII.
 
+    /// Fails every cudaStreamDestroy from the nth onward with cudaErrorInvalidResourceHandle;
+    /// leaves the stream alive so cleanup failure handling can be observed.
+    void fail_stream_destroy_after(int n);
+
+    /// Restores forwarding for cudaStreamDestroy.
+    void stop_failing_stream_destroys();
+
+    /// Stream destroy calls attempted since the last fail/stop, failures included.
+    int stream_destroy_attempts();
+
     /// Fails every cudaStreamSynchronize from the nth onward with cudaErrorInvalidResourceHandle.
     void fail_synchronization_after(int n);
 
