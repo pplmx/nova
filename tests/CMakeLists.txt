@@ -139,6 +139,7 @@ add_executable(nova-tests
     sparse/device_pointer_contract_test.cpp
     sparse/unique_ptr_ownership_test.cpp
     sparse/priority_stream_pool_test.cpp
+    sparse/stream_buffer_test.cpp
     sparse/stream_event_ownership_test.cpp
     sparse/sync_batch_norm_ownership_test.cpp
     sparse/move_semantics_audit_test.cpp

@@ -1,6 +1,7 @@
 #include "cuda/neural/layer_norm.h"
 
 #include "cuda/device/error.h"
+#include "cuda/memory/stream_buffer.h"
 
 #include <cmath>
 #include <cstdint>
@@ -433,7 +434,9 @@ namespace cuda::neural {
                 throw std::invalid_argument("layer_norm_backward_trainable requires positive m and h");
             }
             const int grid = layer_norm_bwd_grid(m, h);
-            cuda::memory::Buffer<float> stats(static_cast<size_t>(m) * 4);
+            // Per-call row stats must stay alive until the kernels submitted to the caller's
+            // stream finish; cudaFreeAsync keeps the call asynchronous.
+            cuda::memory::StreamBuffer<float> stats(static_cast<size_t>(m) * 4, stream);
             CUDA_CHECK(cudaMemsetAsync(dgamma, 0, sizeof(float) * h, stream));
             CUDA_CHECK(cudaMemsetAsync(dbeta, 0, sizeof(float) * h, stream));
             ln_backward_stats_kernel<<<m, kLnBlock, 0, stream>>>(x, gamma, dy, dgamma, dbeta, stats.data(), m, h, eps);

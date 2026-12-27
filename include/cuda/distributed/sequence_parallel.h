@@ -3,6 +3,7 @@
 #include "cuda/distributed/common.h"
 #include "cuda/memory/buffer.h"
 #include "cuda/memory/buffer-inl.h"
+#include "cuda/memory/stream_buffer.h"
 #include "cuda/stream/stream.h"
 #include <cmath>
 #include <limits>
@@ -90,8 +91,7 @@ namespace cuda::distributed {
         bool has_ring_parallelism() const { return config_.sequence_parallel_size > 1; }
 
     private:
-        void send_recv_kv(
-            memory::Buffer<float>& send_k, memory::Buffer<float>& send_v, memory::Buffer<float>& recv_k, memory::Buffer<float>& recv_v, size_t count, const Stream& stream);
+        void send_recv_kv(float* send_k, float* send_v, float* recv_k, float* recv_v, size_t count, const Stream& stream);
 
         SequenceParallelConfig config_;
         int prev_rank_;
@@ -358,8 +358,7 @@ namespace cuda::distributed {
 
     inline RingSequenceParallelism::~RingSequenceParallelism() = default;
 
-    inline void RingSequenceParallelism::send_recv_kv(
-        memory::Buffer<float>& send_k, memory::Buffer<float>& send_v, memory::Buffer<float>& recv_k, memory::Buffer<float>& recv_v, size_t count, const Stream& stream) {
+    inline void RingSequenceParallelism::send_recv_kv(float* send_k, float* send_v, float* recv_k, float* recv_v, size_t count, const Stream& stream) {
 #if NOVA_NCCL_ENABLED
         // Send this rank's block to next_rank_ while receiving prev_rank_'s block.
         // The four P2P ops must be in one ncclGroupStart/End group; without group
@@ -367,10 +366,10 @@ namespace cuda::distributed {
         auto dtype = detail::to_nccl_dtype(float {});
         ncclComm_t comm = static_cast<ncclComm_t>(config_.comm);
         ncclGroupStart();
-        const ncclResult_t r = ncclSend(send_k.data(), count, dtype, next_rank_, comm, stream.get());
-        const ncclResult_t r2 = ncclRecv(recv_k.data(), count, dtype, prev_rank_, comm, stream.get());
-        const ncclResult_t r3 = ncclSend(send_v.data(), count, dtype, next_rank_, comm, stream.get());
-        const ncclResult_t r4 = ncclRecv(recv_v.data(), count, dtype, prev_rank_, comm, stream.get());
+        const ncclResult_t r = ncclSend(send_k, count, dtype, next_rank_, comm, stream.get());
+        const ncclResult_t r2 = ncclRecv(recv_k, count, dtype, prev_rank_, comm, stream.get());
+        const ncclResult_t r3 = ncclSend(send_v, count, dtype, next_rank_, comm, stream.get());
+        const ncclResult_t r4 = ncclRecv(recv_v, count, dtype, prev_rank_, comm, stream.get());
         // Per-op calls inside a group only validate and enqueue; transport errors
         // surface at ncclGroupEnd.
         const ncclResult_t group = ncclGroupEnd();
@@ -449,8 +448,8 @@ namespace cuda::distributed {
         }
 
         if (sp == 1) {
-            memory::Buffer<float> running_max(local_seq);
-            memory::Buffer<float> running_l(local_seq);
+            memory::StreamBuffer<float> running_max(local_seq, stream.get());
+            memory::StreamBuffer<float> running_l(local_seq, stream.get());
             const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(hidden));
             ring_attn_init(output.data(), running_max.data(), running_l.data(), local_seq, hidden, stream.get());
             ring_attn_block(query.data(), key.data(), value.data(), output.data(), running_max.data(), running_l.data(), local_seq, local_seq, hidden, inv_sqrt, stream.get());
@@ -473,10 +472,12 @@ namespace cuda::distributed {
 
         // Buffer geometry in size_t to avoid int overflow.
         const size_t block_elems = static_cast<size_t>(local_seq) * hidden;
-        memory::Buffer<float> running_max(local_seq);
-        memory::Buffer<float> running_l(local_seq);
-        memory::Buffer<float> cur_k(block_elems), cur_v(block_elems);
-        memory::Buffer<float> nx_k(block_elems), nx_v(block_elems);
+        memory::StreamBuffer<float> running_max(local_seq, stream.get());
+        memory::StreamBuffer<float> running_l(local_seq, stream.get());
+        memory::StreamBuffer<float> cur_k(block_elems, stream.get());
+        memory::StreamBuffer<float> cur_v(block_elems, stream.get());
+        memory::StreamBuffer<float> nx_k(block_elems, stream.get());
+        memory::StreamBuffer<float> nx_v(block_elems, stream.get());
         if (elems > 0) {
             CUDA_CHECK(cudaMemcpyAsync(cur_k.data(), key.data(), elems * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()));
             CUDA_CHECK(cudaMemcpyAsync(cur_v.data(), value.data(), elems * sizeof(float), cudaMemcpyDeviceToDevice, stream.get()));
@@ -488,7 +489,7 @@ namespace cuda::distributed {
         for (int step = 0; step < sp; ++step) {
             ring_attn_block(query.data(), cur_k.data(), cur_v.data(), output.data(), running_max.data(), running_l.data(), local_seq, local_seq, hidden, inv_sqrt, stream.get());
             if (step < sp - 1) {
-                send_recv_kv(cur_k, cur_v, nx_k, nx_v, elems, stream);
+                send_recv_kv(cur_k.data(), cur_v.data(), nx_k.data(), nx_v.data(), elems, stream);
                 std::swap(cur_k, nx_k);
                 std::swap(cur_v, nx_v);
             }

@@ -472,12 +472,17 @@ namespace cuda::neural {
 
     void TensorParallelMLP::ensure_scratch(int m) {
         const int tp = tp_degree();
+        if (intermediate_size_ % tp != 0) {
+            throw std::runtime_error("TensorParallelMLP: active TP degree " + std::to_string(tp) + " no longer divides intermediate_size " + std::to_string(intermediate_size_));
+        }
         const int inter_local = tp <= 1 ? intermediate_size_ : intermediate_size_ / tp;
-        const size_t need = static_cast<size_t>(m) * inter_local;
-        if (gate_buf_ != nullptr && static_cast<size_t>(scratch_m_) * inter_local >= need) {
+        const size_t need = static_cast<size_t>(m) * static_cast<size_t>(inter_local);
+        const bool has_capacity = gate_buf_ != nullptr && up_buf_ != nullptr && sub_buf_ != nullptr && gate_buf_->size() >= need && up_buf_->size() >= need
+                                  && sub_buf_->size() >= need && static_cast<size_t>(scratch_m_) >= static_cast<size_t>(m);
+        if (has_capacity) {
             return;
         }
-        // Reallocate when the batch grew past the current scratch capacity.
+        // Reallocate when the batch or active shard geometry exceeds the current scratch capacity.
         gate_buf_ = std::make_unique<cuda::memory::Buffer<float>>(need);
         up_buf_ = std::make_unique<cuda::memory::Buffer<float>>(need);
         sub_buf_ = std::make_unique<cuda::memory::Buffer<float>>(need);
