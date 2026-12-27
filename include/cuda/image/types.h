@@ -3,12 +3,35 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <stdexcept>
+#include <string>
 
 // Include the header that defines CUDA_CHECK directly; device_utils.h is device-only.
 #include "cuda/device/error.h"
 
 namespace cuda::image {
+
+    namespace detail {
+        inline size_t checked_image_elements(size_t width, size_t height, size_t channels, size_t element_size) {
+            if (width == 0 || height == 0 || channels == 0) {
+                return 0;
+            }
+            if (width > std::numeric_limits<size_t>::max() / height) {
+                throw std::invalid_argument("ImageBuffer: image dimensions overflow");
+            }
+            const size_t pixels = width * height;
+            if (channels > std::numeric_limits<size_t>::max() / pixels) {
+                throw std::invalid_argument("ImageBuffer: channel element count overflows");
+            }
+            const size_t elements = pixels * channels;
+            if (elements > std::numeric_limits<size_t>::max() / element_size) {
+                throw std::invalid_argument("ImageBuffer: image byte count overflows");
+            }
+            return elements;
+        }
+    }  // namespace detail
 
     struct ImageDimensions {
         size_t width;
@@ -42,9 +65,10 @@ namespace cuda::image {
 
         explicit ImageBuffer(size_t width, size_t height, size_t channels = 3)
             : dims_ {width, height, channels} {
-            if (size() > 0) {
+            const size_t elements = detail::checked_image_elements(width, height, channels, sizeof(PixelType));
+            if (elements > 0) {
                 PixelType* raw_ptr = nullptr;
-                CUDA_CHECK(cudaMalloc(&raw_ptr, size() * sizeof(PixelType)));
+                CUDA_CHECK(cudaMalloc(&raw_ptr, elements * sizeof(PixelType)));
                 data_owner_.reset(raw_ptr);
                 d_data_ = data_owner_.get();
             }
@@ -111,9 +135,10 @@ namespace cuda::image {
 
         explicit ImageBuffer(size_t width, size_t height, size_t channels = 3)
             : dims_ {width, height, channels} {
-            if (size() > 0) {
+            const size_t elements = detail::checked_image_elements(width, height, channels, sizeof(PixelType));
+            if (elements > 0) {
                 PixelType* raw_ptr = nullptr;
-                CUDA_CHECK(cudaMalloc(&raw_ptr, size() * sizeof(PixelType)));
+                CUDA_CHECK(cudaMalloc(&raw_ptr, elements * sizeof(PixelType)));
                 data_owner_.reset(raw_ptr);
                 d_data_ = data_owner_.get();
             }

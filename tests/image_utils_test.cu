@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 #include "cuda/image/types.h"
 #include "test_patterns.cuh"
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 using namespace cuda::image;
@@ -27,6 +29,13 @@ TEST_F(ImageBufferTest, DefaultConstruction) {
     EXPECT_EQ(buffer.dimensions().width, 0);
     EXPECT_EQ(buffer.dimensions().height, 0);
     EXPECT_FALSE(static_cast<bool>(buffer));
+}
+
+TEST_F(ImageBufferTest, RejectsOverflowingDimensions) {
+    EXPECT_THROW((ImageBuffer<PixelFormat::UCHAR3>(std::numeric_limits<size_t>::max(), 2)), std::invalid_argument);
+    EXPECT_THROW((ImageBuffer<PixelFormat::FLOAT3>(std::numeric_limits<size_t>::max() / sizeof(float) + 1, 1, 1)), std::invalid_argument);
+    EXPECT_THROW((ImageBuffer<PixelFormat::UCHAR3>(2, 2, std::numeric_limits<size_t>::max())), std::invalid_argument);
+    EXPECT_THROW((ImageBuffer<PixelFormat::FLOAT3>(1, 1, std::numeric_limits<size_t>::max() / sizeof(float) + 1)), std::invalid_argument);
 }
 
 TEST_F(ImageBufferTest, ConstructionWithSize) {

@@ -310,6 +310,37 @@ namespace cuda::memory_opt::test {
         EXPECT_GT(stats.compression_ratio, 0);
     }
 
+    TEST_F(MemoryOptimizerTest, GradientAccumulationStepsRejectNonPositiveValues) {
+        auto& manager = MemoryOptimizationManager::instance();
+        manager.set_gradient_accumulation_steps(3);
+        EXPECT_THROW(manager.set_gradient_accumulation_steps(0), std::invalid_argument);
+        EXPECT_THROW(manager.set_gradient_accumulation_steps(-2), std::invalid_argument);
+        EXPECT_EQ(manager.get_stats().gradient_accumulation_buffers, 3u);
+    }
+
+    TEST_F(MemoryOptimizerTest, AdaptiveTunerClampsOverflowingAndNegativeSampleConfig) {
+        auto& tuner = AdaptiveMemoryPoolTuner::instance();
+        const PoolTuningConfig saved = tuner.get_config();
+        PoolTuningConfig config;
+        config.initial_pool_size = 1024;
+        config.max_pool_size = 8192;
+        config.samples_for_adaptation = -4;
+        tuner.set_config(config);
+        tuner.reset_stats();
+        tuner.enable_adaptive_tuning();
+
+        tuner.record_allocation(2048);
+        const size_t suggested = tuner.suggest_pool_size();
+        EXPECT_LE(suggested, config.max_pool_size);
+        EXPECT_GE(suggested, config.initial_pool_size);
+
+        tuner.record_allocation(std::numeric_limits<size_t>::max());
+        EXPECT_LE(tuner.suggest_pool_size(), config.max_pool_size);
+
+        tuner.reset_stats();
+        tuner.set_config(saved);
+    }
+
     TEST_F(MemoryOptimizerTest, WorkloadProfileEnum) {
         EXPECT_EQ(static_cast<int>(WorkloadProfile::SmallBatch), 0);
         EXPECT_EQ(static_cast<int>(WorkloadProfile::LargeBatch), 1);

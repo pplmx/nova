@@ -4,7 +4,9 @@
 #include "cuda/memory_opt/memory_optimizer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <thread>
 
@@ -351,6 +353,9 @@ namespace cuda::memory_opt {
     }
 
     void MemoryOptimizationManager::set_gradient_accumulation_steps(int steps) {
+        if (steps <= 0) {
+            throw ::std::invalid_argument("MemoryOptimizationManager::set_gradient_accumulation_steps: steps must be positive, got " + ::std::to_string(steps));
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         gradient_accumulation_steps_ = steps;
     }
@@ -422,11 +427,16 @@ namespace cuda::memory_opt {
     void AdaptiveMemoryPoolTuner::record_allocation(size_t bytes) {
         std::lock_guard<std::mutex> lock(mutex_);
         total_allocations_++;
-        current_usage_ += bytes;
+        if (bytes > std::numeric_limits<size_t>::max() - current_usage_) {
+            current_usage_ = std::numeric_limits<size_t>::max();
+        } else {
+            current_usage_ += bytes;
+        }
         peak_usage_ = std::max(peak_usage_, current_usage_);
         allocation_samples_.push_back(bytes);
 
-        if (allocation_samples_.size() > static_cast<size_t>(config_.samples_for_adaptation)) {
+        const size_t sample_limit = config_.samples_for_adaptation > 0 ? static_cast<size_t>(config_.samples_for_adaptation) : 1;
+        while (allocation_samples_.size() > sample_limit) {
             allocation_samples_.erase(allocation_samples_.begin());
         }
     }
@@ -450,15 +460,26 @@ namespace cuda::memory_opt {
         }
 
         size_t suggested = config_.initial_pool_size;
-        float avg_size = 0.0f;
 
         if (!allocation_samples_.empty()) {
-            avg_size = static_cast<float>(std::accumulate(allocation_samples_.begin(), allocation_samples_.end(), 0ULL)) / allocation_samples_.size();
-
-            suggested = static_cast<size_t>(avg_size * config_.samples_for_adaptation * 1.2f);
+            long double sum = 0.0L;
+            for (const size_t sample : allocation_samples_) {
+                sum += static_cast<long double>(sample);
+            }
+            const long double average = sum / static_cast<long double>(allocation_samples_.size());
+            const long double effective_samples = static_cast<long double>(std::max(1, config_.samples_for_adaptation));
+            const long double target = average * effective_samples * 1.2L;
+            if (!std::isfinite(target) || target >= static_cast<long double>(config_.max_pool_size)) {
+                suggested = config_.max_pool_size;
+            } else if (target <= 0.0L) {
+                suggested = 0;
+            } else {
+                suggested = static_cast<size_t>(target);
+            }
         }
 
-        suggested = std::max(suggested, peak_usage_ * 2);
+        const size_t doubled_peak = peak_usage_ > std::numeric_limits<size_t>::max() / 2 ? std::numeric_limits<size_t>::max() : peak_usage_ * 2;
+        suggested = std::max(suggested, doubled_peak);
         suggested = std::min(suggested, config_.max_pool_size);
 
         return suggested;
