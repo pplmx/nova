@@ -106,9 +106,29 @@ namespace cuda::graph {
     }
 
     void CSRGraph::allocate_device() {
-        CUDA_CHECK(cudaMalloc(&d_row_offsets, (num_vertices + 1) * sizeof(int)));
-        CUDA_CHECK(cudaMalloc(&d_columns, num_edges * sizeof(int)));
-        CUDA_CHECK(cudaMalloc(&d_weights, num_edges * sizeof(float)));
+        int* new_rows = nullptr;
+        int* new_columns = nullptr;
+        float* new_weights = nullptr;
+        try {
+            CUDA_CHECK(cudaMalloc(&new_rows, (static_cast<size_t>(num_vertices) + 1) * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&new_columns, static_cast<size_t>(num_edges) * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&new_weights, static_cast<size_t>(num_edges) * sizeof(float)));
+        } catch (...) {
+            if (new_rows != nullptr) {
+                (void)cudaFree(new_rows);
+            }
+            if (new_columns != nullptr) {
+                (void)cudaFree(new_columns);
+            }
+            if (new_weights != nullptr) {
+                (void)cudaFree(new_weights);
+            }
+            throw;
+        }
+        free_device();
+        d_row_offsets = new_rows;
+        d_columns = new_columns;
+        d_weights = new_weights;
     }
 
     void CSRGraph::upload() {

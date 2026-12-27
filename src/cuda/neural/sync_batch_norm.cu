@@ -353,30 +353,39 @@ namespace cuda::neural {
         // behavior (C++11 destructors default to noexcept).
         if (running_mean_) {
             cudaFree(running_mean_);
+            running_mean_ = nullptr;
         }
         if (running_var_) {
             cudaFree(running_var_);
+            running_var_ = nullptr;
         }
         if (gamma_) {
             cudaFree(gamma_);
+            gamma_ = nullptr;
         }
         if (beta_) {
             cudaFree(beta_);
+            beta_ = nullptr;
         }
         if (saved_mean_) {
             cudaFree(saved_mean_);
+            saved_mean_ = nullptr;
         }
         if (saved_var_) {
             cudaFree(saved_var_);
+            saved_var_ = nullptr;
         }
         if (saved_input_) {
             cudaFree(saved_input_);
+            saved_input_ = nullptr;
         }
         if (saved_output_) {
             cudaFree(saved_output_);
+            saved_output_ = nullptr;
         }
         if (normalized_) {
             cudaFree(normalized_);
+            normalized_ = nullptr;
         }
     }
 

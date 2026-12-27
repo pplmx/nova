@@ -86,10 +86,16 @@ namespace cuda::neural {
     }
 
     void SoftmaxResult::upload() {
+        if (size <= 0) {
+            return;
+        }
         CUDA_CHECK(cudaMemcpy(d_output, output, static_cast<size_t>(size) * sizeof(float), cudaMemcpyHostToDevice));
     }
 
     void SoftmaxResult::download() {
+        if (size <= 0) {
+            return;
+        }
         CUDA_CHECK(cudaMemcpy(output, d_output, static_cast<size_t>(size) * sizeof(float), cudaMemcpyDeviceToHost));
     }
 
@@ -100,7 +106,9 @@ namespace cuda::neural {
             cudaFree(d_output);
             d_output = nullptr;
         }
-        output = nullptr;
+        size = 0;
+        outer_dim = 0;
+        inner_dim = 0;
     }
 
     namespace {

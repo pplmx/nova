@@ -66,6 +66,20 @@ namespace unique_ptr_ownership_test {
         // The destructor frees it; nothing else to do here.
     }
 
+    TEST(UniquePtrOwnershipTest, ResettingWithTheOwnedPointerIsANoOp) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        cuda::memory::unique_ptr<float> owner(8);
+        float* original = owner.get();
+        ASSERT_NE(original, nullptr);
+
+        owner.reset(original);
+        EXPECT_EQ(owner.get(), original) << "self-reset must not free the pointer it keeps";
+        EXPECT_EQ(cudaMemset(original, 0, 8 * sizeof(float)), cudaSuccess);
+    }
+
     TEST(UniquePtrOwnershipTest, MovingTransfersOwnershipWithoutFreeing) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

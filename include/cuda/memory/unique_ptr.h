@@ -69,7 +69,11 @@ namespace cuda::memory {
         explicit operator bool() const { return ptr_ != nullptr; }
 
         /// Frees the current buffer, if any, and takes ownership of ptr (which may be null).
+        /// Supplying the currently owned pointer is a no-op, matching std::unique_ptr.
         void reset(T* ptr = nullptr) {
+            if (ptr_ == ptr) {
+                return;
+            }
             if (ptr_) {
                 cudaFree(ptr_);
             }

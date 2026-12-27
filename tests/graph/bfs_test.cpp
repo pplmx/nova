@@ -171,6 +171,13 @@ TEST_F(BFSTest, BFSClearFreesMemory) {
 
     EXPECT_EQ(result.distances, nullptr);
     EXPECT_EQ(result.d_distances, nullptr);
+    EXPECT_EQ(result.num_vertices, 0);
+    EXPECT_NO_THROW(result.upload());
+    EXPECT_NO_THROW(result.download());
+}
+
+TEST_F(BFSTest, BFSResultRejectsNegativeVertexCount) {
+    EXPECT_THROW((void)BFSResult(-1), std::invalid_argument);
 }
 
 TEST_F(BFSTest, AccessorsRejectEmptyAndOutOfRangeVertices) {

@@ -264,6 +264,31 @@ TEST_F(CSRGraphTest, ComputeInDegreesPopulatesBuffer) {
     }
 }
 
+// A partial device allocation failure must not leave a non-null d_row_offsets that
+// makes a later upload() mistake the graph for fully allocated.
+TEST_F(CSRGraphTest, UploadRetriesCleanlyAfterPartialDeviceAllocationFailure) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        (void)cudaGetLastError();
+        GTEST_SKIP() << "no CUDA device";
+    }
+    auto graph = create_csr_from_adjacency(directed_graph());
+    ASSERT_EQ(graph->d_row_offsets, nullptr);
+
+    cuda_test::reset_allocation_count();
+    cuda_test::fail_allocation_after(1);  // let row_offsets through, fail d_columns
+    EXPECT_THROW(graph->upload(), std::exception);
+    cuda_test::stop_failing_allocations();
+
+    EXPECT_EQ(graph->d_row_offsets, nullptr);
+    EXPECT_EQ(graph->d_columns, nullptr);
+    EXPECT_EQ(graph->d_weights, nullptr);
+    EXPECT_NO_THROW(graph->upload());
+    EXPECT_NE(graph->d_row_offsets, nullptr);
+    EXPECT_NE(graph->d_columns, nullptr);
+    EXPECT_NE(graph->d_weights, nullptr);
+}
+
 // CSRGraph owns raw pointers and cudaFree()s device memory, so it must not be implicitly
 // copyable/movable.
 TEST(CsrGraphOwnershipTest, CopyIsDeleted) {

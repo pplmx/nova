@@ -46,9 +46,12 @@ namespace cuda::graph {
           d_visited(nullptr),
           visited_count(0),
           max_distance(0) {
+        if (num_vertices < 0) {
+            throw ::std::invalid_argument("BFSResult: num_vertices must not be negative, got " + ::std::to_string(num_vertices));
+        }
         // Release partial allocations if construction throws; the destructor will not run.
-        distances = new int[num_vertices];
         try {
+            distances = new int[num_vertices];
             visited = new bool[num_vertices];
             CUDA_CHECK(cudaMalloc(&d_distances, num_vertices * sizeof(int)));
             CUDA_CHECK(cudaMalloc(&d_visited, num_vertices * sizeof(bool)));
@@ -110,11 +113,17 @@ namespace cuda::graph {
     }
 
     void BFSResult::upload() {
+        if (num_vertices <= 0 || distances == nullptr || visited == nullptr || d_distances == nullptr || d_visited == nullptr) {
+            return;
+        }
         CUDA_CHECK(cudaMemcpy(d_distances, distances, num_vertices * sizeof(int), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_visited, visited, num_vertices * sizeof(bool), cudaMemcpyHostToDevice));
     }
 
     void BFSResult::download() {
+        if (num_vertices <= 0 || distances == nullptr || visited == nullptr || d_distances == nullptr || d_visited == nullptr) {
+            return;
+        }
         CUDA_CHECK(cudaMemcpy(distances, d_distances, num_vertices * sizeof(int), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(visited, d_visited, num_vertices * sizeof(bool), cudaMemcpyDeviceToHost));
     }

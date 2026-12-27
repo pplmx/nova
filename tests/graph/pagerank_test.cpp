@@ -104,6 +104,16 @@ TEST_F(PageRankTest, PageRankOnSingleVertex) {
     EXPECT_EQ(result.rank_at(0), 1.0f);
 }
 
+TEST_F(PageRankTest, PageRankResultRejectsNegativeVertexCountAndClearedTransfersAreNoOps) {
+    EXPECT_THROW((void)PageRankResult(-1), std::invalid_argument);
+
+    PageRankResult empty;
+    EXPECT_NO_THROW(empty.upload());
+    EXPECT_NO_THROW(empty.download());
+    EXPECT_EQ(empty.num_vertices, 0);
+    EXPECT_THROW(empty.rank_at(0), std::out_of_range);
+}
+
 TEST_F(PageRankTest, PageRankResultIsMovable) {
     PageRankResult a(4);
     a.ranks[0] = 0.5f;

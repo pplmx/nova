@@ -53,6 +53,11 @@ TEST_F(SoftmaxTest, SoftmaxResultClearFreesMemory) {
     EXPECT_NE(result.d_output, nullptr);
     result.clear();
     EXPECT_EQ(result.d_output, nullptr);
+    EXPECT_EQ(result.size, 0);
+    EXPECT_EQ(result.outer_dim, 0);
+    EXPECT_EQ(result.inner_dim, 0);
+    EXPECT_NO_THROW(result.upload());
+    EXPECT_NO_THROW(result.download());
 }
 
 // Device softmax() must be exercised: check distribution and translation invariance from

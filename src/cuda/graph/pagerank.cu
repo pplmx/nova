@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <vector>
 
 namespace cuda::graph {
@@ -20,15 +21,21 @@ namespace cuda::graph {
 
     PageRankResult::PageRankResult(int num_vertices)
         : num_vertices(num_vertices),
+          ranks(nullptr),
+          d_ranks(nullptr),
           iterations(0),
           final_delta(0.0f) {
+        if (num_vertices < 0) {
+            throw ::std::invalid_argument("PageRankResult: num_vertices must not be negative, got " + ::std::to_string(num_vertices));
+        }
         // Free host array if cudaMalloc throws; the destructor will not run.
-        ranks = new float[num_vertices];
         try {
+            ranks = new float[num_vertices];
             CUDA_CHECK(cudaMalloc(&d_ranks, num_vertices * sizeof(float)));
         } catch (...) {
             delete[] ranks;
             ranks = nullptr;
+            d_ranks = nullptr;
             throw;
         }
     }
@@ -68,10 +75,16 @@ namespace cuda::graph {
     }
 
     void PageRankResult::upload() {
+        if (num_vertices <= 0 || ranks == nullptr || d_ranks == nullptr) {
+            return;
+        }
         CUDA_CHECK(cudaMemcpy(d_ranks, ranks, num_vertices * sizeof(float), cudaMemcpyHostToDevice));
     }
 
     void PageRankResult::download() {
+        if (num_vertices <= 0 || ranks == nullptr || d_ranks == nullptr) {
+            return;
+        }
         CUDA_CHECK(cudaMemcpy(ranks, d_ranks, num_vertices * sizeof(float), cudaMemcpyDeviceToHost));
     }
 
