@@ -128,7 +128,7 @@ namespace cuda::memory {
          * @brief Hash the contents of a token block for prefix sharing
          *
          * @param tokens Buffer of num_tokens * num_heads * head_dim floats
-         * @param num_tokens Number of tokens (not floats); reads at most 1024 floats at stride 4
+         * @param num_tokens Number of tokens (not floats); samples every fourth float up to a 1024-float span
          * @return 64-bit content hash; empty or null input yields the fixed seed value
          */
         uint64_t compute_content_hash(const void* tokens, int num_tokens) const;
@@ -890,11 +890,23 @@ namespace cuda::memory {
 
         // num_tokens counts tokens; the buffer holds num_tokens * num_heads * head_dim floats.
         constexpr size_t kMaxHashFloats = 1024;
-        const size_t num_floats = static_cast<size_t>(num_tokens) * static_cast<size_t>(config_.num_heads) * static_cast<size_t>(config_.head_dim);
-        const size_t limit = std::min(num_floats, kMaxHashFloats);
+        size_t num_floats = static_cast<size_t>(num_tokens);
+        const size_t factors[] = {static_cast<size_t>(config_.num_heads), static_cast<size_t>(config_.head_dim)};
+        for (const size_t factor : factors) {
+            if (factor == 0) {
+                num_floats = 0;
+                break;
+            }
+            if (num_floats > kMaxHashFloats / factor) {
+                num_floats = kMaxHashFloats;
+                break;
+            }
+            num_floats *= factor;
+        }
+        const size_t limit = std::min<size_t>(num_floats, kMaxHashFloats);
 
         const float* data = static_cast<const float*>(tokens);
-        for (size_t i = 0; i + 3 < limit; i += 4) {
+        for (size_t i = 0; i < limit; i += 4) {
             const uint32_t bits = std::bit_cast<uint32_t>(data[i]);
             hash ^= static_cast<uint64_t>(bits) + p1 + (hash << 6) + (hash >> 2);
         }
