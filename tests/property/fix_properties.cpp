@@ -5307,7 +5307,7 @@ namespace {
 
         SVDResult full;
         svd(device.data(), m, n, full, SVDMode::Full);
-        if (full.U.size() != m * m || full.Vt.size() != min_dim * n || full.S.size() != min_dim) {
+        if (full.U.size() != m * m || full.Vt.size() != n * n || full.S.size() != min_dim) {
             return false;
         }
 

@@ -392,6 +392,53 @@ namespace cuda::linalg::test {
         }
     }
 
+    TEST(SvdModeTest, FullModeCompletesBothBasesForWideMatrix) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        // 2x4 wide matrix: Full can only differ from Thin in Vt, which must become 4x4.
+        const std::vector<float> expected = {1.0f, 0.0f, 0.0f, 2.0f, 0.0f, 3.0f, 1.0f, 0.0f};
+        DeviceMatrix matrix = {1.0f, 0.0f, 0.0f, 2.0f, 0.0f, 3.0f, 1.0f, 0.0f};
+
+        SVDResult thin;
+        SVDResult full;
+        ASSERT_NO_THROW(svd(matrix.data(), 2, 4, thin, SVDMode::Thin));
+        ASSERT_NO_THROW(svd(matrix.data(), 2, 4, full, SVDMode::Full));
+
+        EXPECT_EQ(thin.U.size(), 2u * 2u);
+        EXPECT_EQ(thin.Vt.size(), 2u * 4u);
+        EXPECT_EQ(full.U.size(), 2u * 2u);
+        EXPECT_EQ(full.S.size(), 2u);
+        EXPECT_EQ(full.Vt.size(), 4u * 4u) << "full Vt is n x n";
+
+        std::vector<float> u(full.U.size()), s(full.S.size()), vt(full.Vt.size());
+        full.U.copy_to(u.data(), u.size());
+        full.S.copy_to(s.data(), s.size());
+        full.Vt.copy_to(vt.data(), vt.size());
+
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                float reconstructed = 0.0f;
+                for (int k = 0; k < 2; ++k) {
+                    reconstructed += u[static_cast<size_t>(i) * 2 + k] * s[static_cast<size_t>(k)] * vt[static_cast<size_t>(k) * 4 + j];
+                }
+                EXPECT_NEAR(reconstructed, expected[static_cast<size_t>(i) * 4 + j], 1e-4f);
+            }
+        }
+
+        // Rows of the completed Vt basis are orthonormal.
+        for (int a = 0; a < 4; ++a) {
+            for (int b = 0; b < 4; ++b) {
+                float dot = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    dot += vt[static_cast<size_t>(a) * 4 + j] * vt[static_cast<size_t>(b) * 4 + j];
+                }
+                EXPECT_NEAR(dot, a == b ? 1.0f : 0.0f, 1e-4f) << "Vt rows " << a << " and " << b;
+            }
+        }
+    }
+
     TEST(SvdModeTest, RandomizedIsRejectedRatherThanSilentlyThin) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

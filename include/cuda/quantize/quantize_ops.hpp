@@ -12,6 +12,7 @@
 
 #include <cuda/quantize/quantize_tensor.hpp>
 #include <algorithm>
+#include <limits>
 #include <utility>
 #include <cuda/quantize/qat.hpp>
 #include <vector>
@@ -55,40 +56,79 @@ namespace nova {
 
             const float scale_a = a.metadata().scale;
             const float scale_b = b.metadata().scale;
-            const float output_scale = scale_a * scale_b;
+            if (!(scale_a > 0.0f) || !std::isfinite(scale_a)) {
+                throw std::invalid_argument("QuantizedMatmul::forward: a.scale must be finite and positive");
+            }
+            if (!(scale_b > 0.0f) || !std::isfinite(scale_b)) {
+                throw std::invalid_argument("QuantizedMatmul::forward: b.scale must be finite and positive");
+            }
+            const float zero_a = a.metadata().zero_point;
+            const float zero_b = b.metadata().zero_point;
+            if (!std::isfinite(zero_a) || !std::isfinite(zero_b)) {
+                throw std::invalid_argument("QuantizedMatmul::forward: zero points must be finite");
+            }
+            const double output_scale = static_cast<double>(scale_a) * static_cast<double>(scale_b);
+            if (!(output_scale > 0.0) || !std::isfinite(output_scale)) {
+                throw std::invalid_argument("QuantizedMatmul::forward: combined input scale must be finite and positive");
+            }
 
-            // The accumulator holds the integer dot product; real = scale_a * scale_b
-            // * int_sum. The int8 output needs its own scale derived from the largest
-            // accumulator magnitude so the full int8 range is used.
-            std::vector<int64_t> int_sums(output_count, 0);
-            int64_t max_abs_sum = 0;
+            // QuantizedTensor::ToFloat() defines real = q * scale + zero_point. Expanding
+            // both affine operands gives the exact dot product in double precision:
+            // scale_a*scale_b*A.B + scale_a*z_b*sum(A) + z_a*scale_b*sum(B) + k*z_a*z_b.
+            std::vector<double> row_sums(static_cast<size_t>(m), 0.0);
+            std::vector<double> col_sums(static_cast<size_t>(n), 0.0);
+            for (int i = 0; i < m; ++i) {
+                double sum = 0.0;
+                for (int p = 0; p < k; ++p) {
+                    sum += static_cast<double>(a_data[static_cast<size_t>(i) * static_cast<size_t>(k) + static_cast<size_t>(p)]);
+                }
+                row_sums[static_cast<size_t>(i)] = sum;
+            }
+            for (int j = 0; j < n; ++j) {
+                double sum = 0.0;
+                for (int p = 0; p < k; ++p) {
+                    sum += static_cast<double>(b_data[static_cast<size_t>(p) * static_cast<size_t>(n) + static_cast<size_t>(j)]);
+                }
+                col_sums[static_cast<size_t>(j)] = sum;
+            }
+
+            std::vector<double> real_values(output_count, 0.0);
+            double max_abs_real = 0.0;
             for (int i = 0; i < m; ++i) {
                 for (int j = 0; j < n; ++j) {
                     int64_t sum = 0;
                     for (int p = 0; p < k; ++p) {
-                        sum += static_cast<int32_t>(a_data[static_cast<size_t>(i) * static_cast<size_t>(k) + static_cast<size_t>(p)])
-                               * static_cast<int32_t>(b_data[static_cast<size_t>(p) * static_cast<size_t>(n) + static_cast<size_t>(j)]);
+                        sum += static_cast<int64_t>(a_data[static_cast<size_t>(i) * static_cast<size_t>(k) + static_cast<size_t>(p)])
+                               * static_cast<int64_t>(b_data[static_cast<size_t>(p) * static_cast<size_t>(n) + static_cast<size_t>(j)]);
                     }
-                    int_sums[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)] = sum;
-                    max_abs_sum = std::max(max_abs_sum, sum < 0 ? -sum : sum);
+                    const size_t index = static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j);
+                    const double real = output_scale * static_cast<double>(sum) + static_cast<double>(scale_a) * static_cast<double>(zero_b) * row_sums[static_cast<size_t>(i)]
+                                        + static_cast<double>(zero_a) * static_cast<double>(scale_b) * col_sums[static_cast<size_t>(j)]
+                                        + static_cast<double>(k) * static_cast<double>(zero_a) * static_cast<double>(zero_b);
+                    real_values[index] = real;
+                    max_abs_real = std::max(max_abs_real, std::abs(real));
                 }
             }
 
-            // real_max = output_scale * max_abs_sum must fit in 127 * out_scale, so
-            // out_scale = scale_a * scale_b * max_abs_sum / 127.
-            float result_scale = (max_abs_sum > 0) ? (output_scale * static_cast<float>(max_abs_sum) / 127.0f) : 1.0f;
-            if (!(result_scale > 0.0f) || !std::isfinite(result_scale)) {
-                result_scale = 1.0f;
-            }
-            const float inverse_result_scale = 1.0f / result_scale;
-
-            for (int i = 0; i < m; ++i) {
-                for (int j = 0; j < n; ++j) {
-                    const float real = static_cast<float>(int_sums[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)]) * output_scale;
-                    float value = real * inverse_result_scale;
-                    value = std::max(-127.0f, std::min(127.0f, value));
-                    output_data[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)] = static_cast<int8_t>(std::lround(value));
+            // The int8 output is symmetric (zero point 0), so its scale covers the largest
+            // real accumulator magnitude over the full int8 range.
+            float result_scale = 1.0f;
+            if (max_abs_real > 0.0) {
+                const double scaled = max_abs_real / 127.0;
+                if (!(scaled > 0.0) || !std::isfinite(scaled) || scaled > static_cast<double>(std::numeric_limits<float>::max())) {
+                    throw std::runtime_error("QuantizedMatmul::forward: computed output scale is not representable");
                 }
+                result_scale = static_cast<float>(scaled);
+                if (!(result_scale > 0.0f) || !std::isfinite(result_scale)) {
+                    throw std::runtime_error("QuantizedMatmul::forward: computed output scale is not representable");
+                }
+            }
+            const double inverse_result_scale = 1.0 / static_cast<double>(result_scale);
+
+            for (size_t index = 0; index < output_count; ++index) {
+                double value = real_values[index] * inverse_result_scale;
+                value = std::max(-127.0, std::min(127.0, value));
+                output_data[index] = static_cast<int8_t>(std::lround(value));
             }
 
             QuantizationMetadata meta = a.metadata();

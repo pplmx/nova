@@ -1,7 +1,9 @@
 #include "cuda/numeric/numeric.h"
 
 #include <cmath>
-#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "cuda/device/error.h"
@@ -19,6 +21,9 @@ namespace cuda::numeric {
 
         if (samples == 0) {
             return result;
+        }
+        if (func == nullptr) {
+            throw std::invalid_argument("monte_carlo_integration: func must not be null when samples > 0");
         }
 
         // Draw uniform samples, evaluate on the host, and estimate mean * width.
@@ -60,18 +65,24 @@ namespace cuda::numeric {
             result.converged = true;
             return result;
         }
+        if (func == nullptr) {
+            throw std::invalid_argument("trapezoidal_integration: func must not be null when n > 0");
+        }
+        if (n == std::numeric_limits<size_t>::max()) {
+            throw std::invalid_argument("trapezoidal_integration: n + 1 overflows size_t");
+        }
 
         const float h = (b - a) / static_cast<float>(n);
 
         memory::Buffer<float> values(n + 1);
-        float* h_values = static_cast<float*>(malloc((n + 1) * sizeof(float)));
+        std::vector<float> h_values(n + 1);
 
         for (size_t i = 0; i <= n; ++i) {
             float x = a + i * h;
             h_values[i] = func(x);
         }
 
-        CUDA_CHECK(cudaMemcpy(values.data(), h_values, (n + 1) * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(values.data(), h_values.data(), (n + 1) * sizeof(float), cudaMemcpyHostToDevice));
 
         float sum = cuda::algo::reduce_sum(values.data(), n + 1);
         result.value = h * (sum - 0.5f * (h_values[0] + h_values[n]));
@@ -79,7 +90,6 @@ namespace cuda::numeric {
         result.error_estimate = std::abs(h * h * (b - a) / 12.0f);
         result.converged = result.error_estimate < 1e-5f;
 
-        free(h_values);
         return result;
     }
 
@@ -93,6 +103,12 @@ namespace cuda::numeric {
             result.error_estimate = 0.0f;
             result.converged = true;
             return result;
+        }
+        if (func == nullptr) {
+            throw std::invalid_argument("simpson_integration: func must not be null when n > 0");
+        }
+        if (n > std::numeric_limits<size_t>::max() / 2) {
+            throw std::invalid_argument("simpson_integration: 2 * n overflows size_t");
         }
 
         const float h = (b - a) / (2.0f * static_cast<float>(n));
@@ -135,8 +151,21 @@ namespace cuda::numeric {
         result.residual = INFINITY;
         result.converged = false;
 
+        if (func == nullptr) {
+            throw std::invalid_argument("bisection: func must not be null");
+        }
+        if (!(tolerance > 0.0f) || !std::isfinite(tolerance)) {
+            throw std::invalid_argument("bisection: tolerance must be finite and positive");
+        }
+        if (a > b) {
+            std::swap(a, b);
+        }
+
         float fa = func(a);
         float fb = func(b);
+        if (!std::isfinite(fa) || !std::isfinite(fb)) {
+            return result;
+        }
 
         // Check endpoints first: the midpoint loop only tests interior points, and the
         // bracket test below would reject an endpoint root.
@@ -153,24 +182,29 @@ namespace cuda::numeric {
             return result;
         }
 
-        if (fa * fb > 0) {
+        if ((fa < 0.0f) == (fb < 0.0f)) {
             // No sign change means no bracketed root; residual stays INFINITY.
             return result;
         }
 
         for (result.iterations = 0; result.iterations < max_iter; ++result.iterations) {
-            float c = (a + b) * 0.5f;
+            float c = a + (b - a) * 0.5f;
             float fc = func(c);
 
             result.residual = std::abs(fc);
+            if (!std::isfinite(fc)) {
+                result.root = c;
+                result.converged = false;
+                return result;
+            }
 
-            if (result.residual < tolerance || (b - a) * 0.5f < tolerance) {
+            if (result.residual < tolerance || std::abs(b - a) * 0.5f < tolerance) {
                 result.root = c;
                 result.converged = true;
                 return result;
             }
 
-            if (fa * fc < 0) {
+            if ((fa < 0.0f) != (fc < 0.0f)) {
                 // fb is only read by the endpoint and bracket checks above.
                 b = c;
             } else {
@@ -179,7 +213,7 @@ namespace cuda::numeric {
             }
         }
 
-        result.root = (a + b) * 0.5f;
+        result.root = a + (b - a) * 0.5f;
         result.residual = std::abs(func(result.root));
         result.converged = false;
         return result;
@@ -191,13 +225,25 @@ namespace cuda::numeric {
         result.residual = INFINITY;
         result.converged = false;
 
+        if (func == nullptr || deriv == nullptr) {
+            throw std::invalid_argument("newton_raphson: func and deriv must not be null");
+        }
+        if (!(tolerance > 0.0f) || !std::isfinite(tolerance)) {
+            throw std::invalid_argument("newton_raphson: tolerance must be finite and positive");
+        }
+
         // residual is |f(x)| at the reported root, matching bisection(); the loop still
         // tests convergence on step size, which shrinks quadratically.
         for (result.iterations = 0; result.iterations < max_iter; ++result.iterations) {
             float fx = func(result.root);
             float dfx = deriv(result.root);
 
-            if (std::abs(dfx) < 1e-12) {
+            if (!std::isfinite(fx)) {
+                result.residual = std::abs(fx);
+                result.converged = false;
+                return result;
+            }
+            if (!std::isfinite(dfx) || std::abs(dfx) < 1e-12) {
                 // A vanishing derivative means the step is not defined. Report the residual
                 // that is actually true at the point we stopped at.
                 result.converged = false;
@@ -206,6 +252,11 @@ namespace cuda::numeric {
             }
 
             float dx = fx / dfx;
+            if (!std::isfinite(dx)) {
+                result.converged = false;
+                result.residual = std::abs(fx);
+                return result;
+            }
 
             if (std::abs(dx) < tolerance) {
                 result.root -= dx;
@@ -224,21 +275,31 @@ namespace cuda::numeric {
 
     InterpolationResult linear_interpolation(const float* x, const float* y, size_t n) {
         InterpolationResult result;
+        result.n = n;
+
+        if (n == 0) {
+            result.x = memory::Buffer<float>(0);
+            result.y = memory::Buffer<float>(0);
+            result.coeffs = memory::Buffer<float>(0);
+            return result;
+        }
+        if (x == nullptr || y == nullptr) {
+            throw std::invalid_argument("linear_interpolation: x and y must not be null when n > 0");
+        }
+        if (n > std::numeric_limits<size_t>::max() / 2) {
+            throw std::invalid_argument("linear_interpolation: coefficient count overflows size_t");
+        }
 
         // Fewer than two points describe no segment; also avoids (n - 1) underflow.
         if (n < 2) {
-            result.n = n;
             result.x = memory::Buffer<float>(n);
             result.y = memory::Buffer<float>(n);
             result.coeffs = memory::Buffer<float>(0);
-            if (n > 0) {
-                CUDA_CHECK(cudaMemcpy(result.x.data(), x, n * sizeof(float), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(result.y.data(), y, n * sizeof(float), cudaMemcpyHostToDevice));
-            }
+            CUDA_CHECK(cudaMemcpy(result.x.data(), x, n * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(result.y.data(), y, n * sizeof(float), cudaMemcpyHostToDevice));
             return result;
         }
 
-        result.n = n;
         result.x = memory::Buffer<float>(n);
         result.y = memory::Buffer<float>(n);
         result.coeffs = memory::Buffer<float>((n - 1) * 2);
@@ -259,19 +320,24 @@ namespace cuda::numeric {
 
         // Store coefficients on the local variable t = xv - x[i], so the constant term
         // is the segment's left value y[i].
-        float* h_coeffs = static_cast<float*>(malloc((n - 1) * 2 * sizeof(float)));
+        std::vector<float> h_coeffs((n - 1) * 2);
         for (size_t i = 0; i < n - 1; ++i) {
             h_coeffs[i * 2] = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
             h_coeffs[i * 2 + 1] = y[i];
         }
 
-        CUDA_CHECK(cudaMemcpy(result.coeffs.data(), h_coeffs, (n - 1) * 2 * sizeof(float), cudaMemcpyHostToDevice));
-        free(h_coeffs);
-
+        CUDA_CHECK(cudaMemcpy(result.coeffs.data(), h_coeffs.data(), h_coeffs.size() * sizeof(float), cudaMemcpyHostToDevice));
         return result;
     }
 
     InterpolationResult cubic_spline_interpolation(const float* x, const float* y, size_t n) {
+        if (n > std::numeric_limits<size_t>::max() / 4) {
+            throw std::invalid_argument("cubic_spline_interpolation: coefficient count overflows size_t");
+        }
+        if (n > 0 && (x == nullptr || y == nullptr)) {
+            throw std::invalid_argument("cubic_spline_interpolation: x and y must not be null when n > 0");
+        }
+
         InterpolationResult result;
         result.n = n;
         result.x = memory::Buffer<float>(n);
@@ -333,20 +399,15 @@ namespace cuda::numeric {
             }
         }
 
-        float* h_coeffs = static_cast<float*>(malloc(n * 4 * sizeof(float)));
+        std::vector<float> h_coeffs(n * 4, 0.0f);
         for (size_t i = 0; i < n - 1; ++i) {
             h_coeffs[i * 4 + 0] = (M[i + 1] - M[i]) / (6.0f * h_i[i]);
             h_coeffs[i * 4 + 1] = M[i] / 2.0f;
             h_coeffs[i * 4 + 2] = (y[i + 1] - y[i]) / h_i[i] - h_i[i] * (2.0f * M[i] + M[i + 1]) / 6.0f;
             h_coeffs[i * 4 + 3] = y[i];
         }
-        for (size_t i = 0; i < 4; ++i) {
-            h_coeffs[(n - 1) * 4 + i] = 0.0f;
-        }
 
-        CUDA_CHECK(cudaMemcpy(result.coeffs.data(), h_coeffs, n * 4 * sizeof(float), cudaMemcpyHostToDevice));
-        free(h_coeffs);
-
+        CUDA_CHECK(cudaMemcpy(result.coeffs.data(), h_coeffs.data(), h_coeffs.size() * sizeof(float), cudaMemcpyHostToDevice));
         return result;
     }
 

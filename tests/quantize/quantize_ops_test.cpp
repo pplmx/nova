@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 #include <cmath>
+#include <limits>
 
 namespace nova {
     namespace quantize {
@@ -106,6 +107,53 @@ namespace nova {
                     EXPECT_GE(val, -1e6f);
                     EXPECT_LE(val, 1e6f);
                 }
+            }
+
+            TEST_F(QuantizedOpsTest, QuantizedMatmulAppliesNonzeroZeroPoints) {
+                QuantizationMetadata meta_a;
+                meta_a.mode = QuantizationMode::PerTensor;
+                meta_a.scale = 0.5f;
+                meta_a.zero_point = 1.0f;
+                meta_a.num_bits = 8;
+
+                QuantizationMetadata meta_b;
+                meta_b.mode = QuantizationMode::PerTensor;
+                meta_b.scale = 0.25f;
+                meta_b.zero_point = -0.5f;
+                meta_b.num_bits = 8;
+
+                // Dequantized A = [2.0, 0.5], B = [0.25, 0.5], so the dot product is 0.75.
+                QuantizedInt8 a({2, -1}, meta_a, {1, 2});
+                QuantizedInt8 b({3, 4}, meta_b, {2, 1});
+
+                QuantizedInt8 output;
+                ASSERT_NO_THROW(quantized_matmul(a, b, output, 1, 2, 1));
+
+                const auto dequantized = output.ToFloat();
+                ASSERT_EQ(dequantized.size(), 1u);
+                EXPECT_NEAR(dequantized[0], 0.75f, 0.01f) << "non-zero zero points must be included in the affine product";
+                EXPECT_FLOAT_EQ(output.metadata().zero_point, 0.0f) << "the symmetric int8 result uses zero point zero";
+            }
+
+            TEST_F(QuantizedOpsTest, QuantizedMatmulRejectsInvalidScales) {
+                QuantizationMetadata valid;
+                valid.mode = QuantizationMode::PerTensor;
+                valid.scale = 1.0f;
+                valid.zero_point = 0.0f;
+                valid.num_bits = 8;
+
+                QuantizationMetadata zero_scale = valid;
+                zero_scale.scale = 0.0f;
+                QuantizationMetadata nan_scale = valid;
+                nan_scale.scale = std::numeric_limits<float>::quiet_NaN();
+
+                QuantizedInt8 a({1}, valid, {1, 1});
+                QuantizedInt8 b_zero({1}, zero_scale, {1, 1});
+                QuantizedInt8 b_nan({1}, nan_scale, {1, 1});
+
+                QuantizedInt8 output;
+                EXPECT_THROW(quantized_matmul(a, b_zero, output, 1, 1, 1), std::invalid_argument);
+                EXPECT_THROW(quantized_matmul(a, b_nan, output, 1, 1, 1), std::invalid_argument);
             }
 
             TEST_F(QuantizedOpsTest, RuntimePrecisionToggle) {

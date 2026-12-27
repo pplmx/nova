@@ -124,8 +124,10 @@ namespace cuda::observability {
         (void)cudaGetLastError();
 
         if (err == cudaSuccess) {
-            const long long grid_size = static_cast<long long>(num_blocks) * sm_count_;
-            rec.recommended_grid_size = static_cast<int>(std::min(grid_size, static_cast<long long>(std::numeric_limits<int>::max())));
+            // cudaOccupancyMaxPotentialBlockSize reports a device-wide minimum grid
+            // (numBlocks * multiProcessorCount); multiplying by sm_count_ again would
+            // overstate the recommendation.
+            rec.recommended_grid_size = num_blocks;
 
             int active_blocks = 0;
             cudaError_t occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks, kernel_func, rec.recommended_block_size, dynamic_smem);

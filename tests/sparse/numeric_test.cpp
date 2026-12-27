@@ -514,6 +514,34 @@ namespace cuda::numeric::test {
         EXPECT_NEAR(result.residual, 1.0f, 1e-6f) << "f is 1 everywhere, so that is the residual wherever it stopped";
     }
 
+    TEST(BisectionTest, ReversedLimitsStillFindTheRoot) {
+        const auto result = bisection(square_minus_two, 2.0f, 0.0f);
+
+        ASSERT_TRUE(result.converged);
+        EXPECT_NEAR(result.root, std::sqrt(2.0f), 1e-4f) << "a reversed bracket must be normalized, not declared converged on its negative width";
+        EXPECT_GT(result.iterations, 0u);
+    }
+
+    TEST(BisectionTest, RejectsNullFunctionPointer) {
+        EXPECT_THROW((void)bisection(nullptr, 0.0f, 1.0f), std::invalid_argument);
+    }
+
+    TEST(TrapezoidalIntegrationTest, RejectsNullFunctionPointer) {
+        EXPECT_THROW((void)trapezoidal_integration(nullptr, 0.0f, 1.0f, 8), std::invalid_argument);
+    }
+
+    TEST(LinearInterpolationTest, RejectsNullPointersForNonzeroCount) {
+        EXPECT_THROW((void)linear_interpolation(nullptr, nullptr, 2), std::invalid_argument);
+        const float valid[] = {0.0f, 1.0f};
+        EXPECT_THROW((void)linear_interpolation(valid, nullptr, 2), std::invalid_argument);
+    }
+
+    TEST(CubicSplineTest, RejectsNullPointersForNonzeroCount) {
+        EXPECT_THROW((void)cubic_spline_interpolation(nullptr, nullptr, 2), std::invalid_argument);
+        const float valid[] = {0.0f, 1.0f};
+        EXPECT_THROW((void)cubic_spline_interpolation(valid, nullptr, 2), std::invalid_argument);
+    }
+
     // The ordinary interior case must still work.
     TEST(BisectionTest, FindsAnInteriorRoot) {
         auto result = cuda::numeric::bisection(square_minus_two, 0.0f, 2.0f);

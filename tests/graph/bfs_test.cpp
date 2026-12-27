@@ -173,6 +173,24 @@ TEST_F(BFSTest, BFSClearFreesMemory) {
     EXPECT_EQ(result.d_distances, nullptr);
 }
 
+TEST_F(BFSTest, AccessorsRejectEmptyAndOutOfRangeVertices) {
+    BFSResult empty;
+    EXPECT_THROW(empty.distance_to(0), std::out_of_range);
+    EXPECT_THROW(empty.is_reachable(0), std::out_of_range);
+
+    BFSResult result(4);
+    result.init_source(0);
+    EXPECT_THROW(result.distance_to(-1), std::out_of_range);
+    EXPECT_THROW(result.distance_to(4), std::out_of_range);
+    EXPECT_THROW(result.is_reachable(-1), std::out_of_range);
+    EXPECT_THROW(result.is_reachable(4), std::out_of_range);
+
+    BFSResult moved = std::move(result);
+    EXPECT_EQ(moved.distance_to(0), 0);
+    EXPECT_THROW(result.distance_to(0), std::out_of_range) << "a moved-from result holds no vertices";
+    EXPECT_THROW(result.is_reachable(0), std::out_of_range);
+}
+
 TEST_F(BFSTest, BFSOnSingleVertex) {
     std::vector<std::vector<int>> adj = {{}};
     auto graph = create_csr_from_adjacency(adj);

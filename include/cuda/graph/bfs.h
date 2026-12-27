@@ -2,6 +2,9 @@
 
 #include "cuda/graph/csr_graph.h"
 
+#include <stdexcept>
+#include <string>
+
 namespace cuda::graph {
 
     struct BFSResult {
@@ -29,8 +32,27 @@ namespace cuda::graph {
         void download();
         void clear();
 
-        int distance_to(int v) const { return distances[v]; }
-        bool is_reachable(int v) const { return distances[v] >= 0; }
+        /**
+         * @brief Distance from the BFS source to vertex v, or -1 when unreachable
+         *
+         * @throws std::out_of_range if distances is null or v is outside [0, num_vertices)
+         */
+        int distance_to(int v) const {
+            if (distances == nullptr) {
+                throw ::std::out_of_range("BFSResult::distance_to: the result holds no vertices");
+            }
+            if (v < 0 || v >= num_vertices) {
+                throw ::std::out_of_range("BFSResult::distance_to: vertex " + ::std::to_string(v) + " is outside [0, " + ::std::to_string(num_vertices) + ")");
+            }
+            return distances[v];
+        }
+
+        /**
+         * @brief Whether vertex v was reached by the BFS
+         *
+         * @throws std::out_of_range if distances is null or v is outside [0, num_vertices)
+         */
+        bool is_reachable(int v) const { return distance_to(v) >= 0; }
 
         size_t memory_usage() const;
     };

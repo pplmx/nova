@@ -11,7 +11,8 @@
  * described below. Conversions at the column-major cuSOLVER boundary are explicit.
  *
  * @par Result layouts
- * - SVD: U is m x min(m,n), S is min(m,n), Vt is min(m,n) x n, all row-major.
+ * - SVD: Thin: U is m x min(m,n), S is min(m,n), Vt is min(m,n) x n;
+ *   Full: U is m x m, S is min(m,n), Vt is n x n; all row-major.
  * - EVD: eigenvalues ascending; eigenvectors **column-major** (V[i][j] at `i + j*n`), so
  *   eigenvector j is contiguous. This is the one result that is not row-major.
  * - QR: Q is m x min(m,n) row-major with orthonormal columns, R is min(m,n) x n row-major

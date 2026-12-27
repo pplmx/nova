@@ -209,42 +209,33 @@ namespace cuda::raytrace {
                 return result;
             }
 
-            float sqrt_disc = sqrtf(discriminant);
-            float t = -oc_dot_d - sqrt_disc;
-
-            if (c < 0.0f) {
-                result.inside = true;
-                t = -oc_dot_d + sqrt_disc;
-                if (t < ray.t_min || t > ray.t_max) {
-                    return result;
-                }
-
-                result.hit = true;
-                result.t_enter = 0.0f;
-                result.t_exit = t;
-                Vec3 hit_pt = ray.point_at(t);
-                result.hit_normal = Vec3((hit_pt.x - center.x) / radius, (hit_pt.y - center.y) / radius, (hit_pt.z - center.z) / radius);
+            if (ray.t_min > ray.t_max) {
                 return result;
             }
 
-            result.inside = false;
-            if (t < ray.t_min) {
-                t = -oc_dot_d + sqrt_disc;
-                if (t > ray.t_max) {
-                    return result;
-                }
-            }
+            const float sqrt_disc = sqrtf(discriminant);
+            const float t_entry_surface = -oc_dot_d - sqrt_disc;
+            const float t_exit_surface = -oc_dot_d + sqrt_disc;
 
-            // A ray pointing away from the sphere reaches neither root ahead of the origin,
-            // and an entry past t_max is outside the ray's allowed interval.
-            if (t < ray.t_min || t > ray.t_max) {
+            // Intersect the sphere's [t_entry_surface, t_exit_surface] interval with the
+            // ray's [t_min, t_max] interval. When the ray interval starts after the entry
+            // surface, the nearest surface in range is the exit point and the ray is inside
+            // at t_min. A ray starting at the centre still reports t_enter = t_min (0 by
+            // default), matching the existing inside-ray convention.
+            const float entry = fmaxf(t_entry_surface, ray.t_min);
+            const float exit = t_exit_surface;
+            if (exit < entry || entry > ray.t_max || exit < ray.t_min) {
                 return result;
             }
 
+            const bool starts_inside = t_entry_surface < ray.t_min;
+            result.inside = starts_inside;
             result.hit = true;
-            result.t_enter = t;
-            result.t_exit = -oc_dot_d + sqrt_disc;
-            Vec3 hit_pt = ray.point_at(t);
+            result.t_enter = entry;
+            result.t_exit = exit;
+
+            const float normal_t = starts_inside ? exit : entry;
+            Vec3 hit_pt = ray.point_at(normal_t);
             result.hit_normal = Vec3((hit_pt.x - center.x) / radius, (hit_pt.y - center.y) / radius, (hit_pt.z - center.z) / radius);
 
             return result;

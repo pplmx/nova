@@ -96,6 +96,19 @@ namespace cuda::algo {
             }
         }
 
+        template <typename T>
+        void validate_scan_buffers(const memory::Buffer<T>& input, const memory::Buffer<T>& output, size_t size) {
+            if (size > input.size()) {
+                throw std::invalid_argument("Scan input buffer holds " + std::to_string(input.size()) + " elements but " + std::to_string(size) + " were requested");
+            }
+            if (size > output.size()) {
+                throw std::invalid_argument("Scan output buffer holds " + std::to_string(output.size()) + " elements but " + std::to_string(size) + " were requested");
+            }
+            if (input.data() == nullptr || output.data() == nullptr) {
+                throw std::invalid_argument("Scan buffers must not have null device storage for a non-empty request");
+            }
+        }
+
     }  // namespace detail
 
     template <typename T>
@@ -106,6 +119,7 @@ namespace cuda::algo {
         if (size > MAX_SCAN_SIZE) {
             throw ScanSizeException(size, MAX_SCAN_SIZE);
         }
+        detail::validate_scan_buffers(input, output, size);
 
         cuda::detail::KernelLauncher launcher;
         launcher.block({MAX_SCAN_SIZE, 1, 1});
@@ -123,6 +137,7 @@ namespace cuda::algo {
         if (size > MAX_SCAN_SIZE) {
             throw ScanSizeException(size, MAX_SCAN_SIZE);
         }
+        detail::validate_scan_buffers(input, output, size);
 
         cuda::detail::KernelLauncher launcher;
         launcher.block({MAX_SCAN_SIZE, 1, 1});
@@ -140,6 +155,7 @@ namespace cuda::algo {
         if (size > MAX_SCAN_SIZE) {
             throw ScanSizeException(size, MAX_SCAN_SIZE);
         }
+        detail::validate_scan_buffers(input, output, size);
 
         cuda::detail::KernelLauncher launcher;
         launcher.block({MAX_SCAN_SIZE, 1, 1});

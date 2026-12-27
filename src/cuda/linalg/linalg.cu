@@ -277,19 +277,26 @@ namespace cuda::linalg {
         if (m == 0 || n == 0) {
             return;
         }
+        if (A == nullptr) {
+            throw std::invalid_argument("svd: A must not be null for a non-empty matrix");
+        }
+        if (m > std::numeric_limits<size_t>::max() / n || m * n > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            throw std::invalid_argument("svd: matrix element count overflows size_t");
+        }
 
         // SVD via Gram matrix + host Jacobi rotations; cuSOLVER's Sgesvd is
         // non-conformant for non-square inputs on target drivers.
         std::vector<float> hA(m * n);
         CUDA_CHECK(cudaMemcpy(hA.data(), A, m * n * sizeof(float), cudaMemcpyDeviceToHost));
 
-        // Full mode completes the left basis to m columns; the extra columns are
-        // orthonormal basis vectors of the left null space.
+        // Full mode completes both bases: U has m columns and Vt has n rows; the
+        // extra rows/columns are orthonormal bases of the corresponding null spaces.
         const bool full = (mode == SVDMode::Full);
         const size_t u_cols = full ? m : min_dim;
+        const size_t vt_rows = full ? n : min_dim;
         std::vector<float> hU(m * u_cols, 0.0f);
         std::vector<float> hS(min_dim, 0.0f);
-        std::vector<float> hVt(min_dim * n, 0.0f);
+        std::vector<float> hVt(vt_rows * n, 0.0f);
 
         if (m >= n) {
             // Right singular vectors from AᵀA (n×n symmetric PSD); σ_k = sqrt(λ_k)
@@ -371,14 +378,14 @@ namespace cuda::linalg {
                     ++nonzero_count;
                 }
             }
-            if (nonzero_count < min_dim) {
-                complete_rows(hVt, min_dim, n, nonzero_count);
+            if (nonzero_count < vt_rows) {
+                complete_rows(hVt, vt_rows, n, nonzero_count);
             }
         }
 
         result.U = memory::Buffer<float>(m * u_cols);
         result.S = memory::Buffer<float>(min_dim);
-        result.Vt = memory::Buffer<float>(min_dim * n);
+        result.Vt = memory::Buffer<float>(vt_rows * n);
         result.U.copy_from(hU.data(), hU.size());
         result.S.copy_from(hS.data(), hS.size());
         result.Vt.copy_from(hVt.data(), hVt.size());

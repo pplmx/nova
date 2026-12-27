@@ -148,6 +148,40 @@ TEST_F(RaySphereTest, InsideRayStartsAtZeroAndReportsTheExit) {
     EXPECT_FLOAT_EQ(hit.t_exit, 1.0f);
 }
 
+TEST_F(RaySphereTest, InsideRayHonorsANonZeroTMin) {
+    const Sphere sphere(Vec3(0, 0, 0), 1.0f);
+    Ray ray(Vec3(0, 0, 0), Vec3(1, 0, 0));
+    ray.t_min = 0.5f;
+
+    const auto hit = sphere.intersect(ray);
+    ASSERT_TRUE(hit.hit);
+    EXPECT_TRUE(hit.inside);
+    EXPECT_FLOAT_EQ(hit.t_enter, 0.5f) << "the ray interval starts at t_min, not at zero";
+    EXPECT_FLOAT_EQ(hit.t_exit, 1.0f);
+}
+
+TEST_F(RaySphereTest, RayIntervalStartingInsideReportsExitAndInside) {
+    const Sphere sphere(Vec3(0, 0, 0), 1.0f);
+    Ray ray(Vec3(-5, 0, 0), Vec3(1, 0, 0));
+    ray.t_min = 5.0f;  // between the sphere roots 4 and 6
+
+    const auto hit = sphere.intersect(ray);
+    ASSERT_TRUE(hit.hit);
+    EXPECT_TRUE(hit.inside);
+    EXPECT_FLOAT_EQ(hit.t_enter, 5.0f);
+    EXPECT_FLOAT_EQ(hit.t_exit, 6.0f);
+    EXPECT_FLOAT_EQ(hit.hit_normal.x, 1.0f);
+}
+
+TEST_F(RaySphereTest, RayIntervalAfterTheSphereMisses) {
+    const Sphere sphere(Vec3(0, 0, 0), 1.0f);
+    Ray ray(Vec3(0, 0, 0), Vec3(1, 0, 0));
+    ray.t_min = 2.0f;  // the sphere lies entirely in (0, 1)
+    ray.t_max = 3.0f;
+
+    EXPECT_FALSE(sphere.intersect(ray).hit);
+}
+
 // A grazing ray touches at exactly one point, so both roots coincide.
 TEST_F(RaySphereTest, TangentRayReportsASingleContact) {
     const Sphere sphere(Vec3(0, 0, 0), 1.0f);

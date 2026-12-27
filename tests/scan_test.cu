@@ -154,6 +154,24 @@ TEST_F(ScanTest, ExceedsMaxSize) {
     EXPECT_THROW(cuda::algo::inclusiveScan(large_input, large_output, largeSize), ScanSizeException);
 }
 
+TEST_F(ScanTest, RejectsInputBufferSmallerThanRequestedSize) {
+    cuda::memory::Buffer<int> short_input(4);
+    cuda::memory::Buffer<int> output(8);
+
+    EXPECT_THROW(cuda::algo::exclusiveScan(short_input, output, 8), std::invalid_argument);
+    EXPECT_THROW(cuda::algo::inclusiveScan(short_input, output, 8), std::invalid_argument);
+    EXPECT_THROW(cuda::algo::exclusiveScanOptimized(short_input, output, 8), std::invalid_argument);
+}
+
+TEST_F(ScanTest, RejectsOutputBufferSmallerThanRequestedSize) {
+    cuda::memory::Buffer<int> input(8);
+    cuda::memory::Buffer<int> short_output(4);
+
+    EXPECT_THROW(cuda::algo::exclusiveScan(input, short_output, 8), std::invalid_argument);
+    EXPECT_THROW(cuda::algo::inclusiveScan(input, short_output, 8), std::invalid_argument);
+    EXPECT_THROW(cuda::algo::exclusiveScanOptimized(input, short_output, 8), std::invalid_argument);
+}
+
 TEST_F(ScanTest, MaximumSize) {
     size_t maxSize = 1024;
     d_input_ = cuda::memory::Buffer<int>(maxSize);
