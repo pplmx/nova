@@ -41,6 +41,12 @@ namespace documented_examples_test {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";
         }
+        auto& matmul_mesh = cuda::mesh::DeviceMesh::instance();
+        matmul_mesh.initialize();
+        if (matmul_mesh.device_count() > 1) {
+            GTEST_SKIP() << "the single-device documented matmul example needs one visible GPU; "
+                            "multi-GPU matmul requires the NCCL rank harness";
+        }
 
         cuda::distributed::DistributedMatmulOptions opts;
         opts.alpha = 1.0f;

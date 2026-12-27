@@ -6108,6 +6108,14 @@ namespace {
 
     // matmul_async() queues work on the caller's stream.
     bool MatmulAsyncQueuesOnTheStreamItIsGiven(RandomGenerator& gen) {
+        // With multiple visible devices matmul_async() intentionally enters the multi-GPU
+        // NCCL rank-split path, which requires a thread-per-rank harness; this property
+        // covers the single-device dispatch path only.
+        auto& matmul_mesh = cuda::mesh::DeviceMesh::instance();
+        matmul_mesh.initialize();
+        if (matmul_mesh.device_count() > 1) {
+            return true;
+        }
         const int dim = gen.Uniform<int>(0, 1) == 0 ? 1024 : 2048;
         const size_t count = static_cast<size_t>(dim) * static_cast<size_t>(dim);
         cuda::memory::Buffer<float> a(count);
