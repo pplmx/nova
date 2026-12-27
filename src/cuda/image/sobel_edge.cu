@@ -10,7 +10,7 @@
 namespace cuda::image {
 
     __global__ __launch_bounds__(256, 2) void sobelKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, float threshold) {
-        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t pixel = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (pixel >= width * height) {
             return;
         }
@@ -48,6 +48,9 @@ namespace cuda::image {
     void sobelEdgeDetection(const uint8_t* d_input, uint8_t* d_output, size_t width, size_t height, float threshold) {
         if (width == 0 || height == 0) {
             return;
+        }
+        if (d_input == nullptr || d_output == nullptr) {
+            throw std::invalid_argument("sobelEdgeDetection: input and output pointers must not be null for a non-empty image");
         }
         if (width > std::numeric_limits<size_t>::max() / height) {
             throw std::invalid_argument("sobelEdgeDetection: image dimensions overflow");

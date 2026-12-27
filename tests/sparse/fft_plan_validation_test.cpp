@@ -181,6 +181,16 @@ namespace cuda::fft::test {
         cudaFree(device_output);
     }
 
+    TEST(FftPlanValidationTest, MultiDimensionalElementCountOverflowIsRejected) {
+        const std::string message_2d = message_from([] { FFTPlan plan(std::numeric_limits<size_t>::max(), 2, Direction::Forward, TransformType::RealToComplex); });
+        EXPECT_NE(message_2d.find("2D"), std::string::npos) << message_2d;
+        EXPECT_NE(message_2d.find("overflow"), std::string::npos) << message_2d;
+
+        const std::string message_3d = message_from([] { FFTPlan plan(std::numeric_limits<size_t>::max(), 1, 2, Direction::Forward, TransformType::RealToComplex); });
+        EXPECT_NE(message_3d.find("3D"), std::string::npos) << message_3d;
+        EXPECT_NE(message_3d.find("overflow"), std::string::npos) << message_3d;
+    }
+
     TEST(FftPlanValidationTest, IsPowerOfTwoExcludesZero) {
         // Used by callers to decide whether a fast path applies; zero must not count.
         EXPECT_FALSE(is_power_of_two(0));

@@ -3,10 +3,12 @@
 
 #include <cufft.h>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <cstdlib>
 
+#include "cuda/algo/kernel_launcher.h"
 #include "cuda/device/error.h"
 
 namespace cuda::signal {
@@ -16,13 +18,30 @@ namespace cuda::signal {
         size_t next_optimal_fft_size(size_t n) {
             size_t size = 1;
             while (size < n) {
+                if (size > std::numeric_limits<size_t>::max() / 2) {
+                    throw std::invalid_argument("fft_convolution: required FFT size overflows size_t");
+                }
                 size *= 2;
             }
             return size;
         }
 
+        struct ScopedCufftPlan {
+            cufftHandle handle = 0;
+
+            ScopedCufftPlan() = default;
+            ScopedCufftPlan(const ScopedCufftPlan&) = delete;
+            ScopedCufftPlan& operator=(const ScopedCufftPlan&) = delete;
+
+            ~ScopedCufftPlan() {
+                if (handle != 0) {
+                    (void)cufftDestroy(handle);
+                }
+            }
+        };
+
         __global__ void haar_decompose_kernel(const float* input, float* approx, float* detail, size_t n) {
-            const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= n / 2) {
                 return;
             }
@@ -32,7 +51,7 @@ namespace cuda::signal {
         }
 
         __global__ void haar_reconstruct_kernel(const float* approx, const float* detail, float* output, size_t n) {
-            const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= n / 2) {
                 return;
             }
@@ -42,7 +61,7 @@ namespace cuda::signal {
         }
 
         __global__ void fir_kernel(const float* signal, const float* coeffs, float* output, size_t signal_len, size_t num_coeffs) {
-            const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= signal_len) {
                 return;
             }
@@ -67,7 +86,7 @@ namespace cuda::signal {
         // multiplying the real and imaginary parts separately is not the same operation
         // and yields the wrong convolution.
         __global__ void complex_multiply_kernel(cufftComplex* a, const cufftComplex* b, int bins) {
-            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            const int i = static_cast<int>(static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x);
             if (i >= bins) {
                 return;
             }
@@ -79,7 +98,7 @@ namespace cuda::signal {
 
         // cuFFT's C2R is unnormalised: the result is scaled by the transform length.
         __global__ void scale_kernel(float* data, float factor, int n) {
-            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            const int i = static_cast<int>(static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x);
             if (i < n) {
                 data[i] *= factor;
             }
@@ -110,9 +129,18 @@ namespace cuda::signal {
         if (mode != BoundaryMode::ZeroPadding) {
             throw std::invalid_argument("fft_convolution: only BoundaryMode::ZeroPadding is implemented");
         }
+        if (signal == nullptr || kernel == nullptr) {
+            throw std::invalid_argument("fft_convolution: signal and kernel must not be null for non-empty inputs");
+        }
+        if (kernel_len - 1 > std::numeric_limits<size_t>::max() - signal_len) {
+            throw std::invalid_argument("fft_convolution: output length overflows size_t");
+        }
 
         const size_t output_size = signal_len + kernel_len - 1;
         const size_t fft_size = next_optimal_fft_size(output_size);
+        if (fft_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("fft_convolution: FFT size " + std::to_string(fft_size) + " exceeds the cuFFT int limit");
+        }
 
         ConvolutionResult result;
         result.output = memory::Buffer<float>(output_size);
@@ -129,37 +157,34 @@ namespace cuda::signal {
         // Linear convolution via FFT: transform both inputs, multiply pointwise, invert.
         const int bins = static_cast<int>(fft_size / 2 + 1);
         const int block = 256;
-        const int grid = (bins + block - 1) / block;
+        const int grid = static_cast<int>(cuda::detail::calc_grid_1d_checked(static_cast<size_t>(bins), static_cast<size_t>(block)).x);
 
         memory::Buffer<cufftComplex> signal_spectrum(bins);
         memory::Buffer<cufftComplex> kernel_spectrum(bins);
         memory::Buffer<cufftComplex> product(bins);
 
-        cufftHandle forward_signal;
-        cufftHandle forward_kernel;
-        cufftHandle inverse;
-        CUFFT_CHECK(cufftPlan1d(&forward_signal, static_cast<int>(fft_size), CUFFT_R2C, 1));
-        CUFFT_CHECK(cufftPlan1d(&forward_kernel, static_cast<int>(fft_size), CUFFT_R2C, 1));
-        CUFFT_CHECK(cufftPlan1d(&inverse, static_cast<int>(fft_size), CUFFT_C2R, 1));
+        ScopedCufftPlan forward_signal;
+        ScopedCufftPlan forward_kernel;
+        ScopedCufftPlan inverse;
+        CUFFT_CHECK(cufftPlan1d(&forward_signal.handle, static_cast<int>(fft_size), CUFFT_R2C, 1));
+        CUFFT_CHECK(cufftPlan1d(&forward_kernel.handle, static_cast<int>(fft_size), CUFFT_R2C, 1));
+        CUFFT_CHECK(cufftPlan1d(&inverse.handle, static_cast<int>(fft_size), CUFFT_C2R, 1));
 
-        CUFFT_CHECK(cufftExecR2C(forward_signal, reinterpret_cast<cufftReal*>(signal_padded.data()), signal_spectrum.data()));
-        CUFFT_CHECK(cufftExecR2C(forward_kernel, reinterpret_cast<cufftReal*>(kernel_padded.data()), kernel_spectrum.data()));
+        CUFFT_CHECK(cufftExecR2C(forward_signal.handle, reinterpret_cast<cufftReal*>(signal_padded.data()), signal_spectrum.data()));
+        CUFFT_CHECK(cufftExecR2C(forward_kernel.handle, reinterpret_cast<cufftReal*>(kernel_padded.data()), kernel_spectrum.data()));
 
         CUDA_CHECK(cudaMemcpy(product.data(), signal_spectrum.data(), bins * sizeof(cufftComplex), cudaMemcpyDeviceToDevice));
         complex_multiply_kernel<<<grid, block>>>(product.data(), kernel_spectrum.data(), bins);
         CUDA_CHECK(cudaGetLastError());
 
         // C2R overwrites its input, so it gets its own copy of the product.
-        CUFFT_CHECK(cufftExecC2R(inverse, product.data(), reinterpret_cast<cufftReal*>(signal_padded.data())));
+        CUFFT_CHECK(cufftExecC2R(inverse.handle, product.data(), reinterpret_cast<cufftReal*>(signal_padded.data())));
 
-        scale_kernel<<<(static_cast<int>(fft_size) + block - 1) / block, block>>>(signal_padded.data(), 1.0f / static_cast<float>(fft_size), static_cast<int>(fft_size));
+        const int scale_grid = static_cast<int>(cuda::detail::calc_grid_1d_checked(fft_size, static_cast<size_t>(block)).x);
+        scale_kernel<<<scale_grid, block>>>(signal_padded.data(), 1.0f / static_cast<float>(fft_size), static_cast<int>(fft_size));
         CUDA_CHECK(cudaGetLastError());
 
         CUDA_CHECK(cudaMemcpy(result.output.data(), signal_padded.data(), output_size * sizeof(float), cudaMemcpyDeviceToDevice));
-
-        CUFFT_CHECK(cufftDestroy(forward_signal));
-        CUFFT_CHECK(cufftDestroy(forward_kernel));
-        CUFFT_CHECK(cufftDestroy(inverse));
 
         return result;
     }
@@ -170,6 +195,9 @@ namespace cuda::signal {
             empty.coefficients = memory::Buffer<float>(0);
             empty.levels = 0;
             return empty;
+        }
+        if (signal == nullptr) {
+            throw std::invalid_argument("haar_wavelet_forward: signal must not be null when n > 0");
         }
 
         // The in-place layout needs exact halving at every level; other lengths are
@@ -203,7 +231,8 @@ namespace cuda::signal {
                 break;
             }
 
-            haar_decompose_kernel<<<(curr_n / 2 + 255) / 256, 256>>>(result.coefficients.data(), temp_approx.data(), temp_detail.data(), curr_n);
+            const int grid = static_cast<int>(cuda::detail::calc_grid_1d_checked(curr_n / 2, 256).x);
+            haar_decompose_kernel<<<grid, 256>>>(result.coefficients.data(), temp_approx.data(), temp_detail.data(), curr_n);
             CUDA_CHECK(cudaGetLastError());
 
             CUDA_CHECK(cudaMemcpy(result.coefficients.data(), temp_approx.data(), (curr_n / 2) * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -260,7 +289,8 @@ namespace cuda::signal {
             // Write into a separate buffer: the kernel reads approx/detail, and
             // writing straight back into `result` would alias buffers that later
             // levels still need to read.
-            haar_reconstruct_kernel<<<(curr_n / 2 + 255) / 256, 256>>>(approx.data(), detail.data(), stage.data(), curr_n);
+            const int grid = static_cast<int>(cuda::detail::calc_grid_1d_checked(curr_n / 2, 256).x);
+            haar_reconstruct_kernel<<<grid, 256>>>(approx.data(), detail.data(), stage.data(), curr_n);
             CUDA_CHECK(cudaGetLastError());
 
             // The reconstruction grows the region that holds reconstructed data;
@@ -279,6 +309,12 @@ namespace cuda::signal {
         if (signal_len == 0) {
             return result;
         }
+        if (signal == nullptr) {
+            throw std::invalid_argument("fir_filter: signal must not be null when signal_len > 0");
+        }
+        if (num_coeffs > 0 && coefficients == nullptr) {
+            throw std::invalid_argument("fir_filter: coefficients must not be null when num_coeffs > 0");
+        }
 
         memory::Buffer<float> d_signal(signal_len);
         memory::Buffer<float> d_coeffs(num_coeffs);
@@ -290,7 +326,8 @@ namespace cuda::signal {
             CUDA_CHECK(cudaMemcpy(d_coeffs.data(), coefficients, num_coeffs * sizeof(float), cudaMemcpyDeviceToDevice));
         }
 
-        fir_kernel<<<(signal_len + 255) / 256, 256>>>(d_signal.data(), d_coeffs.data(), d_output.data(), signal_len, num_coeffs);
+        const int grid = static_cast<int>(cuda::detail::calc_grid_1d_checked(signal_len, 256).x);
+        fir_kernel<<<grid, 256>>>(d_signal.data(), d_coeffs.data(), d_output.data(), signal_len, num_coeffs);
         CUDA_CHECK(cudaGetLastError());
 
         CUDA_CHECK(cudaMemcpy(result.output.data(), d_output.data(), signal_len * sizeof(float), cudaMemcpyDeviceToDevice));

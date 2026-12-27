@@ -1,22 +1,52 @@
 #include <cuda_runtime.h>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
 #include "cuda/device/device_utils.h"
 #include "cuda/algo/histogram.h"
+#include "cuda/algo/kernel_launcher.h"
 
 namespace cuda::algo {
 
     constexpr int HIST_BLOCK_SIZE = 256;
     constexpr int HIST_BINS = 256;
 
+    namespace {
+
+        size_t checked_histogram_samples(size_t width, size_t height, const char* function, bool per_channel) {
+            if (width == 0 || height == 0) {
+                return 0;
+            }
+            if (width > std::numeric_limits<size_t>::max() / height) {
+                throw std::invalid_argument(std::string(function) + ": image dimensions overflow");
+            }
+            const size_t pixels = width * height;
+            if (pixels > std::numeric_limits<uint32_t>::max()) {
+                throw std::invalid_argument(std::string(function) + ": pixel count " + std::to_string(pixels) + " exceeds the uint32_t histogram bucket range");
+            }
+            if (per_channel) {
+                return pixels;
+            }
+            if (pixels > std::numeric_limits<size_t>::max() / 3) {
+                throw std::invalid_argument(std::string(function) + ": image byte count overflows");
+            }
+            const size_t samples = pixels * 3;
+            if (samples > std::numeric_limits<uint32_t>::max()) {
+                throw std::invalid_argument(std::string(function) + ": sample count " + std::to_string(samples) + " exceeds the uint32_t histogram bucket range");
+            }
+            return samples;
+        }
+
+    }  // namespace
+
     __global__ __launch_bounds__(HIST_BLOCK_SIZE, 2) void histogramKernel(const uint8_t* input, uint32_t* histogram, size_t width, size_t height) {
         __shared__ uint32_t temp[HIST_BINS];
 
-        size_t tid = threadIdx.x;
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t stride = blockDim.x * gridDim.x;
-        size_t total = width * height * 3;
+        const size_t tid = threadIdx.x;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+        const size_t total = width * height * 3;
 
         if (tid < HIST_BINS) {
             temp[tid] = 0;
@@ -39,10 +69,10 @@ namespace cuda::algo {
         __shared__ uint32_t temp_g[HIST_BINS];
         __shared__ uint32_t temp_b[HIST_BINS];
 
-        size_t tid = threadIdx.x;
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t stride = blockDim.x * gridDim.x;
-        size_t total = width * height;
+        const size_t tid = threadIdx.x;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+        const size_t total = width * height;
 
         if (tid < HIST_BINS) {
             temp_r[tid] = 0;
@@ -73,7 +103,17 @@ namespace cuda::algo {
             throw std::invalid_argument("computeHistogram: the kernel produces exactly " + std::to_string(HIST_BINS) + " buckets (one per uint8_t value); requested "
                                         + std::to_string(bins));
         }
+        if (d_histogram == nullptr) {
+            throw std::invalid_argument("computeHistogram: d_histogram must not be null");
+        }
+        const size_t total = checked_histogram_samples(width, height, "computeHistogram", false);
         CUDA_CHECK(cudaMemset(d_histogram, 0, HIST_BINS * sizeof(uint32_t)));
+        if (total == 0) {
+            return;
+        }
+        if (d_input == nullptr) {
+            throw std::invalid_argument("computeHistogram: d_input must not be null for a non-empty image");
+        }
 
         int block = HIST_BLOCK_SIZE;
         int grid = 256;
@@ -84,9 +124,19 @@ namespace cuda::algo {
     }
 
     void computeHistogramPerChannel(const uint8_t* d_input, uint32_t* d_histogram_r, uint32_t* d_histogram_g, uint32_t* d_histogram_b, size_t width, size_t height) {
+        if (d_histogram_r == nullptr || d_histogram_g == nullptr || d_histogram_b == nullptr) {
+            throw std::invalid_argument("computeHistogramPerChannel: histogram output pointers must not be null");
+        }
+        const size_t pixels = checked_histogram_samples(width, height, "computeHistogramPerChannel", true);
         CUDA_CHECK(cudaMemset(d_histogram_r, 0, HIST_BINS * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset(d_histogram_g, 0, HIST_BINS * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset(d_histogram_b, 0, HIST_BINS * sizeof(uint32_t)));
+        if (pixels == 0) {
+            return;
+        }
+        if (d_input == nullptr) {
+            throw std::invalid_argument("computeHistogramPerChannel: d_input must not be null for a non-empty image");
+        }
 
         int block = HIST_BLOCK_SIZE;
         int grid = 256;
@@ -97,8 +147,8 @@ namespace cuda::algo {
     }
 
     __global__ __launch_bounds__(256, 2) void histogramEqualizeKernel(const uint8_t* input, uint8_t* output, const uint32_t* histogram, size_t width, size_t height, float scale) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t total = width * height * 3;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const size_t total = width * height * 3;
 
         if (idx >= total) {
             return;
@@ -119,13 +169,14 @@ namespace cuda::algo {
         if (width == 0 || height == 0) {
             return;
         }
+        if (d_input == nullptr || d_output == nullptr || d_histogram == nullptr) {
+            throw std::invalid_argument("equalizeHistogram: input, output and histogram pointers must not be null");
+        }
 
-        size_t total = width * height * 3;
+        const size_t total = checked_histogram_samples(width, height, "equalizeHistogram", false);
         int block = 256;
-        int grid = (total + block - 1) / block;
-
-        uint32_t totalPixels = width * height;
-        float scale = 255.0f / (totalPixels * 3);
+        const int grid = static_cast<int>(cuda::detail::calc_grid_1d_checked(total, static_cast<size_t>(block)).x);
+        const float scale = 255.0f / static_cast<float>(total);
 
         histogramEqualizeKernel<<<grid, block>>>(d_input, d_output, d_histogram, width, height, scale);
         CUDA_CHECK(cudaGetLastError());

@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -417,6 +418,23 @@ namespace cuda::signal::test {
             }
             EXPECT_NEAR(output[i], static_cast<float>(expected), 1e-4f) << "sample " << i;
         }
+    }
+
+    TEST(FftConvolutionTest, RejectsNullPointersAndLengthOverflow) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        const std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f};
+        DeviceBuffer signal(values);
+        DeviceBuffer kernel(values);
+
+        EXPECT_THROW(fft_convolution(nullptr, values.size(), kernel.data(), values.size()), std::invalid_argument);
+        EXPECT_THROW(fft_convolution(signal.data(), values.size(), nullptr, values.size()), std::invalid_argument);
+        EXPECT_THROW(fft_convolution(signal.data(), std::numeric_limits<size_t>::max(), kernel.data(), 2), std::invalid_argument);
+        EXPECT_THROW(fir_filter(nullptr, values.size(), kernel.data(), 1), std::invalid_argument);
+        EXPECT_THROW(fir_filter(signal.data(), values.size(), nullptr, 1), std::invalid_argument);
+        EXPECT_THROW(haar_wavelet_forward(nullptr, 8), std::invalid_argument);
     }
 
     // A zero-length signal has no samples to filter and must not launch a zero-block grid.

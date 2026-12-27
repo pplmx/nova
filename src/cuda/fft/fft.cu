@@ -15,6 +15,28 @@ namespace {
         }                                                                                                                                                \
     } while (0)
 
+    size_t checked_product(size_t left, size_t right, const char* label) {
+        if (left != 0 && right > std::numeric_limits<size_t>::max() / left) {
+            throw std::invalid_argument(std::string("FFTPlan: ") + label + " element count overflows size_t");
+        }
+        return left * right;
+    }
+
+    size_t checked_product_3d(size_t nx, size_t ny, size_t nz, const char* label) {
+        return checked_product(checked_product(nx, ny, label), nz, label);
+    }
+
+    int checked_grid_size(size_t n, int block_size) {
+        if (n > std::numeric_limits<size_t>::max() - static_cast<size_t>(block_size - 1)) {
+            throw ::cuda::device::CudaException(cudaErrorInvalidConfiguration, __FILE__, __LINE__);
+        }
+        const size_t grid = (n + static_cast<size_t>(block_size - 1)) / static_cast<size_t>(block_size);
+        if (grid > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw ::cuda::device::CudaException(cudaErrorInvalidConfiguration, __FILE__, __LINE__);
+        }
+        return static_cast<int>(grid);
+    }
+
 }  // anonymous namespace
 
 namespace cuda::fft {
@@ -30,7 +52,7 @@ namespace cuda::fft {
     }
 
     FFTPlan::FFTPlan(size_t nx, size_t ny, Direction direction, TransformType type)
-        : size_(nx * ny),
+        : size_(checked_product(nx, ny, "2D")),
           nx_(nx),
           ny_(ny),
           nz_(1),
@@ -40,7 +62,7 @@ namespace cuda::fft {
     }
 
     FFTPlan::FFTPlan(size_t nx, size_t ny, size_t nz, Direction direction, TransformType type)
-        : size_(nx * ny * nz),
+        : size_(checked_product_3d(nx, ny, nz, "3D")),
           nx_(nx),
           ny_(ny),
           nz_(nz),
@@ -187,21 +209,21 @@ namespace cuda::fft {
     }
 
     __global__ void magnitude_kernel(const cuComplex* input, float* output, size_t n) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (idx < n) {
             output[idx] = hypotf(input[idx].x, input[idx].y);
         }
     }
 
     __global__ void power_kernel(const cuComplex* input, float* output, size_t n) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (idx < n) {
             output[idx] = input[idx].x * input[idx].x + input[idx].y * input[idx].y;
         }
     }
 
     __global__ void scale_kernel(float* data, size_t n, float scale) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (idx < n) {
             data[idx] *= scale;
         }
@@ -212,8 +234,11 @@ namespace cuda::fft {
         if (n == 0) {
             return;
         }
-        int block_size = 256;
-        int grid_size = static_cast<int>((n + block_size - 1) / block_size);
+        constexpr int block_size = 256;
+        const int grid_size = checked_grid_size(n, block_size);
+        if (input == nullptr || output == nullptr) {
+            throw std::invalid_argument("magnitude: input and output must not be null when n > 0");
+        }
         magnitude_kernel<<<grid_size, block_size, 0, stream>>>(input, output, n);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -222,8 +247,11 @@ namespace cuda::fft {
         if (n == 0) {
             return;
         }
-        int block_size = 256;
-        int grid_size = static_cast<int>((n + block_size - 1) / block_size);
+        constexpr int block_size = 256;
+        const int grid_size = checked_grid_size(n, block_size);
+        if (input == nullptr || output == nullptr) {
+            throw std::invalid_argument("power_spectrum: input and output must not be null when n > 0");
+        }
         power_kernel<<<grid_size, block_size, 0, stream>>>(input, output, n);
         CUDA_CHECK(cudaGetLastError());
     }

@@ -129,6 +129,11 @@ namespace launch_error_check_test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "zero bins must not leave a launch error behind";
     }
 
+    TEST(LaunchErrorCheckTest, SpectrumHelpersRejectNullDataForNonZeroBins) {
+        EXPECT_THROW(cuda::fft::magnitude(nullptr, nullptr, 16, nullptr), std::invalid_argument);
+        EXPECT_THROW(cuda::fft::power_spectrum(nullptr, nullptr, 16, nullptr), std::invalid_argument);
+    }
+
     TEST(LaunchErrorCheckTest, MagnitudeMatchesItsDefinition) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

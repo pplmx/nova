@@ -13,7 +13,7 @@ namespace {
 
     __global__ __launch_bounds__(256,
                                  2) void gaussianBlurHorizontal(const uint8_t* input, float* temp, size_t width, size_t height, const float* kernel, int kernel_size, int half) {
-        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t pixel = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (pixel >= width * height) {
             return;
         }
@@ -39,7 +39,7 @@ namespace {
 
     __global__ __launch_bounds__(256,
                                  2) void gaussianBlurVertical(const float* temp, uint8_t* output, size_t width, size_t height, const float* kernel, int kernel_size, int half) {
-        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t pixel = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (pixel >= width * height) {
             return;
         }

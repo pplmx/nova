@@ -24,7 +24,7 @@ namespace cuda::image {
     }  // namespace
 
     __global__ __launch_bounds__(256, 2) void sharpenKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, float strength) {
-        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t pixel = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (pixel >= width * height) {
             return;
         }
@@ -70,6 +70,9 @@ namespace cuda::image {
         if (width == 0 || height == 0) {
             return;
         }
+        if (d_input == nullptr || d_output == nullptr) {
+            throw std::invalid_argument("sharpenImage: input and output pointers must not be null for a non-empty image");
+        }
         const size_t bytes = checked_rgb_bytes(width, height, "sharpenImage");
         const dim3 block(256, 1, 1);
         const dim3 grid = detail::calc_grid_1d_checked(bytes / 3, block.x);
@@ -82,8 +85,8 @@ namespace cuda::image {
     }
 
     __global__ __launch_bounds__(256, 2) void thresholdKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, uint8_t threshold) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t total = width * height * 3;
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const size_t total = width * height * 3;
 
         if (idx < total) {
             output[idx] = (input[idx] > threshold) ? 255 : 0;
@@ -93,6 +96,9 @@ namespace cuda::image {
     void applyThreshold(const uint8_t* d_input, uint8_t* d_output, size_t width, size_t height, uint8_t threshold) {
         if (width == 0 || height == 0) {
             return;
+        }
+        if (d_input == nullptr || d_output == nullptr) {
+            throw std::invalid_argument("applyThreshold: input and output pointers must not be null for a non-empty image");
         }
         const size_t total = checked_rgb_bytes(width, height, "applyThreshold");
         const dim3 block(256, 1, 1);
@@ -104,7 +110,7 @@ namespace cuda::image {
     }
 
     __global__ __launch_bounds__(256, 2) void erodeKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, int half) {
-        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t pixel = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (pixel >= width * height) {
             return;
         }
@@ -150,6 +156,9 @@ namespace cuda::image {
         if (width == 0 || height == 0) {
             return;
         }
+        if (d_input == nullptr || d_output == nullptr) {
+            throw std::invalid_argument("erodeImage: input and output pointers must not be null for a non-empty image");
+        }
         require_odd_positive_kernel(kernel_size, "erodeImage");
         const size_t bytes = checked_rgb_bytes(width, height, "erodeImage");
         int half = kernel_size / 2;
@@ -162,7 +171,7 @@ namespace cuda::image {
     }
 
     __global__ __launch_bounds__(256, 2) void dilateKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, int half) {
-        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t pixel = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (pixel >= width * height) {
             return;
         }
@@ -197,6 +206,9 @@ namespace cuda::image {
         if (width == 0 || height == 0) {
             return;
         }
+        if (d_input == nullptr || d_output == nullptr) {
+            throw std::invalid_argument("dilateImage: input and output pointers must not be null for a non-empty image");
+        }
         require_odd_positive_kernel(kernel_size, "dilateImage");
         const size_t bytes = checked_rgb_bytes(width, height, "dilateImage");
         int half = kernel_size / 2;
@@ -212,6 +224,9 @@ namespace cuda::image {
         if (width == 0 || height == 0) {
             return;
         }
+        if (d_input == nullptr || d_output == nullptr) {
+            throw std::invalid_argument("openingImage: input and output pointers must not be null for a non-empty image");
+        }
         require_odd_positive_kernel(kernel_size, "openingImage");
         const size_t bytes = checked_rgb_bytes(width, height, "openingImage");
         (void)detail::calc_grid_1d_checked(bytes / 3, 256);
@@ -224,6 +239,9 @@ namespace cuda::image {
     void closingImage(const uint8_t* d_input, uint8_t* d_output, size_t width, size_t height, int kernel_size) {
         if (width == 0 || height == 0) {
             return;
+        }
+        if (d_input == nullptr || d_output == nullptr) {
+            throw std::invalid_argument("closingImage: input and output pointers must not be null for a non-empty image");
         }
         require_odd_positive_kernel(kernel_size, "closingImage");
         const size_t bytes = checked_rgb_bytes(width, height, "closingImage");

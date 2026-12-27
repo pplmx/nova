@@ -7,11 +7,13 @@
 
 #include <cuda/image/brightness.h>
 #include <cuda/image/morphology.h>
+#include <cuda/image/sobel_edge.h>
 
 #include <gtest/gtest.h>
 
 #include <cuda_runtime.h>
 
+#include <stdexcept>
 #include <vector>
 
 namespace image_morphology_edge_test {
@@ -79,6 +81,25 @@ namespace image_morphology_edge_test {
         EXPECT_NO_THROW(erodeImage(nullptr, nullptr, 8, 0, 3));
 
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "an empty image must not leave a launch error behind";
+    }
+
+    TEST(ImageMorphologyEdgeTest, RejectsNullPointersForNonEmptyImage) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        RgbImage image(8, 8, 0);
+
+        EXPECT_THROW(adjustBrightnessContrast(nullptr, image.data(), 8, 8, 1.0f, 0.0f), std::invalid_argument);
+        EXPECT_THROW(adjustBrightnessContrast(image.data(), nullptr, 8, 8, 1.0f, 0.0f), std::invalid_argument);
+        EXPECT_THROW(sobelEdgeDetection(nullptr, image.data(), 8, 8, 100.0f), std::invalid_argument);
+        EXPECT_THROW(sobelEdgeDetection(image.data(), nullptr, 8, 8, 100.0f), std::invalid_argument);
+        EXPECT_THROW(sharpenImage(nullptr, image.data(), 8, 8, 1.0f), std::invalid_argument);
+        EXPECT_THROW(applyThreshold(image.data(), nullptr, 8, 8, 128), std::invalid_argument);
+        EXPECT_THROW(erodeImage(nullptr, image.data(), 8, 8, 3), std::invalid_argument);
+        EXPECT_THROW(dilateImage(image.data(), nullptr, 8, 8, 3), std::invalid_argument);
+        EXPECT_THROW(openingImage(nullptr, image.data(), 8, 8, 3), std::invalid_argument);
+        EXPECT_THROW(closingImage(image.data(), nullptr, 8, 8, 3), std::invalid_argument);
     }
 
     TEST(ImageMorphologyEdgeTest, BuffersArePackedRgb) {

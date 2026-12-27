@@ -5,6 +5,8 @@
 #include <array>
 #include "cuda/algo/histogram.h"
 #include "cuda/device/device_utils.h"
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 using namespace cuda::algo;
@@ -53,6 +55,22 @@ TEST_F(HistogramTest, EqualizeHistogramTreatsAZeroExtentAsANoOp) {
     EXPECT_NO_THROW(equalizeHistogram(nullptr, nullptr, nullptr, 8, 0));
     EXPECT_NO_THROW(equalizeHistogram(nullptr, nullptr, nullptr, 0, 0));
     EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "a no-op must not leave a pending launch error behind";
+}
+
+TEST_F(HistogramTest, RejectsNullPointersForNonEmptyImage) {
+    EXPECT_THROW(computeHistogram(nullptr, d_histogram_, width_, height_), std::invalid_argument);
+    EXPECT_THROW(computeHistogram(d_input_, nullptr, width_, height_), std::invalid_argument);
+    EXPECT_THROW(equalizeHistogram(nullptr, d_input_, d_histogram_, width_, height_), std::invalid_argument);
+    EXPECT_THROW(equalizeHistogram(d_input_, nullptr, d_histogram_, width_, height_), std::invalid_argument);
+    EXPECT_THROW(equalizeHistogram(d_input_, d_input_, nullptr, width_, height_), std::invalid_argument);
+    EXPECT_THROW(computeHistogramPerChannel(nullptr, d_histogram_, d_histogram_, d_histogram_, width_, height_), std::invalid_argument);
+    EXPECT_THROW(computeHistogramPerChannel(d_input_, nullptr, d_histogram_, d_histogram_, width_, height_), std::invalid_argument);
+}
+
+TEST_F(HistogramTest, RejectsOverflowingOrUnrepresentableDimensions) {
+    EXPECT_THROW(computeHistogram(d_input_, d_histogram_, std::numeric_limits<size_t>::max(), 2), std::invalid_argument);
+    EXPECT_THROW(computeHistogram(d_input_, d_histogram_, 65536, 65536), std::invalid_argument) << "65536 * 65536 * 3 samples exceeds the uint32_t histogram bucket range";
+    EXPECT_THROW(equalizeHistogram(d_input_, d_input_, d_histogram_, std::numeric_limits<size_t>::max(), 2), std::invalid_argument);
 }
 
 TEST_F(HistogramTest, UniformDistribution) {
