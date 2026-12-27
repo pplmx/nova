@@ -13,12 +13,12 @@ namespace {
 
     __global__ __launch_bounds__(256,
                                  2) void gaussianBlurHorizontal(const uint8_t* input, float* temp, size_t width, size_t height, const float* kernel, int kernel_size, int half) {
-        size_t x = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t y = blockIdx.y * blockDim.y + threadIdx.y;
-
-        if (x >= width || y >= height) {
+        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pixel >= width * height) {
             return;
         }
+        const size_t x = pixel % width;
+        const size_t y = pixel / width;
 
         for (int c = 0; c < 3; ++c) {
             float sum = 0.0f;
@@ -39,12 +39,12 @@ namespace {
 
     __global__ __launch_bounds__(256,
                                  2) void gaussianBlurVertical(const float* temp, uint8_t* output, size_t width, size_t height, const float* kernel, int kernel_size, int half) {
-        size_t x = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t y = blockIdx.y * blockDim.y + threadIdx.y;
-
-        if (x >= width || y >= height) {
+        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pixel >= width * height) {
             return;
         }
+        const size_t x = pixel % width;
+        const size_t y = pixel / width;
 
         for (int c = 0; c < 3; ++c) {
             float sum = 0.0f;
@@ -117,8 +117,8 @@ namespace cuda::image {
         memory::Buffer<float> d_temp(element_count);
 
         detail::KernelLauncher launcher;
-        launcher.block({16, 16, 1});
-        launcher.grid(detail::calc_grid_2d(width, height, {16, 16, 1}));
+        launcher.block({256, 1, 1});
+        launcher.grid(detail::calc_grid_1d_checked(pixel_count, 256));
 
         launcher.launch(gaussianBlurHorizontal, input.data(), d_temp.data(), width, height, d_kernel.data(), kernel_size, static_cast<int>(half));
 

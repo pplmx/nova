@@ -111,6 +111,34 @@ namespace sobel_edge_bounds_test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "an empty image must not leave a launch error behind";
     }
 
+    TEST(SobelEdgeBoundsTest, TallUniformImageDoesNotExceedGridYLimit) {
+        if (!device_available()) {
+            GTEST_SKIP() << "no CUDA device";
+        }
+
+        constexpr size_t width = 1;
+        constexpr size_t height = 65536 * 16 + 1;
+        constexpr size_t bytes = width * height * 3;
+        std::vector<uint8_t> input(bytes, 128);
+        std::vector<uint8_t> output(bytes, 255);
+
+        uint8_t* d_input = nullptr;
+        uint8_t* d_output = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_input, bytes), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_output, bytes), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_input, input.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+        EXPECT_NO_THROW(sobelEdgeDetection(d_input, d_output, width, height, 10.0f));
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(output.data(), d_output, bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(output.front(), 0);
+        EXPECT_EQ(output.back(), 0);
+
+        EXPECT_EQ(cudaFree(d_input), cudaSuccess);
+        EXPECT_EQ(cudaFree(d_output), cudaSuccess);
+    }
+
     TEST(SobelEdgeBoundsTest, UniformImageHasNoEdges) {
         if (!device_available()) {
             GTEST_SKIP() << "no CUDA device";

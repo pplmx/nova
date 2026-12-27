@@ -8,6 +8,8 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include "cuda/device/error.h"
@@ -168,6 +170,22 @@ namespace cuda::detail {
         // discard the threads.
         const size_t blocks = (n + block.x - 1) / block.x;
         return dim3 {static_cast<unsigned int>(blocks == 0 ? 1 : blocks), 1, 1};
+    }
+
+    /// Computes a 1D grid and rejects launches whose grid.x exceeds CUDA's limit.
+    [[nodiscard]] inline dim3 calc_grid_1d_checked(size_t n, size_t block_x = 256) {
+        if (block_x == 0) {
+            throw std::invalid_argument("calc_grid_1d_checked: block size must be positive");
+        }
+        if (n == 0) {
+            return dim3 {1, 1, 1};
+        }
+        const size_t blocks = n / block_x + (n % block_x != 0 ? 1 : 0);
+        constexpr size_t max_grid_x = 2147483647u;
+        if (blocks > max_grid_x) {
+            throw std::invalid_argument("calc_grid_1d_checked: grid.x " + std::to_string(blocks) + " exceeds CUDA's limit");
+        }
+        return dim3 {static_cast<unsigned int>(blocks), 1, 1};
     }
 
     /**

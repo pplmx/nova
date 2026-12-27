@@ -1,25 +1,44 @@
 #include <cuda_runtime.h>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
 #include "cuda/device/device_utils.h"
+#include "cuda/algo/kernel_launcher.h"
 #include <cuda/memory/unique_ptr.h>
 #include "cuda/image/morphology.h"
 
 namespace cuda::image {
 
-    __global__ __launch_bounds__(256, 2) void sharpenKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, float strength) {
-        size_t x = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t y = blockIdx.y * blockDim.y + threadIdx.y;
+    namespace {
+        size_t checked_rgb_bytes(size_t width, size_t height, const char* fn) {
+            if (width > std::numeric_limits<size_t>::max() / height) {
+                throw std::invalid_argument(std::string(fn) + ": image dimensions overflow");
+            }
+            const size_t pixels = width * height;
+            if (pixels > std::numeric_limits<size_t>::max() / 3) {
+                throw std::invalid_argument(std::string(fn) + ": image byte count overflows");
+            }
+            return pixels * 3;
+        }
+    }  // namespace
 
-        if (x >= width || y >= height || x < 1 || y < 1 || x >= width - 1 || y >= height - 1) {
+    __global__ __launch_bounds__(256, 2) void sharpenKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, float strength) {
+        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pixel >= width * height) {
+            return;
+        }
+        const size_t x = pixel % width;
+        const size_t y = pixel / width;
+
+        if (x < 1 || y < 1 || x >= width - 1 || y >= height - 1) {
             return;
         }
 
         // Unsharp mask per channel using the standard 4-neighbour Laplacian,
         // whose weights sum to zero so uniform regions are unchanged.
         for (int c = 0; c < 3; ++c) {
-            const size_t idx = (y * width + x) * 3 + c;
+            const size_t idx = pixel * 3 + c;
 
             float neighbours = 0.0f;
             for (int dy = -1; dy <= 1; ++dy) {
@@ -30,7 +49,9 @@ namespace cuda::image {
                     if (dx == 0 && dy == 0) {
                         continue;  // the centre is handled below with its -4 weight
                     }
-                    neighbours += static_cast<float>(input[((y + dy) * width + (x + dx)) * 3 + c]);
+                    const size_t nx = static_cast<size_t>(static_cast<long long>(x) + dx);
+                    const size_t ny = static_cast<size_t>(static_cast<long long>(y) + dy);
+                    neighbours += static_cast<float>(input[(ny * width + nx) * 3 + c]);
                 }
             }
 
@@ -49,11 +70,11 @@ namespace cuda::image {
         if (width == 0 || height == 0) {
             return;
         }
+        const size_t bytes = checked_rgb_bytes(width, height, "sharpenImage");
+        const dim3 block(256, 1, 1);
+        const dim3 grid = detail::calc_grid_1d_checked(bytes / 3, block.x);
         // sharpenKernel skips the border, so copy the input first to keep edges unchanged.
-        CUDA_CHECK(cudaMemcpy(d_output, d_input, width * height * 3, cudaMemcpyDeviceToDevice));
-
-        dim3 block(16, 16);
-        dim3 grid((width + 15) / 16, (height + 15) / 16);
+        CUDA_CHECK(cudaMemcpy(d_output, d_input, bytes, cudaMemcpyDeviceToDevice));
 
         sharpenKernel<<<grid, block>>>(d_input, d_output, width, height, strength);
         CUDA_CHECK(cudaGetLastError());
@@ -73,9 +94,9 @@ namespace cuda::image {
         if (width == 0 || height == 0) {
             return;
         }
-        size_t total = width * height * 3;
-        int block = 256;
-        int grid = (total + block - 1) / block;
+        const size_t total = checked_rgb_bytes(width, height, "applyThreshold");
+        const dim3 block(256, 1, 1);
+        const dim3 grid = detail::calc_grid_1d_checked(total, block.x);
 
         thresholdKernel<<<grid, block>>>(d_input, d_output, width, height, threshold);
         CUDA_CHECK(cudaGetLastError());
@@ -83,20 +104,24 @@ namespace cuda::image {
     }
 
     __global__ __launch_bounds__(256, 2) void erodeKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, int half) {
-        size_t x = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t y = blockIdx.y * blockDim.y + threadIdx.y;
-
-        if (x >= width || y >= height) {
+        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pixel >= width * height) {
             return;
         }
+        const size_t x = pixel % width;
+        const size_t y = pixel / width;
+        const long long max_x = static_cast<long long>(width) - 1;
+        const long long max_y = static_cast<long long>(height) - 1;
 
         uint8_t minVal[3] = {255, 255, 255};
 
         for (int dy = -half; dy <= half; ++dy) {
             for (int dx = -half; dx <= half; ++dx) {
-                size_t nx = min(max((int)x + dx, 0), (int)width - 1);
-                size_t ny = min(max((int)y + dy, 0), (int)height - 1);
-                size_t idx = (ny * width + nx) * 3;
+                long long nx = static_cast<long long>(x) + dx;
+                nx = nx < 0 ? 0 : (nx > max_x ? max_x : nx);
+                long long ny = static_cast<long long>(y) + dy;
+                ny = ny < 0 ? 0 : (ny > max_y ? max_y : ny);
+                const size_t idx = (static_cast<size_t>(ny) * width + static_cast<size_t>(nx)) * 3;
 
                 for (int c = 0; c < 3; ++c) {
                     minVal[c] = min(minVal[c], input[idx + c]);
@@ -104,7 +129,7 @@ namespace cuda::image {
             }
         }
 
-        size_t outIdx = (y * width + x) * 3;
+        const size_t outIdx = pixel * 3;
         for (int c = 0; c < 3; ++c) {
             output[outIdx + c] = minVal[c];
         }
@@ -126,9 +151,10 @@ namespace cuda::image {
             return;
         }
         require_odd_positive_kernel(kernel_size, "erodeImage");
+        const size_t bytes = checked_rgb_bytes(width, height, "erodeImage");
         int half = kernel_size / 2;
-        dim3 block(16, 16);
-        dim3 grid((width + 15) / 16, (height + 15) / 16);
+        const dim3 block(256, 1, 1);
+        const dim3 grid = detail::calc_grid_1d_checked(bytes / 3, block.x);
 
         erodeKernel<<<grid, block>>>(d_input, d_output, width, height, half);
         CUDA_CHECK(cudaGetLastError());
@@ -136,20 +162,24 @@ namespace cuda::image {
     }
 
     __global__ __launch_bounds__(256, 2) void dilateKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, int half) {
-        size_t x = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t y = blockIdx.y * blockDim.y + threadIdx.y;
-
-        if (x >= width || y >= height) {
+        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pixel >= width * height) {
             return;
         }
+        const size_t x = pixel % width;
+        const size_t y = pixel / width;
+        const long long max_x = static_cast<long long>(width) - 1;
+        const long long max_y = static_cast<long long>(height) - 1;
 
         uint8_t maxVal[3] = {0, 0, 0};
 
         for (int dy = -half; dy <= half; ++dy) {
             for (int dx = -half; dx <= half; ++dx) {
-                size_t nx = min(max((int)x + dx, 0), (int)width - 1);
-                size_t ny = min(max((int)y + dy, 0), (int)height - 1);
-                size_t idx = (ny * width + nx) * 3;
+                long long nx = static_cast<long long>(x) + dx;
+                nx = nx < 0 ? 0 : (nx > max_x ? max_x : nx);
+                long long ny = static_cast<long long>(y) + dy;
+                ny = ny < 0 ? 0 : (ny > max_y ? max_y : ny);
+                const size_t idx = (static_cast<size_t>(ny) * width + static_cast<size_t>(nx)) * 3;
 
                 for (int c = 0; c < 3; ++c) {
                     maxVal[c] = max(maxVal[c], input[idx + c]);
@@ -157,7 +187,7 @@ namespace cuda::image {
             }
         }
 
-        size_t outIdx = (y * width + x) * 3;
+        const size_t outIdx = pixel * 3;
         for (int c = 0; c < 3; ++c) {
             output[outIdx + c] = maxVal[c];
         }
@@ -168,9 +198,10 @@ namespace cuda::image {
             return;
         }
         require_odd_positive_kernel(kernel_size, "dilateImage");
+        const size_t bytes = checked_rgb_bytes(width, height, "dilateImage");
         int half = kernel_size / 2;
-        dim3 block(16, 16);
-        dim3 grid((width + 15) / 16, (height + 15) / 16);
+        const dim3 block(256, 1, 1);
+        const dim3 grid = detail::calc_grid_1d_checked(bytes / 3, block.x);
 
         dilateKernel<<<grid, block>>>(d_input, d_output, width, height, half);
         CUDA_CHECK(cudaGetLastError());
@@ -182,8 +213,10 @@ namespace cuda::image {
             return;
         }
         require_odd_positive_kernel(kernel_size, "openingImage");
+        const size_t bytes = checked_rgb_bytes(width, height, "openingImage");
+        (void)detail::calc_grid_1d_checked(bytes / 3, 256);
         // RAII guard: erodeImage/dilateImage may throw, so the temp buffer must free on unwind.
-        cuda::memory::unique_ptr<uint8_t> temp(width * height * 3);
+        cuda::memory::unique_ptr<uint8_t> temp(bytes);
         erodeImage(d_input, temp.get(), width, height, kernel_size);
         dilateImage(temp.get(), d_output, width, height, kernel_size);
     }
@@ -193,8 +226,10 @@ namespace cuda::image {
             return;
         }
         require_odd_positive_kernel(kernel_size, "closingImage");
+        const size_t bytes = checked_rgb_bytes(width, height, "closingImage");
+        (void)detail::calc_grid_1d_checked(bytes / 3, 256);
         // RAII guard: dilateImage/erodeImage may throw, so the temp buffer must free on unwind.
-        cuda::memory::unique_ptr<uint8_t> temp(width * height * 3);
+        cuda::memory::unique_ptr<uint8_t> temp(bytes);
         dilateImage(d_input, temp.get(), width, height, kernel_size);
         erodeImage(temp.get(), d_output, width, height, kernel_size);
     }

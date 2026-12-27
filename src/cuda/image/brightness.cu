@@ -1,18 +1,21 @@
 #include "cuda/device/device_utils.h"
+#include "cuda/algo/kernel_launcher.h"
 #include "cuda/image/brightness.h"
+
+#include <limits>
+#include <stdexcept>
+#include <string>
 
 namespace cuda::image {
 
     __global__ __launch_bounds__(256, 2) void brightnessContrastKernel(
         const uint8_t* input, uint8_t* output, size_t width, size_t height, float contrast_factor, float brightness_offset) {
-        size_t x = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t y = blockIdx.y * blockDim.y + threadIdx.y;
-
-        if (x >= width || y >= height) {
+        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pixel >= width * height) {
             return;
         }
 
-        const size_t idx = (y * width + x) * 3;
+        const size_t idx = pixel * 3;
 
         for (int c = 0; c < 3; ++c) {
             float value = static_cast<float>(input[idx + c]);
@@ -27,8 +30,15 @@ namespace cuda::image {
         if (width == 0 || height == 0) {
             return;
         }
-        dim3 block(16, 16);
-        dim3 grid((width + 15) / 16, (height + 15) / 16);
+        if (width > std::numeric_limits<size_t>::max() / height) {
+            throw std::invalid_argument("adjustBrightnessContrast: image dimensions overflow");
+        }
+        const size_t pixel_count = width * height;
+        if (pixel_count > std::numeric_limits<size_t>::max() / 3) {
+            throw std::invalid_argument("adjustBrightnessContrast: image byte count overflows");
+        }
+        const dim3 block(256, 1, 1);
+        const dim3 grid = detail::calc_grid_1d_checked(pixel_count, block.x);
 
         brightnessContrastKernel<<<grid, block>>>(d_input, d_output, width, height, contrast_factor, brightness_offset);
         CUDA_CHECK(cudaGetLastError());

@@ -1,30 +1,32 @@
 #include <math.h>
+#include <limits>
+#include <stdexcept>
+#include <string>
 
 #include "cuda/device/device_utils.h"
+#include "cuda/algo/kernel_launcher.h"
 #include "cuda/image/sobel_edge.h"
 
 namespace cuda::image {
 
     __global__ __launch_bounds__(256, 2) void sobelKernel(const uint8_t* input, uint8_t* output, size_t width, size_t height, float threshold) {
-        size_t x = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t y = blockIdx.y * blockDim.y + threadIdx.y;
-
-        // The grid rounds up to whole 16x16 blocks; ignore out-of-image threads.
-        if (x >= width || y >= height) {
+        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pixel >= width * height) {
             return;
         }
+        const size_t x = pixel % width;
+        const size_t y = pixel / width;
 
         if (x == 0 || x == width - 1 || y == 0 || y == height - 1) {
-            size_t outIdx = (y * width + x) * 3;
+            const size_t outIdx = pixel * 3;
             output[outIdx] = 0;
             output[outIdx + 1] = 0;
             output[outIdx + 2] = 0;
             return;
         }
 
-        auto getGray = [&](int row, int col) -> float {
-            // Compute in size_t; int arithmetic overflows on large images.
-            const size_t idx = (static_cast<size_t>(row) * width + static_cast<size_t>(col)) * 3;
+        auto getGray = [&](size_t row, size_t col) -> float {
+            const size_t idx = (row * width + col) * 3;
             float r = static_cast<float>(input[idx]);
             float g = static_cast<float>(input[idx + 1]);
             float b = static_cast<float>(input[idx + 2]);
@@ -37,7 +39,7 @@ namespace cuda::image {
 
         int magnitude = static_cast<int>(sqrtf(gx * gx + gy * gy));
         uint8_t edgeVal = (magnitude > static_cast<int>(threshold)) ? 255 : 0;
-        size_t outIdx = (y * width + x) * 3;
+        const size_t outIdx = pixel * 3;
         output[outIdx] = edgeVal;
         output[outIdx + 1] = edgeVal;
         output[outIdx + 2] = edgeVal;
@@ -47,11 +49,18 @@ namespace cuda::image {
         if (width == 0 || height == 0) {
             return;
         }
+        if (width > std::numeric_limits<size_t>::max() / height) {
+            throw std::invalid_argument("sobelEdgeDetection: image dimensions overflow");
+        }
+        const size_t pixels = width * height;
+        if (pixels > std::numeric_limits<size_t>::max() / 3) {
+            throw std::invalid_argument("sobelEdgeDetection: image byte count overflows");
+        }
+        const size_t bytes = pixels * 3;
+        const dim3 block(256, 1, 1);
+        const dim3 grid = detail::calc_grid_1d_checked(pixels, block.x);
 
-        CUDA_CHECK(cudaMemset(d_output, 0, width * height * 3));
-
-        dim3 block(16, 16);
-        dim3 grid((width + 15) / 16, (height + 15) / 16);
+        CUDA_CHECK(cudaMemset(d_output, 0, bytes));
 
         sobelKernel<<<grid, block>>>(d_input, d_output, width, height, threshold);
         CUDA_CHECK(cudaGetLastError());

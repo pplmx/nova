@@ -178,6 +178,30 @@ TEST_F(BrightnessTest, LargeImage) {
     CUDA_CHECK(cudaFree(d_output));
 }
 
+TEST_F(BrightnessTest, TallImageDoesNotExceedGridYLimit) {
+    constexpr size_t width = 1;
+    constexpr size_t height = 65536 * 16 + 1;
+    constexpr size_t size = width * height * 3;
+    std::vector<uint8_t> input(size, 128);
+    std::vector<uint8_t> output(size, 0);
+
+    uint8_t* d_input = nullptr;
+    uint8_t* d_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_input, size), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_output, size), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_input, input.data(), size, cudaMemcpyHostToDevice), cudaSuccess);
+
+    EXPECT_NO_THROW(adjustBrightnessContrast(d_input, d_output, width, height, 1.0f, 0.0f));
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(output.data(), d_output, size, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(output.front(), 128);
+    EXPECT_EQ(output[output.size() / 2], 128);
+    EXPECT_EQ(output.back(), 128);
+
+    EXPECT_EQ(cudaFree(d_input), cudaSuccess);
+    EXPECT_EQ(cudaFree(d_output), cudaSuccess);
+}
+
 TEST_F(BrightnessTest, ExtremeBrightness) {
     size_t size = 3;
     std::vector<unsigned char> input(size, 255);

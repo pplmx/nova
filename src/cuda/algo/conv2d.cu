@@ -13,12 +13,12 @@ namespace {
 
     template <typename T>
     __global__ __launch_bounds__(256, 2) void convolve2DKernel(const T* input, T* output, const T* kernel, size_t width, size_t height, int kernel_size, int half) {
-        size_t x = blockIdx.x * blockDim.x + threadIdx.x;
-        size_t y = blockIdx.y * blockDim.y + threadIdx.y;
-
-        if (x >= width || y >= height) {
+        const size_t pixel = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pixel >= width * height) {
             return;
         }
+        const size_t x = pixel % width;
+        const size_t y = pixel / width;
 
         T sum = 0;
 
@@ -89,8 +89,8 @@ namespace cuda::algo {
         const int half = kernel_size / 2;
 
         detail::KernelLauncher launcher;
-        launcher.block({16, 16, 1});
-        launcher.grid(detail::calc_grid_2d(width, height, {16, 16, 1}));
+        launcher.block({256, 1, 1});
+        launcher.grid(detail::calc_grid_1d_checked(image_elements, 256));
 
         launcher.launch(convolve2DKernel<float>, input.data(), output.data(), kernel.data(), width, height, kernel_size, half);
 
