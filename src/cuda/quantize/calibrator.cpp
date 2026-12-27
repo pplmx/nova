@@ -64,6 +64,54 @@ namespace nova {
                 }
             }
 
+            /// Binary cache reader that validates exact payload sizes before mutating calibrator state.
+            class CacheFile {
+            public:
+                CacheFile(const std::string& path, const char* fn)
+                    : fn_(fn) {
+                    file_.open(path, std::ios::binary | std::ios::ate);
+                    if (!file_.is_open()) {
+                        return;
+                    }
+                    const std::streamoff end_pos = file_.tellg();
+                    if (end_pos < 0) {
+                        throw std::runtime_error(std::string(fn_) + ": unable to determine cache file size");
+                    }
+                    remaining_ = static_cast<size_t>(end_pos);
+                    file_.seekg(0, std::ios::beg);
+                    if (!file_) {
+                        throw std::runtime_error(std::string(fn_) + ": unable to rewind cache file");
+                    }
+                }
+
+                bool is_open() const { return file_.is_open(); }
+                size_t remaining() const { return remaining_; }
+
+                void read_exact(void* destination, size_t bytes) {
+                    if (bytes > remaining_) {
+                        throw std::runtime_error(std::string(fn_) + ": truncated cache file");
+                    }
+                    if (bytes > 0) {
+                        file_.read(static_cast<char*>(destination), static_cast<std::streamsize>(bytes));
+                        if (!file_ || static_cast<size_t>(file_.gcount()) != bytes) {
+                            throw std::runtime_error(std::string(fn_) + ": truncated cache file");
+                        }
+                        remaining_ -= bytes;
+                    }
+                }
+
+                void require_empty() const {
+                    if (remaining_ != 0) {
+                        throw std::runtime_error(std::string(fn_) + ": unexpected trailing bytes in cache file");
+                    }
+                }
+
+            private:
+                std::ifstream file_;
+                const char* fn_;
+                size_t remaining_ {0};
+            };
+
         }  // namespace
 
         MinMaxCalibrator::MinMaxCalibrator(bool symmetric)
@@ -121,11 +169,20 @@ namespace nova {
         }
 
         void MinMaxCalibrator::load_cache(const std::string& path) {
-            std::ifstream file(path, std::ios::binary);
-            if (file.is_open()) {
-                file.read(reinterpret_cast<char*>(&min_val_), sizeof(float));
-                file.read(reinterpret_cast<char*>(&max_val_), sizeof(float));
+            CacheFile cache(path, "MinMaxCalibrator::load_cache");
+            if (!cache.is_open()) {
+                return;
             }
+            if (cache.remaining() != sizeof(float) * 2) {
+                throw std::runtime_error("MinMaxCalibrator::load_cache: cache file must contain two floats");
+            }
+            float min_val = 0.0f;
+            float max_val = 0.0f;
+            cache.read_exact(&min_val, sizeof(min_val));
+            cache.read_exact(&max_val, sizeof(max_val));
+            cache.require_empty();
+            min_val_ = min_val;
+            max_val_ = max_val;
         }
 
         HistogramCalibrator::HistogramCalibrator(int num_bins, float percentile, bool symmetric)
@@ -270,14 +327,33 @@ namespace nova {
         }
 
         void HistogramCalibrator::load_cache(const std::string& path) {
-            std::ifstream file(path, std::ios::binary);
-            if (file.is_open()) {
-                file.read(reinterpret_cast<char*>(&num_bins_), sizeof(int));
-                file.read(reinterpret_cast<char*>(&min_val_), sizeof(float));
-                file.read(reinterpret_cast<char*>(&max_val_), sizeof(float));
-                histogram_.resize(num_bins_);
-                file.read(reinterpret_cast<char*>(histogram_.data()), num_bins_ * sizeof(uint32_t));
+            CacheFile cache(path, "HistogramCalibrator::load_cache");
+            if (!cache.is_open()) {
+                return;
             }
+            if (cache.remaining() < sizeof(int) + sizeof(float) * 2) {
+                throw std::runtime_error("HistogramCalibrator::load_cache: truncated cache header");
+            }
+            int num_bins = 0;
+            float min_val = 0.0f;
+            float max_val = 0.0f;
+            cache.read_exact(&num_bins, sizeof(num_bins));
+            cache.read_exact(&min_val, sizeof(min_val));
+            cache.read_exact(&max_val, sizeof(max_val));
+            if (num_bins <= 0) {
+                throw std::runtime_error("HistogramCalibrator::load_cache: num_bins must be positive");
+            }
+            const size_t bin_count = static_cast<size_t>(num_bins);
+            if (bin_count > std::numeric_limits<size_t>::max() / sizeof(uint32_t) || bin_count * sizeof(uint32_t) != cache.remaining()) {
+                throw std::runtime_error("HistogramCalibrator::load_cache: bin count does not match cache file payload");
+            }
+            std::vector<uint32_t> histogram(bin_count);
+            cache.read_exact(histogram.data(), histogram.size() * sizeof(uint32_t));
+            cache.require_empty();
+            num_bins_ = num_bins;
+            min_val_ = min_val;
+            max_val_ = max_val;
+            histogram_ = std::move(histogram);
         }
 
         MSECalibrator::MSECalibrator(bool symmetric)
@@ -374,11 +450,20 @@ namespace nova {
         }
 
         void MSECalibrator::load_cache(const std::string& path) {
-            std::ifstream file(path, std::ios::binary);
-            if (file.is_open()) {
-                file.read(reinterpret_cast<char*>(&best_scale_), sizeof(float));
-                file.read(reinterpret_cast<char*>(&best_zero_point_), sizeof(float));
+            CacheFile cache(path, "MSECalibrator::load_cache");
+            if (!cache.is_open()) {
+                return;
             }
+            if (cache.remaining() != sizeof(float) * 2) {
+                throw std::runtime_error("MSECalibrator::load_cache: cache file must contain two floats");
+            }
+            float best_scale = 0.0f;
+            float best_zero_point = 0.0f;
+            cache.read_exact(&best_scale, sizeof(best_scale));
+            cache.read_exact(&best_zero_point, sizeof(best_zero_point));
+            cache.require_empty();
+            best_scale_ = best_scale;
+            best_zero_point_ = best_zero_point;
         }
 
         PerChannelCalibrator::PerChannelCalibrator(int channel_dim, bool symmetric)
@@ -516,16 +601,30 @@ namespace nova {
         }
 
         void PerChannelCalibrator::load_cache(const std::string& path) {
-            std::ifstream file(path, std::ios::binary);
-            if (file.is_open()) {
-                int num_channels;
-                file.read(reinterpret_cast<char*>(&num_channels), sizeof(int));
-                channel_results_.resize(num_channels);
-                for (int i = 0; i < num_channels; ++i) {
-                    file.read(reinterpret_cast<char*>(&channel_results_[i].scale), sizeof(float));
-                    file.read(reinterpret_cast<char*>(&channel_results_[i].zero_point), sizeof(float));
-                }
+            CacheFile cache(path, "PerChannelCalibrator::load_cache");
+            if (!cache.is_open()) {
+                return;
             }
+            if (cache.remaining() < sizeof(int)) {
+                throw std::runtime_error("PerChannelCalibrator::load_cache: truncated cache header");
+            }
+            int num_channels = 0;
+            cache.read_exact(&num_channels, sizeof(num_channels));
+            if (num_channels < 0) {
+                throw std::runtime_error("PerChannelCalibrator::load_cache: channel count must be non-negative");
+            }
+            const size_t channel_count = static_cast<size_t>(num_channels);
+            constexpr size_t bytes_per_channel = sizeof(float) * 2;
+            if (channel_count > std::numeric_limits<size_t>::max() / bytes_per_channel || channel_count * bytes_per_channel != cache.remaining()) {
+                throw std::runtime_error("PerChannelCalibrator::load_cache: channel count does not match cache file payload");
+            }
+            std::vector<CalibrationResult> results(channel_count);
+            for (size_t i = 0; i < channel_count; ++i) {
+                cache.read_exact(&results[i].scale, sizeof(float));
+                cache.read_exact(&results[i].zero_point, sizeof(float));
+            }
+            cache.require_empty();
+            channel_results_ = std::move(results);
         }
 
     }  // namespace quantize

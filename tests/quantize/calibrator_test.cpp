@@ -2,6 +2,10 @@
 #include <cuda/quantize/int8_kernels.hpp>
 
 #include <gtest/gtest.h>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 #include <cmath>
 #include <cuda_runtime.h>
@@ -51,6 +55,61 @@ namespace nova {
 
                 EXPECT_NEAR(result.scale, 20.0f / 254.0f, 0.01f);
                 EXPECT_TRUE(!result.symmetric);
+            }
+
+            TEST_F(CalibratorTest, LoadCacheRejectsTruncatedOrCorruptFiles) {
+                const std::string path = "/tmp/nova_calibrator_corrupt.bin";
+
+                MinMaxCalibrator minmax;
+                const auto minmax_data = create_test_data(-8.0f, 12.0f, 64);
+                (void)minmax.calibrate(minmax_data.data(), minmax_data.size());
+                const float saved_min = minmax.get_min();
+                const float saved_max = minmax.get_max();
+                {
+                    std::ofstream file(path, std::ios::binary);
+                    const float partial = 1.0f;
+                    file.write(reinterpret_cast<const char*>(&partial), sizeof(partial));
+                }
+                EXPECT_THROW(minmax.load_cache(path), std::runtime_error);
+                EXPECT_EQ(minmax.get_min(), saved_min);
+                EXPECT_EQ(minmax.get_max(), saved_max);
+
+                HistogramCalibrator histogram(16);
+                {
+                    std::ofstream file(path, std::ios::binary);
+                    const int huge_bins = std::numeric_limits<int>::max();
+                    file.write(reinterpret_cast<const char*>(&huge_bins), sizeof(huge_bins));
+                    const float zeros[2] = {0.0f, 0.0f};
+                    file.write(reinterpret_cast<const char*>(zeros), sizeof(zeros));
+                }
+                EXPECT_THROW(histogram.load_cache(path), std::runtime_error);
+                EXPECT_EQ(histogram.get_num_bins(), 16);
+
+                {
+                    std::ofstream file(path, std::ios::binary);
+                    const int negative_bins = -4;
+                    file.write(reinterpret_cast<const char*>(&negative_bins), sizeof(negative_bins));
+                }
+                EXPECT_THROW(histogram.load_cache(path), std::runtime_error);
+                EXPECT_EQ(histogram.get_num_bins(), 16);
+
+                MSECalibrator mse(true);
+                {
+                    std::ofstream file(path, std::ios::binary);
+                    const float partial = 1.0f;
+                    file.write(reinterpret_cast<const char*>(&partial), sizeof(partial));
+                }
+                EXPECT_THROW(mse.load_cache(path), std::runtime_error);
+
+                PerChannelCalibrator per_channel(0, true);
+                {
+                    std::ofstream file(path, std::ios::binary);
+                    const int negative_channels = -1;
+                    file.write(reinterpret_cast<const char*>(&negative_channels), sizeof(negative_channels));
+                }
+                EXPECT_THROW(per_channel.load_cache(path), std::runtime_error);
+
+                std::filesystem::remove(path);
             }
 
             TEST_F(CalibratorTest, MinMaxCacheRoundtrip) {
