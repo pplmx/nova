@@ -72,6 +72,29 @@ namespace cuda::memory {
         EXPECT_EQ(hash1, hash2);
     }
 
+    TEST(KVCacheContentHashTest, SmallGeometryAndTrailingFloatsParticipate) {
+        KVCacheAllocatorConfig small_config {
+            .num_heads = 1,
+            .head_dim = 1,
+            .block_size_tokens = 16,
+            .num_blocks = 2,
+            .num_layers = 1,
+            .enable_prefix_caching = true,
+        };
+        KVCacheAllocator small_allocator(small_config);
+        const float one = 1.0f;
+        const float two = 2.0f;
+        EXPECT_NE(small_allocator.compute_content_hash(&one, 1), small_allocator.compute_content_hash(&two, 1)) << "a single-float geometry must hash its only float";
+
+        KVCacheAllocatorConfig five_config = small_config;
+        five_config.head_dim = 5;
+        KVCacheAllocator five_allocator(five_config);
+        const float data_a[5] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
+        const float data_b[5] = {1.0f, 2.0f, 3.0f, 4.0f, 6.0f};
+        EXPECT_NE(five_allocator.compute_content_hash(data_a, 1), five_allocator.compute_content_hash(data_b, 1))
+            << "the sampled final float must affect the hash when the span is not a multiple of four";
+    }
+
     TEST_F(PrefixSharingTest, ContentHashDifferentForDifferentTokens) {
         const auto& cfg = config_;
         const size_t floats = static_cast<size_t>(32) * cfg.num_heads * cfg.head_dim;

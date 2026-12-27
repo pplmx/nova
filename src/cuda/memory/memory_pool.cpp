@@ -84,7 +84,14 @@ namespace cuda::memory {
         }
 
         void* ptr = nullptr;
-        CUDA_CHECK(cudaMalloc(&ptr, config_.block_size));
+        const cudaError_t alloc_status = cudaMalloc(&ptr, config_.block_size);
+        if (alloc_status != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (throw_on_failure_) {
+                throw ::cuda::device::CudaException(alloc_status, __FILE__, __LINE__);
+            }
+            return nullptr;
+        }
 
         Block block;
         block.ptr = ptr;
@@ -118,11 +125,22 @@ namespace cuda::memory {
                 continue;
             }
             void* new_ptr = nullptr;
-            CUDA_CHECK(cudaMalloc(&new_ptr, config_.block_size));
+            const cudaError_t alloc_status = cudaMalloc(&new_ptr, config_.block_size);
+            if (alloc_status != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (throw_on_failure_) {
+                    throw ::cuda::device::CudaException(alloc_status, __FILE__, __LINE__);
+                }
+                continue;
+            }
             const cudaError_t free_status = cudaFree(block.ptr);
             if (free_status != cudaSuccess) {
                 (void)cudaFree(new_ptr);
-                CUDA_CHECK(free_status);
+                (void)cudaGetLastError();
+                if (throw_on_failure_) {
+                    throw ::cuda::device::CudaException(free_status, __FILE__, __LINE__);
+                }
+                continue;
             }
             const size_t old_size = block.size;
             block.ptr = new_ptr;

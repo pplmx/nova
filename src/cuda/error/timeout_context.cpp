@@ -5,15 +5,23 @@ namespace nova::error {
 
     timeout_context::timeout_context(timeout_context* parent, std::chrono::milliseconds timeout, std::string_view name)
         : parent_(parent) {
-        // Effective deadline is min(parent_remaining, timeout); zero inherits all parent time left.
-        auto allowed = timeout;
-        if (parent) {
-            const auto parent_remaining = timeout_manager::instance().get_remaining(parent->id_);
-            if (timeout == std::chrono::milliseconds::zero() || parent_remaining < allowed) {
-                allowed = parent_remaining;
+        auto& manager = timeout_manager::instance();
+        if (!parent || !parent->is_tracked()) {
+            id_ = manager.start_operation(name, timeout);
+            return;
+        }
+
+        // Effective deadline is min(parent deadline, now + timeout); zero inherits the parent.
+        const auto now = std::chrono::steady_clock::now();
+        auto deadline = manager.get_deadline(parent->id_);
+        if (timeout != std::chrono::milliseconds::zero()) {
+            const auto own_deadline = now + timeout;
+            if (own_deadline < deadline) {
+                deadline = own_deadline;
             }
         }
-        id_ = timeout_manager::instance().start_operation(name, allowed);
+        const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        id_ = manager.start_operation_with_deadline(name, deadline, duration);
     }
 
     timeout_context::~timeout_context() {
@@ -33,12 +41,7 @@ namespace nova::error {
     }
 
     void timeout_context::set_deadline_callback(timeout_callback cb) {
-        auto& manager = timeout_manager::instance();
-        manager.set_callback([cb = std::move(cb), id = id_](operation_id op_id, std::error_code ec) {
-            if (op_id == id) {
-                cb(op_id, ec);
-            }
-        });
+        timeout_manager::instance().set_callback(std::move(cb));
     }
 
     scoped_timeout::scoped_timeout(std::string_view name, std::chrono::milliseconds timeout)

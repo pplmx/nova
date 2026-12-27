@@ -310,6 +310,18 @@ namespace cuda::memory_opt::test {
         EXPECT_GT(stats.compression_ratio, 0);
     }
 
+    TEST_F(MemoryOptimizerTest, AdaptiveTunerEmptyStatsHaveZeroAverage) {
+        auto& tuner = AdaptiveMemoryPoolTuner::instance();
+        tuner.reset_stats();
+        const auto stats = tuner.get_stats();
+        EXPECT_EQ(stats.average_allocation_size, 0.0f);
+        EXPECT_EQ(stats.total_allocations, 0u);
+        EXPECT_EQ(stats.total_deallocations, 0u);
+        EXPECT_EQ(stats.peak_usage, 0u);
+        EXPECT_EQ(stats.current_usage, 0u);
+        EXPECT_EQ(stats.num_failures, 0u);
+    }
+
     TEST_F(MemoryOptimizerTest, GradientAccumulationStepsRejectNonPositiveValues) {
         auto& manager = MemoryOptimizationManager::instance();
         manager.set_gradient_accumulation_steps(3);

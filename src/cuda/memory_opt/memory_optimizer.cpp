@@ -588,6 +588,7 @@ namespace cuda::memory_opt {
         stats.current_usage = current_usage_;
         stats.num_failures = num_failures_;
         stats.detected_profile = detect_workload_profile_locked();
+        stats.average_allocation_size = 0.0f;
 
         if (!allocation_samples_.empty()) {
             stats.average_allocation_size = static_cast<float>(std::accumulate(allocation_samples_.begin(), allocation_samples_.end(), 0ULL)) / allocation_samples_.size();

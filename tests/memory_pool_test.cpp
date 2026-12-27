@@ -357,6 +357,51 @@ TEST_F(MemoryPoolTest, FirstFitAllocation) {
     EXPECT_NE(ptr2, nullptr);
 }
 
+TEST_F(MemoryPoolTest, NonThrowingPolicyReturnsNullOnDeviceAllocationFailure) {
+    cuda::memory::MemoryPool::Config config;
+    config.block_size = 4096;
+    config.max_blocks = 2;
+    config.preallocate = false;
+    cuda::memory::MemoryPool pool(config);
+    pool.set_throw_on_failure(false);
+
+    cuda_test::fail_allocation_after(0);
+    void* ptr = reinterpret_cast<void*>(0x1);
+    EXPECT_NO_THROW(ptr = pool.allocate(64));
+    cuda_test::stop_failing_allocations();
+
+    EXPECT_EQ(ptr, nullptr);
+    EXPECT_EQ(pool.num_blocks(), 0u);
+    EXPECT_EQ(pool.total_available(), 0u);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
+TEST_F(MemoryPoolTest, NonThrowingPolicyReturnsNullWhenRestoringAShrunkBlockFails) {
+    cuda::memory::MemoryPool::Config config;
+    config.block_size = 4096;
+    config.max_blocks = 1;
+    config.preallocate = false;
+    cuda::memory::MemoryPool pool(config);
+
+    void* first = pool.allocate(100);
+    ASSERT_NE(first, nullptr);
+    pool.deallocate(first);
+    pool.defragment();
+    ASSERT_EQ(pool.num_blocks(), 1u);
+    ASSERT_EQ(pool.total_available(), 100u);
+
+    pool.set_throw_on_failure(false);
+    cuda_test::fail_allocation_after(0);
+    void* restored = reinterpret_cast<void*>(0x1);
+    EXPECT_NO_THROW(restored = pool.allocate(200));
+    cuda_test::stop_failing_allocations();
+
+    EXPECT_EQ(restored, nullptr);
+    EXPECT_EQ(pool.num_blocks(), 1u);
+    EXPECT_EQ(pool.total_available(), 100u);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
 // A request larger than one block must be refused with a throw (throw_on_failure defaults
 // true), not silently overrun the block.
 TEST_F(MemoryPoolTest, AllocateBeyondBlockSize) {

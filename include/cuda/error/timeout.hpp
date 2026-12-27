@@ -220,6 +220,9 @@ namespace nova::error {
          */
         [[nodiscard]] operation_id start_operation(std::string_view name, std::chrono::milliseconds timeout);
 
+        /// Start tracking with an explicit deadline, allowing zero/expired inherited budgets.
+        [[nodiscard]] operation_id start_operation_with_deadline(std::string_view name, std::chrono::steady_clock::time_point deadline, std::chrono::milliseconds timeout_duration);
+
         /**
          * @brief Update timeout for an existing operation
          * @param id Operation ID
@@ -240,6 +243,9 @@ namespace nova::error {
          * is_tracked() to tell the two apart.
          */
         [[nodiscard]] std::chrono::milliseconds get_remaining(operation_id id) const;
+
+        /// Deadline for a tracked operation, or steady_clock::time_point::min() when untracked.
+        [[nodiscard]] std::chrono::steady_clock::time_point get_deadline(operation_id id) const;
 
         /** @brief Check if an operation has expired. False for an untracked ID. */
         [[nodiscard]] bool is_expired(operation_id id) const;
@@ -284,6 +290,10 @@ namespace nova::error {
         timeout_manager();
         ~timeout_manager();
 
+        operation_id start_operation_locked(std::string_view name,
+                                            std::chrono::steady_clock::time_point start,
+                                            std::chrono::steady_clock::time_point deadline,
+                                            std::chrono::milliseconds timeout_duration);
         void start_watchdog_locked();
         void stop_watchdog_locked(std::vector<std::jthread>& threads_to_join);
         void wake_watchdog();

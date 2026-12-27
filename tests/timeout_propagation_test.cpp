@@ -60,6 +60,38 @@ TEST_F(TimeoutPropagationTest, AChildExpiresWhenItsParentExpiresEvenWithALongerO
     EXPECT_TRUE(child.is_expired()) << "the child must not outlive the parent that bounds it";
 }
 
+TEST_F(TimeoutPropagationTest, ExpiredParentExpiresChildEvenWithDefaultOrZeroTimeout) {
+    timeout_context parent(nullptr, std::chrono::milliseconds {10});
+    std::this_thread::sleep_for(std::chrono::milliseconds {30});
+
+    timeout_context inherited(&parent, std::chrono::milliseconds {0});
+    timeout_context explicit_timeout(&parent, std::chrono::milliseconds {5000});
+
+    ASSERT_TRUE(parent.is_tracked());
+    EXPECT_TRUE(parent.is_expired());
+    EXPECT_TRUE(inherited.is_tracked());
+    EXPECT_TRUE(inherited.is_expired());
+    EXPECT_EQ(inherited.remaining().count(), 0);
+    EXPECT_TRUE(explicit_timeout.is_tracked());
+    EXPECT_TRUE(explicit_timeout.is_expired());
+    EXPECT_EQ(explicit_timeout.remaining().count(), 0);
+}
+
+TEST_F(TimeoutPropagationTest, EmptyDeadlineCallbackDoesNotTerminateWatchdog) {
+    auto& manager = timeout_manager::instance();
+    auto config = timeout_config {};
+    config.watchdog_interval = std::chrono::milliseconds {5};
+    manager.set_config(config);
+
+    {
+        scoped_timeout guard("empty-callback", std::chrono::milliseconds {5});
+        guard.context().set_deadline_callback({});
+        std::this_thread::sleep_for(std::chrono::milliseconds {30});
+    }
+
+    SUCCEED() << "the watchdog must ignore an empty deadline callback";
+}
+
 TEST_F(TimeoutPropagationTest, AChildWithAShorterTimeoutStillUsesItsOwn) {
     // A shorter child timeout must not be extended to the parent's budget.
     timeout_context parent(nullptr, std::chrono::milliseconds {5000});

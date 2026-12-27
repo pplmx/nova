@@ -28,27 +28,21 @@ namespace nova::error {
         return instance;
     }
 
-    operation_id timeout_manager::start_operation(std::string_view name, std::chrono::milliseconds timeout) {
-        // Serialized with stop/join so a new watchdog cannot start while old threads are exiting.
-        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-        std::lock_guard<std::mutex> lock(mutex_);
-
+    operation_id timeout_manager::start_operation_locked(std::string_view name,
+                                                         std::chrono::steady_clock::time_point start,
+                                                         std::chrono::steady_clock::time_point deadline,
+                                                         std::chrono::milliseconds timeout_duration) {
         if (operations_.size() >= max_concurrent_) {
             return 0;
         }
-        if (timeout.count() == 0) {
-            timeout = default_timeout_;
-        }
-
         operation_id id = next_id_++;
-        const auto now = std::chrono::steady_clock::now();
 
         operation_context ctx;
         ctx.id = id;
         ctx.name = name;
-        ctx.start_time = now;
-        ctx.deadline = now + timeout;
-        ctx.timeout_duration = timeout;
+        ctx.start_time = start;
+        ctx.deadline = deadline;
+        ctx.timeout_duration = timeout_duration;
         ctx.cancelled = false;
 
         operations_.emplace(id, std::move(ctx));
@@ -58,6 +52,25 @@ namespace nova::error {
         }
 
         return id;
+    }
+
+    operation_id timeout_manager::start_operation(std::string_view name, std::chrono::milliseconds timeout) {
+        // Serialized with stop/join so a new watchdog cannot start while old threads are exiting.
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (timeout.count() == 0) {
+            timeout = default_timeout_;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        return start_operation_locked(name, now, now + timeout, timeout);
+    }
+
+    operation_id timeout_manager::start_operation_with_deadline(std::string_view name, std::chrono::steady_clock::time_point deadline, std::chrono::milliseconds timeout_duration) {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        return start_operation_locked(name, now, deadline, timeout_duration);
     }
 
     void timeout_manager::update_timeout(operation_id id, std::chrono::milliseconds new_timeout) {
@@ -106,6 +119,15 @@ namespace nova::error {
             return std::chrono::milliseconds {0};
         }
         return std::chrono::duration_cast<std::chrono::milliseconds>(it->second.deadline - now);
+    }
+
+    std::chrono::steady_clock::time_point timeout_manager::get_deadline(operation_id id) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = operations_.find(id);
+        if (it == operations_.end()) {
+            return std::chrono::steady_clock::time_point::min();
+        }
+        return it->second.deadline;
     }
 
     bool timeout_manager::is_expired(operation_id id) const {

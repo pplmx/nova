@@ -213,13 +213,13 @@ namespace cuda::memory_opt {
         void set_workload_profile(WorkloadProfile profile);
 
         struct TuningStats {
-            size_t total_allocations;
-            size_t total_deallocations;
-            size_t peak_usage;
-            size_t current_usage;
-            float average_allocation_size;
-            size_t num_failures;
-            WorkloadProfile detected_profile;
+            size_t total_allocations {0};
+            size_t total_deallocations {0};
+            size_t peak_usage {0};
+            size_t current_usage {0};
+            float average_allocation_size {0.0f};
+            size_t num_failures {0};
+            WorkloadProfile detected_profile {WorkloadProfile::Training};
         };
 
         TuningStats get_stats() const;
