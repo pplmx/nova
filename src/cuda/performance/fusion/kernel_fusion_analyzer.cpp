@@ -40,12 +40,11 @@ namespace cuda::performance::fusion {
 
         for (size_t i = 0; i + 1 < ops.size(); ++i) {
             const auto& op1 = ops[i];
-            const auto& op2 = ops[i + 1];
 
             auto applicable_patterns = get_applicable_patterns(op1);
             for (const auto& pattern : applicable_patterns) {
                 if (matches_pattern(ops, i, pattern)) {
-                    opportunities.emplace_back(op1, op2, pattern, i);
+                    opportunities.emplace_back(ops, i, pattern);
                 }
             }
         }
@@ -88,10 +87,30 @@ namespace cuda::performance::fusion {
         : first_op_(first),
           second_op_(second),
           pattern_(pattern),
-          location_index_(index) {}
+          location_index_(index),
+          combined_latency_ns_(first.latency_ns + second.latency_ns),
+          total_flops_(first.flops + second.flops),
+          total_bytes_(first.bytes_accessed + second.bytes_accessed) {}
+
+    FusionOpportunity::FusionOpportunity(const std::vector<Operation>& operations, size_t start, const FusionPattern& pattern)
+        : pattern_(pattern),
+          location_index_(start) {
+        const size_t count = std::min(pattern.ops.size(), start < operations.size() ? operations.size() - start : size_t {0});
+        if (count > 0) {
+            first_op_ = operations[start];
+        }
+        if (count > 1) {
+            second_op_ = operations[start + 1];
+        }
+        for (size_t k = 0; k < count; ++k) {
+            combined_latency_ns_ += operations[start + k].latency_ns;
+            total_flops_ += operations[start + k].flops;
+            total_bytes_ += operations[start + k].bytes_accessed;
+        }
+    }
 
     uint64_t FusionOpportunity::combined_latency_ns() const {
-        return first_op_.latency_ns + second_op_.latency_ns;
+        return combined_latency_ns_;
     }
 
     uint64_t FusionOpportunity::potential_latency_saved_ns() const {
@@ -104,12 +123,10 @@ namespace cuda::performance::fusion {
     }
 
     double FusionOpportunity::arithmetic_intensity() const {
-        size_t total_flops = first_op_.flops + second_op_.flops;
-        size_t total_bytes = first_op_.bytes_accessed + second_op_.bytes_accessed;
-        if (total_bytes == 0) {
+        if (total_bytes_ == 0) {
             return 0.0;
         }
-        return static_cast<double>(total_flops) / static_cast<double>(total_bytes);
+        return static_cast<double>(total_flops_) / static_cast<double>(total_bytes_);
     }
 
     namespace {

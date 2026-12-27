@@ -106,7 +106,9 @@ namespace cuda::performance {
     };
 
 #ifdef NOVA_PROFILING_ENABLED
-#define PROFILE_SCOPED(name) cuda::performance::ScopedTimer scoped_timer_##__LINE__(name, cuda::performance::Profiler::instance())
+#define PROFILE_SCOPED_CONCAT_IMPL(a, b) a##b
+#define PROFILE_SCOPED_CONCAT(a, b) PROFILE_SCOPED_CONCAT_IMPL(a, b)
+#define PROFILE_SCOPED(name) cuda::performance::ScopedTimer PROFILE_SCOPED_CONCAT(scoped_timer_, __LINE__)(name, cuda::performance::Profiler::instance())
 #else
 #define PROFILE_SCOPED(name) \
     while (false)            \

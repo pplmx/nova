@@ -111,12 +111,20 @@ namespace cuda::performance::dashboard {
         if (!config_.include_bandwidth) {
             return;
         }
+        double weighted_average = 0.0;
+        double weighted_utilization = 0.0;
         for (const auto& tracker : bandwidth_trackers_) {
-            data.bandwidth.average_bandwidth_gbs = std::max(data.bandwidth.average_bandwidth_gbs, tracker.average_bandwidth_gbs());
+            const size_t samples = tracker.sample_count();
             data.bandwidth.peak_bandwidth_gbs = std::max(data.bandwidth.peak_bandwidth_gbs, tracker.peak_bandwidth_gbs());
-            data.bandwidth.utilization_percent = std::max(data.bandwidth.utilization_percent, tracker.utilization_percent());
-            data.bandwidth.sample_count += tracker.sample_count();
+            data.bandwidth.sample_count += samples;
+            weighted_average += tracker.average_bandwidth_gbs() * static_cast<double>(samples);
+            weighted_utilization += tracker.utilization_percent() * static_cast<double>(samples);
             data.bandwidth.has_low_utilization_warning |= tracker.has_low_utilization_warning();
+        }
+        if (data.bandwidth.sample_count > 0) {
+            const double total_samples = static_cast<double>(data.bandwidth.sample_count);
+            data.bandwidth.average_bandwidth_gbs = weighted_average / total_samples;
+            data.bandwidth.utilization_percent = weighted_utilization / total_samples;
         }
     }
 

@@ -1,3 +1,4 @@
+#define NOVA_PROFILING_ENABLED 1
 #include <gtest/gtest.h>
 #include <cmath>
 #include <stdexcept>
@@ -62,6 +63,17 @@ namespace cuda::performance {
         cuda_test::stop_failing_events();
 
         EXPECT_EQ(cuda_test::live_event_count(), 0) << "the first event must be destroyed when the second cannot be created";
+    }
+
+    namespace {
+        void profile_scoped_two_timers() {
+            PROFILE_SCOPED("first");
+            PROFILE_SCOPED("second");
+        }
+    }  // namespace
+
+    TEST_F(ProfilerTest, ProfileScopedMacroSupportsMultipleTimersInOneScope) {
+        EXPECT_NO_THROW(profile_scoped_two_timers());
     }
 
     // record_copy must ignore zero-duration samples instead of accumulating infinity.

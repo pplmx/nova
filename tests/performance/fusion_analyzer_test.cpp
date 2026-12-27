@@ -132,6 +132,21 @@ namespace cuda::performance::fusion::test {
         EXPECT_TRUE(named_relu) << "the full sequence matches conv_bias_act_relu";
     }
 
+    TEST_F(FusionAnalyzerTest, ThreeOperationPatternUsesAllMatchedOperations) {
+        const Operation conv {"conv", OpType::Conv, 100000, 1000, 100, 1, 1, 1, 128, 1, 1, 0.75f, false};
+        const Operation bias {"bias", OpType::ElementWise, 50000, 100, 100, 1, 1, 1, 128, 1, 1, 0.75f, false};
+        const Operation relu {"relu", OpType::Activation, 20000, 10, 10, 1, 1, 1, 128, 1, 1, 0.75f, false};
+        analyzer.add_operations({conv, bias, relu});
+
+        const auto opportunities = analyzer.detect_opportunities();
+        const auto it = std::find_if(opportunities.begin(), opportunities.end(), [](const FusionOpportunity& o) { return o.pattern().name == "conv_bias_act_relu"; });
+        ASSERT_NE(it, opportunities.end());
+        EXPECT_EQ(it->combined_latency_ns(), 170000u);
+        EXPECT_NEAR(it->arithmetic_intensity(), 1110.0 / 210.0, 1e-9);
+        FusionRecommendation rec(*it, ConfidenceLevel::HIGH);
+        EXPECT_EQ(rec.before_latency_us(), 170u);
+    }
+
     TEST_F(FusionAnalyzerTest, ClearOperations) {
         analyzer.add_operation(make_op("matmul", OpType::Matmul, 100));
         analyzer.clear();

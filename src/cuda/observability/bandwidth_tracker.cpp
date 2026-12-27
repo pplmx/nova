@@ -48,14 +48,17 @@ namespace cuda::observability {
 
         if (type == MemoryTransferType::DeviceToDevice) {
             if (cudaMalloc(&d_ptr, size_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
                 return result;
             }
         } else {
             if (cudaMallocHost(&h_ptr, size_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
                 return result;
             }
             // Both directions need a device-side buffer as source or destination.
             if (cudaMalloc(&d_ptr, size_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
                 return result;
             }
         }

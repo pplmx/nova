@@ -218,6 +218,26 @@ namespace cuda::performance::dashboard::test {
         EXPECT_EQ(exporter.serialize(), exporter.to_json());
     }
 
+    TEST_F(DashboardExporterTest, BandwidthSectionsCombineTrackersBySampleCount) {
+        bandwidth::BandwidthUtilizationTracker one;
+        one.set_peak_bandwidth(20.0, 20.0, 1000.0);
+        one.add_d2d_sample(100.0, 1e9, 1e9);
+
+        bandwidth::BandwidthUtilizationTracker three;
+        three.set_peak_bandwidth(20.0, 20.0, 1000.0);
+        three.add_d2d_sample(300.0, 1e9, 1e9);
+        three.add_d2d_sample(300.0, 1e9, 1e9);
+        three.add_d2d_sample(300.0, 1e9, 1e9);
+
+        exporter.add_bandwidth_data(one);
+        exporter.add_bandwidth_data(three);
+        const auto data = exporter.get_data();
+        EXPECT_EQ(data.bandwidth.sample_count, 4u);
+        EXPECT_NEAR(data.bandwidth.average_bandwidth_gbs, 250.0, 1e-9);
+        EXPECT_NEAR(data.bandwidth.utilization_percent, 25.0, 1e-9);
+        EXPECT_DOUBLE_EQ(data.bandwidth.peak_bandwidth_gbs, 300.0);
+    }
+
     class FlameGraphTest : public ::testing::Test {
     protected:
         FlameGraphGenerator generator;

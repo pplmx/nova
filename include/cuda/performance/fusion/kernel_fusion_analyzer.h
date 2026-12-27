@@ -36,6 +36,8 @@ namespace cuda::performance::fusion {
     public:
         FusionOpportunity() = default;
         FusionOpportunity(const Operation& first, const Operation& second, const FusionPattern& pattern, size_t index);
+        /// Construct an opportunity covering every operation matched by pattern starting at start.
+        FusionOpportunity(const std::vector<Operation>& operations, size_t start, const FusionPattern& pattern);
 
         [[nodiscard]] const Operation& first_op() const { return first_op_; }
         [[nodiscard]] const Operation& second_op() const { return second_op_; }
@@ -51,6 +53,9 @@ namespace cuda::performance::fusion {
         Operation second_op_;
         FusionPattern pattern_;
         size_t location_index_ {0};
+        uint64_t combined_latency_ns_ {0};
+        size_t total_flops_ {0};
+        size_t total_bytes_ {0};
     };
 
     class KernelFusionAnalyzer {

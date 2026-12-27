@@ -120,6 +120,26 @@ namespace cuda::observability::test {
         EXPECT_EQ(cudaGetLastError(), cudaSuccess) << "the failed allocation must not leave a sticky error";
     }
 
+    TEST_F(BandwidthTrackerTest, FailedFirstAllocationReturnsDefaultAndClearsError) {
+        BandwidthTracker tracker;
+        (void)cudaGetLastError();
+        cuda_test::reset_allocation_count();
+
+        const MemoryTransferType types[] = {MemoryTransferType::HostToDevice, MemoryTransferType::DeviceToHost, MemoryTransferType::DeviceToDevice};
+        for (MemoryTransferType type : types) {
+            cuda_test::fail_allocation_after(0);
+            BandwidthResult result {};
+            EXPECT_NO_THROW(result = tracker.measure_transfer(type, 1024 * 1024));
+            cuda_test::stop_failing_allocations();
+
+            EXPECT_EQ(result.bandwidth_gbps, 0.0);
+            EXPECT_EQ(tracker.total_bytes_transferred(), 0u);
+            EXPECT_EQ(tracker.total_time_ns(), 0u);
+            EXPECT_EQ(cuda_test::live_allocation_count(), 0);
+            EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        }
+    }
+
     TEST_F(BandwidthTrackerTest, ResetClearsAccumulation) {
         BandwidthTracker tracker;
 
