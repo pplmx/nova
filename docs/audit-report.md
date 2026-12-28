@@ -682,6 +682,18 @@ Verification for this iteration:
   from 404 suites, 2925 passed, 132 skipped, 0 failed.
 - `property_fixes`: 399/399 properties passed with one visible GPU and with six visible GPUs.
 
+## Windows CUDA 13.3 Portability Follow-up (2026-12-28)
+
+- Replaced `INFINITY`/`-INFINITY` and host `std::numeric_limits<float>::infinity()` uses in
+  device kernels with CUDA's device intrinsic `-__int_as_float(0x7f800000U)` where needed,
+  while keeping host-side infinity via `std::numeric_limits`. On Windows CUDA 13.3, the
+  `INFINITY` macro expands through a double constant that nvcc rejects during float constant
+  conversion; the intrinsic form is portable across Linux and Windows host compilers.
+- Affected paths: attention SDPA kernels, softmax, cross-entropy/focal loss kernels, ring
+  attention initialization, and numeric root-finding residual initialization.
+- Local verification: `build-ninja` and `build-nccl` `nova-tests` rebuilt; single-GPU full
+  suite passed (3037 tests, 2930 passed, 107 skipped, 0 failed); `make fmt-check` passed.
+
 ## Intentionally Retained Contracts
 
 Some behavior is retained because existing tests or property contracts define it as the
