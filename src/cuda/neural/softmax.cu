@@ -118,7 +118,7 @@ namespace cuda::neural {
             int tid = threadIdx.x;
             int block_offset = blockIdx.x * inner_dim;
 
-            float thread_max = -INFINITY;
+            float thread_max = -__int_as_float(0x7f800000U);
             for (int i = tid; i < inner_dim; i += blockDim.x) {
                 thread_max = fmaxf(thread_max, input[block_offset + i]);
             }
@@ -162,7 +162,7 @@ namespace cuda::neural {
             int tid = threadIdx.x;
             int block_offset = blockIdx.x * inner_dim;
 
-            float thread_max = -INFINITY;
+            float thread_max = -__int_as_float(0x7f800000U);
             for (int i = tid; i < inner_dim; i += blockDim.x) {
                 thread_max = fmaxf(thread_max, input[block_offset + i]);
             }

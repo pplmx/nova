@@ -148,7 +148,7 @@ namespace cuda::numeric {
         RootFindingResult result;
         result.root = 0;
         result.iterations = 0;
-        result.residual = INFINITY;
+        result.residual = std::numeric_limits<float>::infinity();
         result.converged = false;
 
         if (func == nullptr) {
@@ -222,7 +222,7 @@ namespace cuda::numeric {
     RootFindingResult newton_raphson(float (*func)(float), float (*deriv)(float), float x0, float tolerance, size_t max_iter) {
         RootFindingResult result;
         result.root = x0;
-        result.residual = INFINITY;
+        result.residual = std::numeric_limits<float>::infinity();
         result.converged = false;
 
         if (func == nullptr || deriv == nullptr) {

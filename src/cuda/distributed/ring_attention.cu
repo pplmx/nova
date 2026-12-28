@@ -14,6 +14,7 @@
 #include "cuda/device/error.h"
 
 #include <cmath>
+#include <limits>
 
 namespace cuda::distributed {
 
@@ -28,7 +29,7 @@ namespace cuda::distributed {
             for (int c = 0; c < hidden; ++c) {
                 o[c] = 0.0f;
             }
-            running_max[i] = -INFINITY;
+            running_max[i] = -__int_as_float(0x7f800000U);
             running_l[i] = 0.0f;
         }
 

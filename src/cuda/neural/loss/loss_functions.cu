@@ -44,7 +44,7 @@ namespace cuda::neural::loss {
         }
 
         for (int b = 0; b < batch_size; ++b) {
-            float max_logit = -INFINITY;
+            float max_logit = -std::numeric_limits<float>::infinity();
             for (int c = 0; c < num_classes; ++c) {
                 max_logit = std::max(max_logit, predictions[b * num_classes + c]);
             }
@@ -99,7 +99,7 @@ namespace cuda::neural::loss {
         const int b = idx / num_classes;
         const int c = idx % num_classes;
 
-        T max_logit = -INFINITY;
+        T max_logit = -__int_as_float(0x7f800000U);
         for (int j = 0; j < num_classes; ++j) {
             max_logit = max(max_logit, logits[b * num_classes + j]);
         }
@@ -164,7 +164,7 @@ namespace cuda::neural::loss {
             }
             __syncthreads();
             if (threadIdx.x < 32) {
-                float acc = (threadIdx.x < kCeLossBlock / 32) ? red[threadIdx.x] : -INFINITY;
+                float acc = (threadIdx.x < kCeLossBlock / 32) ? red[threadIdx.x] : -__int_as_float(0x7f800000U);
                 for (int o = 16; o > 0; o >>= 1) {
                     acc = fmaxf(acc, __shfl_down_sync(kCeFull, acc, o));
                 }
@@ -220,7 +220,7 @@ namespace cuda::neural::loss {
             }
             __syncthreads();
 
-            float mx = -INFINITY;
+            float mx = -__int_as_float(0x7f800000U);
             for (int c = threadIdx.x; c < C; c += kCeLossBlock) {
                 mx = fmaxf(mx, row[c]);
             }
@@ -409,7 +409,7 @@ namespace cuda::neural::loss {
         std::vector<float> probs(total);
 
         for (int b = 0; b < batch_size; ++b) {
-            float max_logit = -INFINITY;
+            float max_logit = -std::numeric_limits<float>::infinity();
             for (int c = 0; c < num_classes; ++c) {
                 max_logit = std::max(max_logit, predictions[b * num_classes + c]);
             }

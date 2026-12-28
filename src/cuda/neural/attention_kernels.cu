@@ -14,6 +14,7 @@
 #include "cuda/testing/test_isolation.h"
 
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -27,7 +28,9 @@ namespace cuda::neural {
         constexpr int kSdpaWarps = kSdpaBlock / 32;
         // Must be strictly below every finite score: a finite sentinel loses the
         // max comparison for legitimate scores below it and leaves exp() summing to 0.
-        constexpr float kMinusInf = -INFINITY;
+        __device__ __forceinline__ float minus_infinity() {
+            return -__int_as_float(0x7f800000U);
+        }
 
         // Warp-wide sum broadcast: every lane ends with the total. Used for the
         // key-score and dP dots; all 32 lanes are always active in these kernels
@@ -70,7 +73,7 @@ namespace cuda::neural {
                 acc[r] = 0.0f;
             }
 
-            float max_run = kMinusInf;
+            float max_run = minus_infinity();
             float sum = 0.0f;
             for (int j = 0; j < m; ++j) {
                 const size_t joff = static_cast<size_t>(j) * pos_stride + hoff;
@@ -164,7 +167,7 @@ namespace cuda::neural {
                 bk[r] = 0.0f;  // sum_j exp(s-max) k_j
             }
 
-            float max_run = kMinusInf;
+            float max_run = minus_infinity();
             float sum = 0.0f;
             float delta_num = 0.0f;  // sum_j exp(s-max) dP_j
             for (int j = 0; j < m; ++j) {
@@ -360,7 +363,7 @@ namespace cuda::neural {
             }
             __syncthreads();
             if (threadIdx.x < 32) {
-                float acc = (threadIdx.x < kSdpaBlock / 32) ? red[threadIdx.x] : kMinusInf;
+                float acc = (threadIdx.x < kSdpaBlock / 32) ? red[threadIdx.x] : minus_infinity();
                 for (int o = 16; o > 0; o >>= 1) {
                     acc = fmaxf(acc, __shfl_down_sync(kFull, acc, o));
                 }
@@ -409,7 +412,7 @@ namespace cuda::neural {
             }
             __syncthreads();
 
-            float max_s = kMinusInf;
+            float max_s = minus_infinity();
             for (int j = threadIdx.x; j < m; j += kSdpaBlock) {
                 max_s = fmaxf(max_s, key_score(qr, k, j, pos_stride, hoff, hd, inv));
             }
@@ -456,7 +459,7 @@ namespace cuda::neural {
             }
             __syncthreads();
 
-            float max_s = kMinusInf;
+            float max_s = minus_infinity();
             for (int j = threadIdx.x; j < m; j += kSdpaBlock) {
                 max_s = fmaxf(max_s, key_score(qr, k, j, pos_stride, hoff, hd, inv));
             }
